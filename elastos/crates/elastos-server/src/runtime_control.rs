@@ -629,6 +629,62 @@ fn managed_runtime_child_data_dir(child_home: &Path) -> PathBuf {
     managed_runtime_child_data_dir_for_os(child_home, std::env::consts::OS)
 }
 
+/// The Runtimes that the Home at `parent` starts for its apps: what each one runs,
+/// and its data folder. Each of them keeps its own permission key.
+pub fn managed_runtime_data_dirs(parent: &Path) -> Vec<(&'static str, PathBuf)> {
+    #[cfg(unix)]
+    return [
+        ("apps", RUNTIME_KIND_MANAGED_HOME),
+        ("identity", RUNTIME_KIND_MANAGED_IDENTITY),
+        ("chat", RUNTIME_KIND_MANAGED_CHAT),
+    ]
+    .map(|(name, kind)| {
+        let home = managed_runtime_child_home_dir(parent, kind);
+        (name, managed_runtime_child_data_dir(&home))
+    })
+    .to_vec();
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Vec::new()
+    }
+}
+
+/// Only a managed serve in its own child directory shares the gateway's
+/// executable without owning installation recovery for it.
+pub fn is_managed_child_root(data: &Path) -> bool {
+    #[cfg(unix)]
+    if crate::host_lock::is_subordinate_managed_runtime() {
+        let kind = std::env::var("ELASTOS_RUNTIME_KIND").unwrap_or_default();
+        let parent = crate::api::gateway::home_launch_auth_data_dir(data);
+        if is_managed_user_runtime_kind(&kind) {
+            if let (Ok(root), Ok(child)) = (parent.canonicalize(), data.canonicalize()) {
+                return child
+                    == managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
+                        &root, &kind,
+                    ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+    false
+}
+
+/// Data roots of the managed Runtimes under this gateway Home. A root that is
+/// missing, or redirected to another directory, is left out.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn managed_child_data_dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(root) = parent.canonicalize() else {
+        return Vec::new();
+    };
+    managed_runtime_data_dirs(&root)
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .filter(|dir| dir.canonicalize().is_ok_and(|real| real == *dir))
+        .collect()
+}
+
 #[cfg(unix)]
 pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
     managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
@@ -1329,7 +1385,7 @@ fn managed_chat_allow_resources() -> &'static [&'static str] {
     ]
 }
 
-fn managed_home_allow_resources() -> &'static [&'static str] {
+pub(crate) fn managed_home_allow_resources() -> &'static [&'static str] {
     &[
         "elastos://peer/*",
         "elastos://did/*",
@@ -1338,6 +1394,60 @@ fn managed_home_allow_resources() -> &'static [&'static str] {
         "localhost://Users/*",
         "localhost://Local/SharedByLocalUsersAndBots/Home/*",
     ]
+}
+
+/// Digest `ensure_managed_runtime` compares with a running Home runtime.
+/// A signed release uses its signed digest. A source Home uses the running
+/// image. Both sides of a reuse must call this so the bytes cannot drift.
+#[cfg(unix)]
+pub(crate) fn reuse_binary_sha256(signed_sha: Option<&str>) -> anyhow::Result<String> {
+    if let Some(sha) = signed_sha {
+        return Ok(sha.to_string());
+    }
+    Ok(crate::running_executable::RunningExecutable::current()?.sha256)
+}
+
+/// Digest of the launch policy. Home reuse accepts a runtime only when the
+/// stored digest equals this value for the same allow list and signer.
+#[cfg(unix)]
+pub(crate) fn managed_runtime_policy_sha256(
+    data_dir: &Path,
+    allow_resources: &[&str],
+    signer_did: &str,
+) -> anyhow::Result<String> {
+    let policy = serde_json::json!({
+        "allow": allow_resources,
+        "home_launch_signer_did": signer_did,
+        "home_launch_auth_data_dir": data_dir.display().to_string(),
+    });
+    Ok(sha256_bytes(serde_json::to_vec(&policy)?.as_slice()))
+}
+
+#[cfg(unix)]
+struct ManagedRuntimeStamp {
+    binary_sha256: String,
+    policy_sha256: String,
+    dependency_sha256: String,
+    signer_did: String,
+}
+
+#[cfg(unix)]
+fn stamp_managed_runtime(
+    data_dir: &Path,
+    admitted: &crate::binaries::AdmittedRuntime,
+    allow_resources: &[&str],
+) -> anyhow::Result<ManagedRuntimeStamp> {
+    let signed_sha = admitted
+        .signed_checksum()
+        .ok()
+        .map(|checksum| checksum.strip_prefix("sha256:").unwrap_or(checksum));
+    let (_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
+    Ok(ManagedRuntimeStamp {
+        binary_sha256: reuse_binary_sha256(signed_sha)?,
+        policy_sha256: managed_runtime_policy_sha256(data_dir, allow_resources, &signer_did)?,
+        dependency_sha256: managed_runtime_dependency_sha256(),
+        signer_did,
+    })
 }
 
 fn runtime_notices_enabled() -> bool {
@@ -1415,15 +1525,10 @@ async fn ensure_managed_runtime(
     // A separate Runtime can only read the shared archive cache. Finish
     // the gateway's cutover under the start lock before reuse or spawn.
     crate::release_closure::RestartArchives::publish_for_runtime(data_dir).await?;
-    let (_home_launch_signing_key, home_launch_signer_did) =
-        elastos_identity::load_or_create_did(data_dir)?;
-    let policy = serde_json::json!({
-        "allow": allow_resources,
-        "home_launch_signer_did": home_launch_signer_did.clone(),
-        "home_launch_auth_data_dir": data_dir.display().to_string(),
-    });
-    let policy_sha256 = sha256_bytes(serde_json::to_vec(&policy)?.as_slice());
-    let dependency_sha256 = managed_runtime_dependency_sha256();
+    let stamp = stamp_managed_runtime(data_dir, &admitted, allow_resources)?;
+    let home_launch_signer_did = stamp.signer_did;
+    let policy_sha256 = stamp.policy_sha256;
+    let dependency_sha256 = stamp.dependency_sha256;
 
     // 1. Check for existing runtime (operator-started or previous chat-started)
     if let Some(coords) = read_runtime_coords(&coords_path).await {
@@ -1445,13 +1550,7 @@ async fn ensure_managed_runtime(
                 {
                     match runtime_version_from_health(&coords.api_url).await {
                         Some(actual) if actual == expected => {
-                            let binary_sha256 = match &signed_sha {
-                                Some(sha) => sha.clone(),
-                                None => {
-                                    crate::running_executable::RunningExecutable::current()?.sha256
-                                }
-                            };
-                            if coords.binary_sha256 == binary_sha256
+                            if coords.binary_sha256 == stamp.binary_sha256
                                 && coords.policy_sha256 == policy_sha256
                                 && coords.dependency_sha256 == dependency_sha256
                             {
@@ -1716,17 +1815,27 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
         return;
     }
     let source = include_str!("runtime_control.rs");
-    let start = source
-        .find("async fn ensure_managed_runtime(")
-        .expect("unix ensure_managed_runtime");
-    let body = &source[start..];
+    // Stop at each top-level closing brace so this test cannot match its own needles.
+    let function = |signature: &str| {
+        source
+            .split_once(signature)
+            .and_then(|(_, rest)| rest.split_once("\n}"))
+            .unwrap_or_else(|| panic!("missing function {signature}"))
+            .0
+    };
+    let stamp = function("\nfn stamp_managed_runtime(");
+    assert!(
+        stamp.contains("load_or_create_did(data_dir)?"),
+        "stamp_managed_runtime must load the device identity"
+    );
+    let body = function("\nasync fn ensure_managed_runtime(");
     let pos = |needle: &str| {
         body.find(needle)
             .unwrap_or_else(|| panic!("ensure_managed_runtime lost {needle}"))
     };
     let door = pos("checked_running_runtime(data_dir)");
     let lock = pos("acquire_managed_runtime_start_lock(data_dir)?");
-    let identity = pos("load_or_create_did(data_dir)?");
+    let identity = pos("stamp_managed_runtime(data_dir, &admitted, allow_resources)?");
     let prerequisite = pos("prerequisites not installed");
     let ready = pos("StartWait::Ready");
     let persist = pos("persist_private_copy()");
@@ -1831,6 +1940,7 @@ async fn reuse_makes_no_private_copy() {
     assert!(ready, "health server did not accept a connection");
     let (_key, did) = elastos_identity::load_or_create_did(&fixture.data).unwrap();
     let allow = managed_home_allow_resources();
+    // Written out here, so a change to the stored policy text is noticed.
     let policy = serde_json::json!({
         "allow": allow,
         "home_launch_signer_did": did,
@@ -1945,7 +2055,7 @@ pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
 }
 
 #[cfg(unix)]
-fn managed_runtime_dependency_sha256() -> String {
+pub(crate) fn managed_runtime_dependency_sha256() -> String {
     let mut input = String::new();
     for name in MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS
         .iter()
@@ -3017,6 +3127,8 @@ mod tests {
         let child = sync_managed_child(&parent.data);
         let resolve = crate::installed_release::verified_managed_home_capsule_parent;
         assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert_eq!(crate::chain_web_access::owner_home(&child), parent.data);
 
         let foreign = sign_managed_provider_home();
         assert!(
@@ -3033,6 +3145,8 @@ mod tests {
             resolve(&child).is_err(),
             "child projects the previous release"
         );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert_eq!(crate::chain_web_access::owner_home(&child), child);
         assert_eq!(sync_managed_child(&parent.data), child);
         assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
 

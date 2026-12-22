@@ -1,14 +1,280 @@
-"""Path 12: security audit records (SEC-AUD)."""
-from v3home import ROOT, Case, NotConnected, said
+"""Path 12: security audit records (SEC-AUD).
+
+A real Home writes its signed audit record, and `elastos security verify-audit` checks it. The test
+tampers with the saved files the way a person with access to the disk could, and every change must be
+refused. Then it rotates the permission key and shows that an earlier permission no longer works.
+"""
+import json
+import urllib.error
+import urllib.request
+
+from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, Reply, said
+
+REVIEW = ROOT / "docs/security-audit/SEC-AUD-record.sig.json"
+REVIEWER = ""  # the public key of the person who signs the review; set it together with the signed file
+AREAS = ("admission", "confinement", "embedded-loader", "enclave-wipe", "paid-proof", "sign-in-and-updates")
+WORDS = ("Internet", "network", "Carrier", "DID")
+CONTENT = {"resource": "elastos://content/status", "action": "read", "reason": "acceptance test"}
+
+
+def check(home):
+    code, out, err = home.command("security", "verify-audit")
+    return code == 0, said(out) if code == 0 else said(err or out), out
+
+
+def accepted(home, when):
+    good, why, out = check(home)
+    assert good, f"{when}, the Home's own record is refused: {why}"
+    shown = out.split("Signing key:")[0]
+    assert not [word for word in WORDS if word in shown], f"the answer is not in plain words: {shown}"
+    first, last = out.split("Records:")[1].split("\n")[0].split(" to ")
+    return int(first), int(last)
+
+
+def refused(home, want, what):
+    good, why, _ = check(home)
+    assert not good, f"{what} is accepted"
+    assert want in why, f"{what} is refused with the wrong words: {why}"
+    assert not [word for word in WORDS if word in why], f"the refusal is not in plain words: {why}"
+
+
+def tampering(home):
+    """Change the saved record in every way that matters, one at a time, and put it back."""
+    state = home.data / "ElastOS/System/Auth/auth-state.json"
+    mark = state.with_name("audit-chain-required.json")
+    saved, saved_mark = state.read_bytes(), mark.read_bytes()
+    count = len(json.loads(saved)["audit"])
+    assert count >= 3, f"a sign-in and an approval left only {count} records"
+
+    def with_change(want, what, change):
+        content = json.loads(saved)
+        change(content["audit"], content["audit_chain"])
+        state.write_text(json.dumps(content))
+        refused(home, want, what)
+        state.write_bytes(saved)
+
+    def reorder(*lists):
+        for rows in lists:
+            rows[0], rows[1] = rows[1], rows[0]
+
+    def cut(place, *lists):
+        for rows in lists:
+            del rows[place]
+
+    with_change("was changed", "a record with other words in it",
+                lambda events, _: events[1].update(reason="nothing happened"))
+    with_change("missing or out of order", "a record with one line cut out", lambda *lists: cut(1, *lists))
+    with_change("newest records are missing", "a record without its last line", lambda *lists: cut(-1, *lists))
+    with_change("missing or out of order", "a record in another order", lambda *lists: reorder(*lists))
+    state.write_bytes(saved[:len(saved) // 2])
+    refused(home, "cannot be read", "half a record")
+    state.write_bytes(saved)
+    mark.unlink()
+    refused(home, "end mark of the audit record is missing", "a record without its end mark")
+    mark.write_bytes(saved_mark)
+    return saved
+
+
+class Runtime:
+    """The Runtime that runs Home's apps. `elastos gateway` starts it as a second process with its own
+    data folder; a program asks for a permission there and uses it there."""
+
+    def __init__(self, home):
+        self.home = home
+        home.start()
+        home.ok("/api/apps/home/runtime/ensure", {})
+        coords = home.data / "home-runtime-coords.json"
+
+        def ready():
+            assert home.process.poll() is None, f"Home stopped: {home.last_log()}"
+            try:
+                facts = json.loads(coords.read_text())
+                self.url, self.secret = facts["api_url"], facts["attach_secret"]
+                mine = facts["pid"] in [pid for pid, _ in home.children()]
+                return mine and self.send("/api/health").status == 200
+            except (OSError, ValueError, KeyError):
+                return False
+        if not home.until(ready):
+            raise NoResult(f"the Runtime for apps did not answer in {LIMIT} s: {home.last_log()}")
+
+    def send(self, path, body=None, token=None, permission=None):
+        sent = {"Content-Type": "application/json"}
+        if token:
+            sent["Authorization"] = f"Bearer {token}"
+        if permission:
+            sent["X-Capability-Token"] = permission
+        request = urllib.request.Request(self.url + path, headers=sent,
+                                         data=None if body is None else json.dumps(body).encode())
+        try:
+            answer = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=LIMIT)
+        except urllib.error.HTTPError as error:
+            answer = error
+        with answer:
+            return Reply(answer.status, answer.read(), answer.headers)
+
+    def session(self, scope):
+        reply = self.send("/api/auth/attach", {"secret": self.secret, "scope": scope})
+        assert reply.status == 200, f"a program cannot attach: {reply}"
+        return reply.json["token"]
+
+    def grant(self, program):
+        """The program asks, the owner's shell allows it: the permission."""
+        asked = self.send("/api/capability/request", CONTENT, program)
+        assert asked.status == 200 and asked.json["status"] == "pending", f"a program cannot ask: {asked}"
+        given = self.send("/api/capability/grant", {"request_id": asked.json["request_id"]}, self.session("shell"))
+        assert given.status == 200 and given.json["token"], f"the shell cannot allow it: {given}"
+        return given.json["token"]
+
+    def use(self, program, permission):
+        return self.send("/api/provider/content/status", {}, program, permission)
+
+    def works(self, program, permission, when):
+        """The operation itself must succeed: a failed one also answers 200, with an error inside."""
+        used = self.use(program, permission)
+        assert used.status == 200 and used.json.get("status") == "ok", f"{when} does not work: {used}"
+
+
+def rotation(home):
+    """A permission given before a key rotation is refused after the restart, because of the rotation."""
+    runtime = Runtime(home)
+    program = runtime.session("client")
+    permission = runtime.grant(program)
+    runtime.works(program, permission, "a fresh permission")
+    # The revocation number alone: the key, the session and the permission stay the same.
+    store = home.data.glob("managed-runtimes/home/**/capability_store/epoch")
+    number = max([int(path.read_text()) for path in store], default=0)
+    ended = runtime.send("/api/capability/revoke-all", {"reason": "acceptance test"}, runtime.session("shell"))
+    assert ended.status == 200 and ended.json["new_epoch"] == number + 1, f"the shell cannot end all permissions: {ended}"
+    old = runtime.use(program, permission)
+    assert old.status == 403 and "token has been revoked" in old.text, \
+        f"a permission with an older revocation number is not refused for it: {old}"
+    permission = runtime.grant(program)
+    runtime.works(program, permission, "a permission with the new revocation number")
+    home.stop()
+    # The control: after a plain restart the signature still counts, and only the ended session is refused.
+    runtime = Runtime(home)
+    plain = runtime.use(runtime.session("client"), permission)
+    assert plain.status == 403 and "wrong capsule" in plain.text, f"a plain restart already broke the key: {plain}"
+    home.stop()
+    keys = {path: path.read_bytes() for path in home.data.rglob("signing_key")}
+    assert len(keys) >= 2, f"Home and the Runtime for apps should each have a key: {len(keys)}"
+
+    def epochs():
+        found = {}
+        for key in keys:
+            epoch = key.parent / "capability_store/epoch"
+            found[key] = int(epoch.read_text()) if epoch.exists() else 0
+        return found
+    before = epochs()
+    _, last = accepted(home, "before the rotation")
+    out = home.run("emergency", "rotate", "--reason", "acceptance test")
+    assert "Added to this Home's audit record" in out, f"the rotation is not in the audit record: {said(out)}"
+    assert all(path.read_bytes() != key for path, key in keys.items()), "a key was not rotated"
+    assert epochs() == {key: number + 1 for key, number in before.items()}, \
+        "a revocation number on disk did not go up by one"
+    assert accepted(home, "after the rotation")[1] == last + 2, \
+        "the rotation did not add its start and its outcome to the record"
+    runtime = Runtime(home)
+    program = runtime.session("client")
+    old = runtime.use(program, permission)
+    assert old.status == 403 and "invalid token signature" in old.text, \
+        f"a permission from before the rotation is not refused for its signature: {old}"
+    runtime.works(program, runtime.grant(program), "a new permission after the rotation")
+    home.stop()
+
+
+def unsaved_key(home):
+    """Home does not run when it cannot save a new permission key, or cannot read the saved one."""
+    key = home.data / "signing_key"
+    saved = key.read_bytes()
+
+    def refuses(want):
+        code, out, err = home.command("gateway", "--addr", "127.0.0.1:0")
+        why = said(err or out)
+        assert code != 0 and want in why, f"Home runs without a saved key: {why}"
+    key.write_bytes(saved[:16])
+    refuses("permission key could not be read")
+    key.unlink()
+    home.data.chmod(0o500)  # every other file is there already, so only the new key cannot be saved
+    try:
+        refuses("permission key could not be saved")
+        assert not key.exists(), "a refused start left a key behind"
+    finally:
+        home.data.chmod(0o700)
+    key.write_bytes(saved)
+    key.chmod(0o600)
+
+
+def reviewed(home):
+    """The signed review: one person's key, every area judged by two families, and what it does not cover."""
+    code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
+    assert code == 0, f"the signed review does not verify: {said(err or out)}"
+    text = out if isinstance(out, str) else out.decode()
+    judges, area = {}, None
+    for line in text.splitlines():
+        if line.startswith("    ") and area:
+            if " judged it " in line:
+                judges[area].add(line.split()[0])
+        elif line.startswith("  ") and line.endswith(" files"):
+            area = line.split(":")[0].strip()
+            judges[area] = set()
+    assert set(judges) == set(AREAS), f"the review names other areas: {sorted(judges)}"
+    few = [area for area in AREAS if len(judges[area]) < 2]
+    assert not few, f"fewer than two families judged {few}"
+    assert "Not covered: messages between Homes." in text, "the review does not say what it leaves out"
+    scope = json.loads((ROOT / "docs/security-audit/SCOPE.json").read_text())
+    left_out = [f"  {reason}: {len(files)}" for reason, files in sorted(scope["outside"].items())]
+    shown = text.split("Trusted files in no area, by reason:\n")[1].splitlines()[:len(left_out)]
+    assert shown == left_out, f"the review does not name the trusted files it leaves out: {shown}"
+
+
+def changed_review(home):
+    """One changed byte anywhere in the signed review is refused."""
+    signed = REVIEW.read_bytes()
+    copy = home.folder / "changed-review.json"
+    for place in range(0, len(signed), max(1, len(signed) // 12)):
+        copy.write_bytes(signed[:place] + bytes([signed[place] ^ 1]) + signed[place + 1:])
+        code, _, _ = home.command("security", "verify-audit", copy, "--repo", ROOT, "--custodian", REVIEWER)
+        assert code != 0, f"the signed review with another byte at {place} is accepted"
+
 
 with Case("SEC-AUD") as case:
     with case.check("SEC-AUD") as proven:
         home = case.home().install()
-        record = ROOT / "docs/security-audit/v3.0-audit.envelope.json"
         if not home.has_command("security", "verify-audit"):
             raise NotConnected("the installed program has no `elastos security verify-audit`, so nobody can check the "
-                               "signed review record")
-        assert record.is_file(), "the command exists, but there is no signed review record to check"
-        code, out, err = home.command("security", "verify-audit", record, "--repo", ROOT)
-        assert code == 0, f"the signed review record does not verify: {said(err or out)}"
-        raise NotConnected("the record verifies; the SEC-AUD owner adds the test: one changed byte is refused")
+                               "signed audit record")
+        refused(home, "no audit record yet", "a Home that nobody has set up")
+        home.start()
+        home.enrol()
+        home.allow_guests()
+        _, first_end = accepted(home, "while Home runs")
+        home.step_up("home.publisher-trust.approve", {"request_id": "none", "did": "none", "fingerprint": "none"})
+        _, second_end = accepted(home, "after an approval")
+        assert second_end > first_end, "the owner's approval is not in the record"
+        home.stop()
+        older = tampering(home)
+        _, end = accepted(home, "with every file put back")
+        # A start takes a missing end mark for an interrupted first save, so the owner is not locked out.
+        (home.data / "ElastOS/System/Auth/audit-chain-required.json").unlink()
+        refused(home, "end mark of the audit record is missing", "a record without its end mark")
+        home.start().stop()
+        assert accepted(home, "after a start without the end mark")[1] >= end, "the start lost a record"
+        rotation(home)
+        unsaved_key(home)
+        assert accepted(home, "after all restarts")[1] > end, "the later events are not in the record"
+        (home.data / "ElastOS/System/Auth/auth-state.json").write_bytes(older)
+        refused(home, "An older copy was put back", "an older copy of the record")
+        junk = home.folder / "review.json"
+        junk.write_text("{}")
+        code, out, err = home.command("security", "verify-audit", junk, "--repo", ROOT, "--custodian", "nobody")
+        assert code != 0, "a review record that nobody signed is accepted"
+        assert "Invalid signed envelope" in said(err), f"the unsigned review is refused for another reason: {said(err)}"
+        if REVIEW.is_file():
+            assert REVIEWER, "the signed review is there, but this test does not say whose key signed it: set REVIEWER"
+            reviewed(home)
+            changed_review(home)
+            proven("a real Home's signed audit record and the signed review verify; every change is refused")
+        else:  # a signed review is not a condition of v3, so the result says that there is none
+            proven("a real Home's signed audit record verifies and every change is refused; "
+                   "the source was reviewed internally, not signed")

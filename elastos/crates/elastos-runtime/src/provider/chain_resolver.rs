@@ -28,6 +28,7 @@ pub(super) const CHAIN_IS_OFF: &str = "chain is off";
 /// Raw follow-up Inits a restart replays after the saved config, in order.
 /// One more than this and the next restart fails closed: chain is off.
 const MAX_REPLAYED_INITS: usize = 8;
+pub(super) const PROTECTED: &str = "protected_content_network";
 
 /// The saved config with the refresh `raw` folded in, when one Init gives a
 /// fresh helper exactly what the live helper holds after the saved Init and
@@ -43,7 +44,6 @@ fn refreshed_extra(
     raw: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     const ISSUER: &str = "protected_content_runtime_issuer";
-    const PROTECTED: &str = "protected_content_network";
     let named = raw.get("extra")?.as_object()?;
     if raw.get("networks").is_some() || named.keys().any(|key| key != ISSUER && key != PROTECTED) {
         return None;
@@ -103,7 +103,7 @@ impl InitLog {
 /// Sends each kept Init to a restarted helper, in order, each bounded like
 /// the start Init. A refused, failed or late one ends the restart: the caller
 /// shuts the helper down.
-async fn replay_inits(
+pub(super) async fn replay_inits(
     bridge: &ProviderBridge,
     inits: &[serde_json::Value],
 ) -> Result<(), BridgeError> {
@@ -331,6 +331,31 @@ struct Inputs {
     resolv: PathBuf,
 }
 
+tokio::task_local! {
+    static TAKEN_BY: ChainHelper;
+}
+
+/// Notes which helper takes a request, so that ending the request ends that
+/// helper and never one that was started since.
+#[derive(Clone, Default)]
+pub struct ChainHelper(Arc<std::sync::Mutex<Option<u64>>>);
+
+impl ChainHelper {
+    pub async fn note<T>(&self, request: impl std::future::Future<Output = T>) -> T {
+        TAKEN_BY.scope(self.clone(), request).await
+    }
+
+    pub(super) fn takes(generation: u64) {
+        let _ = TAKEN_BY.try_with(|helper| {
+            *helper.0.lock().unwrap_or_else(|err| err.into_inner()) = Some(generation);
+        });
+    }
+
+    pub(super) fn generation(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
 pub(super) struct ChainResolver {
     inputs: Inputs,
     held: std::sync::Mutex<ResolverIdentity>,
@@ -340,6 +365,8 @@ pub(super) struct ChainResolver {
     /// are recorded in the order the helper took them.
     init_order: AsyncMutex<()>,
     off: AtomicBool,
+    /// The helper was ended on purpose. The next request starts a new one.
+    stopped: AtomicBool,
     generation: AtomicU64,
     restarts: AtomicU64,
 }
@@ -381,6 +408,7 @@ impl ChainResolver {
             restart: AsyncMutex::new(()),
             init_order: AsyncMutex::new(()),
             off: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
         })
@@ -414,6 +442,7 @@ impl ChainResolver {
             restart: AsyncMutex::new(()),
             init_order: AsyncMutex::new(()),
             off: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
         })
@@ -506,9 +535,11 @@ impl ChainResolver {
 
     /// `None` means the call uses the bridge it already has. `Some` is the
     /// helper started after a previous change. An error is the whole dispatch.
+    /// Checking the program's file may take `limit`; then this call gives up.
     pub(super) async fn before(
         &self,
         host: &ProviderBridge,
+        limit: std::time::Duration,
     ) -> Result<(Option<Arc<ProviderBridge>>, u64), BridgeError> {
         let lock = self.restart.lock().await;
         if !self.needs_restart()? {
@@ -516,7 +547,10 @@ impl ChainResolver {
         }
         // Dispatch keeps its restart lock available while file verification runs.
         drop(lock);
-        let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
+        let prepare = super::os_entry::prepare_executable(&self.inputs.binary);
+        let prepared = tokio::time::timeout(limit, prepare)
+            .await
+            .map_err(|_| BridgeError::Timeout)?;
         let _lock = self.restart.lock().await;
         if self.needs_restart()? {
             self.restart_once(host, prepared).await?;
@@ -524,9 +558,27 @@ impl ChainResolver {
         Ok(self.sampled())
     }
 
+    /// Ends every open chain request of helper `seen` at once by ending it. A
+    /// helper started since has none of them and goes on.
+    pub(super) async fn stop(&self, host: &ProviderBridge, seen: u64) {
+        let _lock = self.restart.lock().await;
+        if self.generation() != seen {
+            return;
+        }
+        // Marked before it ends: from here every request starts a new helper.
+        self.stopped.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+        let live = self.live();
+        let live = live.as_deref().unwrap_or(host);
+        live.abandon_child_for_restart().await;
+    }
+
     fn needs_restart(&self) -> Result<bool, BridgeError> {
         if self.off.load(Ordering::Acquire) {
             return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(true);
         }
         Ok(read_identity(&self.inputs.resolv)
             .is_ok_and(|now| now != *self.held.lock().unwrap_or_else(|err| err.into_inner())))
@@ -536,7 +588,7 @@ impl ChainResolver {
         (self.live(), self.generation())
     }
 
-    fn live(&self) -> Option<Arc<ProviderBridge>> {
+    pub(super) fn live(&self) -> Option<Arc<ProviderBridge>> {
         self.replacement
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -614,6 +666,7 @@ impl ChainResolver {
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = replacement;
         *self.held.lock().unwrap_or_else(|err| err.into_inner()) = now;
+        self.stopped.store(false, Ordering::Release);
         // A call that sampled the generation during the spawn has to see a
         // second change, or it treats this helper as the one it already held.
         self.generation.fetch_add(1, Ordering::Release);
@@ -693,7 +746,7 @@ mod tests {
         );
         let result = super::super::checked_executable::assert_verification_progress(
             &path,
-            resolver.before(&host),
+            resolver.before(&host, REQUEST_LIMIT),
             || {
                 assert!(
                     resolver.restart.try_lock().is_ok(),
@@ -746,6 +799,59 @@ mod tests {
     ))]
     async fn restart_shutdown_recheck_progress() {
         check_restart_progress(true).await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    const REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A program check that hangs: the request ends at its own limit, and
+    /// neither the next request nor shutdown finds the lock taken.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    async fn a_hanging_check_after_a_removal_ends_the_request() {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("hanging");
+        let resolver = ChainResolver::changed_for_test(&path, home.path());
+        *resolver.held.lock().unwrap() = read_identity(&resolver.inputs.resolv).unwrap();
+        let host = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        assert!(!resolver.needs_restart().unwrap());
+        resolver.stop(&host, resolver.generation()).await;
+        // The check stays stuck until this test lets it go, after the request.
+        let (_gate, entered, release) = super::super::checked_executable::arm_verify_gate(&path);
+        let limit = std::time::Duration::from_millis(50);
+        let result = resolver.before(&host, limit).await;
+        assert!(matches!(result, Err(BridgeError::Timeout)));
+        assert!(resolver.restart.try_lock().is_ok(), "shutdown can go on");
+        entered
+            .recv_timeout(REQUEST_LIMIT)
+            .expect("the check began");
+        release.send(()).unwrap();
+        assert!(
+            resolver.needs_restart().unwrap(),
+            "the next one tries again"
+        );
     }
 
     use super::{read_identity, ResolverIdentity};
@@ -946,8 +1052,8 @@ mod tests {
     ))]
     mod restart {
         use super::super::{
-            set_resolv_override, BridgeError, CheckedExecutable, ProviderAuthority, ProviderBridge,
-            ProviderConfig, CHAIN_IS_OFF, CHAIN_RESOLVER_CHANGED,
+            set_resolv_override, BridgeError, ChainHelper, CheckedExecutable, ProviderAuthority,
+            ProviderBridge, ProviderConfig, CHAIN_IS_OFF, CHAIN_RESOLVER_CHANGED,
         };
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
@@ -1137,6 +1243,85 @@ mod tests {
             assert_eq!(after["status"], "ok", "{after}");
             assert_eq!(started.bridge.chain_resolver_restarts(), 2);
             started.bridge.shutdown().await.unwrap();
+        }
+
+        /// The owner withdraws an address: the open request ends with its
+        /// connection, and one clean helper answers what is still allowed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ending_chain_requests_replaces_the_helper_once() {
+            let _lock = tests_lock().lock().await;
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", source.local_addr().unwrap());
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let row = |id: &str, url: &str| {
+                serde_json::json!({"id":id, "display_name":id, "kind":"evm_json_rpc", "chain_id":1,
+                    "native_symbol":"T", "provider":"operator", "mainnet":false, "rpc_url":url})
+            };
+            let init = serde_json::json!({"op":"init", "config":{"networks":[row("slow", &url)]}});
+            let ready = started.bridge.send_raw(&init).await.unwrap();
+            assert_eq!(ready["status"], "ok", "{ready}");
+            let named = started.bridge.chain_addresses(Some("slow"));
+            assert_eq!(named, started.bridge.chain_addresses(None));
+            assert_eq!(named, [url]);
+            assert!(started.bridge.chain_addresses(Some("other")).is_empty());
+
+            let (first, late) = (ChainHelper::default(), ChainHelper::default());
+            let ask = |helper: &ChainHelper| {
+                let (bridge, helper) = (Arc::clone(&started.bridge), helper.clone());
+                let request = serde_json::json!({"op":"block_number", "network":"slow"});
+                tokio::spawn(async move { helper.note(bridge.send_raw(&request)).await })
+            };
+            let (open, second) = (ask(&first), ask(&late));
+            let (mut held, _) = tokio::time::timeout(super::REQUEST_LIMIT, source.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let both_noted = async {
+                while first.generation().is_none() || late.generation().is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(super::REQUEST_LIMIT, both_noted)
+                .await
+                .unwrap();
+            // One that was never sent has no helper to end.
+            started
+                .bridge
+                .end_chain_requests(&ChainHelper::default())
+                .await;
+            assert!(!open.is_finished());
+            started.bridge.end_chain_requests(&first).await;
+            assert!(open.await.unwrap().is_err());
+            assert!(second.await.unwrap().is_err());
+            // The kernel closed the helper's connection: the read reaches its end.
+            let mut sent = Vec::new();
+            let ended = tokio::io::AsyncReadExt::read_to_end(&mut held, &mut sent);
+            tokio::time::timeout(super::REQUEST_LIMIT, ended)
+                .await
+                .unwrap()
+                .unwrap();
+            // Nothing runs now. The next request starts one helper for all.
+            assert_eq!(started.bridge.chain_resolver_restarts(), 0);
+            let (after, same) = tokio::join!(networks(&started.bridge), networks(&started.bridge));
+            let after = after.unwrap();
+            assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
+            assert_eq!(same.unwrap(), after);
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            // The same removal reaches a second request late. Its helper is
+            // gone already, so the new one keeps running.
+            let running = started.bridge.chain_helper_pid().await.unwrap();
+            started.bridge.end_chain_requests(&late).await;
+            assert_eq!(networks(&started.bridge).await.unwrap(), after);
+            assert_eq!(started.bridge.chain_helper_pid().await, Some(running));
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            assert_eq!(started.bridge.chain_addresses(None).len(), 1);
+            // Shutdown ends the helper that runs now, not only the first one.
+            started.bridge.shutdown().await.unwrap();
+            assert_eq!(unsafe { libc::kill(running, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
         }
 
         /// Two dispatches that both see one new identity start one helper.
@@ -1705,6 +1890,26 @@ mod tests {
                 extra,
                 ..ProviderConfig::default()
             }})
+        }
+
+        #[tokio::test]
+        async fn chain_route_checks_survive_restart() {
+            let _lock = tests_lock().lock().await;
+            let started = start(None).await;
+            let bridge = &started.bridge;
+            let saved = bridge.chain_restart_plan().unwrap();
+            let row = serde_json::json!({"id":"local", "kind":"bitcoin_rest", "rpc_url":"https://local.test",
+                "display_name":"Local BTC", "native_symbol":"BTC", "provider":"operator", "mainnet":false});
+            let duplicate = raw_init(serde_json::json!({"networks":[row,row]}));
+            let first = bridge.send_raw(&duplicate).await;
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.1\n");
+            let second = bridge.send_raw(&duplicate).await;
+            bridge.shutdown().await.unwrap();
+            let code = "www_chain_routes_refused";
+            assert!(matches!(first, Err(BridgeError::Refused(s)) if s == code));
+            assert!(matches!(second, Err(BridgeError::Refused(s)) if s == code));
+            assert_eq!(bridge.chain_resolver_restarts(), 1);
+            assert!(bridge.chain_restart_plan().unwrap() == saved); // Keep settings private.
         }
 
         fn other_issuer_hex() -> String {

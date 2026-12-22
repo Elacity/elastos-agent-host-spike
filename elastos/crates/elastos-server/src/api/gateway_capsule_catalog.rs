@@ -520,7 +520,8 @@ fn resolve_capsule_affordance(
     let capsule = catalog
         .capsules
         .iter()
-        .find(|candidate| candidate.name == capsule_name)
+        .filter(|candidate| candidate.name == capsule_name)
+        .min_by_key(|candidate| candidate.active_cid.is_some())
         .ok_or_else(|| anyhow::anyhow!("capsule not found: {}", capsule_name))?;
     let interface = capsule
         .interfaces
@@ -794,7 +795,10 @@ async fn dispatch_capsule_launch_affordance(
     let catalog_target = catalog
         .capsules
         .iter()
-        .find(|capsule| capsule.name == target || capsule.launch_target.as_deref() == Some(target))
+        .filter(|capsule| {
+            capsule.name == target || capsule.launch_target.as_deref() == Some(target)
+        })
+        .min_by_key(|row| row.active_cid.is_some())
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -802,6 +806,10 @@ async fn dispatch_capsule_launch_affordance(
                 "launch target not found".to_string(),
             )
         })?;
+    if catalog_target.revoked == Some(true) {
+        let cause = catalog_target.description.clone();
+        return Err((StatusCode::FORBIDDEN, "bundle_revoked", cause));
+    }
     if !catalog_target.launchable {
         return Err((
             StatusCode::FORBIDDEN,
@@ -814,7 +822,13 @@ async fn dispatch_capsule_launch_affordance(
         .launch_target
         .as_deref()
         .unwrap_or(catalog_target.name.as_str());
-    let target_summary = {
+    // Only the ledger projection supplies a CID. The caller selects a name.
+    let active_cid = catalog_target.active_cid.as_deref();
+    let target_summary = if active_cid.is_some() {
+        home_targets_from_catalog(&catalog)
+            .into_iter()
+            .find(|app| app.target == target_name)
+    } else {
         let data = state.data_dir.clone();
         let target = target_name.to_string();
         blocking_capsule_inventory(move || home_launch_target(&data, &target)).await
@@ -838,13 +852,14 @@ async fn dispatch_capsule_launch_affordance(
                 (status, code, format!("{err:#}"))
             })?;
     }
-    let launch = launch_runtime_backed_home_target(
+    let launch = finish_catalog_launch(launch_runtime_backed_home_target(
         &state.data_dir,
         target_summary.target.as_str(),
         context,
         None,
-    )
-    .await
+        active_cid,
+    ))
+    .await?
     .map_err(|err| {
         (
             StatusCode::FORBIDDEN,
@@ -852,11 +867,27 @@ async fn dispatch_capsule_launch_affordance(
             format!("{err:#}"),
         )
     })?;
-    if let Some(message) = runtime_launch_failure(launch.as_ref()) {
-        return Err((StatusCode::BAD_GATEWAY, "runtime_launch_failed", message));
+    catalog_launch_output(&state.data_dir, &target_summary, context, launch)
+}
+
+async fn finish_catalog_launch<F, T>(launch: F) -> Result<T, (StatusCode, &'static str, String)>
+where
+    F: std::future::Future<Output = T>,
+{
+    run_home_launch_budget(launch).await
+}
+
+fn catalog_launch_output(
+    data_dir: &std::path::Path,
+    target_summary: &HomeTargetSummary,
+    context: &HomeLaunchTokenContext,
+    launch: Option<GatewayRuntimeLaunchOutcome>,
+) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+    if let Some(refusal) = runtime_launch_refusal(launch.as_ref()) {
+        return Err(refusal);
     }
     let route = append_home_launch_token(
-        &state.data_dir,
+        data_dir,
         &target_summary.route,
         target_summary.target.as_str(),
         target_summary
@@ -887,14 +918,44 @@ async fn dispatch_capsule_launch_affordance(
     }))
 }
 
-fn runtime_launch_failure(launch: Option<&GatewayRuntimeLaunchOutcome>) -> Option<String> {
-    let failed = launch.filter(|launch| launch.status == "failed")?;
-    Some(
-        failed
-            .detail
-            .clone()
-            .unwrap_or_else(|| "Runtime launch failed".to_string()),
-    )
+fn runtime_launch_refusal(
+    launch: Option<&GatewayRuntimeLaunchOutcome>,
+) -> Option<(StatusCode, &'static str, String)> {
+    let launch = launch?;
+    // A rights check that refused is told in its own words, not by its code.
+    let denial = launch
+        .detail
+        .as_deref()
+        .filter(|_| launch.status == "failed")
+        .and_then(crate::access_gate::AccessDenial::from_code);
+    if let Some(denial) = denial {
+        let status = if crate::runtime::access_check_unavailable(&denial) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return Some((status, denial.code(), denial.to_string()));
+    }
+    match launch.status.as_str() {
+        "launched" => None,
+        "unconfirmed" => Some(home_launch_unconfirmed()),
+        "bundle_revoked" => Some((
+            StatusCode::FORBIDDEN,
+            "bundle_revoked",
+            launch.detail.clone().unwrap_or_default(),
+        )),
+        "failed" if launch.detail.as_deref() == Some("runtime_launch_deadline") => {
+            Some(home_launch_not_sent())
+        }
+        _ => Some((
+            StatusCode::BAD_GATEWAY,
+            "runtime_launch_failed",
+            launch
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Runtime launch failed".to_string()),
+        )),
+    }
 }
 
 fn capsule_invoke_error(
@@ -2304,6 +2365,22 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     }
 
+    fn catalog_target_summary() -> HomeTargetSummary {
+        HomeTargetSummary {
+            target: "documents".to_string(),
+            window_policy: None,
+            title: "Documents".to_string(),
+            description: String::new(),
+            route: "/apps/documents/".to_string(),
+            attach_kind: "component".to_string(),
+            role: CapsuleRole::App,
+            target_kind: HomeTargetKind::App,
+            viewer: None,
+            viewer_title: None,
+            icon: Vec::new(),
+        }
+    }
+
     #[test]
     fn generic_invoke_propagates_runtime_launch_failure() {
         let launch = GatewayRuntimeLaunchOutcome {
@@ -2312,10 +2389,165 @@ mod tests {
             detail: Some("compute provider rejected launch".to_string()),
         };
         assert_eq!(
-            runtime_launch_failure(Some(&launch)).as_deref(),
-            Some("compute provider rejected launch")
+            runtime_launch_refusal(Some(&launch)),
+            Some((
+                StatusCode::BAD_GATEWAY,
+                "runtime_launch_failed",
+                "compute provider rejected launch".to_string(),
+            ))
         );
-        assert!(runtime_launch_failure(None).is_none());
+        assert!(runtime_launch_refusal(None).is_none());
+        let launched = GatewayRuntimeLaunchOutcome {
+            status: "launched".to_string(),
+            capsule_id: Some("documents".to_string()),
+            detail: None,
+        };
+        assert!(runtime_launch_refusal(Some(&launched)).is_none());
+    }
+
+    #[test]
+    fn catalog_launch_keeps_the_words_of_a_paid_refusal() {
+        use crate::access_gate::AccessDenial;
+        for (denial, status) in [
+            (AccessDenial::PrincipalRequired, StatusCode::FORBIDDEN),
+            (AccessDenial::NoVerifiedWallet, StatusCode::FORBIDDEN),
+            (AccessDenial::OwnershipDenied, StatusCode::FORBIDDEN),
+            (AccessDenial::NotConfigured, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                AccessDenial::Unavailable("try again".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let launch = GatewayRuntimeLaunchOutcome {
+                status: "failed".into(),
+                capsule_id: None,
+                detail: Some(denial.code().into()),
+            };
+            assert_eq!(
+                runtime_launch_refusal(Some(&launch)),
+                Some((status, denial.code(), denial.to_string()))
+            );
+        }
+        let agent = GatewayRuntimeLaunchOutcome {
+            status: "failed".into(),
+            capsule_id: None,
+            detail: Some(crate::runtime::PAID_AGENT_REFUSAL.into()),
+        };
+        assert_eq!(
+            runtime_launch_refusal(Some(&agent)).unwrap().2,
+            "a paid app does not start as an agent"
+        );
+    }
+
+    #[test]
+    fn catalog_launch_treats_unconfirmed_as_not_launched() {
+        let dir = tempfile::tempdir().unwrap();
+        let before =
+            super::super::gateway_home_token::home_launch_signature_calls_for_test(dir.path());
+        let context = HomeLaunchTokenContext::for_test(
+            "fixture",
+            "fixture",
+            None,
+            "fixture",
+            crate::auth::PrincipalKind::Human,
+        );
+        let launch = GatewayRuntimeLaunchOutcome {
+            status: "unconfirmed".to_string(),
+            capsule_id: None,
+            detail: Some("launch_unconfirmed".to_string()),
+        };
+        let err = catalog_launch_output(
+            dir.path(),
+            &catalog_target_summary(),
+            &context,
+            Some(launch),
+        )
+        .expect_err("an unconfirmed catalog launch is not a successful launch");
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(err.1, "launch_unconfirmed");
+        assert_eq!(err.2, "Home could not confirm that the app opened.");
+        assert_eq!(
+            super::super::gateway_home_token::home_launch_signature_calls_for_test(dir.path()),
+            before
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_launch_deadline_reports_an_unconfirmed_result() {
+        let start = tokio::time::Instant::now();
+        let Err((status, code, message)) = finish_catalog_launch(async {
+            mark_home_launch_dispatched();
+            std::future::pending::<()>().await
+        })
+        .await
+        else {
+            panic!("a missing answer cannot confirm a catalog launch");
+        };
+        assert_eq!(start.elapsed().as_secs(), 300);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(code, "launch_unconfirmed");
+        assert_eq!(message, "Home could not confirm that the app opened.");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_launch_deadline_before_dispatch_reports_not_started() {
+        let start = tokio::time::Instant::now();
+        let refusal = finish_catalog_launch(std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed().as_secs(), 300);
+        assert_eq!(refusal.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.1, "runtime_launch_deadline");
+        assert_eq!(refusal.2, "The app did not start. Home ran out of time before it could send the request. Try again.");
+        let unsent = GatewayRuntimeLaunchOutcome {
+            status: "failed".into(),
+            detail: Some("runtime_launch_deadline".into()),
+            capsule_id: None,
+        };
+        assert_eq!(runtime_launch_refusal(Some(&unsent)), Some(refusal));
+    }
+
+    fn catalog_dispatch_body(source: &str) -> &str {
+        let start = source
+            .find("async fn dispatch_capsule_launch_affordance(")
+            .expect("dispatch_capsule_launch_affordance");
+        let rest = &source[start..];
+        let end = rest
+            .find("\nasync fn finish_catalog_launch")
+            .expect("finish_catalog_launch");
+        &rest[..end]
+    }
+
+    #[test]
+    fn catalog_launch_dispatch_uses_budget_and_refuses_before_output() {
+        let body = catalog_dispatch_body(include_str!("gateway_capsule_catalog.rs"));
+        let budget = body
+            .find("finish_catalog_launch(")
+            .expect("catalog launch budget");
+        let output = body
+            .find("catalog_launch_output(")
+            .expect("catalog launch output");
+        assert!(budget < output);
+        assert!(!body.contains("append_home_launch_token("));
+    }
+
+    #[test]
+    fn catalog_launch_dispatch_search_words_fire() {
+        let planted = "\
+async fn dispatch_capsule_launch_affordance() {\n\
+    finish_catalog_launch(launch);\n\
+    catalog_launch_output();\n\
+}\n\
+async fn finish_catalog_launch() {}\n";
+        let body = catalog_dispatch_body(planted);
+        assert!(body.contains("finish_catalog_launch("));
+        assert!(body.contains("catalog_launch_output("));
+        let missing = "\
+async fn dispatch_capsule_launch_affordance() {}\n\
+async fn finish_catalog_launch() {}\n";
+        let empty = catalog_dispatch_body(missing);
+        assert!(!empty.contains("finish_catalog_launch("));
+        assert!(!empty.contains("catalog_launch_output("));
     }
 
     #[test]

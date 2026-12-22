@@ -104,6 +104,44 @@ export const extractTable = (source, tableName) => {
   return entries.sort();
 };
 
+// Access is a separate package. Pin the complete interface, including the
+// field order and async result, independently of the free Bus world.
+function checkAccessProof(runtime, encoder) {
+  const wit = readFileSync(resolve(repoRoot, "elastos/wit-access/elastos-access-v0-1.wit"), "utf8");
+  const expected = `
+    package elastos:access@0.1.0;
+    interface proof {
+      record access-proof {
+        item-id: string, holder: string, block: u64, session: string,
+        nonce: list<u8>, expires-at: u64, checked-at: u64, signer-did: string, signature: list<u8>,
+      }
+      variant access-error { denied(string), invalid(string), unavailable(string), }
+      holder: func() -> string;
+      check: async func(nonce: list<u8>) -> result<access-proof, access-error>;
+    }
+  `;
+  // Whole comment lines explain the interface and are no part of it.
+  const normalize = (text) => text.replace(/^\s*\/\/.*$/gm, "").trim().replace(/\s+/g, " ");
+  const checkWit = (text) => assert.equal(normalize(text), normalize(expected), "access proof WIT drift");
+  checkWit(wit);
+  // Run the negative checks in the normal CI bus-wit step.
+  for (const word of new Set(expected.match(/[\w.-]+/g))) {
+    assert.throws(() => checkWit(wit.replace(word, "changed")), /access proof WIT drift/);
+  }
+
+  const name = "elastos:access/proof@0.1.0";
+  for (const [file, source] of [["component.rs", runtime], ["encode.rs", encoder]]) {
+    const checkName = (text) => {
+      const declarations = text.match(/^(?:pub )?const ELASTOS_ACCESS_IMPORT\b.*$/gm);
+      const visibility = file === "component.rs" ? "pub " : "";
+      assert.deepEqual(declarations, [`${visibility}const ELASTOS_ACCESS_IMPORT: &str = "${name}";`],
+        `${file} access import drift`);
+    };
+    checkName(source);
+    assert.throws(() => checkName(source.replaceAll(name, name + "1")), /access import drift/);
+  }
+}
+
 export function checkMessagingWit(messagingWit, proofMessagingWit) {
   assert.equal(
     messagingWit,
@@ -149,7 +187,7 @@ export function checkBusWit() {
   const proofWit = readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit"), "utf8")
     .replace("  record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }\n", "")
     .replace("interface credentials { use types.{credential}; presented: func() -> list<credential>; }\n", "")
-    .replace("import ui; import credentials;", "import ui;");
+    .replace("import ui; import modules; import credentials;", "import ui; import modules;");
   assert.equal(
     readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit"), "utf8"),
     proofWit,
@@ -216,6 +254,18 @@ export function checkBusWit() {
     v2WitSha256,
     "v2 fixture must bind the checked-in runtime WIT",
   );
+  // `elastos capsule build` refuses an app whose copy of the contract differs.
+  const partsRoot = resolve(repoRoot, "examples/app-parts");
+  assert.equal(
+    JSON.parse(readFileSync(resolve(partsRoot, "capsule.json"), "utf8")).wit_world_sha256,
+    v2WitSha256,
+    "the app-parts example must bind the checked-in runtime WIT",
+  );
+  assert.equal(
+    createHash("sha256").update(readFileSync(resolve(partsRoot, "wit/elastos-bus-v2.wit"))).digest("hex"),
+    v2WitSha256,
+    "the app-parts example must carry the runtime WIT",
+  );
   assert.ok(!productCatalog.includes("bus-v2-conformance"), "test fixture must not enter components.json");
 
   const v2ArtifactText = v2FixtureArtifact.toString("latin1");
@@ -239,7 +289,7 @@ export function checkBusWit() {
   const v2Wit = readFileSync(v2WitPath, "utf8");
   includes(v2Wit, "package elastos:bus@2.0.0;", "v2 WIT package declaration missing");
   const v2World = section(v2Wit, "world", "product-capsule-v2");
-  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui"];
+  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui", "modules"];
 
   // The world must carry exactly these items: an extra import or export would
   // silently widen the authority the runtime binds.
@@ -276,6 +326,10 @@ export function checkBusWit() {
     clock: ["now-ms: func() -> u64;", "sleep-until-ms: async func(deadline: u64);"],
     random: ["fill: func(len: u32) -> list<u8>;"],
     ui: ["present: async func(document: list<block>) -> result<_, bus-error>;"],
+    modules: [
+      "inputs: func() -> result<bundle-inputs, bus-error>;",
+      "instantiate: async func(name: string, module: list<u8>, input: list<u8>) -> result<list<u8>, bus-error>;",
+    ],
     lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
   };
   for (const [interfaceName, required] of Object.entries(v2RequiredInterfaces)) {
@@ -294,7 +348,7 @@ export function checkBusWit() {
   const messagingWit = readFileSync(messagingWitPath, "utf8");
   checkMessagingWit(messagingWit, readFileSync(proofMessagingWitPath, "utf8"));
 
-  // Guests import the seven world interfaces plus the types interface for the
+  // Guests import the eight world interfaces plus the types interface for the
   // shared record and variant definitions, and the messaging service package.
   // The componentize tool and the runtime validator must both carry that table.
   const expectedV2Table = [
@@ -331,6 +385,7 @@ export function checkBusWit() {
     resolve(repoRoot, "elastos/crates/elastos-server/src/component.rs"),
     "utf8",
   );
+  checkAccessProof(runtimeValidator, encoderSource);
   assert.deepEqual(
     extractTable(runtimeValidator, "ALLOWED_BUS_V2_IMPORTS"),
     expectedV2Table,

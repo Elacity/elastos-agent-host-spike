@@ -107,6 +107,8 @@ const server = createServer(async (req, res) => {
       if (url.pathname === "/api/apps/home/state") { json({}); return; }
       // The Marketplace reads its price tokens on load; this is the route's own
       // answer when no table is configured.
+      // The owner allowed every address, so Marketplace has nothing to ask for.
+      if (req.method === "GET" && url.pathname === "/api/apps/marketplace/web-access") { json({ needs: [], can_allow: true }); return; }
       if (url.pathname === "/api/apps/marketplace/pay-tokens") { json({ payTokens: [] }); return; }
       if (url.pathname === "/api/provider/model/offers_list") { json({ offers: [], remote_services: [] }); return; }
       if (url.pathname === "/api/provider/object/list_runtime_custody") {

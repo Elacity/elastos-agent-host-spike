@@ -32,12 +32,14 @@ use elastos_protected_content_runtime::ExclusiveFileLock;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
+#[cfg(unix)]
+use crate::protected_content_runtime::ensure_owner_only_runtime_storage_parent;
 use crate::protected_content_runtime::{
-    ensure_owner_only_runtime_storage_parent, load_runtime_custody_purchase_for_chain_item,
-    open_owner_only_runtime_record_file, persist_runtime_custody_purchase,
-    retire_runtime_custody_purchase_attempt, validate_runtime_custody_canonical_quantity,
-    validate_runtime_custody_evm_address, write_owner_only_bytes, RuntimeCustodyPurchaseProgress,
-    RuntimeCustodyPurchaseRecord, RuntimeCustodyPurchaseStageRecord, RuntimePortableListingPackage,
+    load_runtime_custody_purchase_for_chain_item, open_owner_only_runtime_record_file,
+    persist_runtime_custody_purchase, retire_runtime_custody_purchase_attempt,
+    validate_runtime_custody_canonical_quantity, validate_runtime_custody_evm_address,
+    write_owner_only_bytes, RuntimeCustodyPurchaseProgress, RuntimeCustodyPurchaseRecord,
+    RuntimeCustodyPurchaseStageRecord, RuntimePortableListingPackage,
 };
 
 /// A buy request's item identity, keyed exactly as the chain keys it (D2):
@@ -215,6 +217,7 @@ pub(crate) fn market_terms_from_package(
 /// gates nothing (R46): the purchase rests on the chain's terms alone.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct RuntimeMarketBuyItemClaim {
     pub(crate) chain_namespace: String,
     pub(crate) network: String,
@@ -228,6 +231,7 @@ pub(crate) struct RuntimeMarketBuyItemClaim {
 /// The seller is named once, at the top of the request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct RuntimeMarketAgreedTerms {
     pub(crate) price: String,
     pub(crate) pay_token: String,

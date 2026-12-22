@@ -80,7 +80,7 @@
   {
    "check": "PAID-1",
    "file": "elastos/crates/elastos-server/src/runtime.rs",
-   "fn": "Runtime::check_capsule_access"
+   "fn": "Runtime::enforce_capsule_access_gate"
   },
   {
    "check": "ID-1",

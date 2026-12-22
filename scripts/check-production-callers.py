@@ -16,6 +16,9 @@ built the way a release is built: no tests, default Cargo features only. Finding
 
 Known cases are in scripts/production-callers-allow.json, each with an owner and a reason. That list
 may only shrink: a listed case that is fixed must be removed, and `--base REF` refuses a new line.
+One exchange is allowed, because it narrows the list: when a part of a listed dead file is connected, the
+dead-module line of that file goes, and the functions that are still unreached get a line each. Each of them
+must have been in that file on the base already.
 
 REPORT ONLY for now: a public function that nobody in the shipped program reaches, in a file where something else
 is reached. The ones of 22 Dec 2026 are in scripts/production-callers-unreached.txt. A new one is printed and fails
@@ -40,10 +43,12 @@ or of the allow-list is for the reviewer to read. Only scripts/v3-installed-bina
 Mac ARM64, Linux ARM64 and Linux x86-64, closes a check.
 """
 import argparse
+import functools
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -947,7 +952,7 @@ def read_allow(text, where):
 
 
 def base_files(root, ref):
-    """The list and the config at the merge base with ref. None for a file that commit does not have yet."""
+    """The list and the config at the merge base with ref, and that commit. None for a file it does not have yet."""
     def git(*args):
         return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
     commit = git("rev-parse", "--verify", f"{ref}^{{commit}}")
@@ -957,7 +962,32 @@ def base_files(root, ref):
     if git("cat-file", "-e", f"{base}:scripts").returncode:
         raise SystemExit(f"check-production-callers: cannot read the tree of {base}")
     shown = [git("show", f"{base}:{name}") for name in (ALLOW, CONFIG)]
-    return [json.loads(file.stdout) if not file.returncode else None for file in shown]
+    return [json.loads(file.stdout) if not file.returncode else None for file in shown] + [base]
+
+
+def functions_at(root, commit, file):
+    """The functions of one file at a commit, named as in the list. Read by the same parser, without its modules."""
+    shown = subprocess.run(["git", "-C", str(root), "show", f"{commit}:{file}"], capture_output=True, text=True)
+    if shown.returncode:
+        return set()
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder).resolve()
+        (folder / "file.rs").write_text(shown.stdout, encoding="utf-8")
+        source = Source(folder, set())
+        source.load("base", folder / "file.rs", set())
+    return {f"{item.owner}::{item.name}" if item.owner else item.name for item in source.items if item.kind == "fn"}
+
+
+def narrowed(key, before, allowed, findings, existed):
+    """Whether this new line only names what is left of a dead file that the base listed as a whole.
+
+    `existed(file)` gives the functions of that file on the base."""
+    finding = findings.get(key)
+    if not finding or finding["rule"] != "unreachable-fn":
+        return False
+    file = finding["file"]
+    whole = [old for old in before if old.startswith(f"dead-module {file} ")]
+    return bool(whole) and not any(old in allowed for old in whole) and finding["name"] in existed(file)
 
 
 def weaker(root, before, config):
@@ -1025,9 +1055,12 @@ def main(argv=None):
     for key in sorted(set(allowed) - set(findings)):
         problems.append(f"{ALLOW}: `{key}` is fixed; remove its line (--prune does it; the list may only shrink)")
     if options.base:
-        before, old_config = base_files(root, options.base)
+        before, old_config, base = base_files(root, options.base)
+        existed = functools.lru_cache(maxsize=None)(lambda file: functions_at(root, base, file))
         problems += weaker(root, old_config, config) if old_config else []
         for key in sorted(set(allowed) - set(before["allowed"] if before else allowed)):
+            if narrowed(key, before["allowed"], allowed, findings, existed):
+                continue
             problems.append(f"{ALLOW}: `{key}` is a new line; connect the code instead (the list may only shrink)")
     known = {line for line in ((root / UNREACHED).read_text().splitlines() if (root / UNREACHED).is_file() else ())
              if line and not line.startswith("#")}

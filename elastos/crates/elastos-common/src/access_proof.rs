@@ -44,6 +44,8 @@ const ED25519_SIGNATURE_BYTES: usize = 64;
 #[serde(deny_unknown_fields)]
 pub struct AccessProof {
     pub item_id: String,
+    /// The holder as the app was told of them at its start. Home uses a value
+    /// good for that one start, which does not say who the person is.
     pub holder_did: String,
     pub block: u64,
     pub session: String,

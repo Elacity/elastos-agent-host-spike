@@ -92,26 +92,43 @@ impl Policy {
 
 fn private(file: &File) -> anyhow::Result<()> {
     let meta = file.metadata()?;
-    ensure!(meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0);
+    ensure!(
+        meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0,
+        "Only the Home user can own and access the web settings {}.",
+        if meta.is_dir() { "folder" } else { "file" }
+    );
     Ok(())
 }
 
-fn read_policy(dir: &Path) -> anyhow::Result<Option<Policy>> {
+pub(crate) fn read_policy_bytes(dir: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let folder = match open(dir, flags | OFlag::O_DIRECTORY, Mode::empty()) {
         Err(nix::errno::Errno::ENOENT) => return Ok(None),
         other => File::from(other?),
     };
     private(&folder)?;
-    let file = match openat(&folder, FILE, flags, Mode::empty()) {
+    let file = match openat(&folder, name, flags, Mode::empty()) {
         Err(nix::errno::Errno::ENOENT) => return Ok(None),
         other => File::from(other?),
     };
+    ensure!(
+        file.metadata()?.is_file(),
+        "Web settings require a regular file."
+    );
     private(&file)?;
-    ensure!(file.metadata()?.is_file());
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= LIMIT);
+    ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "Web access settings exceed 64 KiB."
+    );
+    Ok(Some(bytes))
+}
+
+fn read_policy(dir: &Path) -> anyhow::Result<Option<Policy>> {
+    let Some(bytes) = read_policy_bytes(dir, FILE)? else {
+        return Ok(None);
+    };
     let mut policy: Policy = serde_json::from_slice(&bytes)?;
     policy.normalize()?;
     Ok(Some(policy))
@@ -121,8 +138,8 @@ pub(crate) fn get_policy(home: &Path) -> anyhow::Result<Policy> {
     let current = read_policy(&home.join("carrier"))?;
     Ok(current.unwrap_or_else(|| Policy {
         schema: SCHEMA.into(),
-        enabled: true,
-        allowed_hosts: None,
+        enabled: false,
+        allowed_hosts: Some(Vec::new()),
     }))
 }
 
@@ -133,10 +150,10 @@ pub(crate) fn check_allowed(home: &Path, url: &Url) -> Result<(), CarrierWwwUnav
             && h.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
     });
-    let reason = match (get_policy(home), host) {
-        (Err(_), _) => PolicyUnavailable,
-        (Ok(p), _) if !p.enabled => WwwOff,
-        (Ok(p), Some(h))
+    let reason = match (read_policy(&home.join("carrier")), host) {
+        (Err(_) | Ok(None), _) => PolicyUnavailable,
+        (Ok(Some(p)), _) if !p.enabled => WwwOff,
+        (Ok(Some(p)), Some(h))
             if p.allowed_hosts
                 .as_ref()
                 .is_none_or(|list| list.iter().any(|s| s == h)) =>
@@ -153,6 +170,30 @@ pub(crate) fn check_allowed(home: &Path, url: &Url) -> Result<(), CarrierWwwUnav
     rows.insert(0, (host.into(), reason, crate::auth::now_ts()));
     rows.truncate(32);
     Err(reason)
+}
+
+/// Whether the owner allows this host now. Asking is not a refusal to report.
+pub(crate) fn allows_host(home: &Path, host: &str) -> bool {
+    let listed = |hosts: &Vec<String>| hosts.iter().any(|allowed| allowed == host);
+    read_policy(&home.join("carrier"))
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.enabled && p.allowed_hosts.as_ref().is_none_or(listed))
+}
+
+/// Whether the list can hold this host at all. It holds names, no `[::1]`.
+pub(crate) fn can_list(host: &str) -> bool {
+    let mut one = Policy {
+        schema: SCHEMA.into(),
+        enabled: true,
+        allowed_hosts: Some(vec![host.into()]),
+    };
+    one.normalize().is_ok()
+}
+
+/// Whether this Home ever saved the owner's choice, readable or not.
+pub(crate) fn was_saved(home: &Path) -> bool {
+    fs::symlink_metadata(home.join("carrier").join(FILE)).is_ok()
 }
 
 type Signal = watch::Sender<u64>;
@@ -184,16 +225,102 @@ pub(crate) fn set_policy_if(
     allowed_hosts: Option<Vec<String>>,
     approve: impl FnOnce() -> anyhow::Result<bool>,
 ) -> anyhow::Result<Option<Policy>> {
+    change_policy(home, |_| (enabled, allowed_hosts), approve)
+}
+
+/// Adds these hosts to what the owner allows. When access was off, only these
+/// are allowed afterwards: turning it on must not bring older hosts back.
+pub(crate) fn allow_hosts_if(
+    home: &Path,
+    hosts: Vec<String>,
+    approve: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<Policy>> {
+    let add = |current: Option<Policy>| match current.filter(|policy| policy.enabled) {
+        Some(Policy {
+            allowed_hosts: None,
+            ..
+        }) => (true, None),
+        Some(Policy {
+            allowed_hosts: Some(mut list),
+            ..
+        }) => {
+            for host in hosts {
+                if !list.contains(&host) {
+                    list.push(host);
+                }
+            }
+            (true, Some(list))
+        }
+        None => (true, Some(hosts)),
+    };
+    change_policy(home, add, approve)
+}
+
+fn open_folder(dir: &Path) -> anyhow::Result<File> {
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let folder = File::from(open(dir, flags, Mode::empty())?);
+    private(&folder)?;
+    Ok(folder)
+}
+
+fn policy_lock(home: &Path) -> &'static Mutex<()> {
     static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
-    let _guard = crate::auth_state_files::home_mutex(&LOCKS, home)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    crate::auth_state_files::home_mutex(&LOCKS, home)
+}
+
+/// The list, still to be signed, of the trusted gateways on hosts this policy
+/// allows. `None` when Home already has it, or has a list it cannot read: that
+/// one is left alone and stays refused.
+fn gateways_to_sign(home: &Path, policy: &Policy) -> anyhow::Result<Option<Vec<u8>>> {
+    use crate::carrier::web_gateway_policy::{with_trusted_gateways, TooManyGateways};
+    if !policy.enabled {
+        return Ok(None);
+    }
+    let hosts = policy.allowed_hosts.as_deref();
+    let allows = |host: &str| hosts.is_none_or(|list| list.iter().any(|h| h == host));
+    match with_trusted_gateways(home, allows) {
+        Err(error) if !error.is::<TooManyGateways>() => {
+            tracing::warn!(%error, "the web gateway list was not updated");
+            Ok(None)
+        }
+        list => list,
+    }
+}
+
+/// The same for the list the owner saved before. It allows no new host.
+pub(crate) fn sign_allowed_gateways(home: &Path) -> anyhow::Result<()> {
+    let _guard = policy_lock(home).lock().unwrap_or_else(|e| e.into_inner());
+    let dir = home.join("carrier");
+    let Some(policy) = read_policy(&dir)? else {
+        return Ok(());
+    };
+    match gateways_to_sign(home, &policy)? {
+        Some(list) => save_gateways(home, &open_folder(&dir)?, &list),
+        None => Ok(()),
+    }
+}
+
+fn save_gateways(home: &Path, folder: &File, list: &[u8]) -> anyhow::Result<()> {
+    use crate::carrier::web_gateway_policy::{signed_with_trusted_gateways, FILE};
+    replace_file(folder, FILE, &signed_with_trusted_gateways(home, list)?)
+}
+
+fn change_policy(
+    home: &Path,
+    change: impl FnOnce(Option<Policy>) -> (bool, Option<Vec<String>>),
+    approve: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<Policy>> {
+    let _guard = policy_lock(home).lock().unwrap_or_else(|e| e.into_inner());
+    let current = read_policy(&home.join("carrier")).ok().flatten();
+    let (enabled, allowed_hosts) = change(current);
     let mut policy = Policy {
         schema: SCHEMA.into(),
         enabled,
         allowed_hosts,
     };
     policy.normalize().context(InvalidPolicy)?;
+    // Before the approval, so that a list with no room costs no passkey.
+    let gateways = gateways_to_sign(home, &policy)?;
     if !approve()? {
         return Ok(None);
     }
@@ -202,25 +329,31 @@ pub(crate) fn set_policy_if(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         other => other?,
     }
-    let flags = OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-    let folder = File::from(open(&dir, flags, Mode::empty())?);
-    private(&folder)?;
+    let folder = open_folder(&dir)?;
+    // Name the gateways first: without the host permission below they stay
+    // unused.
+    if let Some(list) = gateways {
+        save_gateways(home, &folder, &list)?;
+    }
     replace_policy(&folder, &policy)?;
     signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     Ok(Some(policy))
 }
 
 fn replace_policy(folder: &File, policy: &Policy) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(policy)?;
-    let temp = format!(".{FILE}.{:016x}.tmp", rand::random::<u64>());
+    replace_file(folder, FILE, &serde_json::to_vec(policy)?)
+}
+
+fn replace_file(folder: &File, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let temp = format!(".{name}.{:016x}.tmp", rand::random::<u64>());
     let flags =
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let mode = Mode::S_IRUSR | Mode::S_IWUSR;
     let mut file = File::from(openat(folder, temp.as_str(), flags, mode)?);
     let mut commit = || -> anyhow::Result<()> {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        renameat(folder, temp.as_str(), folder, FILE)?;
+        renameat(folder, temp.as_str(), folder, name)?;
         Ok(())
     };
     if let Err(error) = commit() {
@@ -247,6 +380,51 @@ pub(crate) async fn cancelled(
             _ = changed.changed() => (),
             _ = tokio::time::sleep(Duration::from_millis(250)) => (),
         }
+    }
+}
+
+/// Waits until the owner withdraws one of these addresses, and names it.
+pub(crate) async fn withdrawn(home: &Path, urls: &[Url]) -> Url {
+    let url = until_withdrawn(home, urls).await;
+    let _ = check_allowed(home, &url); // reported in Inbox like any refusal
+    url
+}
+
+/// `withdrawn` for a caller that reports the refusal itself.
+pub(crate) async fn until_withdrawn(home: &Path, urls: &[Url]) -> Url {
+    let signal = signal(home);
+    let mut changed = signal.subscribe();
+    let refused = |url: &&Url| !url.host_str().is_some_and(|host| allows_host(home, host));
+    loop {
+        if let Some(url) = urls.iter().find(refused) {
+            return url.clone();
+        }
+        tokio::select! {
+            _ = changed.changed() => (),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => (),
+        }
+    }
+}
+
+/// What a person reads when an address is not on the owner's list.
+pub(crate) fn refusal_text(url: &Url) -> String {
+    format!(
+        "This Home does not allow web access to {}. A Home owner can allow it in System > Models > Web access.",
+        url.host_str().unwrap_or("this address")
+    )
+}
+
+/// Runs one outside request only while the owner allows its address.
+pub(crate) async fn while_allowed<T>(
+    home: &Path,
+    url: &str,
+    send: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let url = Url::parse(url)?;
+    tokio::select! {
+        biased;
+        url = withdrawn(home, std::slice::from_ref(&url)) => anyhow::bail!(refusal_text(&url)),
+        answer = send => answer,
     }
 }
 
@@ -281,7 +459,7 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let url = &Url::parse("https://example.org/")?;
-    check_allowed(home, url)?;
+    assert_eq!(check_allowed(home, url), Err(PolicyUnavailable));
     set_policy(home, true, Some(vec!["EXAMPLE.org".into()]))?;
     check_allowed(home, url)?;
     let (_end, rx) = watch::channel(0);
@@ -319,6 +497,67 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn web1_requires_a_saved_policy() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let url = Url::parse("https://Example.org/?q#frag")?;
+        let check = || check_allowed(home.path(), &url);
+        assert_eq!(check(), Err(PolicyUnavailable));
+        assert!(!get_policy(home.path())?.enabled);
+        set_policy(home.path(), true, Some(vec!["EXAMPLE.org".into()]))?;
+        check()?;
+        fs::remove_file(home.path().join("carrier").join(FILE))?;
+        assert_eq!(check(), Err(PolicyUnavailable));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_request_runs_only_while_its_address_is_allowed() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        let url = "https://example.org/prices";
+        let text = "This Home does not allow web access to example.org. A Home owner can allow it in System > Models > Web access.";
+        let unsent = async { panic!("the request left before the owner allowed it") };
+        let error = while_allowed::<()>(home, url, unsent).await.unwrap_err();
+        assert_eq!(error.to_string(), text);
+        set_policy(home, true, Some(vec!["other.example".into()]))?;
+        let unsent = async { panic!("another address must not open this one") };
+        assert!(while_allowed::<()>(home, url, unsent).await.is_err());
+        set_policy(home, true, Some(vec!["example.org".into()]))?;
+        assert_eq!(while_allowed(home, url, async { Ok(7) }).await?, 7);
+        let open = while_allowed::<()>(home, url, std::future::pending());
+        tokio::pin!(open);
+        assert!(futures_util::poll!(&mut open).is_pending());
+        set_policy(home, false, None)?;
+        let ended = tokio::time::timeout(Duration::from_millis(10), open).await?;
+        assert_eq!(ended.unwrap_err().to_string(), text);
+        Ok(())
+    }
+
+    #[test]
+    fn allowing_a_host_adds_it_and_brings_no_older_host_back() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        let allow = |host: &str| allow_hosts_if(home, vec![host.into()], || Ok(true));
+        let list = || get_policy(home).map(|policy| policy.allowed_hosts);
+        assert!(!was_saved(home));
+        assert!(allow_hosts_if(home, vec!["a.example".into()], || Ok(false))?.is_none());
+        assert!(!was_saved(home) && !allows_host(home, "a.example"));
+        allow("a.example")?;
+        allow("b.example")?;
+        assert_eq!(list()?, Some(vec!["a.example".into(), "b.example".into()]));
+        assert!(was_saved(home) && allows_host(home, "b.example"));
+        set_policy(home, false, Some(vec!["a.example".into()]))?;
+        assert!(!allows_host(home, "a.example"));
+        allow("c.example")?;
+        assert_eq!(list()?, Some(vec!["c.example".into()]));
+        set_policy(home, true, None)?;
+        allow("d.example")?;
+        assert_eq!(list()?, None, "every host stays allowed");
+        assert!(recent_refusals(home).is_empty(), "asking reports nothing");
+        Ok(())
+    }
 
     #[test]
     fn invalid_policy_leaves_approval_unused() {

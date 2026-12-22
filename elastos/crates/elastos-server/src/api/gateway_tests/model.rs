@@ -2312,6 +2312,7 @@ async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send()
         let token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = sink.local_addr().unwrap().port();
+        crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
         let fixtures = dir
             .path()
             .join("providers/model-provider/validate-fixtures.json");

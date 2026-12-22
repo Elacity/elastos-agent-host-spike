@@ -1382,7 +1382,7 @@ fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
         .clone()
 }
 
-type ProviderLifecycle = (
+pub(crate) type ProviderLifecycle = (
     // Tuple fields drop in order: release the file before waking a mutex waiter.
     Option<crate::host_lock::FileLock>,
     tokio::sync::OwnedMutexGuard<Vec<ProviderHost>>,
@@ -1743,6 +1743,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
     if admitted.kind != BundleKind::Provider {
         return Err(ProviderBundleKindMismatch.into());
     }
+    bundle_admission::admit_module_record(&walked.bundle, &accepted.signer_did)?;
     let manifest_bytes = walked
         .bundle
         .entry(MANIFEST_FILE)

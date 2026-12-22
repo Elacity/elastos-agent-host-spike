@@ -101,7 +101,7 @@ fn write_test_wasm_entrypoint(data_dir: &std::path::Path, name: &str) {
             .join("capsules")
             .join(name)
             .join(format!("{name}.wasm")),
-        b"\0asm",
+        crate::runtime::tests::quiet_component(),
     )
     .unwrap();
 }
@@ -271,7 +271,11 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
     let manifest = include_str!("../../../../../../capsules/documents/capsule.json");
     let documents: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
     std::fs::write(documents_dir.join("capsule.json"), manifest).unwrap();
-    std::fs::write(documents_dir.join(documents.entrypoint), b"\0asm").unwrap();
+    std::fs::write(
+        documents_dir.join(documents.entrypoint),
+        crate::runtime::tests::quiet_component(),
+    )
+    .unwrap();
     // Generic web-viewer launch tests use Archive after Documents moved to a
     // component. Keep that viewer installed in the shared Home fixture.
     write_test_browser_capsule(

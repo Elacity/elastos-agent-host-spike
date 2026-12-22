@@ -191,6 +191,37 @@ mod component {
             .take()
     }
 
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn guest_slot_denies_assistant_read_and_write() -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let fixture = Fixture::new();
+        let mut ctx = bridge(fixture.dir.path(), &fixture.principal);
+        let read = rt.block_on(invoke(&ctx, "get", json!({})));
+        let body = adopt(&read["result"]["data"], json!({"draft":"guest"}));
+        crate::enclave::bridge::tests::with_guest(|_| {
+            ctx.stop = Some(Arc::new(crate::resource_bridge::ActivationStopFlag {
+                guest: crate::enclave::bridge::current(),
+                ..Default::default()
+            }));
+            let read = "Guests cannot read the saved Assistant workspace.";
+            let save = "Guests cannot save the Assistant workspace.";
+            for (op, request, message) in [("get", json!({}), read), ("put", body, save)] {
+                let reply = rt.block_on(invoke(&ctx, op, request));
+                assert_eq!(reply["code"], "denied");
+                assert_eq!(reply["message"], message);
+            }
+            assert!(!fixture.location(NEW_OBJECT).1.exists());
+            Ok(())
+        })
+    }
+
     // Give the component the actual grant and JSON. The host receives its
     // serialized request unchanged, including the token the bridge verifies.
     async fn guest_put(ctx: &BridgeContext, auth: &std::path::Path, body: Value) -> String {
@@ -287,7 +318,7 @@ mod component {
         let before = std::fs::read(fixture.location(NEW_OBJECT).1).unwrap();
         let stale = guest_put(&ctx, dir, adopt(data, json!({"draft":"overwrite"}))).await;
         assert!(
-            stale.contains(r#"Conflict("assistant_workspace_revision_conflict: "#),
+            stale.contains("the app ended: conflict: assistant_workspace_revision_conflict: "),
             "{stale}"
         );
         assert!(std::fs::read(fixture.location(NEW_OBJECT).1).unwrap() == before);
@@ -303,7 +334,7 @@ mod component {
         let denied = guest_put(&ctx, person.parent.path(), body).await;
         assert!(
             denied.ends_with(&format!(
-                r#"Denied("protected_record_kept_elsewhere: {KEPT_ELSEWHERE}")"#
+                "denied: protected_record_kept_elsewhere: {KEPT_ELSEWHERE}"
             )),
             "{denied}"
         );

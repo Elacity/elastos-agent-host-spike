@@ -246,6 +246,69 @@ class CallersTest(unittest.TestCase):
                     self.write("elastos/crates/lib-a/src/main.rs", "fn main() {}\n")
                 self.assertIn(words, self.check("--base", "HEAD")[1])
 
+    def test_a_dead_file_may_be_exchanged_for_its_unreached_functions_only(self):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                            "-C", str(self.root), *args], check=True, capture_output=True)
+        island, store = SERVER + "src/island.rs", SERVER + "src/store.rs"
+        whole, left = f"dead-module {island} island", f"unreachable-fn {island} guest_only"
+        other, new = f"unreachable-fn {store} idle", "is a new line; connect the code instead"
+        config = json.loads(FILES[callers.CONFIG])
+        self.write(callers.CONFIG, json.dumps(dict(config, v3_files=config["v3_files"] + [island])))
+        self.plant(SERVER + "src/lib.rs", "pub mod store;", "pub mod store;\npub mod island;")
+        self.write(island, "pub fn feature() {}\npub fn guest_only() {}\n")
+        self.allow(whole)
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        self.assertEqual(self.check("--base", "HEAD")[0], 0)
+        # One function is connected now, so the file as a whole is no longer dead.
+        self.plant(SERVER + "src/api.rs", "{ helper() }", "{ helper(); crate::island::feature() }")
+        self.allow(left)
+        self.assertEqual(self.check("--base", "HEAD")[0], 0, self.check("--base", "HEAD")[1])
+        with self.subTest("the line of the file is kept beside the new one"):
+            self.allow(whole, left)
+            self.assertIn(f"`{left}` {new}", self.check("--base", "HEAD")[1])
+        with self.subTest("a function that the file does not have"):
+            gone = f"unreachable-fn {island} imagined"
+            self.allow(left, gone)
+            self.assertIn(f"`{gone}` {new}", self.check("--base", "HEAD")[1])
+        with self.subTest("a function that the file did not have on the base"):
+            added = f"unreachable-fn {island} added"
+            self.write(island, "pub fn feature() {}\npub fn guest_only() {}\npub fn added() {}\n")
+            self.allow(left, added)
+            code, out = self.check("--base", "HEAD")
+            self.assertEqual(code, 1)
+            self.assertIn(f"`{added}` {new}", out)
+            self.assertNotIn(f"`{left}` {new}", out)
+            self.write(island, "pub fn feature() {}\npub fn guest_only() {}\n")
+        for malformed in ("unreachable-fn", f"unreachable-fn {island}", ""):
+            with self.subTest("a malformed line", line=malformed):
+                self.allow(left, malformed)
+                code, out = self.check("--base", "HEAD")
+                self.assertEqual(code, 1)
+                self.assertIn(f"`{malformed}` {new}", out)
+        with self.subTest("another rule for the same file"):
+            quiet = f"allow-dead-code {island} guest_only"
+            self.write(island, "pub fn feature() {}\n#[allow(dead_code)]\npub fn guest_only() {}\n")
+            self.allow(left, quiet)
+            self.assertIn(f"`{quiet}` {new}", self.check("--base", "HEAD")[1])
+            self.write(island, "pub fn feature() {}\npub fn guest_only() {}\n")
+        with self.subTest("a function of another file"):
+            self.write(store, FILES[store] + "pub fn idle() {}\n")
+            self.allow(left, other)
+            code, out = self.check("--base", "HEAD")
+            self.assertEqual(code, 1)
+            self.assertIn(f"`{other}` {new}", out)
+            self.assertNotIn(f"`{left}` {new}", out)
+            self.write(store, FILES[store])
+        with self.subTest("the base has no line for the file"):
+            git("commit", "-qam", "exchanged without its line")
+            self.allow()
+            git("commit", "-qam", "nothing listed")
+            self.allow(left)
+            self.assertIn(f"`{left}` {new}", self.check("--base", "HEAD")[1])
+
 
 if __name__ == "__main__":
     unittest.main()

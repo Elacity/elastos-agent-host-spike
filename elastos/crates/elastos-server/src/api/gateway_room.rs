@@ -377,7 +377,10 @@ pub(super) async fn chat_direct_conversations(
     Query(options): Query<ChatDirectConversationReadOptions>,
 ) -> Response {
     let DirectAuthorityContext {
-        service, authority, ..
+        context,
+        service,
+        authority,
+        ..
     } = match direct_authority(&state, &headers) {
         Ok(authority) => authority,
         Err(error) => return direct_api_error_response(error),
@@ -396,7 +399,7 @@ pub(super) async fn chat_direct_conversations(
                 conversation.unread = unread.contains(&conversation.conversation_id);
             }
             let community_unread = if options.community_status {
-                match state.collaboration_chat_product_port.as_ref() {
+                match state.community_reads(&context) {
                     Some(port) => {
                         match port.community_unread(&state.data_dir, &authority.profile, now_ts()) {
                             Ok(unread) => Some(unread),
@@ -425,7 +428,10 @@ pub(super) async fn chat_direct_conversation_messages(
     Query(options): Query<ChatDirectMessageReadOptions>,
 ) -> Response {
     let DirectAuthorityContext {
-        service, authority, ..
+        context,
+        service,
+        authority,
+        ..
     } = match direct_authority(&state, &headers) {
         Ok(authority) => authority,
         Err(error) => return direct_api_error_response(error),
@@ -439,7 +445,7 @@ pub(super) async fn chat_direct_conversation_messages(
         Ok(messages) => {
             // Reading the conversation is what resolves its message
             // notification; the next incoming message resurfaces it.
-            if options.mark_read.unwrap_or(true) {
+            if options.mark_read.unwrap_or(true) && state.keeps_reads(&context) {
                 let _ = crate::notifications::mark_acted_for_action(
                     &state.data_dir,
                     Some(authority.store.local_profile_did()),

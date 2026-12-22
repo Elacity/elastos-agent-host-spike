@@ -50,6 +50,7 @@ import { catalogCardControl, formatBadge } from "./src/market-card.js";
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
+import { createWebAccess, notAllowedText } from "./web-access.js";
 
 (function () {
   const params = new URLSearchParams(window.location.search);
@@ -67,6 +68,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   });
 
   const state = {
+    // What Marketplace still needs from the owner's web access list, or null.
+    webAccess: null,
+    webAccessSaves: 0,
     apps: [],
     mediaListings: [],
     destination: "discover",
@@ -123,6 +127,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     exploreFilter: "all",
     exploreSort: "newest",
   };
+  // Made before the first load below, which already asks Home what is missing.
+  const webAccess = createWebAccess({ getHomeToken: () => homeToken, parentOrigin: homeParentOrigin });
 
   // What each item's published metadata says about itself: the title its
   // creator typed and the cover they chose. Read once per item, from this
@@ -632,6 +638,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }),
       ...(state.sharedLoaded ? [loadSharedModels()] : []),
       loadPayTokens().then(render),
+      readWebAccess().then(render),
     ]);
   }
 
@@ -767,6 +774,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.catalogFailed = !answered;
       }
     } finally {
+      await readWebAccess();
       // Attempted either way. Without this a failure is retried on every
       // paint, and a paint follows every retry -- which is a loop that asks
       // an outside service as fast as the page can draw.
@@ -776,6 +784,41 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.catalogReadAt = Date.now();
       }
     }
+  }
+
+  // A refused address and an outage look the same to a read that failed. Home
+  // says which it is; when it cannot, the last answer stands.
+  async function readWebAccess() {
+    const saves = state.webAccessSaves;
+    const answer = await webAccess.load().catch(() => state.webAccess);
+    // An answer from before the last saved yes still names what was allowed.
+    if (saves === state.webAccessSaves) state.webAccess = answer;
+  }
+
+  async function allowWebAccess() {
+    await webAccess.allow(state.webAccess.hosts);
+    // Home saved it: the old refusal is over, even if the next reads fail.
+    state.webAccess = null;
+    state.webAccessSaves += 1;
+    await Promise.all(!state.protectedContent
+      ? [readWebAccess()]
+      : state.mediaTab === "shops"
+        ? [loadShopsData()]
+        : [loadMediaData(), loadCatalogItems(), loadPayTokens()]);
+  }
+
+  function webAccessNotice() {
+    if (!state.webAccess) {
+      return "";
+    }
+    return `
+      <div class="store-web-access" role="status">
+        <p>${escapeHtml(state.webAccess.text)}</p>
+        ${state.webAccess.canAllow
+          ? '<button type="button" class="store-pill" data-action="allow-web-access">Allow</button>'
+          : ""}
+      </div>
+    `;
   }
 
   // One read of the market. True when the market answered -- with items, or
@@ -937,6 +980,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       state.shopsUnavailable = false;
       state.shopsLoadError = publicError(error.message, "Couldn’t load channels.");
     } finally {
+      await readWebAccess();
       state.shopsLoading = false;
     }
   }
@@ -1542,14 +1586,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }));
     }
     if (!parts.length) {
-      els.storeSections.innerHTML = emptyState(
+      els.storeSections.innerHTML = webAccessNotice() + emptyState(
         state.search ? "No results" : "No apps to show",
         state.search ? "Try a different search." : "Apps on this Home will appear here.",
         icons.search,
       );
+      bindAppActions(els.storeSections);
       return;
     }
-    els.storeSections.innerHTML = parts.join("");
+    els.storeSections.innerHTML = webAccessNotice() + parts.join("");
     bindAppActions(els.storeSections);
   }
 
@@ -1652,8 +1697,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       bindAppActions(els.storeSections);
       return;
     }
+    if (state.shopsUnavailable && state.webAccess?.items) {
+      els.storeSections.innerHTML = webAccessNotice()
+        + emptyState("Channels are not shown yet", "", icons.package);
+      bindAppActions(els.storeSections);
+      return;
+    }
     if (state.shopsUnavailable) {
-      els.storeSections.innerHTML = `
+      els.storeSections.innerHTML = `${webAccessNotice()}
         ${emptyState(
           "Channel list unavailable",
           "The on-chain index could not be reached. Nothing else is affected.",
@@ -1831,6 +1882,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.search ? "Try a different search." : "Items listed on this Home appear here.",
         icons.media,
       );
+      bindAppActions(els.storeSections);
       return;
     }
     const sorted = sortExploreListings(listings);
@@ -1932,8 +1984,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // My listings meanwhile; standing alone here they would read as the market.
   function renderMarketPending() {
     renderExploreChips(new Map(), 0);
+    if (state.catalogFailed && !state.catalogLoading && state.webAccess?.items) {
+      els.storeSections.innerHTML = webAccessNotice() + emptyState(
+        "Other people’s items are not shown yet",
+        "Your own items are in My listings.",
+        icons.media,
+      );
+      bindAppActions(els.storeSections);
+      return;
+    }
     if (state.catalogFailed && !state.catalogLoading) {
-      els.storeSections.innerHTML = `
+      els.storeSections.innerHTML = `${webAccessNotice()}
         <div class="market-unreachable" role="status">
           ${emptyState(
             "Couldn’t reach the market.",
@@ -1961,16 +2022,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // else in it unless it says so.
   function marketNotice() {
     if (state.mediaTab !== "explore" || !state.catalogLoaded) {
-      return "";
+      return webAccessNotice();
     }
     if (state.catalogNeedsApproval) {
-      return `
+      return `${webAccessNotice()}
         <p class="store-inline-note">
           Other people’s items need your approval. Approve “Marketplace requests the channel list” in your Inbox, then refresh.
         </p>
       `;
     }
-    return "";
+    return webAccessNotice();
   }
 
   // A card that is on its way, in the shape the real one will take.
@@ -4244,6 +4305,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "explore-all") {
           state.exploreGroup = "";
           renderSections({ force: true });
+        }
+        if (action === "allow-web-access" && state.webAccess) {
+          target.disabled = true;
+          allowWebAccess()
+            .then(render)
+            .catch((error) => {
+              target.disabled = false;
+              showToast(notAllowedText(error), true);
+            });
         }
         if (action === "retry-shops") {
           loadShopsData().then(render).catch((error) => {

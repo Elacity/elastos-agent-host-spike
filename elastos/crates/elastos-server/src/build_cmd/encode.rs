@@ -16,9 +16,14 @@ const ALLOWED_BUS_V2_INTERFACES: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:bus/modules@2.0.0",
     "elastos:messaging/types@0.1.0",
     "elastos:messaging/inbox@0.1.0",
 ];
+
+// The encoder checks the interface name. Runtime checks the access policy
+// on the admitted manifest before compilation.
+const ELASTOS_ACCESS_IMPORT: &str = "elastos:access/proof@0.1.0";
 
 /// The one interface a product-capsule-v2 capsule must export.
 const REQUIRED_V2_EXPORT: &str = "elastos:bus/lifecycle@2.0.0";
@@ -71,7 +76,7 @@ fn validate_bus_v2(component: &[u8]) -> anyhow::Result<()> {
         if is_generated_alias(&name) {
             continue;
         }
-        if !ALLOWED_BUS_V2_INTERFACES.contains(&name.as_str()) {
+        if name != ELASTOS_ACCESS_IMPORT && !ALLOWED_BUS_V2_INTERFACES.contains(&name.as_str()) {
             anyhow::bail!(
                 "emitted component imports {name:?}, which is not a Bus v2 host interface"
             );
@@ -163,6 +168,19 @@ mod tests {
             err.to_string(),
             format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
         );
+    }
+
+    #[test]
+    fn validate_bus_v2_accepts_only_the_versioned_access_interface() {
+        validate_bus_v2(&component_importing("elastos:access/proof@0.1.0")).unwrap();
+        for name in ["elastos:access/proofs@0.1.0", "elastos:access/proof@0.1.1"] {
+            assert_eq!(
+                validate_bus_v2(&component_importing(name))
+                    .unwrap_err()
+                    .to_string(),
+                format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
+            );
+        }
     }
 
     #[test]

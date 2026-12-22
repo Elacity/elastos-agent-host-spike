@@ -10,6 +10,10 @@ pub(crate) mod agent_record_audit;
 pub(crate) mod agent_signing_key;
 pub(crate) mod agents;
 pub mod api;
+pub mod app_catalog;
+pub mod app_catalog_sync;
+pub(crate) mod app_data;
+pub mod app_install;
 pub mod audit_record;
 pub mod auth;
 pub(crate) mod auth_state_files;
@@ -27,7 +31,11 @@ pub mod carrier_service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod carrier_www;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod chain_web_access;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use carrier_www::set_policy as set_carrier_www_policy;
+#[cfg(test)]
+mod cc4_update_revoke_tests;
 pub mod collaboration_carrier;
 pub mod collaboration_config;
 pub(crate) mod collaboration_contact_store;
@@ -97,6 +105,7 @@ pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
+pub mod home_audit;
 #[cfg(unix)]
 pub(crate) mod home_key_custody;
 #[cfg(unix)]
@@ -135,6 +144,7 @@ pub mod ownership;
 pub(crate) mod page_launch;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
+pub(crate) use protected_content_elacity_metadata::rfc3339_utc;
 pub(crate) mod protected_content_market;
 pub mod protected_content_play_receipt;
 pub(crate) mod protected_content_pool_open;

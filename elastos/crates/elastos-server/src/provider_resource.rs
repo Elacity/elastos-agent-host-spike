@@ -570,8 +570,16 @@ fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Resu
     Ok(format!("elastos://{provider}/{op}"))
 }
 
-fn folds_to_segment(segment: &str, target: &str) -> bool {
+pub(crate) fn folds_to_segment(segment: &str, target: &str) -> bool {
     segment.to_uppercase().to_lowercase() == target
+}
+
+#[cfg(test)]
+pub(crate) fn localhost_operation_inputs(
+) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    LOCALHOST_OPERATIONS
+        .iter()
+        .map(|row| (row.name, row.inputs))
 }
 
 /// Agent Host journals live under `.AppData/Agents/` in a person's root. The

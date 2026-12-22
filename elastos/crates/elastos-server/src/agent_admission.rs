@@ -25,7 +25,7 @@ use sha2::Digest;
 
 use crate::agents::Refused;
 use crate::auth::{AgentHostPackage, PrincipalKind};
-use crate::bundle_admission::BUNDLE_WALK_BUDGET;
+use crate::bundle_admission::{AppFiles, BUNDLE_WALK_BUDGET};
 
 /// The refusal a child Runtime gives.
 pub(crate) const NOT_THE_HOME: &str =
@@ -80,11 +80,13 @@ pub(crate) fn require_home_runtime(data_dir: &Path, sign_in_store: &Path) -> any
 /// these bytes; it reads neither back from the folder.
 #[derive(Debug)]
 pub(crate) struct AdmissionContext {
+    pub(crate) members: crate::bundle_admission::SignedMembers,
     actor: String,
     actor_did: String,
     bundle_cid: String,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
+    files: AppFiles,
     manifest_bytes: Vec<u8>,
     /// Model-token ceiling from the signed manifest this launch walked.
     /// Absent was recorded as 0. The running guest cannot replace it.
@@ -111,15 +113,30 @@ impl AdmissionContext {
         self.model_token_ceiling
     }
 
-    /// The exact manifest and entrypoint bytes admission walked. The loader
-    /// compiles these and reads neither back from the folder. `actor_did` is
+    /// The exact manifest and entrypoint bytes admission walked, the app's part
+    /// files, and the manifest's bytes. The loader reads none of them back from
+    /// the folder. `actor_did` is
     /// set only by `admit_launch` after `verify_agent_signing_key` opens the
     /// sealed key and matches the recorded DID; later units bind it onto
     /// grants. Reading it here keeps the field live in non-test builds
     /// without panicking on the launch path.
-    pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        CapsuleManifest,
+        Vec<u8>,
+        AppFiles,
+        Vec<u8>,
+        crate::bundle_admission::SignedMembers,
+    ) {
         let _ = self.actor_did();
-        (self.manifest, self.entrypoint, self.manifest_bytes)
+        (
+            self.manifest,
+            self.entrypoint,
+            self.files,
+            self.manifest_bytes,
+            self.members,
+        )
     }
 }
 
@@ -142,9 +159,11 @@ impl AdmissionContext {
             actor: actor.to_string(),
             actor_did: crate::crypto::encode_signing_key_did(&test_key),
             bundle_cid: "test-cid".to_string(),
+            members: Vec::new(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
             manifest_bytes: manifest.into_bytes(),
             entrypoint: Vec::new(),
+            files: Vec::new(),
             model_token_ceiling: 0,
         }
     }
@@ -182,6 +201,7 @@ pub(crate) struct WalkedLaunch {
     pub(crate) bundle_cid: String,
     pub(crate) manifest: CapsuleManifest,
     pub(crate) entrypoint: Vec<u8>,
+    files: AppFiles,
     manifest_bytes: Vec<u8>,
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     directory: std::path::PathBuf,
@@ -233,6 +253,7 @@ pub(crate) fn walk_launch(capsule_dir: &Path) -> anyhow::Result<WalkedLaunch> {
         bundle_cid: bundle.cid().to_string(),
         manifest,
         entrypoint,
+        files: crate::bundle_admission::app_files(&bundle),
         manifest_bytes: manifest_bytes.to_vec(),
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         directory: capsule_dir.to_owned(),
@@ -276,6 +297,7 @@ pub(crate) fn admit_launch(
         bundle_cid,
         manifest,
         entrypoint,
+        files,
         manifest_bytes,
         ..
     } = walked;
@@ -318,11 +340,13 @@ pub(crate) fn admit_launch(
         crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &[0u8; 32])?;
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
+        members: Vec::new(),
         actor: agent_id.to_string(),
         actor_did,
         bundle_cid,
         manifest,
         entrypoint,
+        files,
         manifest_bytes,
         model_token_ceiling,
     }))
@@ -425,7 +449,10 @@ pub(crate) fn manifest_signed_by_release(
 /// be that record's installed path. A release that lists only other capsules
 /// is not this host. [`admit_launch`] still requires the stored name and bundle.
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
+pub(crate) fn close_walked_launch(
+    data_dir: &Path,
+    walked: &WalkedLaunch,
+) -> anyhow::Result<crate::bundle_admission::SignedMembers> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
     let recorded = if let Some(pins) = release.as_deref() {
@@ -447,8 +474,7 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
         data_dir,
         crate::bundle_admission::RequirementRelease::from_pins(recorded, false),
     )
-    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    Ok(())
+    .map_err(|refusal| anyhow::anyhow!("{refusal}"))
 }
 
 /// Checks the Agent Host named by a create request. See the module rules.
@@ -1070,12 +1096,14 @@ pub(crate) mod tests {
         ) -> Self {
             let test_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
             Self {
+                members: Vec::new(),
                 actor: "agent".to_string(),
                 actor_did: crate::crypto::encode_signing_key_did(&test_key),
                 bundle_cid,
                 manifest_bytes,
                 manifest,
                 entrypoint,
+                files: Vec::new(),
                 model_token_ceiling: 0,
             }
         }

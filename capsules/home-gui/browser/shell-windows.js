@@ -411,8 +411,8 @@ export function iframeAllowForLaunch() {
   return COMMON_IFRAME_ALLOW.join("; ");
 }
 
-export async function launchHomeTarget(targetId, query = {}) {
-  const launched = await requireWindowHooks().launchTarget(targetId, query);
+export async function launchHomeTarget(targetId, query = {}, options) {
+  const launched = await requireWindowHooks().launchTarget(targetId, query, options);
   if (!launched || typeof launched !== "object") {
     throw new Error("Home launch returned no result");
   }
@@ -1488,8 +1488,10 @@ function renderTargetLaunchError(targetId, error) {
   renderSystemErrorWindow({
     id: "shell-launch-error",
     title,
-    headline: `Could not open ${title}`,
-    copy: error?.userMessage || "The app did not start. Close this window and try again.",
+    headline: error?.launchUnconfirmed ? `${title} may be open` : `Could not open ${title}`,
+    copy: error?.launchUnconfirmed
+      ? "It may still be opening. If it does not appear, try again."
+      : error?.userMessage || "The app did not start. Close this window and try again.",
     subjectLabel: "App",
     subjectValue: title,
     detail: "",
@@ -1909,6 +1911,32 @@ function launchFailureError(launched) {
     && detail.includes("documents launch requires a selected document")
   ) {
     error.userMessage = "Open a file from Library.";
+  } else if (launched.launch_status === "unconfirmed") {
+    error.launchUnconfirmed = true;
+  } else if (detail === "runtime_launch_deadline") {
+    error.userMessage = "The app did not start. Home ran out of time before it could send the request. Try again.";
+  } else if (detail === "runtime_unavailable") {
+    error.userMessage = "Home could not reach Runtime. Open Home again.";
+  } else if (detail === "runtime_attach_failed") {
+    error.userMessage = "Home could not connect to the running Runtime. Open Home again.";
+  } else if (detail === "managed local runtime could not start") {
+    error.userMessage = "Home could not start Runtime. Open Home again.";
+  } else if (detail === "access_not_held") {
+    error.userMessage = "You need the pass for this app.";
+  } else if (detail === "access_no_wallet") {
+    error.userMessage = "You need the pass for this app. Add the wallet that holds it to Home.";
+  } else if (detail === "access_sign_in") {
+    error.userMessage = "Sign in to open this app.";
+  } else if (detail === "access_unchecked") {
+    error.userMessage = "Home could not check your pass right now. Try again.";
+  } else if (detail === "access_not_supported") {
+    error.userMessage = "This Home cannot check the pass for this app.";
+  } else if (detail.startsWith("runtime launch failed (")) {
+    error.userMessage = "Runtime refused to open this app.";
+  }
+  // Home wrote these sentences for the person. Other details stay in the console.
+  if (["publisher_changed", "closed_to_visitors"].includes(launched.launch_status)) {
+    error.userMessage = detail;
   }
   return error;
 }

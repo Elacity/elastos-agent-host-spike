@@ -139,13 +139,6 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-runtime/src/capability/manager.rs",
-        "load_or_generate",
-        "SigningKey::generate",
-        4,
-        mark("runtime-own", "capability signing key", "Runtime", "Runtime loads or generates its capability signing key"),
-    ),
-    row(
-        "elastos-runtime/src/capability/manager.rs",
         "new",
         "SigningKey::generate",
         1,
@@ -506,17 +499,36 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
-        "home_launch",
+        "post_enforce_revocations",
+        "bearer_auth",
+        1,
+        mark(
+            "home-own",
+            "Home bearer",
+            "Home",
+            "Home uses the shell token from the managed Home or agent Runtime to stop withdrawn bundles and an app being removed",
+        ),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_runtime.rs",
+        "launch_home_app",
         "issue_home_projection_launch_token_with_context",
         1,
         mark("home-own", "target app launch", "Home page", "The Home page mints the target app's projection token"),
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
-        "home_launch",
+        "launch_home_app",
         "require_carried_home_launch_token",
         1,
         mark("home-own", "freshly minted launch token", "Home page", "The Home page checks the launch token it just minted"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_runtime.rs",
+        "launch_runtime_backed_home_target",
+        "issue_home_projection_launch_token_with_context",
+        1,
+        mark("home-own", "installed app launch", "Home page", "Home issues a launch grant for the active bundle and sends it to the managed Runtime"),
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
@@ -1050,6 +1062,13 @@ fn rows() -> Vec<HeldRow> {
         mark("delegated", "home and home-shell grant", "Home page", "Content open asks the Runtime with a home-shell projection of a proof-bound context"),
     ),
     row(
+        "elastos-server/src/access_gate.rs",
+        "sign",
+        "load_existing_did",
+        1,
+        mark("home-own", "device signer", "person running the paid app", "Home signs a 60-second proof for one running paid app, after it asked again whether that person holds the item"),
+    ),
+    row(
         "elastos-server/src/auth.rs",
         "arm_owner_enrollment",
         "load_or_create_did",
@@ -1153,6 +1172,20 @@ fn rows() -> Vec<HeldRow> {
         "load_existing_device_signing_key",
         1,
         mark("home-own", "Home network identity", "Home", "Carrier exit signs with this device"),
+    ),
+    row(
+        "elastos-server/src/carrier_web_gateway_policy.rs",
+        "load_section",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home", "Home accepts only a web gateway list signed by this device"),
+    ),
+    row(
+        "elastos-server/src/carrier_web_gateway_policy.rs",
+        "signed_with_trusted_gateways",
+        "load_existing_did",
+        1,
+        mark("home-own", "device key", "Home owner", "Home signs its trusted gateways after the owner's passkey allows their hosts in System"),
     ),
     row(
         "elastos-server/src/collaboration_presence_grant.rs",
@@ -1527,7 +1560,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/runtime_control.rs",
-        "ensure_managed_runtime",
+        "stamp_managed_runtime",
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "Home", "A managed runtime uses this device's DID"),

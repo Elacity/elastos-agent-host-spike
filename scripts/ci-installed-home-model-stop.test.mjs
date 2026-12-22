@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
+import { promptUntilBoxObserved, stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
 
 function deferred() {
   let resolve;
@@ -56,7 +56,15 @@ function fixture({ holdSettlement = false, status = "cancelled" } = {}) {
 test("Stop cancels an accepted run when visible text may already be terminal", async () => {
   const app = fixture();
   assert.equal(await stopInstalledModelRun(app), app.owner);
-  assert.deepEqual(app.calls, ["engine_running", "accepted", "observe_cancel", "click_stop", "engine_stopped", "assistant_settled"]);
+  assert.deepEqual(app.calls, ["accepted", "engine_running", "observe_cancel", "click_stop", "engine_stopped", "assistant_settled"]);
+});
+
+test("Stop does not bind the engine after the accepted run has already ended", async () => {
+  const app = fixture();
+  app.owner.run.terminal = { status: "completed" };
+  await assert.rejects(stopInstalledModelRun(app), error => error.journeyAssertion === "stop_create_terminal"
+    && error.journeyActual === true && error.journeyExpected === false);
+  assert.deepEqual(app.calls, ["accepted"]);
 });
 
 test("Stop waits for Runtime's terminal and Assistant's settled control", async () => {
@@ -76,4 +84,34 @@ test("a successful cancel response still requires the exact cancelled terminal",
   await assert.rejects(stopInstalledModelRun(app), error => error.journeyAssertion === "stop_terminal_status"
     && error.journeyActual === "failed" && error.journeyExpected === "cancelled");
   assert(!app.calls.includes("assistant_settled"));
+});
+
+function observation({ doneAfter, status = "completed" }) {
+  let sent = 0, waits = 0;
+  return {
+    counts: () => ({ sent, waits }),
+    run: maxTurns => promptUntilBoxObserved({
+      done: () => sent >= doneAfter, wait: async () => { waits++; }, maxTurns,
+      sendLongPrompt: async () => { sent++; return { status }; },
+    }),
+  };
+}
+
+test("a greeting that was observed needs no other prompt", async () => {
+  const seen = observation({ doneAfter: 0 });
+  assert.equal(await seen.run(8), 0);
+  assert.deepEqual(seen.counts(), { sent: 0, waits: 0 });
+});
+
+test("longer prompts follow only until the box was read", async () => {
+  const seen = observation({ doneAfter: 2 });
+  assert.equal(await seen.run(8), 2);
+  assert.equal(seen.counts().sent, 2);
+});
+
+test("a box that is never read, or a prompt that fails, fails the journey", async () => {
+  const never = observation({ doneAfter: Infinity });
+  await assert.rejects(never.run(3), /never read while a prompt was running/);
+  assert.equal(never.counts().sent, 3);
+  await assert.rejects(observation({ doneAfter: 1, status: "failed" }).run(3), /longer prompt completes/);
 });

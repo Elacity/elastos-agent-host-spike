@@ -221,6 +221,10 @@ async fn stage_bundle_observed(
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
+    let (id, signer) = (cid.to_string(), &accepted.signer_did);
+    if crate::app_install::installed_from_another(data_dir, &id, signer)?.is_some() {
+        return Err(BundleRefusal::InstalledFromAnotherPublisher.into());
+    }
     let slot = bundle_slot(data_dir, &cid);
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
@@ -1194,6 +1198,8 @@ mod tests {
         // The CLI share regression fixture also computes the CID to sign.
         // That bounded walk is test setup, not a second walk at launch.
         // Publication naming walks once, with room for the transport file.
+        // Catalog publish and catalog refresh both reuse the staging name
+        // walk, so they add no site of their own.
         assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
         // The same budget binds all twenty-one calls: the bundle verifiers,

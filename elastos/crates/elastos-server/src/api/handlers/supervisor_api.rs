@@ -234,12 +234,14 @@ fn supervisor_launch_principal_from_input(
         ));
     }
 
+    const GUEST_VM: &str = "Guests cannot start virtual machines.";
     let Some(grant) = input
         .launch_grant
         .as_deref()
         .map(str::trim)
         .filter(|grant| !grant.is_empty())
     else {
+        crate::api::routes::check_unbound_launch(data_dir, GUEST_VM)?;
         return Ok(None);
     };
 
@@ -261,6 +263,9 @@ fn supervisor_launch_principal_from_input(
         &[walked_name],
     )
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    if principal.visitor(data_dir).unwrap_or(true) {
+        return Err((StatusCode::FORBIDDEN, GUEST_VM.into()));
+    }
     Ok(Some(principal))
 }
 
@@ -360,6 +365,9 @@ pub async fn start_gateway(
         cache_dir: input.cache_dir,
     };
     let resp = state.supervisor.handle_request(req).await;
+    if resp.status == "addr_in_use" {
+        return Err((StatusCode::CONFLICT, resp.error.unwrap_or_default()));
+    }
     if resp.status != "ok" {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -372,6 +380,30 @@ pub async fn start_gateway(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_refuses_a_busy_gateway_before_reporting_success() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = serde_json::from_str(r#"{"external":{},"profiles":{}}"#).unwrap();
+        let mut supervisor = Supervisor::new(root.path().to_owned(), manifest);
+        supervisor
+            .set_provider_registry(Arc::new(elastos_runtime::provider::ProviderRegistry::new()));
+        let state = SupervisorState {
+            supervisor: Arc::new(supervisor),
+            data_dir: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let input = StartGatewayInput {
+            addr: listener.local_addr().unwrap().to_string(),
+            cache_dir: None,
+        };
+        let (status, message) = start_gateway(State(state), Json(input)).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(message, format!("Port {port} is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address."));
+        assert!(!root.path().join("gateway-cache").exists());
+    }
 
     fn launch_input(value: serde_json::Value) -> LaunchCapsuleInput {
         serde_json::from_value(value).expect("launch input should parse")
@@ -437,6 +469,79 @@ mod tests {
             );
             assert!(err.1.contains(key), "{key}: {:?}", err.1);
         }
+    }
+
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn supervisor_refuses_guest_with_or_without_a_grant() -> anyhow::Result<()> {
+        use crate::enclave::bridge::{tests::grant, CALLER};
+        use elastos_runtime::{
+            primitives::audit::AuditLog,
+            session::{Session, SessionRegistry},
+        };
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        crate::host_trust::seed_for_test(home, true);
+        grant(home)?;
+        let auth =
+            crate::auth::load_active_session_grant(home, "auth:visitor", crate::auth::now_ts())?;
+        let token =
+            crate::api::gateway::issue_home_launch_token_for_auth_grant(home, "home", &auth)?;
+        let mut shell = Session::new_shell("visitor".into());
+        shell.set_owner(auth.principal_id);
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        for grant in [Some(token), None] {
+            let input = launch_input(serde_json::json!({"name":"home","launch_grant":grant}));
+            let caller = (sessions.clone(), shell.clone(), Default::default());
+            let result = CALLER.sync_scope(caller, || {
+                supervisor_launch_principal_from_input(Some(home), &input, "home")
+            });
+            assert_eq!(
+                result.unwrap_err(),
+                (
+                    StatusCode::FORBIDDEN,
+                    "Guests cannot start virtual machines.".into()
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_local_operator_shell_can_launch_a_vm_without_a_grant() -> anyhow::Result<()> {
+        use crate::enclave::bridge::CALLER;
+        use elastos_runtime::{
+            primitives::audit::AuditLog,
+            session::{Session, SessionRegistry},
+        };
+        let parent = tempfile::tempdir()?;
+        let child = tempfile::tempdir()?;
+        crate::host_trust::seed_for_test(parent.path(), true);
+        let input = launch_input(serde_json::json!({"name":"chat","launch_grant":" "}));
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let check = |home: &Path| {
+            let mut shell = Session::new_shell("local".into());
+            shell.set_owner(elastos_identity::load_or_create_did(home).unwrap().1);
+            CALLER.sync_scope((sessions.clone(), shell, Default::default()), || {
+                supervisor_launch_principal_from_input(Some(home), &input, "chat")
+            })
+        };
+        assert!(check(parent.path()).unwrap().is_none());
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        assert_eq!(
+            check(child.path()).unwrap_err(),
+            (
+                StatusCode::FORBIDDEN,
+                "Managed launches require a signed Home grant.".into()
+            )
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

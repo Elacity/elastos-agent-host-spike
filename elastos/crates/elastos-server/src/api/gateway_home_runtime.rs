@@ -57,12 +57,117 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
     )
 }
 
+// GUI 315 s > Home 300 s > POST until second 299. Startup, health
+// (2 s each) and attach (5 s) spend the same Home budget. Runtime's
+// 30 s compiler-slot wait does not bound compilation or registration.
+// A paid app's rights check spends it too, and its check while it runs may
+// take as long: no step of a launch has a shorter limit of its own.
+pub(crate) const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
+const HOME_REPLY_MARGIN: Duration = Duration::from_secs(1);
+const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
+
+struct HomeLaunchBudget {
+    deadline: tokio::time::Instant,
+    dispatched: std::cell::Cell<bool>,
+}
+tokio::task_local! { static HOME_BUDGET: HomeLaunchBudget; }
+
+pub(in crate::api) type HomeLaunchAnswer<T> = Result<T, (StatusCode, Json<serde_json::Value>)>;
+type HomeLaunchResult = HomeLaunchAnswer<Json<HomeLaunchResponse>>;
+
 pub(super) async fn home_launch(
+    state: State<GatewayState>,
+    headers: HeaderMap,
+    req: Json<HomeLaunchRequest>,
+    platform: &str,
+) -> HomeLaunchResult {
+    finish_home_launch(launch_home_app(state, headers, req, platform)).await
+}
+
+pub(in crate::api) async fn finish_home_launch<T>(
+    launch: impl std::future::Future<Output = HomeLaunchAnswer<T>>,
+) -> HomeLaunchAnswer<T> {
+    run_home_launch_budget(launch).await.map_err(launch_json)?
+}
+
+fn launch_json(
+    (status, code, error): (StatusCode, &'static str, String),
+) -> (StatusCode, Json<serde_json::Value>) {
+    let body = serde_json::json!({ "code": code, "error": error });
+    (status, Json(body))
+}
+
+/// Runtime may have opened the app: neither a success nor a failure.
+pub(in crate::api) fn launch_unconfirmed() -> (StatusCode, Json<serde_json::Value>) {
+    launch_json(home_launch_unconfirmed())
+}
+
+pub(super) fn home_launch_not_sent() -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "runtime_launch_deadline",
+        "The app did not start. Home ran out of time before it could send the request. Try again."
+            .into(),
+    )
+}
+
+pub(super) fn home_launch_unconfirmed() -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        "launch_unconfirmed",
+        "Home could not confirm that the app opened.".into(),
+    )
+}
+
+pub(in crate::api) fn mark_home_launch_dispatched() {
+    let _ = HOME_BUDGET.try_with(|budget| budget.dispatched.set(true));
+}
+
+/// Home 300 s budget. Nested POST waits remaining time minus 1 s.
+/// Catalog launch uses the same budget so its POST cannot outlive Home.
+pub(super) async fn run_home_launch_budget<F, T>(
+    launch: F,
+) -> Result<T, (StatusCode, &'static str, String)>
+where
+    F: std::future::Future<Output = T>,
+{
+    if HOME_BUDGET.try_with(|_| ()).is_ok() {
+        return Ok(launch.await);
+    }
+    let start = tokio::time::Instant::now();
+    let deadline = start + HOME_LAUNCH_LIMIT;
+    let budget = HomeLaunchBudget {
+        deadline,
+        dispatched: std::cell::Cell::new(false),
+    };
+    HOME_BUDGET
+        .scope(budget, async {
+            tokio::time::timeout_at(deadline, launch)
+                .await
+                .map_err(|_| {
+                    let dispatched = HOME_BUDGET.with(|budget| budget.dispatched.get());
+                    tracing::warn!(
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        limit_s = HOME_LAUNCH_LIMIT.as_secs(),
+                        dispatched,
+                        "Home launch timed out"
+                    );
+                    if dispatched {
+                        home_launch_unconfirmed()
+                    } else {
+                        home_launch_not_sent()
+                    }
+                })
+        })
+        .await
+}
+
+async fn launch_home_app(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Json(mut req): Json<HomeLaunchRequest>,
     platform: &str,
-) -> Result<Json<HomeLaunchResponse>, (StatusCode, Json<serde_json::Value>)> {
+) -> HomeLaunchResult {
     let context =
         gateway_home_token::require_home_page_or_cli_launch_context(&state.data_dir, &headers)
             .map_err(|err| {
@@ -133,8 +238,33 @@ pub(super) async fn home_launch(
         .await
     };
     let installed_target = state.data_dir.join("capsules").join(target).exists();
+    let mut active_cid = None;
+    if target_summary.is_none() && !installed_target {
+        let catalog = capsule_catalog_summary_async(&state.data_dir).await;
+        let mut apps = catalog
+            .capsules
+            .iter()
+            .filter(|row| row.active_cid.is_some() && row.name == target);
+        if let Some(row) = apps.next() {
+            if !row.launchable {
+                let body = if row.revoked == Some(true) && apps.next().is_none() {
+                    serde_json::json!({"code":"bundle_revoked", "error":row.description})
+                } else {
+                    serde_json::json!({
+                        "code": "app_name_conflict",
+                        "error": "More than one app has this name."
+                    })
+                };
+                return Err((StatusCode::FORBIDDEN, Json(body)));
+            }
+            active_cid = row.active_cid.clone();
+            target_summary = home_targets_from_catalog(&catalog)
+                .into_iter()
+                .find(|app| app.target == target);
+        }
+    }
     let mut local_frame = false;
-    if target_summary.is_none() || installed_target {
+    if active_cid.is_none() && (target_summary.is_none() || installed_target) {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
         let required = target_summary.is_none() && !installed_target;
@@ -242,10 +372,18 @@ pub(super) async fn home_launch(
             target_summary.target.as_str(),
             &context,
             input,
+            active_cid.as_deref(),
         )
         .await
         .map_err(home_package_error)?
     };
+    if let Some(refusal) = launch
+        .as_ref()
+        .filter(|outcome| outcome.status == "bundle_revoked")
+    {
+        let body = serde_json::json!({"code":refusal.status,"error":refusal.detail});
+        return Err((StatusCode::FORBIDDEN, Json(body)));
+    }
     let executable_actor = target_summary
         .viewer
         .as_deref()
@@ -317,6 +455,9 @@ pub(super) fn append_home_launch_token(
     query: &BTreeMap<String, String>,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<String> {
+    if route.is_empty() {
+        return Ok(String::new());
+    }
     let token = issue_home_projection_launch_token_with_context(
         data_dir,
         selected_resource,
@@ -685,7 +826,36 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
     target: &str,
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
+    active_cid: Option<&str>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
+    if let Some(cid) = active_cid {
+        let result = async {
+            let actor = format!("bundle:{cid}");
+            let grant =
+                issue_home_projection_launch_token_with_context(data_dir, target, &actor, context)?;
+            let request = serde_json::json!({"bundle_cid":cid,"launch_grant":grant});
+            #[cfg(all(test, unix))]
+            if let Ok((app, token)) = crate::bundle_start_tests::APP_RUNTIME.try_with(Clone::clone)
+            {
+                use crate::bundle_start_tests::http;
+                let json = request.to_string();
+                let (status, body) =
+                    http(&app, &token, "POST", "/api/capsules", None, Some(&json)).await;
+                return runtime_launch_response(status, &body);
+            }
+            crate::runtime_control::ensure_runtime_for_home(data_dir).await?;
+            send_runtime_capsule_launch(data_dir, request).await
+        }
+        .await;
+        return Ok(Some(result.unwrap_or_else(|error| {
+            tracing::warn!(app = target, %error, "Runtime could not start the installed app");
+            GatewayRuntimeLaunchOutcome {
+                status: "failed".into(),
+                capsule_id: None,
+                detail: Some("Runtime could not start this app.".into()),
+            }
+        })));
+    }
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         if err.is::<crate::setup::CapsuleAdmissionRefused>() {
             return Err(err);
@@ -761,11 +931,13 @@ async fn launch_runtime_home_target<'a>(
             }
         };
 
+    let started = std::time::Instant::now();
     if let Err(err) = crate::runtime_control::ensure_runtime_for_home(data_dir).await {
+        tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, error = ?err, "Home Runtime startup failed");
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".to_string(),
             capsule_id: None,
-            detail: Some(format!("managed local runtime could not start: {err}")),
+            detail: Some("managed local runtime could not start".into()),
         });
     }
 
@@ -860,32 +1032,132 @@ async fn send_runtime_capsule_launch(
     data_dir: &FsPath,
     request: serde_json::Value,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
-    let coords = load_live_runtime_coords(data_dir)
+    let start = std::time::Instant::now();
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        tracing::warn!(elapsed_ms, "Home Runtime unavailable before launch");
+        anyhow::bail!("runtime_unavailable");
+    };
+    let client = home_launch_client()?;
+    let start = std::time::Instant::now();
+    let home_token = home_attach_shell(&client, &coords.api_url, &coords.attach_secret)
         .await
-        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let home_token =
-        gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
-            .await?;
-    let response = client
-        .post(format!("{}/api/capsules", coords.api_url))
+        .map_err(|err| {
+            tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64,
+                limit_s = RUNTIME_ATTACH_LIMIT.as_secs(), error = ?err, "Home Runtime attach failed");
+            anyhow::anyhow!("runtime_attach_failed")
+        })?;
+    post_runtime_capsule(&client, &coords.api_url, &home_token, request).await
+}
+
+pub(in crate::api) fn home_launch_client() -> reqwest::Result<reqwest::Client> {
+    crate::tls_provider::reqwest_client_builder()
+        .timeout(RUNTIME_ATTACH_LIMIT)
+        .connect_timeout(RUNTIME_ATTACH_LIMIT)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+}
+
+async fn post_runtime_capsule(
+    client: &reqwest::Client,
+    api_url: &str,
+    home_token: &str,
+    request: serde_json::Value,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
+    let start = tokio::time::Instant::now();
+    // Catalog launch now runs inside Home's 300 s budget. Helper tests with
+    // no enclosing request still get the full budget.
+    let remaining = HOME_BUDGET
+        .try_with(|budget| budget.deadline.saturating_duration_since(start))
+        .unwrap_or(HOME_LAUNCH_LIMIT);
+    let limit = remaining.saturating_sub(HOME_REPLY_MARGIN);
+    if limit.is_zero() {
+        tracing::warn!(?remaining, "Home launch deadline reached before dispatch");
+        anyhow::bail!("runtime_launch_deadline");
+    }
+    // A lost reply after dispatch leaves the outcome open. Never replay the grant.
+    let failure = |error: reqwest::Error| {
+        let kind = if error.is_decode() {
+            "decode"
+        } else {
+            "transport"
+        };
+        let connect = error.is_connect();
+        tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, limit_s = limit.as_secs_f64(),
+            timeout = error.is_timeout(), connect, cause = ?error.without_url(),
+            "Home capsule launch {kind} error");
+        let (status, detail) = if connect {
+            ("failed", "runtime_unavailable")
+        } else {
+            ("unconfirmed", "launch_unconfirmed")
+        };
+        GatewayRuntimeLaunchOutcome {
+            status: status.into(),
+            capsule_id: None,
+            detail: Some(detail.into()),
+        }
+    };
+    let post = client
+        .post(format!("{api_url}/api/capsules"))
+        .timeout(limit)
         .header(AUTHORIZATION, format!("Bearer {home_token}"))
-        .json(&request)
-        .send()
-        .await?;
+        .json(&request);
+    // Only the launch POST can start the app. Health and attach cannot.
+    mark_home_launch_dispatched();
+    let response = match post.send().await {
+        Ok(response) => response,
+        Err(error) => return Ok(failure(error)),
+    };
     let status = response.status();
     if !status.is_success() {
+        tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, %status, "Runtime refused Home launch");
         let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
+        if let Some(code) = crate::access_gate::AccessDenial::code_of(&text) {
+            anyhow::bail!(code);
+        }
+        return runtime_launch_response(status, &text);
     }
-    let payload = response.json::<GatewayRuntimeLaunchResponse>().await?;
-    Ok(GatewayRuntimeLaunchOutcome {
+    // A reply cut off after dispatch leaves the outcome open, like a lost one.
+    match response.json::<GatewayRuntimeLaunchResponse>().await {
+        Ok(payload) => Ok(launched(payload)),
+        Err(error) => Ok(failure(error)),
+    }
+}
+
+fn launched(payload: GatewayRuntimeLaunchResponse) -> GatewayRuntimeLaunchOutcome {
+    GatewayRuntimeLaunchOutcome {
         status: "launched".to_string(),
         capsule_id: Some(payload.id),
         detail: None,
-    })
+    }
+}
+
+fn runtime_launch_response(
+    status: StatusCode,
+    text: &str,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
+    if status == StatusCode::FORBIDDEN {
+        // A person reads these causes, so Home's page knows each by name.
+        let error = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+        let told = match error["code"].as_str() {
+            Some("bundle_revoked") => Some("bundle_revoked"),
+            Some("bundle_publisher_changed") => Some("publisher_changed"),
+            Some("bundle_closed_to_visitors") => Some("closed_to_visitors"),
+            _ => None,
+        };
+        if let Some(status) = told {
+            return Ok(GatewayRuntimeLaunchOutcome {
+                status: status.into(),
+                capsule_id: None,
+                detail: error["error"].as_str().map(str::to_owned),
+            });
+        }
+    }
+    if !status.is_success() {
+        anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
+    }
+    Ok(launched(serde_json::from_str(text)?))
 }
 
 /// One agent the Home Runtime accepted. The grant that authorized it stays
@@ -2660,6 +2932,195 @@ pub(in crate::api) async fn load_live_runtime_coords(
     crate::runtime_control::read_runtime_coords(&path).await
 }
 
+/// A gateway write is complete after the managed Home and all watched agent
+/// Runtimes have enforced it. Give each Runtime its stop even if another fails.
+/// Retrying a durable batch repeats the sweep if the previous POST failed.
+pub async fn record_home_revocations(
+    data_dir: &FsPath,
+    notices: &[crate::signature_envelope::EnvelopeV1],
+) -> anyhow::Result<Vec<String>> {
+    crate::bundle_revocation::record_revocations(data_dir, notices)?;
+    enforce_home_revocations(data_dir).await
+}
+
+async fn enforce_home_revocations(data_dir: &FsPath) -> anyhow::Result<Vec<String>> {
+    stop_on_every_runtime(data_dir, HomeStop::Revoked).await
+}
+
+/// What Home asks every Runtime of this Home to stop.
+#[derive(Clone, Copy)]
+enum HomeStop<'a> {
+    Revoked,
+    App(&'a crate::app_install::Removal),
+}
+
+/// The managed Home, the agent Runtimes in this process, and one in another
+/// process. Each gets its stop even if another fails.
+async fn stop_on_every_runtime(
+    data_dir: &FsPath,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let planes = crate::api::agent_plane::watched_runtimes(data_dir);
+    let dial_remote = planes.is_empty();
+    let agents = planes.iter().map(|runtime| async move {
+        match what {
+            HomeStop::Revoked => runtime.stop_revoked_bundles(data_dir).await,
+            HomeStop::App(app) => {
+                let (did, name) = (&app.publisher_did, &app.app_name);
+                runtime
+                    .stop_installed_app(did, name, app.install_number)
+                    .await
+            }
+        }
+    });
+    let (home, agents, remote) = tokio::join!(
+        enforce_managed_runtime_revocations(data_dir, what),
+        futures_util::future::join_all(agents),
+        enforce_remote_agent_plane(data_dir, dial_remote, what),
+    );
+    let mut stopped = home?;
+    stopped.extend(remote?);
+    for result in agents {
+        stopped.extend(result?);
+    }
+    stopped.sort();
+    Ok(stopped)
+}
+
+/// The owner removes an app: its running copies stop and lose their rights, and
+/// it leaves the list. A withdrawal is kept elsewhere and still blocks the
+/// bundle if the app is installed again. Saved data always stays. Returns
+/// whether every copy has stopped; if not, the next start of Home ends it.
+pub(super) async fn remove_home_app(
+    data_dir: &FsPath,
+    removal: crate::app_install::Removal,
+) -> anyhow::Result<bool> {
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    removal.listed(&crate::app_install::list_installed_apps(&dir)?)?;
+    stop_on_every_runtime(data_dir, HomeStop::App(&removal)).await?;
+    crate::app_install::begin_removal(&dir, &removal)?;
+    // The removal is written down, so from here on there is only forward.
+    let ended = end_home_removal(data_dir, &removal).await;
+    Ok(ended
+        .inspect_err(
+            |error| tracing::warn!(%error, app = %removal.app_name, "Not every copy stopped"),
+        )
+        .is_ok())
+}
+
+async fn end_home_removal(
+    data_dir: &FsPath,
+    removal: &crate::app_install::Removal,
+) -> anyhow::Result<()> {
+    // A copy that registered before the app left the list ends here. A later
+    // one reads the list again and ends itself.
+    stop_on_every_runtime(data_dir, HomeStop::App(removal)).await?;
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    crate::app_install::end_removal(&dir, removal)
+}
+
+/// End the removals a stopped Home left halfway.
+pub(crate) async fn end_open_removals(data_dir: &FsPath) -> anyhow::Result<()> {
+    // One that fails does not keep the others waiting.
+    let mut left = Vec::new();
+    for removal in crate::app_install::open_removals(data_dir)? {
+        if let Err(error) = end_home_removal(data_dir, &removal).await {
+            left.push(format!("{}: {error:#}", removal.app_name));
+        }
+    }
+    anyhow::ensure!(
+        left.is_empty(),
+        "These removals wait for the next start: {}",
+        left.join("; ")
+    );
+    Ok(())
+}
+
+async fn enforce_remote_agent_plane(
+    data_dir: &FsPath,
+    dial: bool,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    if !dial {
+        return Ok(Vec::new());
+    }
+    #[cfg(unix)]
+    {
+        let Some(coords) = crate::api::agent_plane::remote_plane_coords(data_dir)? else {
+            return Ok(Vec::new());
+        };
+        return post_enforce_revocations(&coords.api_url, &coords.attach_secret, what).await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, what);
+        Ok(Vec::new())
+    }
+}
+
+async fn post_enforce_revocations(
+    api_url: &str,
+    attach_secret: &str,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let client = crate::tls_provider::reqwest_client_builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let token = home_attach_shell(&client, api_url, attach_secret).await?;
+    let request = match what {
+        HomeStop::Revoked => client.post(format!("{api_url}/api/capsules/enforce-revocations")),
+        HomeStop::App(app) => client
+            .post(format!("{api_url}/api/capsules/stop-app"))
+            .json(&crate::api::routes::StopAppRequest {
+                publisher_did: app.publisher_did.clone(),
+                app_name: app.app_name.clone(),
+                install_number: app.install_number,
+            }),
+    };
+    Ok(request
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
+/// A surviving child may have missed a stop between the durable write and
+/// the gateway exit. Attach to it without starting a new Runtime.
+pub(super) fn sweep_on_gateway_start(data_dir: &FsPath) {
+    let dir = data_dir.to_owned();
+    tokio::spawn(async move {
+        if !crate::host_lock::process_holds_host_lock(&dir) {
+            return;
+        }
+        if let Err(error) = enforce_home_revocations(&dir).await {
+            tracing::warn!(%error, "Could not reconcile Home revocations at startup");
+        }
+        if let Err(error) = end_open_removals(&dir).await {
+            tracing::warn!(%error, "Could not end an earlier app removal at startup");
+        }
+    });
+}
+
+async fn enforce_managed_runtime_revocations(
+    data_dir: &FsPath,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        anyhow::ensure!(
+            !crate::runtime_control::home_runtime_coord_path(data_dir).try_exists()?,
+            "Managed Home Runtime is unreachable"
+        );
+        return Ok(Vec::new());
+    };
+    anyhow::ensure!(
+        coords.runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_HOME,
+        "Expected the managed Home Runtime"
+    );
+    post_enforce_revocations(&coords.api_url, &coords.attach_secret, what).await
+}
+
 pub(super) async fn home_attach_shell(
     client: &reqwest::Client,
     api_url: &str,
@@ -2714,6 +3175,319 @@ async fn home_list_runtime_capsules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn home_launch_deadline_reports_an_unconfirmed_result() {
+        let start = tokio::time::Instant::now();
+        let Err((status, Json(body))): HomeLaunchResult = finish_home_launch(async {
+            mark_home_launch_dispatched();
+            std::future::pending().await
+        })
+        .await
+        else {
+            panic!("a missing answer cannot confirm a launch");
+        };
+        assert_eq!(start.elapsed().as_secs(), 300);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["code"], "launch_unconfirmed");
+        assert_eq!(body["error"], "Home could not confirm that the app opened.");
+        assert!(body.get("route").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn home_launch_deadline_before_dispatch_reports_not_started() {
+        let start = tokio::time::Instant::now();
+        let Err((status, Json(body))): HomeLaunchResult = finish_home_launch(async {
+            // A refused POST at the reply margin still counts as unsent at 300 s.
+            tokio::time::advance(Duration::from_secs(299)).await;
+            let client = home_launch_client().unwrap();
+            let err = post_runtime_capsule(
+                &client,
+                "http://127.0.0.1:0",
+                "fixture",
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), "runtime_launch_deadline");
+            std::future::pending().await
+        })
+        .await
+        else {
+            panic!("a stalled startup cannot launch the app");
+        };
+        assert_eq!(start.elapsed().as_secs(), 300);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "runtime_launch_deadline");
+        assert_eq!(body["error"], "The app did not start. Home ran out of time before it could send the request. Try again.");
+        assert!(body.get("route").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_launch_unconfirmed_status_is_not_launched() {
+        use super::super::gateway_tests::home_system::launch_documents_with_runtime;
+        let (warnings, _guard) = capture_launch_warnings();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/api/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(serde_json::json!({"token":"fixture"})) }),
+            )
+            .route("/api/capsules", post(|| async { r#"{"id":"incomplete"# }));
+        let (status, body) = tokio::select! {
+            _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
+            result = launch_documents_with_runtime(&url) => result,
+        };
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["launch_status"], "unconfirmed", "{body}");
+        assert_eq!(body["launch_detail"], "launch_unconfirmed");
+        assert!(body.get("capsule_id").is_none());
+        let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("Home capsule launch decode error"), "{log}");
+        assert!(
+            !log.contains("Home capsule launch transport error"),
+            "{log}"
+        );
+    }
+
+    fn assert_unconfirmed(outcome: GatewayRuntimeLaunchOutcome) {
+        assert_eq!(outcome.status, "unconfirmed");
+        assert_eq!(outcome.detail.as_deref(), Some("launch_unconfirmed"));
+        assert!(outcome.capsule_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn home_launch_distinguishes_refusal_lost_reply_and_timeout_without_replay() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::time::{self, timeout, Instant};
+
+        let (warnings, _guard) = capture_launch_warnings();
+        let client = home_launch_client().unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let launch = || post_runtime_capsule(&client, &url, "fixture-token", serde_json::json!({}));
+        let refused = launch().await.unwrap();
+        assert_eq!(refused.status, "failed");
+        assert_eq!(refused.detail.as_deref(), Some("runtime_unavailable"));
+        assert!(refused.capsule_id.is_none());
+
+        let listener = socket.listen(1).unwrap();
+        let receive = || async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'P');
+            stream
+        };
+        let lost = async { tokio::join!(launch(), async { drop(receive().await) }).0 };
+        let result = timeout(Duration::from_secs(95), lost).await.unwrap();
+        assert_unconfirmed(result.unwrap());
+        let next = || timeout(Duration::from_millis(10), listener.accept());
+        assert!(next().await.is_err());
+
+        // Spend 100 s before dispatch. Poll the POST first to set its timer
+        // before resuming real time for the loopback connection.
+        time::pause();
+        let start = Instant::now();
+        let mut refusal = None;
+        let deadline: HomeLaunchResult = finish_home_launch(async {
+            time::advance(Duration::from_secs(100)).await;
+            let mut post = std::pin::pin!(launch());
+            let _stream = tokio::select! {
+                biased;
+                result = &mut post => panic!("early result: {result:?}"),
+                stream = async {
+                    time::resume();
+                    timeout(Duration::from_secs(95), receive()).await
+                } => stream.unwrap(),
+            };
+            time::pause();
+            let before = start + Duration::from_secs(298);
+            assert!(time::timeout_at(before, &mut post).await.is_err());
+            assert_unconfirmed(post.await.unwrap());
+            assert_eq!(start.elapsed().as_secs(), 299);
+            assert!(next().await.is_err());
+            refusal = launch().await.err();
+            std::future::pending().await
+        })
+        .await;
+        let Err((status, Json(body))) = deadline else {
+            panic!("a stalled reply cannot confirm a launch");
+        };
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["code"], "launch_unconfirmed");
+        assert_eq!(refusal.unwrap().to_string(), "runtime_launch_deadline");
+        assert!(next().await.is_err());
+        let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        let fields = "elapsed_ms= limit_s=199 limit_s=299 connect=true timeout=false connect=false timeout=true cause=";
+        for field in fields.split_whitespace() {
+            assert!(log.contains(field), "{field}: {log}");
+        }
+        assert!(log.contains("Home capsule launch transport error"), "{log}");
+        assert!(!log.contains(&url), "{log}");
+    }
+
+    #[tokio::test]
+    async fn home_launch_neither_follows_a_redirect_nor_accepts_an_incomplete_reply() {
+        use serde_json::json;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reply = |Json(redirect): Json<bool>| async move {
+            if redirect {
+                axum::response::Redirect::temporary("/replay").into_response()
+            } else {
+                r#"{"id":"truncated"#.into_response()
+            }
+        };
+        let app = Router::new()
+            .route("/api/capsules", post(reply))
+            .route("/replay", post(|| async { Json(json!({"id":"second"})) }));
+        let client = home_launch_client().unwrap();
+        let launch =
+            |redirect: bool| post_runtime_capsule(&client, &url, "fixture", json!(redirect));
+        tokio::select! {
+            _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
+            _ = async {
+                let error = launch(true).await.unwrap_err();
+                assert!(error.to_string().contains("307 Temporary Redirect"));
+                assert_unconfirmed(launch(false).await.unwrap());
+            } => {}
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_launch_stops_before_dispatch_if_runtime_or_shell_is_unavailable() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let launch = || send_runtime_capsule_launch(dir.path(), json!({}));
+        let unavailable = launch().await.unwrap_err();
+        assert_eq!(unavailable.to_string(), "runtime_unavailable");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(
+            crate::runtime_control::home_runtime_coord_path(dir.path()),
+            json!({"api_url": format!("http://{}", listener.local_addr().unwrap()),
+                "pid": std::process::id(), "attach_secret": "fixture"})
+            .to_string(),
+        )
+        .unwrap();
+        let attach = |Json(body): Json<serde_json::Value>| async move {
+            if body["scope"] == "shell" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            }
+        };
+        let app = Router::new()
+            .route("/api/health", get(|| async { StatusCode::OK }))
+            .route("/api/auth/attach", post(attach));
+        tokio::select! {
+            _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
+            result = launch() => assert_eq!(result.unwrap_err().to_string(), "runtime_attach_failed"),
+        }
+    }
+
+    #[test]
+    fn plain_runtime_refusal_keeps_http_cause() {
+        let error = runtime_launch_response(StatusCode::FORBIDDEN, "Home is unavailable.")
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "runtime launch failed (403 Forbidden): Home is unavailable."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_app_launch_logs_runtime_refusal() {
+        use super::super::gateway_tests::r8d_passkey_rows::passkey_person;
+        let person = passkey_person(HOME_CAPSULE_ID);
+        let runtime = axum::Router::new().route(
+            "/api/capsules",
+            axum::routing::post(|| async {
+                (StatusCode::FORBIDDEN, "Select an active app in Home.")
+            }),
+        );
+        let (warnings, _guard) = capture_launch_warnings();
+        let result = crate::bundle_start_tests::APP_RUNTIME
+            .scope(
+                (runtime, "test".into()),
+                launch_runtime_backed_home_target(
+                    person.parent.path(),
+                    "notes-app",
+                    &person.ctx,
+                    None,
+                    Some("test-cid"),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, "failed");
+        let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("403 Forbidden") && log.contains("Select an active app in Home."),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_sweeps_the_watched_retiring_runtime() -> anyhow::Result<()> {
+        use crate::api::agent_plane;
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let _lock =
+            crate::host_lock::start_host_for_agents(dir, "gateway", "127.0.0.1:0", |_| Ok(()))?;
+        let (rt, id) = crate::cc4_update_revoke_tests::running_with_stored_withdrawal(dir).await?;
+        agent_plane::plant_retiring_runtime(dir, rt.clone());
+        sweep_on_gateway_start(dir);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = rt.get_capsule(&id).await.unwrap();
+                if row.ended_at.is_some() {
+                    assert_eq!(row.cause.as_deref(), Some("revoked"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("startup left the watched app running");
+        agent_plane::release_idle_retiring(dir).await;
+        Ok(())
+    }
+
+    #[test]
+    fn a_visitor_reads_why_an_installed_app_stays_closed() {
+        let refusal = crate::bundle_admission::BundleRefusal::ClosedToVisitors;
+        let answer = serde_json::json!({"code": refusal.code(), "error": refusal.advice()});
+        let outcome = runtime_launch_response(StatusCode::FORBIDDEN, &answer.to_string()).unwrap();
+        assert_eq!(outcome.status, "closed_to_visitors");
+        let words = "Visitors cannot open installed apps on this Home.";
+        assert_eq!(outcome.detail.as_deref(), Some(words));
+    }
+
+    #[test]
+    fn plain_text_runtime_refusal_keeps_the_runtime_words() {
+        let err = runtime_launch_response(StatusCode::FORBIDDEN, "plain refusal").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("plain refusal"), "{text}");
+        assert!(!text.contains("expected value"), "{text}");
+        let outcome = runtime_launch_response(
+            StatusCode::FORBIDDEN,
+            r#"{"code":"bundle_revoked","error":"Revoked by publisher: Withdrawn"}"#,
+        )
+        .unwrap();
+        assert_eq!(outcome.status, "bundle_revoked");
+        assert_eq!(
+            outcome.detail.as_deref(),
+            Some("Revoked by publisher: Withdrawn")
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -2980,9 +3754,10 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .unwrap();
         assert!(manifest.has_pinned_requirements());
-        let refusal = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
-            .await
-            .expect_err("Home must check the pinned dependency before starting Runtime");
+        let refusal =
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None, None)
+                .await
+                .expect_err("Home must check the pinned dependency before starting Runtime");
         assert!(refusal.is::<crate::setup::CapsuleAdmissionRefused>());
         let reason = format!("{refusal:#}");
         assert!(
@@ -3092,7 +3867,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -3393,7 +4168,7 @@ mod tests {
         assert_eq!(ids[0], ids[1]);
         let ended = wait_v2_status(&runtime, &ids[0], false).await;
         let report = ended.cause.unwrap();
-        assert!(report.contains(&format!("{expected:?}")), "{report}");
+        assert!(report.ends_with(&format!("denied: {expected}")), "{report}");
     }
 
     #[cfg(unix)]

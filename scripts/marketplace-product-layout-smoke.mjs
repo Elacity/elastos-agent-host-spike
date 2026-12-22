@@ -1398,6 +1398,13 @@ function startServer() {
         });
         return;
       }
+      // An owner who allowed every address: Marketplace has nothing to ask for.
+      if (request.method === "GET" && url.pathname === "/api/apps/marketplace/web-access") {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        requestLog.push({ path: url.pathname, token });
+        json(response, { needs: [], can_allow: true });
+        return;
+      }
       if (url.pathname === "/api/apps/marketplace/pay-tokens") {
         requestLog.push({ path: url.pathname });
         json(response, {

@@ -6,8 +6,9 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::Path;
 use std::sync::Arc;
+use std::{fs, io};
 
-use super::store::CapabilityStore;
+use super::store::{directory, next_epoch, stage, CapabilityStore};
 use super::token::{
     Action, CapabilityToken, CapabilityTokenParts, ResourceId, TokenConstraints, TokenId,
 };
@@ -162,72 +163,32 @@ impl CapabilityManager {
         }
     }
 
-    /// Load signing key from disk, or generate and persist a new one.
+    /// Load the signing key from disk, or generate and save a new one.
     ///
-    /// This ensures capability tokens survive runtime restarts.
+    /// Capability tokens must survive a restart, so there is no key that is
+    /// only in memory: a key that cannot be read or saved is an error.
     /// The key is stored as 32 raw bytes at `{data_dir}/signing_key`.
     pub fn load_or_generate(
         data_dir: &Path,
         store: Arc<CapabilityStore>,
         audit_log: Arc<AuditLog>,
         metrics: Arc<MetricsManager>,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let key_path = data_dir.join("signing_key");
-
-        let signing_key = match std::fs::symlink_metadata(&key_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                tracing::error!(
-                    "Signing key path {:?} is a symlink; refusing to follow or replace it",
-                    key_path
-                );
-                SigningKey::generate(&mut rand10::rng())
-            }
-            Ok(metadata) if metadata.is_file() => match Self::read_signing_key_file(&key_path) {
-                Ok(key) => {
-                    tracing::info!("Loaded existing capability signing key from {:?}", key_path);
-                    key
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to read signing key from {:?}: {}. Using an ephemeral key.",
-                        key_path,
-                        e
-                    );
-                    SigningKey::generate(&mut rand10::rng())
-                }
-            },
+        let signing_key = match key_path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Self::read_signing_key_file(&key_path)
+                .map_err(|e| key_refusal(&key_path, "could not be read", e))?,
             Ok(_) => {
-                tracing::error!(
-                    "Signing key path {:?} is not a regular file; using an ephemeral key",
-                    key_path
-                );
-                SigningKey::generate(&mut rand10::rng())
+                let e = io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
+                return Err(key_refusal(&key_path, "could not be read", e));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(e) = std::fs::create_dir_all(data_dir) {
-                    tracing::warn!("Failed to create data directory {:?}: {}", data_dir, e);
-                }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Self::generate_and_persist_key(&key_path, &audit_log)
+                    .map_err(|e| key_refusal(&key_path, "could not be saved", e))?
             }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to inspect signing key at {:?}: {}. Using an ephemeral key.",
-                    key_path,
-                    e
-                );
-                SigningKey::generate(&mut rand10::rng())
-            }
+            Err(e) => return Err(key_refusal(&key_path, "could not be read", e)),
         };
-
-        let verifying_key = signing_key.verifying_key();
-
-        Self {
-            signing_key,
-            verifying_key,
-            store,
-            audit_log,
-            metrics,
-        }
+        Ok(Self::with_key(signing_key, store, audit_log, metrics))
     }
 
     fn read_signing_key_file(key_path: &Path) -> std::io::Result<SigningKey> {
@@ -238,15 +199,16 @@ impl CapabilityManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let mut file = options.open(key_path)?;
+        let file = options.open(key_path)?;
+        let regular = file.metadata()?.is_file();
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        if bytes.len() != 32 {
+        file.take(33).read_to_end(&mut bytes)?;
+        if !regular || bytes.len() != 32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("signing key file has {} bytes, expected 32", bytes.len()),
+                "the file does not hold a 32-byte key",
             ));
         }
         let mut key_bytes = [0u8; 32];
@@ -254,69 +216,25 @@ impl CapabilityManager {
         Ok(SigningKey::from_bytes(&key_bytes))
     }
 
-    fn persist_signing_key_bytes(key_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        use std::io::Write as _;
-
-        if let Some(parent) = key_path.parent() {
-            let metadata = std::fs::symlink_metadata(parent)?;
-            if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "signing key parent must be a real directory",
-                ));
-            }
-        }
-        if let Ok(metadata) = std::fs::symlink_metadata(key_path) {
-            let message = if metadata.file_type().is_symlink() {
-                "signing_key must not be a symlink"
-            } else {
-                "signing_key already exists"
-            };
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                message,
-            ));
-        }
-
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(key_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    }
-
-    /// Generate a new signing key and persist it to disk
-    fn generate_and_persist_key(key_path: &Path, audit_log: &AuditLog) -> SigningKey {
+    /// Generate a new signing key and save it. The file appears complete or
+    /// not at all, and a key that another process saved first is kept.
+    fn generate_and_persist_key(key_path: &Path, audit_log: &AuditLog) -> io::Result<SigningKey> {
+        let data_dir = key_path.parent().expect("joined file path");
+        fs::create_dir_all(data_dir)?;
         let signing_key = SigningKey::generate(&mut rand10::rng());
-
-        match Self::persist_signing_key_bytes(key_path, &signing_key.to_bytes()) {
-            Ok(()) => {
-                tracing::info!(
-                    "Generated and saved new capability signing key to {:?}",
-                    key_path
-                );
+        if let Err(e) = stage(data_dir, signing_key.as_bytes())?.persist_noclobber(key_path) {
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                return Self::read_signing_key_file(key_path);
             }
-            Err(e) => {
-                tracing::error!(
-                    "Failed to persist signing key to {:?}: {}. Tokens will not survive restart.",
-                    key_path,
-                    e
-                );
-            }
+            return Err(e.error);
         }
-
+        #[cfg(unix)]
+        fs::File::open(data_dir)?.sync_all()?;
         audit_log.security_warning(
             "signing_key_generated",
             "New capability signing key generated. All previously issued tokens are invalid.",
         );
-
-        signing_key
+        Ok(signing_key)
     }
 
     /// Create a capability manager with an existing signing key
@@ -761,37 +679,68 @@ impl CapabilityManager {
     ///
     /// All tokens with epoch < new_epoch will be rejected.
     /// Returns the new epoch.
-    pub fn revoke_all(&self, reason: &str) -> u64 {
+    pub fn revoke_all(&self, reason: &str) -> io::Result<u64> {
         let old_epoch = self.store.current_epoch();
-        let new_epoch = self.store.advance_epoch();
+        let new_epoch = self.store.advance_epoch()?;
         self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
-        new_epoch
+        Ok(new_epoch)
     }
 
-    /// Rotate the signing key: generate a new key, advance the epoch, persist.
-    ///
-    /// All previously issued tokens become invalid (epoch revocation).
-    /// Returns the new public key bytes.
-    pub fn rotate_signing_key(&mut self, data_dir: &Path, reason: &str) -> [u8; 32] {
+    /// Whether the saved key and the saved store of `data_dir` allow a rotation.
+    /// It reads only: a missing key or folder is not made.
+    pub fn check_rotation(data_dir: &Path) -> io::Result<()> {
+        directory(data_dir)?;
+        let key_path = data_dir.join("signing_key");
+        Self::read_signing_key_file(&key_path)
+            .map_err(|e| key_refusal(&key_path, "could not be read", e))?;
+        next_epoch(CapabilityStore::check_saved(
+            &data_dir.join("capability_store"),
+        )?)
+        .map(|_| ())
+    }
+
+    /// The two locked or opened folders, and the epochs before and after.
+    fn rotation_start(&self, data_dir: &Path) -> io::Result<(fs::File, fs::File, u64, u64)> {
+        let root = directory(data_dir)?;
+        let key_path = data_dir.join("signing_key");
+        if !key_path.symlink_metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a regular signing key file",
+            ));
+        }
+        let path = self.store.rotation_dir(data_dir);
+        fs::create_dir_all(&path)?;
+        let (dir, old_epoch) = self.store.lock_epoch(&path)?;
+        if Self::read_signing_key_file(&key_path)?.verifying_key() != self.verifying_key {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Signing key changed. Reload before rotating.",
+            ));
+        }
+        Ok((root, dir, old_epoch, next_epoch(old_epoch)?))
+    }
+
+    /// Replace both files before publishing either value in memory.
+    pub fn rotate_signing_key(&mut self, data_dir: &Path, reason: &str) -> io::Result<[u8; 32]> {
+        let (root, dir, old_epoch, new_epoch) = self.rotation_start(data_dir)?;
+        let key_path = data_dir.join("signing_key");
+        let path = self.store.rotation_dir(data_dir);
         let new_key = SigningKey::generate(&mut rand10::rng());
         let new_pub = new_key.verifying_key();
+        let key = stage(data_dir, new_key.as_bytes())?;
+        let epoch = stage(&path, new_epoch.to_string().as_bytes())?;
 
-        // Persist new key with restrictive permissions
-        let key_path = data_dir.join("signing_key");
-        if let Err(e) = std::fs::write(&key_path, new_key.to_bytes()) {
-            tracing::error!("Failed to persist rotated key: {}", e);
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-
-        // Advance epoch to invalidate all existing tokens
-        let old_epoch = self.store.current_epoch();
-        let new_epoch = self.store.advance_epoch();
-
+        // Sync the key rename first. Even if power fails before the epoch
+        // rename, the new verifier rejects every signature from the old key.
+        // The root sync also commits a newly created capability_store.
+        Self::install(key, &key_path, &root, || {
+            Self::install(epoch, &path.join("epoch"), &dir, || Ok(()))
+        })?;
+        self.signing_key = new_key;
+        self.verifying_key = new_pub;
+        self.store.set_epoch(new_epoch);
+        drop(dir);
         self.audit_log.security_warning(
             "signing_key_rotated",
             &format!(
@@ -800,11 +749,33 @@ impl CapabilityManager {
             ),
         );
 
-        let pub_bytes = new_pub.to_bytes();
-        self.signing_key = new_key;
-        self.verifying_key = new_pub;
+        Ok(new_pub.to_bytes())
+    }
 
-        pub_bytes
+    // Keep the original inode until both directory syncs succeed. On an I/O
+    // error unwind in reverse order, including a failure after either rename.
+    fn install(
+        staged: tempfile::NamedTempFile,
+        path: &Path,
+        dir: &fs::File,
+        finish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let parent = path.parent().expect("joined file path");
+        let saved = match tempfile::Builder::new().make_in(parent, |p| fs::hard_link(path, p)) {
+            Ok(link) => Some(link),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        staged.persist(path)?;
+        if let Err(e) = dir.sync_all().and_then(|_| finish()) {
+            match saved {
+                Some(link) => link.persist(path).map_err(|err| err.error)?,
+                None => fs::remove_file(path)?,
+            }
+            dir.sync_all()?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Get the current revocation epoch
@@ -829,6 +800,14 @@ impl CapabilityManager {
             ),
         );
     }
+}
+
+fn key_refusal(path: &Path, what: &str, error: io::Error) -> io::Error {
+    let text = format!(
+        "This Home's permission key {what}: {error} ({}). Home does not run without a saved key. Check that the folder is writable and has free space. If the file is damaged, move it away while Home is stopped: Home then makes a new key, and every earlier permission ends.",
+        path.display()
+    );
+    io::Error::new(error.kind(), text)
 }
 
 #[cfg(test)]
@@ -933,7 +912,7 @@ mod tests {
         );
 
         // Advance epoch (mass revocation)
-        manager.revoke_all("test revocation");
+        manager.revoke_all("test revocation").unwrap();
 
         // Token should now be invalid
         let result = manager
@@ -1036,7 +1015,7 @@ mod tests {
             .validate_recurring(&fresh, "principal", Action::Message, &resource, None, false)
             .await
             .is_ok());
-        manager.revoke_all("epoch");
+        manager.revoke_all("epoch").unwrap();
         assert!(matches!(
             manager
                 .validate_recurring(&fresh, "principal", Action::Message, &resource, None, false)
@@ -1115,7 +1094,7 @@ mod tests {
             )
         };
         let old_epoch = grant(None, None);
-        manager.revoke_all("rotate");
+        manager.revoke_all("rotate").unwrap();
         let live = grant(None, None);
         let once = grant(Some(1), None);
         assert!(
@@ -1695,7 +1674,7 @@ mod tests {
         }
 
         // Advance epoch to invalidate all tokens
-        manager.revoke_all("epoch advance test");
+        manager.revoke_all("epoch advance test").unwrap();
 
         let mut successes = 0;
         let mut revoked = 0;
@@ -1850,6 +1829,296 @@ mod tests {
         ));
     }
 
+    fn rotation_manager(dir: &Path, store: CapabilityStore) -> CapabilityManager {
+        CapabilityManager::load_or_generate(
+            dir,
+            Arc::new(store),
+            Arc::new(AuditLog::new()),
+            Arc::new(MetricsManager::new()),
+        )
+        .unwrap()
+    }
+
+    /// The save needs a folder that can be synced, which a Windows folder cannot.
+    #[cfg(all(unix, elastos_unsupported_os_check))]
+    #[tokio::test]
+    async fn unsupported_unix_system_keeps_one_ended_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capability_store");
+        let store = CapabilityStore::with_persistence(&path).await.unwrap();
+        let ended = TokenId::new();
+        store.revoke_token(ended).await.unwrap();
+        let reopened = CapabilityStore::with_persistence(&path).await.unwrap();
+        assert!(reopened.is_token_revoked(&ended).await);
+    }
+
+    #[cfg(any(not(unix), elastos_unsupported_os_check))]
+    #[tokio::test]
+    async fn unsupported_platform_refuses_capability_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("capability_store");
+        let store = CapabilityStore::with_persistence(&path).await.unwrap();
+        let mut mgr = rotation_manager(root, store);
+        let before = mgr.public_key_bytes();
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "This platform cannot safely replace the capability key or epoch."
+        );
+        for error in [
+            mgr.revoke_all("test").unwrap_err(),
+            mgr.store.persist().await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        assert_eq!(mgr.public_key_bytes(), before);
+        assert_eq!(mgr.current_epoch(), 0);
+        assert!(!path.join("epoch").exists());
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn rotation_write_failure_preserves_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("capability_store");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("epoch"), b"7").unwrap();
+        let open = || CapabilityStore::with_persistence(&path);
+        let mut mgr = rotation_manager(root, open().await.unwrap());
+        let before = mgr.public_key_bytes();
+        super::super::store::READ_ONLY_STAGE.set(true);
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(mgr.public_key_bytes(), before);
+        assert_eq!(mgr.current_epoch(), 7);
+        let restarted = rotation_manager(root, open().await.unwrap());
+        assert_eq!(restarted.public_key_bytes(), before);
+        assert_eq!(restarted.current_epoch(), 7);
+        assert_eq!(root.read_dir().unwrap().count(), 2);
+        assert_eq!(path.read_dir().unwrap().count(), 1);
+        assert!(directory(&path).unwrap().try_lock().is_ok());
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn rotation_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("capability_store");
+        let store = CapabilityStore::with_persistence(&path).await.unwrap();
+        assert_eq!(store.advance_epoch().unwrap(), 1);
+        let mut mgr = rotation_manager(root, CapabilityStore::new());
+        let file = ResourceId::new("localhost://Users/self/Documents/test.txt");
+        let grant = |m: &CapabilityManager| {
+            m.grant(
+                "test",
+                file.clone(),
+                Action::Read,
+                TokenConstraints::default(),
+                None,
+            )
+        };
+        let old = grant(&mgr);
+        mgr.rotate_signing_key(root, "test").unwrap();
+        let fresh = grant(&mgr);
+        assert_eq!(std::fs::read(path.join("epoch")).unwrap(), b"2");
+        // The old Runtime cannot save its older state over this at its shutdown.
+        assert!(store.persist().await.is_err());
+        assert_eq!(std::fs::read(path.join("epoch")).unwrap(), b"2");
+        let restarted = rotation_manager(
+            root,
+            CapabilityStore::with_persistence(&path).await.unwrap(),
+        );
+        assert_eq!(restarted.current_epoch(), 2);
+        assert_eq!(restarted.public_key_bytes(), mgr.public_key_bytes());
+        assert_eq!(
+            restarted
+                .validate(&old, "test", Action::Read, &file, None)
+                .await,
+            Err(ValidationError::InvalidSignature)
+        );
+        restarted
+            .validate(&fresh, "test", Action::Read, &file, None)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[test]
+    fn rotation_refuses_key_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut mgr = rotation_manager(root, CapabilityStore::new());
+        let key = root.join("signing_key");
+        let target = root.join("target");
+        std::fs::rename(&key, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &key).unwrap();
+        let before = mgr.public_key_bytes();
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "Expected a regular signing key file");
+        assert_eq!(mgr.public_key_bytes(), before);
+        assert!(key.is_symlink());
+        assert_eq!(
+            CapabilityManager::read_signing_key_file(&target)
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+            before
+        );
+        assert!(!root.join("capability_store").exists());
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[test]
+    fn rotation_replaces_inode_with_private_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut mgr = rotation_manager(root, CapabilityStore::new());
+        let key = root.join("signing_key");
+        let original = std::fs::File::open(&key).unwrap();
+        mgr.rotate_signing_key(root, "test").unwrap();
+        let new = key.metadata().unwrap();
+        assert_ne!(original.metadata().unwrap().ino(), new.ino());
+        assert_eq!(new.mode() & 0o777, 0o600);
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn rotation_refuses_bad_epoch_and_busy_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("custom store: 🔑");
+        let store = CapabilityStore::with_persistence(&path).await.unwrap();
+        let mut mgr = rotation_manager(root, store);
+        let before = mgr.public_key_bytes();
+        let lock = directory(&path).unwrap();
+        lock.try_lock().unwrap();
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let error = mgr.revoke_all("test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(mgr.current_epoch(), 0);
+        assert!(mgr
+            .audit_log()
+            .recent_events_filtered(1, Some("epoch_advance"))
+            .is_empty());
+        drop(lock);
+        fs::create_dir(path.join("epoch")).unwrap();
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.to_string(), "Expected a regular epoch file");
+        fs::remove_dir(path.join("epoch")).unwrap();
+        for (value, message) in [
+            ("broken", "Invalid capability epoch"),
+            ("00000000000000000000001", "Invalid capability epoch"),
+            ("18446744073709551615", "Capability epoch exhausted"),
+        ] {
+            fs::write(path.join("epoch"), value).unwrap();
+            let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert_eq!(mgr.public_key_bytes(), before);
+            assert_eq!(mgr.current_epoch(), 0);
+            assert_eq!(fs::read_to_string(path.join("epoch")).unwrap(), value);
+        }
+        fs::write(path.join("epoch"), "00000000000000000001\r\n").unwrap();
+        let second = CapabilityStore::with_persistence(&path).await.unwrap();
+        let mut other = rotation_manager(root, second);
+        let rotated = other.rotate_signing_key(root, "test").unwrap();
+        assert_eq!(other.current_epoch(), 2);
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Signing key changed. Reload before rotating."
+        );
+        assert_ne!(rotated, before);
+        #[cfg(unix)]
+        {
+            let key = root.join("signing_key");
+            fs::rename(&key, root.join("old")).unwrap();
+            std::os::unix::fs::symlink("old", key).unwrap();
+            let error = other.rotate_signing_key(root, "test").unwrap_err();
+            assert_eq!(error.to_string(), "Expected a regular signing key file");
+        }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[test]
+    fn rotation_rolls_back_after_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let handle = directory(root).unwrap();
+        let key = root.join("signing_key");
+        let epoch = root.join("epoch");
+        fs::write(&key, b"previous").unwrap();
+        let staged = stage(root, b"replacement").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(staged.as_file().metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        let error = CapabilityManager::install(staged, &key, &handle, || {
+            assert_eq!(fs::read(&key)?, b"replacement");
+            CapabilityManager::install(stage(root, b"1")?, &epoch, &handle, || {
+                Err(io::ErrorKind::WriteZero.into())
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(fs::read(&key).unwrap(), b"previous");
+        assert!(!epoch.exists());
+        assert_eq!(root.read_dir().unwrap().count(), 1);
+    }
+
+    fn try_open(dir: &Path) -> io::Result<CapabilityManager> {
+        CapabilityManager::load_or_generate(
+            dir,
+            Arc::new(CapabilityStore::new()),
+            Arc::new(AuditLog::new()),
+            Arc::new(MetricsManager::new()),
+        )
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_or_saved_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("signing_key");
+        for damaged in [&b""[..], &[7; 31], &[7; 33]] {
+            fs::write(&key, damaged).unwrap();
+            let text = try_open(dir.path()).err().expect("refuse").to_string();
+            assert!(text.contains("could not be read"), "{text}");
+            assert!(text.contains("32-byte key"), "{text}");
+            assert_eq!(fs::read(&key).unwrap(), damaged);
+        }
+        fs::remove_file(&key).unwrap();
+        fs::create_dir(&key).unwrap();
+        let text = try_open(dir.path()).err().expect("refuse").to_string();
+        assert!(text.contains("not a regular file"), "{text}");
+        fs::remove_dir(&key).unwrap();
+        #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+        {
+            super::super::store::READ_ONLY_STAGE.set(true);
+            let text = try_open(dir.path()).err().expect("refuse").to_string();
+            assert!(text.contains("could not be saved"), "{text}");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+        let saved = try_open(dir.path()).unwrap().public_key_bytes();
+        assert_eq!(try_open(dir.path()).unwrap().public_key_bytes(), saved);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_key_saved_first_by_another_process_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = try_open(dir.path()).unwrap().public_key_bytes();
+        let key = dir.path().join("signing_key");
+        let kept = CapabilityManager::generate_and_persist_key(&key, &AuditLog::new()).unwrap();
+        assert_eq!(kept.verifying_key().to_bytes(), first);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn load_or_generate_refuses_signing_key_symlink() {
@@ -1859,12 +2128,13 @@ mod tests {
         let key_path = data_dir.join("signing_key");
         std::os::unix::fs::symlink(&target, &key_path).unwrap();
 
-        let _manager = CapabilityManager::load_or_generate(
+        let opened = CapabilityManager::load_or_generate(
             data_dir,
             Arc::new(CapabilityStore::new()),
             Arc::new(AuditLog::new()),
             Arc::new(MetricsManager::new()),
         );
+        assert!(opened.is_err(), "a linked key must be refused");
 
         assert!(
             !target.exists(),
@@ -1888,7 +2158,8 @@ mod tests {
             Arc::new(CapabilityStore::new()),
             Arc::new(AuditLog::new()),
             Arc::new(MetricsManager::new()),
-        );
+        )
+        .unwrap();
         let key_path = data_dir.join("signing_key");
         let bytes = std::fs::read(&key_path).unwrap();
         assert_eq!(bytes.len(), 32);

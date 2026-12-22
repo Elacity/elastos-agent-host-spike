@@ -131,24 +131,44 @@ impl ElacityAccessGate {
         chain_id: u64,
         token: &str,
         address: &str,
-    ) -> Option<(bool, u64, u64)> {
+    ) -> Result<(bool, u64, u64), AccessDenial> {
+        let unconfirmed = || Unavailable("the chain could not confirm ownership".into());
         let id = format!("item:{:032x}", rand::random::<u128>());
         let request = json!({"op":"resolve_protected_content_item_access","block":"latest",
             "request_id":id,"network":p.chain,"wallet":address,
             "ledger":p.contract,"token_id":token});
-        let r = self.chain(&request).await?;
-        let at = r["observed_at"].as_u64()?;
-        let block = r["finalized_block_number"].as_u64()?;
-        (r["schema"] == "elastos.chain.protected-content-item-access/v1"
-            && r["request_id"] == id
-            && r["network"] == p.chain
-            && r["chain_id"] == chain_id
-            && r["wallet"].as_str()?.eq_ignore_ascii_case(address)
-            && r["ledger"].as_str()?.eq_ignore_ascii_case(&p.contract)
-            && r["token_id"] == token
-            && at > 0)
-            .then_some((r["has_access"].as_bool()?, block, at))
+        let reply = self.registry.send_raw("chain", &request).await;
+        let reply = reply.map_err(|_| unconfirmed())?;
+        if reply["code"] == "carrier_www_unavailable" {
+            // The owner must allow an address first; the refusal names it.
+            let text = reply["message"].as_str().map(str::to_owned);
+            return Err(text.map_or_else(unconfirmed, Unavailable));
+        }
+        let answer = success(reply).and_then(|r| owned(&r, &id, p, chain_id, token, address));
+        answer.ok_or_else(unconfirmed)
     }
+}
+
+/// The answer, when it is about exactly the item and address that were asked.
+fn owned(
+    r: &Value,
+    id: &str,
+    p: &AccessPolicy,
+    chain_id: u64,
+    token: &str,
+    address: &str,
+) -> Option<(bool, u64, u64)> {
+    let at = r["observed_at"].as_u64()?;
+    let block = r["finalized_block_number"].as_u64()?;
+    (r["schema"] == "elastos.chain.protected-content-item-access/v1"
+        && r["request_id"] == id
+        && r["network"] == p.chain
+        && r["chain_id"] == chain_id
+        && r["wallet"].as_str()?.eq_ignore_ascii_case(address)
+        && r["ledger"].as_str()?.eq_ignore_ascii_case(&p.contract)
+        && r["token_id"] == token
+        && at > 0)
+        .then_some((r["has_access"].as_bool()?, block, at))
 }
 
 #[async_trait]
@@ -213,9 +233,9 @@ impl AccessGate for ElacityAccessGate {
         };
         for address in wallets {
             match self.ownership(p, chain_id, &token, address).await {
-                Some((true, block, checked_at)) => return Ok(grant(block, checked_at)),
-                Some((false, ..)) => {}
-                None => denial = Unavailable("the chain could not confirm ownership".into()),
+                Ok((true, block, checked_at)) => return Ok(grant(block, checked_at)),
+                Ok((false, ..)) => {}
+                Err(unavailable) => denial = unavailable,
             }
         }
         Err(denial)
@@ -247,7 +267,6 @@ mod quantities {
 #[cfg(unix)]
 pub(crate) mod managed {
     use super::*;
-    use crate::api::viewer_gateway::CAPSULE_LAUNCH_TIMEOUT;
     use crate::runtime_control as control;
     use aes_gcm::{
         aead::{Aead, Payload},
@@ -255,6 +274,7 @@ pub(crate) mod managed {
     };
     use axum::{body::Bytes, extract::DefaultBodyLimit, http::StatusCode, routing::post, Router};
     use serde::{Deserialize, Serialize};
+    #[cfg(test)]
     use std::time::Duration;
 
     const PATH: &str = "/api/home/check-access";
@@ -431,16 +451,9 @@ pub(crate) mod managed {
                     .build()
                     .ok()
             });
-        // Resident and content launches wait 70s. Both lists and all wallet
-        // reads share 60s, leaving 10s for other launch work and the reply.
-        // A slow lookup returns Unavailable even if a later wallet would grant.
-        Some(
-            CLIENT
-                .as_ref()?
-                .post(url)
-                .body(request)
-                .timeout(CAPSULE_LAUNCH_TIMEOUT - Duration::from_secs(10)),
-        )
+        // `InstalledGate::check` ends the whole check: both lists and all
+        // wallet reads share the launch's budget.
+        Some(CLIENT.as_ref()?.post(url).body(request))
     }
 
     async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
@@ -470,42 +483,6 @@ pub(crate) mod managed {
     }
 
     #[cfg(test)]
-    #[tokio::test(start_paused = true)]
-    async fn auditmed_gateway_leaves_time_for_start() {
-        let url = format!("http://[::1]:1234{PATH}").parse().unwrap();
-        let request = check_request(url, vec![1]).unwrap().build().unwrap();
-        assert!(request.timeout().unwrap() < &CAPSULE_LAUNCH_TIMEOUT);
-        assert_eq!(request.timeout(), Some(&Duration::from_secs(60)));
-        // Stall connection setup without opening a socket. Bound the test
-        // at 61s of virtual time, one second beyond the request deadline.
-        let stalled = tower::ServiceBuilder::new().map_future(|connect| async move {
-            std::future::pending::<()>().await;
-            connect.await
-        });
-        let client = crate::tls_provider::reqwest_client_builder()
-            .no_proxy()
-            .connector_layer(stalled.clone())
-            .build()
-            .unwrap();
-        let start = tokio::time::Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(61), client.execute(request)).await;
-        assert!(result.unwrap().unwrap_err().is_timeout());
-        assert_eq!(start.elapsed().as_secs(), 60);
-
-        // Exercise the shared outer client too. A missing timeout must fail by 71s.
-        let launch = crate::api::viewer_gateway::capsule_launch_client_builder()
-            .no_proxy()
-            .connector_layer(stalled)
-            .build()
-            .unwrap();
-        let start = tokio::time::Instant::now();
-        let send = launch.post("http://[::1]:1234/api/launch/open").send();
-        let result = tokio::time::timeout(Duration::from_secs(71), send).await;
-        assert!(result.unwrap().unwrap_err().is_timeout());
-        assert_eq!(start.elapsed().as_secs(), CAPSULE_LAUNCH_TIMEOUT.as_secs());
-    }
-
-    #[cfg(test)]
     #[tokio::test]
     async fn auditmed_gateway_times_out_on_silent_loopback() {
         use tokio::{io::AsyncReadExt, net::TcpListener, time};
@@ -520,9 +497,11 @@ pub(crate) mod managed {
         .unwrap();
         control::write_runtime_coords(&control::gateway_runtime_coord_path(home.path()), &coords)
             .unwrap();
-        let gateway = Gateway(home.path().into());
+        let gate = crate::access_gate::InstalledGate::default();
+        gate.set(std::sync::Arc::new(Gateway(home.path().into())))
+            .await;
         let query = super::tests::paid_query();
-        let send = gateway.check_access(&query);
+        let send = gate.check(&query);
         tokio::pin!(send);
         // Wait up to 5 real seconds for the POST, then advance only Tokio time.
         let receive = async {
@@ -538,12 +517,15 @@ pub(crate) mod managed {
         };
         time::pause();
         let start = time::Instant::now();
-        // The 61s test deadline outlasts the 60s HTTP timeout.
+        // No step ends sooner than the launch does. 5s were for the receipt.
+        let limit = crate::api::gateway::HOME_LAUNCH_LIMIT;
         assert_eq!(
-            time::timeout(Duration::from_secs(61), send).await.unwrap(),
-            Err(Unavailable("Home could not answer the rights check".into()))
+            time::timeout(limit + Duration::from_secs(1), send)
+                .await
+                .unwrap(),
+            Err(Unavailable("it took too long".into()))
         );
-        assert!(start.elapsed() >= Duration::from_secs(55));
+        assert!(start.elapsed() >= limit - Duration::from_secs(5));
     }
 
     #[async_trait]
@@ -637,6 +619,10 @@ mod tests {
                     assert_eq!(q["ledger"], LEDGER);
                     assert_eq!(q["token_id"], "0x2a");
                     assert_eq!(q["block"], "latest");
+                    if self.answers[i] == "refused" {
+                        return Ok(json!({"status":"error","code":"carrier_www_unavailable",
+                            "message":"allow chain.example"}));
+                    }
                     if self.answers[i].is_null() {
                         return Err(ProviderError::Provider("timeout".into()));
                     }
@@ -676,20 +662,24 @@ mod tests {
         let home = dir.path().into();
         rt.set_provider_registry(reg, manager.into(), pending.into(), home)
             .await;
-        let mut policy = paid_query().policy;
-        let result = rt.check_capsule_access(PERSON, &policy, None).await;
+        let mut query = paid_query();
+        let result = rt.access_gate.check(&query).await;
         if matches!(result, Err(UnsupportedChain(_))) {
             assert_eq!(p.lists.load(Ordering::SeqCst), 0);
         }
         if let Ok(grant) = &result {
             assert_eq!(grant.holder_did, did);
-            let missing = rt.check_capsule_access("unknown", &policy, None).await;
+            query.principal_id = "unknown".into();
+            let missing = rt.access_gate.check(&query).await;
             let profile = Unavailable("the signed profile could not be read".into());
             assert_eq!(missing, Err(profile));
-            policy.item_id = "42?".into();
-            let bad = rt.check_capsule_access(PERSON, &policy, None).await;
+            query.principal_id = PERSON.into();
+            query.policy.item_id = "42?".into();
+            let bad = rt.access_gate.check(&query).await;
             assert_eq!(bad, Err(Unavailable("the item number is invalid".into())));
-        } else if !matches!(result, Err(OwnershipDenied)) && result != Err(outage()) {
+        } else if !matches!(result, Err(OwnershipDenied))
+            && ![Err(outage()), Err(not_allowed())].contains(&result)
+        {
             assert_eq!(p.calls.load(Ordering::SeqCst), 0);
         }
         if result == Err(OwnershipDenied) {
@@ -1096,19 +1086,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn auditmed_gateway_allows_later_wallet_grant() {
-        // Two 9s lists and two 19s ownership reads fit within 60s.
-        later_wallet(9, false).await;
+        // Two 29s lists and two 19s ownership reads take 96s of the launch.
+        assert_eq!(later_wallet(29).await, (true, 96));
     }
 
     #[tokio::test(start_paused = true)]
     async fn auditmed_gateway_stops_waiting_for_a_late_grant() {
-        // Two 29s lists and two 19s reads need 96s, beyond launch.
-        later_wallet(29, true).await;
+        // Two 135s lists and two 19s reads need 308s, beyond any launch.
+        assert_eq!(later_wallet(135).await, (false, 300));
     }
 
-    async fn later_wallet(list_delay_secs: u64, late: bool) {
-        use tokio::time::{timeout, Duration, Instant};
-
+    /// Whether the second of two wallets opened the app, and after how long.
+    async fn later_wallet(list_delay_secs: u64) -> (bool, u64) {
         let home = home_with_profile();
         let did = load_runtime_custody_profile_did(home.path(), PERSON).unwrap();
         let mut providers = wallets(2);
@@ -1116,30 +1105,21 @@ mod tests {
         providers.answers = json!([false, true]);
         let pair = Arc::new(providers);
         let registry = registered_pair(&pair, BOTH).await;
-        let gate = local_gate(registry, home.path().into()).await;
-        let url = "http://[::1]:1234/api/home/check-access".parse().unwrap();
-        let request = managed::check_request(url, vec![])
-            .unwrap()
-            .build()
-            .unwrap();
-        // Run the gateway's local check under the actual child request deadline.
-        let start = Instant::now();
-        let query = paid_query();
-        let check = gate.check_access(&query);
-        tokio::pin!(check);
-        let result = timeout(*request.timeout().unwrap(), &mut check).await;
-        let grant = if late {
-            assert!(result.is_err());
-            assert_eq!(start.elapsed().as_secs(), 60);
-            // Finish the local check separately to prove the late grant was real.
-            timeout(Duration::from_secs(40), check).await.unwrap()
-        } else {
-            result.unwrap()
-        };
-        assert_eq!(grant, Ok(expected_grant(did)));
+        let gate = crate::access_gate::InstalledGate::default();
+        gate.set(local_gate(registry, home.path().into()).await)
+            .await;
+        let start = tokio::time::Instant::now();
+        let answer = gate.check(&paid_query()).await;
+        let opened = answer.is_ok();
+        match answer {
+            Ok(grant) => assert_eq!(grant, expected_grant(did)),
+            Err(why) => assert_eq!(why, Unavailable("it took too long".into())),
+        }
         assert_eq!(pair.lists.load(Ordering::SeqCst), 1);
-        assert_eq!(pair.calls.load(Ordering::SeqCst), 2);
-        assert!(start.elapsed() >= Duration::from_secs(if late { 96 } else { 56 }));
+        // The second wallet's answer is the one that opens the app or is late.
+        let answered = if opened { 2 } else { 1 };
+        assert_eq!(pair.calls.load(Ordering::SeqCst), answered);
+        (opened, start.elapsed().as_secs())
     }
 
     #[tokio::test]
@@ -1150,6 +1130,8 @@ mod tests {
             (json!([false, false]), Err(OwnershipDenied)),
             (json!([null, false]), Err(outage())),
             (json!([false, null]), Err(outage())),
+            // A refusal by the owner's web access list names the address.
+            (json!([false, "refused"]), Err(not_allowed())),
         ] {
             let mut p = pair();
             p.answers = answers;
@@ -1157,6 +1139,11 @@ mod tests {
             p.accounts[1]["address"] = json!(LEDGER);
             assert_eq!(check(p, BOTH).await.map(|g| g.block), expected);
         }
+    }
+
+    /// What the owner's web access list answers for an address not on it.
+    fn not_allowed() -> AccessDenial {
+        Unavailable("allow chain.example".into())
     }
 
     fn outage() -> AccessDenial {

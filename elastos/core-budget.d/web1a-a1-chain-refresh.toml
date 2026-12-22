@@ -1,0 +1,2 @@
+delta = 26
+reason = "WEB-1A A1 stops dispatch after a refused chain Init, retires only the affected registration and releases queued request data"

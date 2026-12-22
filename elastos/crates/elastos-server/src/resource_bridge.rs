@@ -15,6 +15,7 @@ use std::sync::RwLock as StdRwLock;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::access_gate::PaidLaunch;
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
@@ -22,6 +23,11 @@ use crate::provider_resource::{
     provider_operation_action, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
+#[cfg(unix)]
+use elastos_common::bounded_line::{
+    AsyncFrameReader, AsyncRead, AsyncRuntime, AsyncWrite, CapMode, FrameInstant, FrameOutcome,
+    FramePolicy, IdlePolicy, OversizePolicy,
+};
 use elastos_common::localhost::{
     is_supported_resource_scheme, is_system_only_backend_resource, rooted_localhost_fs_path,
     rooted_localhost_uri,
@@ -30,16 +36,11 @@ use elastos_common::AuthorityBound;
 use elastos_model_contract::{
     model_input_hash, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
 };
-use rand::RngCore;
-use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use tokio::io::BufReader;
-#[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-
 use elastos_runtime::auth::RuntimeAuditEventV1;
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
 use elastos_runtime::provider::ProviderRegistry;
+use rand::RngCore;
+use sha2::{Digest, Sha256};
 
 const CAPABILITY_APPROVAL_POLL_MS: u64 = 100;
 const CAPABILITY_APPROVAL_MAX_POLLS: usize = 300;
@@ -55,6 +56,24 @@ pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
 /// Every name of a launch starts so. The bridge answers each itself, at
 /// once: none is put to the shell and none reaches a provider.
 pub const LAUNCH_NAMES: &str = "elastos://launch/";
+
+/// A launch name under either scheme is reserved before approval. Match the
+/// authority as ResourceId does for empty and dot segments. Only exact names
+/// can receive a grant.
+pub(crate) fn is_launch_resource(resource: &str) -> bool {
+    let Some((scheme, rest)) = resource.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("localhost") || scheme.eq_ignore_ascii_case("elastos"))
+        && rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .split('/')
+            .find(|segment| !segment.is_empty() && *segment != ".")
+            .is_some_and(|name| name.eq_ignore_ascii_case("launch"))
+}
+
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
 pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
@@ -80,6 +99,8 @@ pub const LAUNCH_OUTPUT_MAX_NAMES: usize = 16;
 /// launch, its output, kept here and nowhere else: it goes when the launch
 /// is over, with this value.
 pub struct LaunchContent {
+    /// Set for a paid app, which has no content and no output.
+    paid: Option<PaidLaunch>,
     files: BTreeMap<String, Vec<u8>>,
     listing: Vec<u8>,
     /// What the program has written for the launch, by name.
@@ -111,6 +132,17 @@ pub enum OutputRefusal {
 }
 
 impl LaunchContent {
+    pub(crate) fn paid(paid: PaidLaunch) -> Self {
+        let mut launch = Self::new(BTreeMap::new()).expect("an empty listing fits");
+        launch.paid = Some(paid);
+        launch
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn holder(&self) -> Option<&str> {
+        self.paid.as_ref().map(PaidLaunch::holder)
+    }
+
     /// `Err` holds the listing's length when it would pass the cap.
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> std::result::Result<Self, usize> {
         let entry = |(path, bytes): (&String, &Vec<u8>)| serde_json::json!({"path": path, "size": bytes.len()});
@@ -121,6 +153,7 @@ impl LaunchContent {
         match listing.len() > LAUNCH_LISTING_MAX_BYTES {
             true => Err(listing.len()),
             false => Ok(Self {
+                paid: None,
                 files,
                 listing,
                 output: std::sync::Mutex::default(),
@@ -204,6 +237,52 @@ impl LaunchContent {
     }
 }
 
+/// The answer to a paid app's `elastos:access/proof` check: a proof that its
+/// person holds the item now, signed over the app's challenge. The app names
+/// nothing else, and only the app whose paid launch this is gets one.
+async fn access_proof_response(
+    ctx: &BridgeContext,
+    request: &serde_json::Value,
+) -> serde_json::Value {
+    use elastos_common::access_proof::{
+        MAX_ACCESS_PROOF_NONCE_BYTES as MAX, MIN_ACCESS_PROOF_NONCE_BYTES as MIN,
+    };
+    let paid = ctx.launch.as_ref().and_then(|launch| launch.paid.as_ref());
+    let Some(paid) = paid.filter(|paid| {
+        paid.is_session(&ctx.session_id)
+            && ctx.session_id == ctx.capsule_id
+            && !instance_has_ended(ctx)
+    }) else {
+        return resource_error_response("not_found", "this session has no paid launch");
+    };
+    let nonce = request["nonce"]
+        .as_array()
+        .filter(|v| (MIN..=MAX).contains(&v.len()))
+        .and_then(|_| <Vec<u8> as serde::Deserialize>::deserialize(&request["nonce"]).ok());
+    let Some(nonce) = nonce.filter(|v| v.iter().any(|b| *b != 0)) else {
+        return resource_error_response(
+            "invalid",
+            "supply 16 to 64 challenge bytes with at least one nonzero byte",
+        );
+    };
+    let Some(home) = principal_data_dir(ctx.data_dir.as_deref()) else {
+        return resource_error_response("access_unavailable", "Home has no data folder");
+    };
+    match paid.prove(home, nonce).await {
+        Ok(_) if instance_has_ended(ctx) => {
+            resource_error_response("not_found", "this session has ended")
+        }
+        Ok(data) => serde_json::json!({"type": "ok", "data": data}),
+        Err(why) => {
+            let code = match crate::runtime::access_check_unavailable(&why) {
+                true => "access_unavailable",
+                false => "access_denied",
+            };
+            resource_error_response(code, &why.to_string())
+        }
+    }
+}
+
 /// The bridge's own answer to a launch name, for the caller whose launch this
 /// is: a read gets the bytes, in the window asked for; a write to the output
 /// is kept; anything else, or a caller with no launch, gets `not_found`. Its
@@ -214,7 +293,7 @@ fn launch_response(
     request: &serde_json::Value,
 ) -> serde_json::Value {
     let name = request["path"].as_str().unwrap_or_default();
-    let Some(launch) = launch else {
+    let Some(launch) = launch.filter(|it| it.paid.is_none()) else {
         return resource_error_response("not_found", NO_LAUNCH);
     };
     // A digest names one file of the content, whole: `offset` and `length`
@@ -280,15 +359,52 @@ fn launch_response(
 /// a `String` to `BridgeContext::principal_id` (supervisor.rs and runtime.rs),
 /// and inside the witness modules' single pinned construction literals.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgePrincipal(String);
+pub struct BridgePrincipal(String, Option<(String, String)>);
 
 impl BridgePrincipal {
-    pub(crate) fn from_grant(grant: &crate::api::gateway::VerifiedLaunchGrant) -> Self {
-        Self(grant.principal_id().to_string())
+    pub(crate) fn from_grant(
+        grant: &crate::api::gateway::VerifiedLaunchGrant,
+        session: &str,
+        grant_id: &str,
+    ) -> Self {
+        Self(
+            grant.principal_id().to_string(),
+            Some((session.into(), grant_id.into())),
+        )
+    }
+
+    // Only the verified launch supplies this binding. A new grant for the same person
+    // cannot keep the previous guest's files alive.
+    pub(crate) fn guest_session_active(&self, auth: &Path) -> bool {
+        let now = crate::auth::now_ts();
+        now != 0
+            && self.1.as_ref().is_some_and(|(session, id)| {
+                crate::auth::load_active_session_grant(auth, session, now)
+                    .is_ok_and(|g| g.grant_id == *id && self.same_id(&g.principal_id))
+            })
     }
 
     pub(crate) fn from_admission(admission: &crate::agent_admission::AdmissionContext) -> Self {
-        Self(admission.actor().to_string())
+        Self(admission.actor().to_string(), None)
+    }
+
+    /// A guest on a Home that its operator runs for visitors. On an ordinary
+    /// Home a guest is somebody the owner let in, and keeps what they save.
+    pub(crate) fn visitor(&self, home: &Path) -> anyhow::Result<bool> {
+        Self::visitor_id(home, &self.0)
+    }
+    pub(crate) fn visitor_id(home: &Path, id: &str) -> anyhow::Result<bool> {
+        let dir = crate::api::gateway::home_launch_auth_data_dir(home);
+        Ok(crate::host_trust::hosts_visitors(&dir) && Self::foreign_id(home, id)?)
+    }
+    pub(crate) fn foreign_id(home: &Path, id: &str) -> anyhow::Result<bool> {
+        let dir = crate::api::gateway::home_launch_auth_data_dir(home);
+        match crate::auth::stored_principal_record(&dir, id)? {
+            Some(p) => Ok(p.kind == crate::auth::PrincipalKind::Human
+                && p.role == crate::auth::RuntimePrincipalRole::Guest),
+            None if id.starts_with("device:") => Ok(false),
+            None => anyhow::bail!("Guest identity is unavailable."),
+        }
     }
 
     pub(crate) fn principal_str(&self) -> &str {
@@ -305,6 +421,10 @@ impl BridgePrincipal {
     }
 
     /// Compare an id the Runtime already stored. This does not hand the id out.
+    pub(crate) fn same_person(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
     pub(crate) fn same_id(&self, id: &str) -> bool {
         self.0 == id
     }
@@ -315,15 +435,16 @@ impl BridgePrincipal {
 
     #[cfg(test)]
     pub(crate) fn for_test(id: &str) -> Self {
-        Self(id.to_string())
+        Self(id.to_string(), None)
     }
 }
 
 /// One activation's stop request, shared by its end and the bridge's wait
 /// loop (M1-R A10-R). `requested` is set after that caller's provider stop
 /// succeeds. `cancelled` is set when the wait leaves because of that flag.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ActivationStopFlag {
+    pub(crate) guest: Option<Arc<crate::enclave::bridge::Guest>>,
     pub requested: std::sync::atomic::AtomicBool,
     pub cancelled: std::sync::atomic::AtomicBool,
 }
@@ -2492,70 +2613,1025 @@ pub async fn spawn_resource_bridge(
 
 #[cfg(unix)]
 async fn serve_resource_connection(stream: tokio::net::UnixStream, ctx: Option<BridgeContext>) {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
+    let (reader, writer) = stream.into_split();
+    serve_guest_frames(reader, writer, &ctx, GUEST_FRAME_TIMEOUT).await;
+}
 
+/// Time a guest has to finish a frame, counted from the moment the bridge
+/// first sees a byte of it. The wait for that first byte is not limited when
+/// nothing is buffered: between frames the bridge keeps no frame buffer.
+#[cfg(unix)]
+const GUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(unix)]
+fn guest_policy(frame_timeout: Duration) -> FramePolicy {
+    FramePolicy {
+        max_bytes: MAX_RESOURCE_FRAME_BYTES,
+        cap_mode: CapMode::WireIncludingNewline,
+        frame_timeout,
+        idle_policy: IdlePolicy::WaitWithoutDeadline,
+        oversize_policy: OversizePolicy::FailImmediately,
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TokioInstant(tokio::time::Instant);
+
+#[cfg(unix)]
+impl FrameInstant for TokioInstant {
+    fn now() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+
+    fn add(self, timeout: Duration) -> Self {
+        Self(self.0 + timeout)
+    }
+}
+
+#[cfg(unix)]
+struct TokioRt;
+
+#[cfg(unix)]
+impl AsyncRuntime for TokioRt {
+    type Instant = TokioInstant;
+
+    async fn timeout_at<F: std::future::Future>(
+        deadline: Self::Instant,
+        fut: F,
+    ) -> Result<F::Output, ()> {
+        tokio::time::timeout_at(deadline.0, fut)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn yield_now() {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(unix)]
+struct TokioRead<R>(R);
+
+#[cfg(unix)]
+impl<R: tokio::io::AsyncRead + Unpin> AsyncRead for TokioRead<R> {
+    fn poll_read(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut read_buf = tokio::io::ReadBuf::new(buf);
+        match std::pin::Pin::new(&mut self.0).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(read_buf.filled().len())),
+            std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct TokioWrite<W>(W);
+
+#[cfg(unix)]
+impl<W: tokio::io::AsyncWrite + Unpin> AsyncWrite for TokioWrite<W> {
+    fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+}
+
+#[cfg(unix)]
+enum GuestFrame {
+    Line,
+    TooLarge,
+    Incomplete,
+    Timeout,
+    Closed,
+}
+
+#[cfg(unix)]
+async fn read_guest_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut AsyncFrameReader<TokioRead<R>, TokioInstant>,
+    line: &mut Vec<u8>,
+    frame_timeout: Duration,
+) -> GuestFrame {
+    *line = Vec::new();
+    match reader
+        .next_frame::<TokioRt>(&guest_policy(frame_timeout))
+        .await
+    {
+        FrameOutcome::Frame(bytes) => {
+            *line = bytes;
+            GuestFrame::Line
+        }
+        FrameOutcome::TooLarge => GuestFrame::TooLarge,
+        FrameOutcome::Timeout => GuestFrame::Timeout,
+        FrameOutcome::Incomplete => GuestFrame::Incomplete,
+        FrameOutcome::Eof | FrameOutcome::Io(_) => GuestFrame::Closed,
+    }
+}
+
+#[cfg(unix)]
+async fn write_guest_reply<W: AsyncWrite + Send>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    writer.write_all(bytes).await?;
+    writer.flush().await
+}
+
+#[cfg(unix)]
+async fn serve_guest_frames(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    writer: impl tokio::io::AsyncWrite + Unpin + Send,
+    ctx: &Option<BridgeContext>,
+    frame_timeout: Duration,
+) {
     let mut frame = Vec::new();
-    // Only a started frame has a deadline. Idle guests can wait between requests.
-    let log_read = |e: &std::io::Error| tracing::debug!("Resource bridge read error: {e}");
-    while let Ok(bytes) = reader.fill_buf().await.inspect_err(log_read) {
-        if bytes.is_empty() {
-            break;
-        }
-        frame.clear();
-        let mut limited = (&mut reader).take(MAX_RESOURCE_FRAME_BYTES as u64 + 1);
-        let read = limited.read_until(b'\n', &mut frame);
-        let refusal = match tokio::time::timeout(Duration::from_secs(10), read).await {
-            Err(_) => Some(bridge_error_envelope(
-                0,
-                "request_timeout",
-                "Resource frame exceeded 10 seconds",
-            )),
-            Ok(Err(e)) => {
-                log_read(&e);
-                break;
-            }
-            Ok(Ok(n)) if n > MAX_RESOURCE_FRAME_BYTES => Some(request_too_large_envelope()),
-            Ok(Ok(_)) if !frame.ends_with(b"\n") => Some(bridge_error_envelope(
-                0,
-                "incomplete_request",
-                "Resource frame ended before the newline",
-            )),
-            _ => None,
-        };
-        if let Some(error) = refusal {
-            let _ = writer.write_all(&serialize_bridge_response(error)).await;
-            break;
-        }
-        if let Ok(line) = std::str::from_utf8(&frame) {
-            let response = match handle_request(line, &ctx).await {
-                Ok(resp) => {
-                    tracing::debug!(
-                        "[serial-bridge] handled request id={}",
-                        resp.get("id").and_then(|value| value.as_u64()).unwrap_or(0)
-                    );
-                    resp
-                }
-                Err(e) => {
-                    tracing::warn!("[serial-bridge] error: {}", e);
-                    serde_json::json!({
-                        "id": 0,
-                        "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
-                    })
-                }
-            };
+    serve_guest_frames_with_buf(reader, writer, ctx, frame_timeout, &mut frame).await;
+}
 
-            let bytes = serialize_bridge_response(response);
-            if writer.write_all(&bytes).await.is_err() {
+#[cfg(unix)]
+async fn serve_guest_frames_with_buf(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    writer: impl tokio::io::AsyncWrite + Unpin + Send,
+    ctx: &Option<BridgeContext>,
+    frame_timeout: Duration,
+    frame: &mut Vec<u8>,
+) {
+    let mut reader = AsyncFrameReader::<_, TokioInstant>::new(TokioRead(reader));
+    let mut writer = TokioWrite(writer);
+    loop {
+        let read = read_guest_frame(&mut reader, frame, frame_timeout).await;
+        let response = match read {
+            GuestFrame::Line => {
+                let Ok(line) = std::str::from_utf8(frame) else {
+                    tracing::warn!("Resource bridge: invalid UTF-8 frame, closing");
+                    break;
+                };
+                match reader
+                    .watch_while::<TokioRt, _>(handle_request(line, ctx))
+                    .await
+                {
+                    Ok(resp) => {
+                        tracing::debug!(
+                            "[serial-bridge] handled request id={}",
+                            resp.get("id").and_then(|value| value.as_u64()).unwrap_or(0)
+                        );
+                        resp
+                    }
+                    Err(e) => {
+                        tracing::warn!("[serial-bridge] error: {}", e);
+                        serde_json::json!({
+                            "id": 0,
+                            "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
+                        })
+                    }
+                }
+            }
+            GuestFrame::Closed => break,
+            refused => {
+                let error = match refused {
+                    GuestFrame::TooLarge => request_too_large_envelope(),
+                    GuestFrame::Incomplete => bridge_error_envelope(
+                        0,
+                        "incomplete_request",
+                        "Resource frame ended before the newline",
+                    ),
+                    _ => bridge_error_envelope(
+                        0,
+                        "request_timeout",
+                        "Resource frame was not finished in time",
+                    ),
+                };
+                tracing::warn!("Resource bridge: frame refused, closing");
+                let error = serialize_bridge_response(error);
+                let _ = write_guest_reply(&mut writer, &error).await;
                 break;
             }
-            if writer.flush().await.is_err() {
-                break;
-            }
-        } else {
-            tracing::debug!("Resource bridge closed on invalid UTF-8");
+        };
+        *frame = Vec::new();
+
+        let bytes = serialize_bridge_response(response);
+        let sent = reader
+            .watch_while::<TokioRt, _>(write_guest_reply(&mut writer, &bytes))
+            .await;
+        if sent.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod guest_frame_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    const SHORT: Duration = Duration::from_millis(300);
+
+    /// Always Ready: each read sleeps, then returns the next chunk, then `fill`
+    /// bytes forever once the chunks run out (or EOF when `fill` is None).
+    struct ReadyReader {
+        chunks: std::collections::VecDeque<&'static [u8]>,
+        fill: Option<u8>,
+        pause: Duration,
+        total: usize,
+    }
+
+    impl tokio::io::AsyncRead for ReadyReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::thread::sleep(self.pause);
+            let n = match (self.chunks.pop_front(), self.fill) {
+                (Some(chunk), _) => {
+                    buf.put_slice(chunk);
+                    chunk.len()
+                }
+                (None, Some(byte)) => {
+                    let n = buf.remaining();
+                    buf.initialize_unfilled().fill(byte);
+                    buf.advance(n);
+                    n
+                }
+                (None, None) => 0,
+            };
+            self.total += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn read_with(
+        reader: &mut AsyncFrameReader<TokioRead<impl tokio::io::AsyncRead + Unpin>, TokioInstant>,
+        line: &mut Vec<u8>,
+    ) -> GuestFrame {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_frame(reader, line, SHORT),
+        )
+        .await
+        .expect("frame read must end at its own deadline")
+    }
+
+    fn frame_reader<R: tokio::io::AsyncRead + Unpin>(
+        reader: R,
+    ) -> AsyncFrameReader<TokioRead<R>, TokioInstant> {
+        AsyncFrameReader::new(TokioRead(reader))
+    }
+
+    #[tokio::test]
+    async fn guest_frame_refuses_one_byte_over_without_storing_it() {
+        let mut input = vec![b'a'; MAX_RESOURCE_FRAME_BYTES - 1];
+        input.push(b'\n');
+        input.extend(vec![b'b'; MAX_RESOURCE_FRAME_BYTES]);
+        input.extend(b"\nok\n");
+        let mut reader = frame_reader(input.as_slice());
+        let mut line = Vec::new();
+        assert!(matches!(
+            read_with(&mut reader, &mut line).await,
+            GuestFrame::Line
+        ));
+        assert_eq!(line.len(), MAX_RESOURCE_FRAME_BYTES);
+        let over = read_with(&mut reader, &mut line).await;
+        assert!(matches!(over, GuestFrame::TooLarge));
+        assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_endless_line_is_refused_at_the_limit() {
+        let source = ReadyReader {
+            chunks: Default::default(),
+            fill: Some(b'x'),
+            pause: Duration::from_millis(1),
+            total: 0,
+        };
+        let mut reader = frame_reader(source);
+        let mut line = Vec::new();
+        let frame = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_frame(&mut reader, &mut line, Duration::from_secs(1)),
+        )
+        .await
+        .expect("an endless line must be refused");
+        assert!(matches!(frame, GuestFrame::TooLarge));
+        let read = reader.get_mut().0.total;
+        let limit = MAX_RESOURCE_FRAME_BYTES + 2 * elastos_common::bounded_line::READ_BUF_BYTES;
+        assert!(read > MAX_RESOURCE_FRAME_BYTES && read <= limit, "{read}");
+        assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_silent_peer_times_out() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(b"{\"id\":1").await.unwrap();
+        let mut reader = frame_reader(rx);
+        let mut line = Vec::new();
+        let start = Instant::now();
+        let frame = read_with(&mut reader, &mut line).await;
+        let elapsed = start.elapsed();
+        assert!(matches!(frame, GuestFrame::Timeout));
+        assert!(elapsed >= SHORT, "timed out too soon: {elapsed:?}");
+        assert!(elapsed < SHORT * 5, "timed out too late: {elapsed:?}");
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_trickle_cannot_extend_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let trickle = tokio::spawn(async move {
+            for _ in 0..60 {
+                if tx.write_all(b"a").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut reader = frame_reader(rx);
+        let mut line = Vec::new();
+        let start = Instant::now();
+        let frame = read_with(&mut reader, &mut line).await;
+        let elapsed = start.elapsed();
+        drop(reader);
+        trickle.await.unwrap();
+        assert!(matches!(frame, GuestFrame::Timeout));
+        assert!(
+            elapsed < SHORT * 3,
+            "trickle extended the deadline: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_frame_finished_after_deadline_is_refused() {
+        // Each chunk takes 200 ms and the reader never returns Pending, so the
+        // newline lands after the 300 ms frame deadline.
+        let source = ReadyReader {
+            chunks: [&b"{"[..], &b"}"[..], &b"\n"[..]].into_iter().collect(),
+            fill: None,
+            pause: Duration::from_millis(200),
+            total: 0,
+        };
+        let mut reader = frame_reader(source);
+        let mut line = Vec::new();
+        let frame = read_with(&mut reader, &mut line).await;
+        assert!(matches!(frame, GuestFrame::Timeout));
+    }
+
+    /// Writer whose first write waits `pause`, like a slow first request.
+    struct SlowFirstWrite {
+        out: Vec<u8>,
+        pause: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        waited: bool,
+    }
+
+    impl tokio::io::AsyncWrite for SlowFirstWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if !self.waited {
+                let pause = self.pause;
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(pause)));
+                std::task::ready!(sleep.as_mut().poll(cx));
+                self.waited = true;
+            }
+            self.out.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    const REQUEST: &[u8] =
+        b"{\"id\":7,\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}\n";
+
+    /// Serve until the bridge closes. The first reply takes PAUSE; the next
+    /// frame starts during it and then stalls, so its deadline must be counted
+    /// from when its bytes arrived, not from after that reply.
+    async fn next_frame_deadline(second_write_after: Option<Duration>) {
+        use tokio::io::AsyncWriteExt;
+        const PAUSE: Duration = Duration::from_millis(1000);
+        const FRAME: Duration = Duration::from_millis(600);
+        let (mut tx, rx) = tokio::io::duplex(1 << 12);
+        let feed = tokio::spawn(async move {
+            match second_write_after {
+                None => tx
+                    .write_all(&[REQUEST, b"{\"id\":8"].concat())
+                    .await
+                    .unwrap(),
+                Some(after) => {
+                    tx.write_all(REQUEST).await.unwrap();
+                    tokio::time::sleep(after).await;
+                    tx.write_all(b"{\"id\":8").await.unwrap();
+                }
+            }
+            tx
+        });
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: PAUSE,
+            sleep: None,
+            waited: false,
+        };
+        let start = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut writer, &None, FRAME),
+        )
+        .await
+        .expect("bridge must close a stalled frame");
+        let elapsed = start.elapsed();
+        drop(feed.await.unwrap());
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[1]["response"]["code"], "request_timeout");
+        assert!(elapsed >= PAUSE, "first reply was not slow: {elapsed:?}");
+        assert!(
+            elapsed < PAUSE + FRAME,
+            "next frame got a fresh deadline after the first reply: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_frame_deadline_counts_from_bytes_sent_with_previous_request() {
+        next_frame_deadline(None).await;
+    }
+
+    #[tokio::test]
+    async fn guest_frame_deadline_counts_from_bytes_sent_during_previous_reply() {
+        next_frame_deadline(Some(Duration::from_millis(100))).await;
+    }
+
+    /// One write carries two complete requests and a stalled third frame.
+    /// The third frame's clock starts when those bytes arrived, not after
+    /// the second reply.
+    #[tokio::test]
+    async fn guest_frame_deadline_keeps_first_observation_across_buffered_frames() {
+        use tokio::io::AsyncWriteExt;
+        // First reply is slower than an instant handle, but shorter than FRAME,
+        // so the complete second request is still inside the original deadline.
+        const PAUSE: Duration = Duration::from_millis(400);
+        const FRAME: Duration = Duration::from_millis(600);
+        const REQUEST2: &[u8] =
+            b"{\"id\":8,\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}\n";
+        let (mut tx, rx) = tokio::io::duplex(1 << 12);
+        let feed = tokio::spawn(async move {
+            tx.write_all(&[REQUEST, REQUEST2, b"{\"id\":9"].concat())
+                .await
+                .unwrap();
+            tx
+        });
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: PAUSE,
+            sleep: None,
+            waited: false,
+        };
+        let start = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut writer, &None, FRAME),
+        )
+        .await
+        .expect("bridge must close a stalled frame");
+        let elapsed = start.elapsed();
+        drop(feed.await.unwrap());
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[1]["id"], 8);
+        assert_eq!(replies[2]["response"]["code"], "request_timeout");
+        assert!(elapsed >= PAUSE, "first reply was not slow: {elapsed:?}");
+        assert!(
+            elapsed < PAUSE + FRAME - Duration::from_millis(100),
+            "later buffered frame got a fresh deadline: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_bridge_answers_oversize_and_closes() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(1 << 16);
+        let feed = tokio::spawn(async move {
+            let big = "x".repeat(MAX_RESOURCE_FRAME_BYTES);
+            tx.write_all(big.as_bytes()).await.unwrap();
+            // The bridge may have closed by now, and serves nothing after the refusal.
+            let next =
+                r#"{"id":7,"request":{"type":"launch_capsule","cid":"QmExample","config":{}}}"#;
+            let _ = tx.write_all(format!("\n{next}\n").as_bytes()).await;
+        });
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut out, &None, SHORT),
+        )
+        .await
+        .expect("bridge must close after an oversized frame");
+        feed.await.unwrap();
+        let replies: Vec<serde_json::Value> = out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["response"]["code"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn guest_frame_interrupted_loop_still_hits_deadline() {
+        struct InterruptedAfterStart {
+            started: bool,
+            interrupts: usize,
+        }
+        impl tokio::io::AsyncRead for InterruptedAfterStart {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if !self.started {
+                    self.started = true;
+                    buf.put_slice(b"{");
+                    return Poll::Ready(Ok(()));
+                }
+                if self.interrupts >= 40 {
+                    return Poll::Ready(Err(std::io::Error::other(
+                        "interrupted loop passed the deadline",
+                    )));
+                }
+                self.interrupts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)))
+            }
+        }
+        let mut reader = frame_reader(InterruptedAfterStart {
+            started: false,
+            interrupts: 0,
+        });
+        let mut line = Vec::new();
+        let frame = read_with(&mut reader, &mut line).await;
+        assert!(matches!(frame, GuestFrame::Timeout));
+    }
+
+    #[tokio::test]
+    async fn guest_frame_watch_ignores_interrupted_without_starting_deadline() {
+        const PAUSE: Duration = Duration::from_millis(150);
+        const IDLE: Duration = Duration::from_millis(500);
+        struct InterruptedThenIdle {
+            stage: u8,
+            sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        }
+        impl tokio::io::AsyncRead for InterruptedThenIdle {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        buf.put_slice(REQUEST);
+                        Poll::Ready(Ok(()))
+                    }
+                    1 => {
+                        self.stage = 2;
+                        Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)))
+                    }
+                    2 => {
+                        let sleep = self
+                            .sleep
+                            .get_or_insert_with(|| Box::pin(tokio::time::sleep(IDLE)));
+                        std::task::ready!(sleep.as_mut().poll(cx));
+                        self.stage = 3;
+                        buf.put_slice(REQUEST);
+                        Poll::Ready(Ok(()))
+                    }
+                    _ => Poll::Ready(Ok(())),
+                }
+            }
+        }
+        let reader = InterruptedThenIdle {
+            stage: 0,
+            sleep: None,
+        };
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: PAUSE,
+            sleep: None,
+            waited: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(reader, &mut writer, &None, SHORT),
+        )
+        .await
+        .expect("bridge must finish cleanly");
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[1]["id"], 7);
+        assert_eq!(replies[1]["response"]["code"], "not_capsule_kernel_abi");
+    }
+
+    /// Frame 2 starts at T0 with Frame 1 and refills at T1 with its newline
+    /// plus Frame 3's start. Frame 3 finishes after T0+T and before T1+T.
+    #[tokio::test]
+    async fn guest_frame_refill_provenance() {
+        use tokio::io::AsyncWriteExt;
+        const FRAME: Duration = Duration::from_millis(800);
+        const REQUEST2: &[u8] =
+            b"{\"id\":8,\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}";
+        const REQUEST3: &[u8] =
+            b"{\"id\":9,\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}\n";
+        let (mut tx, rx) = tokio::io::duplex(1 << 12);
+        let feed = tokio::spawn(async move {
+            tx.write_all(&[REQUEST, REQUEST2].concat()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(560)).await;
+            tx.write_all(b"\n{\"id\":9").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(480)).await;
+            tx.write_all(&REQUEST3[b"{\"id\":9".len()..]).await.unwrap();
+        });
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut out, &None, FRAME),
+        )
+        .await
+        .expect("bridge must finish Frame 3");
+        feed.await.unwrap();
+        let replies: Vec<serde_json::Value> = out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert!(
+            replies.len() >= 3,
+            "Frame 3 was refused after a mid-frame refill: {replies:?}"
+        );
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[1]["id"], 8);
+        assert_eq!(replies[2]["id"], 9);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_watch_eof_during_slow_reply_closes_cleanly() {
+        use tokio::io::AsyncWriteExt;
+        const PAUSE: Duration = Duration::from_millis(600);
+        let (mut tx, rx) = tokio::io::duplex(1 << 12);
+        tx.write_all(REQUEST).await.unwrap();
+        drop(tx);
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: PAUSE,
+            sleep: None,
+            waited: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut writer, &None, SHORT),
+        )
+        .await
+        .expect("bridge must close cleanly on EOF");
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+    }
+
+    #[test]
+    fn guest_policy_matches_security_claims() {
+        use elastos_common::bounded_line::READ_BUF_BYTES;
+
+        let security_md = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../SECURITY.md"),
+        )
+        .expect("read SECURITY.md");
+
+        fn matches_security_doc(doc: &str, policy: &FramePolicy, read_buf_bytes: usize) -> bool {
+            if policy.max_bytes == 0
+                || !policy.max_bytes.is_multiple_of(1024 * 1024)
+                || policy.frame_timeout.subsec_nanos() != 0
+                || read_buf_bytes == 0
+                || !read_buf_bytes.is_multiple_of(1024)
+            {
+                return false;
+            }
+            let Some(after) = doc.split_once("### I/O bridge line reads are bounded while reading")
+            else {
+                return false;
+            };
+            let section = after.1.split("\n### ").next().unwrap_or(after.1);
+            let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
+            let expected_policy = format!(
+                "The microVM resource bridge (`{:?}`, `{:?}`, `{:?}`, {} seconds, {} MiB of wire bytes including the newline)",
+                policy.cap_mode,
+                policy.idle_policy,
+                policy.oversize_policy,
+                policy.frame_timeout.as_secs(),
+                policy.max_bytes / (1024 * 1024),
+            );
+            let expected_buf = format!("holds its {} KiB read buffer", read_buf_bytes / 1024);
+            normalized.contains(&expected_policy) && normalized.contains(&expected_buf)
+        }
+
+        let policy = guest_policy(GUEST_FRAME_TIMEOUT);
+        // Independent literal checks matching SECURITY.md (not the module constants).
+        assert_eq!(policy.max_bytes, 1_048_576);
+        assert_eq!(policy.cap_mode, CapMode::WireIncludingNewline);
+        assert_eq!(policy.frame_timeout, Duration::from_secs(10));
+        assert_eq!(policy.idle_policy, IdlePolicy::WaitWithoutDeadline);
+        assert_eq!(policy.oversize_policy, OversizePolicy::FailImmediately);
+        assert_eq!(READ_BUF_BYTES, 8 * 1024);
+
+        assert!(matches_security_doc(&security_md, &policy, READ_BUF_BYTES));
+        // Self-test: drift in either code or SECURITY.md fails the check.
+        assert!(!matches_security_doc(
+            &security_md,
+            &FramePolicy {
+                frame_timeout: Duration::from_secs(11),
+                ..policy
+            },
+            READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            &security_md,
+            &FramePolicy {
+                max_bytes: 2 * 1_048_576,
+                ..policy
+            },
+            READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            &security_md.replace(
+                "10 seconds, 1 MiB of wire bytes including the newline",
+                "30 seconds, 1 MiB of wire bytes including the newline",
+            ),
+            &policy,
+            READ_BUF_BYTES,
+        ));
+    }
+
+    #[tokio::test]
+    async fn guest_frame_complete_pipelined_frame_survives_slow_write() {
+        use tokio::io::AsyncWriteExt;
+        const PAUSE: Duration = Duration::from_millis(800);
+        const FRAME: Duration = Duration::from_millis(600);
+        const REQUEST2: &[u8] =
+            b"{\"id\":8,\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}\n";
+        let (mut tx, rx) = tokio::io::duplex(1 << 12);
+        tx.write_all(&[REQUEST, REQUEST2].concat()).await.unwrap();
+        drop(tx);
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: PAUSE,
+            sleep: None,
+            waited: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut writer, &None, FRAME),
+        )
+        .await
+        .expect("complete second frame must be accepted");
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[1]["id"], 8);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_idle_peer_waits_without_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(128);
+        let feed = tokio::spawn(async move {
+            tokio::time::sleep(SHORT + SHORT / 5).await;
+            tx.write_all(REQUEST).await.unwrap();
+        });
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut out, &None, SHORT),
+        )
+        .await
+        .expect("idle guest must still be served");
+        feed.await.unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(reply["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_watch_read_error_during_slow_reply() {
+        struct ResetOnce {
+            stage: u8,
+        }
+        impl tokio::io::AsyncRead for ResetOnce {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        buf.put_slice(REQUEST);
+                        Poll::Ready(Ok(()))
+                    }
+                    1 => {
+                        self.stage = 2;
+                        Poll::Ready(Err(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionReset,
+                        )))
+                    }
+                    _ => panic!("polled after read-error latch"),
+                }
+            }
+        }
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: Duration::from_millis(200),
+            sleep: None,
+            waited: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(ResetOnce { stage: 0 }, &mut writer, &None, SHORT),
+        )
+        .await
+        .expect("bridge must close after a latched read error");
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_zero_idle_frame_memory() {
+        struct BrokenPipeWriter;
+        impl tokio::io::AsyncWrite for BrokenPipeWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Production must drop the 1 MiB frame buffer before write_guest_reply,
+        // even when the loop exits before calling read_guest_frame a second time.
+        let prefix =
+            br#"{"id":7,"request":{"type":"launch_capsule","cid":"QmExample","config":{}}}"#;
+        let mut padded = prefix.to_vec();
+        padded.resize(MAX_RESOURCE_FRAME_BYTES - 1, b' ');
+        padded.push(b'\n');
+        let mut frame = Vec::new();
+        serve_guest_frames_with_buf(
+            padded.as_slice(),
+            BrokenPipeWriter,
+            &None,
+            SHORT,
+            &mut frame,
+        )
+        .await;
+        assert_eq!(frame.capacity(), 0);
+
+        // read_guest_frame must also drop a prior 1 MiB frame buffer on entry
+        // rather than reusing its capacity while waiting or on close.
+        let mut input = vec![b'a'; MAX_RESOURCE_FRAME_BYTES - 1];
+        input.push(b'\n');
+        let mut reader = frame_reader(input.as_slice());
+        let mut line = Vec::new();
+        assert!(matches!(
+            read_with(&mut reader, &mut line).await,
+            GuestFrame::Line
+        ));
+        assert_eq!(line.len(), MAX_RESOURCE_FRAME_BYTES);
+        assert!(line.capacity() >= MAX_RESOURCE_FRAME_BYTES);
+        assert!(matches!(
+            read_with(&mut reader, &mut line).await,
+            GuestFrame::Closed
+        ));
+        assert_eq!(line.capacity(), 0);
+        assert_eq!(reader.buffered_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn guest_frame_interrupted_storm_while_watching() {
+        struct InterruptWatch {
+            stage: u8,
+        }
+        impl tokio::io::AsyncRead for InterruptWatch {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        buf.put_slice(REQUEST);
+                        Poll::Ready(Ok(()))
+                    }
+                    1 => {
+                        self.stage = 2;
+                        Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)))
+                    }
+                    2 => {
+                        self.stage = 3;
+                        Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)))
+                    }
+                    _ => Poll::Ready(Ok(())),
+                }
+            }
+        }
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: Duration::from_millis(150),
+            sleep: None,
+            waited: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(InterruptWatch { stage: 0 }, &mut writer, &None, SHORT),
+        )
+        .await
+        .expect("watch must let the reply finish during an interrupt storm");
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert!(!replies.is_empty(), "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
     }
 }
 
@@ -2700,6 +3776,10 @@ fn resource_invoke_dispatch(
     };
     let uri = scope_path(uri)?;
 
+    // A reserved launch name never reaches a provider.
+    if is_launch_resource(&uri) && !uri.starts_with(LAUNCH_NAMES) {
+        return Err("launch names are answered by this Runtime only".into());
+    }
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
         .get("body")
@@ -2836,6 +3916,16 @@ fn manifest_denied_response(
     resource_error_response("manifest_capability_denied", &message)
 }
 
+/// The resource as audit records and logs may name it. They outlive a guest's
+/// files, and a file name can say as much as the file.
+fn recorded_resource<'a>(bridge_ctx: &BridgeContext, resource: &'a str) -> &'a str {
+    let guest = bridge_ctx.stop.as_ref().is_some_and(|s| s.guest.is_some());
+    if guest && resource.starts_with("localhost://") {
+        return "localhost://Local";
+    }
+    resource
+}
+
 fn emit_component_invoke_audit(
     bridge_ctx: &BridgeContext,
     audit_id: &str,
@@ -2849,7 +3939,7 @@ fn emit_component_invoke_audit(
             details: serde_json::json!({
                 "audit_id": audit_id,
                 "capsule_id": bridge_ctx.capsule_id,
-                "resource": dispatch.resource,
+                "resource": recorded_resource(bridge_ctx, &dispatch.resource),
                 "operation": dispatch.operation,
                 "outcome": outcome,
             }),
@@ -2863,7 +3953,7 @@ fn emit_component_invoke_audit(
                 principal_id: bridge_ctx.principal_id.as_deref(),
                 audit_id,
                 phase,
-                resource: &dispatch.resource,
+                resource: recorded_resource(bridge_ctx, &dispatch.resource),
                 operation: &dispatch.operation,
                 outcome: outcome.unwrap_or("pending"),
             },
@@ -3101,6 +4191,15 @@ async fn dispatch_admitted_effect(
     }
 
     if dispatch.scheme == "assistant" {
+        if bridge_ctx.stop.as_ref().is_some_and(|s| s.guest.is_some()) {
+            let message = if dispatch.operation == "put" {
+                "Guests cannot save the Assistant workspace."
+            } else {
+                "Guests cannot read the saved Assistant workspace."
+            };
+            let refusal = resource_error_response("denied", message);
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
+        }
         let put = (dispatch.operation == "put").then(|| dispatch.request.take());
         let (outcome, response) = match crate::api::gateway::GatewayState::bus_assistant_workspace(
             bridge_ctx.data_dir.as_deref(),
@@ -3120,6 +4219,16 @@ async fn dispatch_admitted_effect(
             }
         };
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
+    // Only the slot is wiped with the guest's session. Any other provider can
+    // keep what it is given, so a guest's app may only read from it.
+    if bridge_ctx.stop.as_ref().is_some_and(|s| s.guest.is_some())
+        && dispatch.scheme != "localhost"
+        && dispatch.required_action != Action::Read
+    {
+        let refusal = resource_error_response("denied", "Guests can use only local scratch files.");
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
     }
 
     // A model run is bound to this bridge's caller, never to the body.
@@ -3165,6 +4274,26 @@ async fn dispatch_admitted_effect(
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
+    if dispatch.scheme == "localhost"
+        || principal_root_read_write_uri(&dispatch.operation, &dispatch.request).is_some()
+    {
+        if let Some(guest) = bridge_ctx.stop.as_ref().and_then(|s| s.guest.clone()) {
+            // Verify revocation at the operation, even between watcher ticks.
+            // Move the existing bounded request to the blocking file worker.
+            let operation = dispatch.operation.clone();
+            let body = dispatch.request.take();
+            let response = tokio::task::spawn_blocking(move || {
+                guest.dispatch_foreign_enclave_io(&operation, &body)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                resource_error_response("unavailable", "Guest file access failed.")
+            });
+            let failed = response["type"] == "error";
+            let outcome = if failed { "denied" } else { "ok" };
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+        }
+    }
     if let Some(response) = protected_principal_root_resource_response(
         bridge_ctx,
         &dispatch.operation,
@@ -3945,7 +5074,7 @@ pub(crate) fn protected_principal_root_resource_response_for_test(
     protected_principal_root_resource_response(bridge_ctx, operation, request)
 }
 
-fn request_content_bytes(request: &serde_json::Value) -> Result<Vec<u8>, String> {
+pub(crate) fn request_content_bytes(request: &serde_json::Value) -> Result<Vec<u8>, String> {
     let Some(value) = request.get("content") else {
         return Err("write request missing content".to_string());
     };
@@ -3991,7 +5120,7 @@ fn set_read_revision_gap(hook: Option<ReadGap>) {
 }
 
 /// v2 sends bytes as base64. v1 keeps a JSON array of numbers.
-fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
+pub(crate) fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
     if binary {
         serde_json::json!({
             "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
@@ -4005,7 +5134,11 @@ const WHOLE_OBJECT_RANGED_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const WHOLE_OBJECT_RANGED_LIMIT_MSG: &str =
     "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists";
 
-fn apply_read_window(mut bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -> Vec<u8> {
+pub(crate) fn apply_read_window(
+    mut bytes: Vec<u8>,
+    offset: Option<u64>,
+    length: Option<u64>,
+) -> Vec<u8> {
     let start = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
     if start >= bytes.len() {
         return Vec::new();
@@ -4024,7 +5157,7 @@ fn apply_read_window(mut bytes: Vec<u8>, offset: Option<u64>, length: Option<u64
     bytes
 }
 
-fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
+pub(crate) fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "type": "resource_result",
         "result": {
@@ -4238,7 +5371,7 @@ fn record_refusal_response(name: &'static str) -> serde_json::Value {
     resource_error_response("agent_record_unavailable", name)
 }
 
-fn resource_error_response(code: &str, message: &str) -> serde_json::Value {
+pub(crate) fn resource_error_response(code: &str, message: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "error",
         "code": code,
@@ -4482,6 +5615,11 @@ async fn handle_request_with_launch(
             authorize_and_dispatch_resource_invoke(request, bridge_ctx).await
         }
 
+        "access_proof" => match ctx {
+            Some(ctx) => access_proof_response(ctx, request).await,
+            None => resource_error_response("not_found", "this session has no paid launch"),
+        },
+
         "request_capability" => {
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
@@ -4586,14 +5724,15 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if resource.starts_with(LAUNCH_NAMES) {
+                if is_launch_resource(resource) {
                     use elastos_runtime::capability::Action::{Read, Write};
-                    let bound = ctx.launch.is_some()
-                        && match resource {
-                            LAUNCH_CONTENT_PATTERN => action == Read,
-                            LAUNCH_OUTPUT_PATTERN => matches!(action, Read | Write),
-                            _ => false,
-                        };
+                    let bound = ctx.launch.as_ref().is_some_and(|launch| match resource {
+                        LAUNCH_CONTENT_PATTERN => action == Read && launch.paid.is_none(),
+                        LAUNCH_OUTPUT_PATTERN => {
+                            matches!(action, Read | Write) && launch.paid.is_none()
+                        }
+                        _ => false,
+                    });
                     let response = match bound {
                         true => {
                             let token = ctx.capability_manager.grant(
@@ -4689,7 +5828,7 @@ async fn handle_request_with_launch(
                     tracing::info!(
                         "bridge: denied {} {} for capsule '{}' (capacity)",
                         action,
-                        resource,
+                        recorded_resource(ctx, resource),
                         ctx.capsule_id,
                     );
                     serde_json::json!({
@@ -4715,7 +5854,7 @@ async fn handle_request_with_launch(
                             tracing::info!(
                                 "bridge: cancelled {} {} for capsule '{}'",
                                 action,
-                                resource,
+                                recorded_resource(ctx, resource),
                                 ctx.capsule_id,
                             );
                             return Ok(serde_json::json!({
@@ -4747,7 +5886,7 @@ async fn handle_request_with_launch(
                                     tracing::info!(
                                         "bridge: denied {} {} for capsule '{}': {}",
                                         action,
-                                        resource,
+                                        recorded_resource(ctx, resource),
                                         ctx.capsule_id,
                                         reason,
                                     );
@@ -4780,7 +5919,7 @@ async fn handle_request_with_launch(
                         tracing::info!(
                             "bridge: shell granted {} {} to capsule '{}'",
                             action,
-                            resource,
+                            recorded_resource(ctx, resource),
                             ctx.capsule_id,
                         );
                         capability_token_response(&token_b64)
@@ -4788,7 +5927,7 @@ async fn handle_request_with_launch(
                         tracing::warn!(
                             "bridge: capability request timed out {} {} for capsule '{}'",
                             action,
-                            resource,
+                            recorded_resource(ctx, resource),
                             ctx.capsule_id,
                         );
                         serde_json::json!({
@@ -5132,7 +6271,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if resource.starts_with(LAUNCH_NAMES) {
+            if is_launch_resource(resource) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -6051,6 +7190,177 @@ pub(crate) mod tests {
         }
     }
 
+    /// A running paid app's calls, over the tables its launch left. `flip`
+    /// takes the item away from the person.
+    #[cfg(unix)]
+    pub(crate) async fn check_paid_proof(
+        tables: crate::runtime::BridgeTables,
+        dir: &Path,
+        id: &str,
+        person: &str,
+        flip: impl std::future::Future<Output = ()>,
+    ) {
+        use elastos_common::{access_proof::verify, AccessProof, AccessProofChallenge};
+        const URI: &str = "localhost://launch/access-proof";
+        let mut ctx = bridge_context();
+        ctx.capsule_id = id.into();
+        ctx.session_id = id.into();
+        ctx.principal_id = Some(person.into());
+        ctx.manifest_capabilities = any_action(vec![URI.into()]);
+        ctx.stop = tables.stop;
+        let child = tempfile::tempdir().unwrap();
+        let child_did = elastos_identity::load_or_create_did(child.path())
+            .unwrap()
+            .1;
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(dir);
+        ctx.data_dir = Some(child.path().into());
+        async fn ask(
+            ctx: &BridgeContext,
+            nonce: Vec<u8>,
+        ) -> std::result::Result<serde_json::Value, String> {
+            // What the app says about itself is ignored.
+            let line = serde_json::json!({"id":1,"request":{
+                "type":"access_proof","nonce":nonce,
+                "session":"other","item_id":"8","holder_did":"other"
+            }});
+            let answer = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            match answer["response"]["type"].as_str() {
+                Some("ok") => Ok(answer["response"]["data"].clone()),
+                _ => Err(answer["response"]["code"].as_str().unwrap().to_string()),
+            }
+        }
+        assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "not_found");
+        ctx.launch = tables.launch;
+
+        // The reserved names give nothing, even to the paid app itself.
+        assert_eq!(
+            launch_grant(&ctx, URI, "read").await.unwrap_err(),
+            "not_found"
+        );
+        for tail in ["", "ACCESS-PROOF", "access-proof", "../x", "/access-proof"] {
+            let uri = format!("localhost://launch/{tail}");
+            let line = launch_read(&uri, "any-token", serde_json::json!({}));
+            assert_eq!(
+                launch_data(&ctx, &line).await.unwrap_err(),
+                "invalid_resource_invoke"
+            );
+        }
+        for bad in [vec![], vec![1; 15], vec![1; 65], vec![0; 16]] {
+            assert_eq!(ask(&ctx, bad).await.unwrap_err(), "invalid");
+        }
+        let signer = elastos_identity::load_existing_did(dir).unwrap().1;
+        assert_ne!(child_did, signer);
+        for size in [16, 64] {
+            let nonce = vec![7; size];
+            let data = ask(&ctx, nonce.clone()).await.unwrap();
+            let proof: AccessProof = serde_json::from_value(data["proof"].clone()).unwrap();
+            let signature: Vec<u8> = serde_json::from_value(data["signature"].clone()).unwrap();
+            assert_eq!(proof.block, 91);
+            assert_eq!(data["checked_at"].as_u64().unwrap() + 60, proof.expires_at);
+            let challenge = AccessProofChallenge {
+                trusted_signer_dids: &[&signer],
+                expected_item_id: &format!("base-mainnet:0x{}:7", "ab".repeat(20)),
+                expected_holder_did: ctx.launch.as_ref().unwrap().holder().unwrap(),
+                expected_session: id,
+                expected_nonce: &nonce,
+                now_unix_secs: UNIX_EPOCH.elapsed().unwrap().as_secs(),
+            };
+            verify(&proof, &signature, &challenge).unwrap();
+        }
+        {
+            let missing = dir.join("missing Home");
+            let _missing = crate::api::gateway::set_test_home_launch_auth_data_dir(&missing);
+            assert_eq!(
+                ask(&ctx, vec![7; 16]).await.unwrap_err(),
+                "access_unavailable"
+            );
+            assert!(!missing.exists());
+        }
+        flip.await;
+        assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "access_denied");
+        ctx.session_id = "another".into();
+        assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "not_found");
+    }
+
+    #[test]
+    fn launch_service_names_are_reserved_by_authority() {
+        for uri in [
+            "localhost://launch/*",
+            "localhost://launch",
+            "localhost://LaUnCh?item",
+            "localhost://LAUNCH#proof",
+            "localhost://./launch/../proof",
+            "localhost:///LAUNCH/access-proof",
+            "elastos://launch/content/*",
+        ] {
+            assert!(is_launch_resource(uri), "{uri}");
+        }
+        for uri in [
+            "localhost://launches",
+            "localhost://launchProof",
+            "localhost://Users/self/launch",
+            "localhost://[::1]/launch",
+            "localhost://Local/Home: notes 🏠",
+            "localhost://object/sha256:abc",
+            "localhost://wallet?launch",
+            "localhost://",
+        ] {
+            assert!(!is_launch_resource(uri), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_launch_names_stay_on_both_bridges() {
+        let mut ctx = bridge_context();
+        for name in [
+            "localhost://launch/*",
+            "localhost://launch",
+            "localhost://launch/",
+            "localhost://LAUNCH/access-proof",
+            "localhost://LaUnCh/*",
+            "localhost://launch?item=7",
+            "localhost://launch#proof",
+            "localhost://launch/ACCESS-PROOF",
+            "localhost://launch/Access-Proof",
+            "localhost://launch/accessProof",
+            "localhost://launch/access-proofs",
+            "localhost://launch/access-proof?",
+            "localhost://launch/access-proof#",
+            "localhost://launch/[::1]",
+            "localhost://launch/./access-proof",
+            "localhost://launch/../access-proof",
+            "localhost://launch//access-proof",
+        ] {
+            let name = name.to_string();
+            ctx.manifest_capabilities = any_action(vec![name.clone()]);
+            let line = launch_request(&name, "read");
+            let local = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(&line, &Some(ctx.clone())),
+            )
+            .await
+            .expect("launch names cannot wait for shell approval")
+            .unwrap();
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "token",
+                "app",
+                &ctx.manifest_capabilities,
+                None,
+            )
+            .await
+            .unwrap();
+            for answer in [local, remote] {
+                assert_eq!(answer["response"]["code"], "not_found", "{name}: {answer}");
+                assert_eq!(answer["response"]["message"], NO_LAUNCH);
+            }
+        }
+        assert!(ctx.pending_store.list_pending().await.is_empty());
+    }
+
     /// The bytes a read returns, or the refusal's code.
     async fn launch_bytes(ctx: &BridgeContext, line: &str) -> std::result::Result<Vec<u8>, String> {
         let answer = handle_request(line, &Some(ctx.clone()))
@@ -6558,6 +7868,7 @@ pub(crate) mod tests {
         let lines = [
             launch_request(LAUNCH_CONTENT_PATTERN, "read"),
             launch_request("elastos://launch/output/playlist.json", "write"),
+            launch_request("localhost://launch/access-proof", "read"),
             launch_read(
                 "elastos://launch/content/images/01.png",
                 "any-token",
@@ -9735,6 +11046,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     async fn socket_reply(input: &[u8], eof: bool, idle: bool) -> Option<serde_json::Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::time::{pause, resume, timeout};
         let (socket, guest) = tokio::net::UnixStream::pair().unwrap();
         let (reader, mut writer) = socket.into_split();
@@ -14342,7 +15654,7 @@ pub(crate) mod tests {
     mod model_wait;
 
     /// The eight macOS rows stay declared from this module. Linux CI runs
-    /// this count in job `test-elastos`, in the step that tests the agents
+    /// this count in job `test-elastos-agents`, in the step that tests the agents
     /// build. A Studio receipt of that library test on a Mac runs the eight
     /// rows. The default Studio receipt is featureless, so it lists the
     /// ignored row and does not run the eight. Job `source-home-macos`, step
@@ -14675,7 +15987,11 @@ fn after() {
             expected_counts(&[
                 ("elastos-server/src/api/auth_gateway.rs", 2),
                 ("elastos-server/src/api/gateway.rs", 1),
-                ("elastos-server/src/api/gateway_home_runtime.rs", 3),
+                // The fourth Home site is the installed-app grant inside
+                // launch_runtime_backed_home_target. home_launch,
+                // append_home_launch_token, and launch_runtime_capsule
+                // are the other three. A fifth call still fails this count.
+                ("elastos-server/src/api/gateway_home_runtime.rs", 4),
                 ("elastos-server/src/api/viewer_gateway.rs", 1),
             ]),
             "projection issuer callers"

@@ -204,6 +204,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
+    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -215,10 +216,13 @@ fn admission_inventory() -> Vec<Vec<String>> {
         ));
     }
 
-    if builtins
-        .iter()
-        .any(|(builtin_module, builtin_name)| *builtin_module == module && *builtin_name == name)
-    {
+    if builtins.iter().any(|&(builtin, function)| {
+        let expected = match (modular, builtin) {
+            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
+            _ => builtin,
+        };
+        expected == module && function == name
+    }) {
         return Ok(());
     }
     if allowed.contains(&module) {
@@ -237,6 +241,28 @@ fn admission_inventory() -> Vec<Vec<String>> {
         pinned_core_rules,
         "component core import allowance rules changed"
     );
+    // An app with pinned interfaces names its own start function under
+    // `elastos:core` instead of `elastos:bus`. No other name is translated.
+    assert_eq!(
+        core_rules
+            .lines()
+            .filter(|line| line.contains("=> \""))
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        [
+            r#"(true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0","#
+        ],
+        "elastos:core/lifecycle@0.1.0 is the only renamed core import"
+    );
+    // KIT-2 unit 1 adds the admission string `elastos:bus/modules@2.0.0`.
+    // Bus v2 admits 11 strings: eight world imports, `types` and two messaging interfaces.
+    // Bus v1 stays 5. Core builtins stay at 21 pairs (42 strings). Forbidden markers stay 15.
+    // With `modules` an app can load its own checked parts and nothing else:
+    // `child_admission`, `modules_require_a_bundle` and
+    // `modules_guest_runs_only_pinned_helper` in elastos-compute refuse any
+    // other name, any other bytes, and an app that brought no signed parts.
+    // `inputs` and `instantiate` are the operations of `modules`. The closed
+    // inventory names them. This list names the interface.
     let expected = [
         expected_bus_imports(
             "1.0.0",
@@ -254,6 +280,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
                     "clock",
                     "random",
                     "ui",
+                    "modules",
                 ],
             );
             v2.push("elastos:messaging/types@0.1.0".to_string());
@@ -269,7 +296,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 10, 42, 15];
+    let counts = [5, 11, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);
@@ -434,6 +461,10 @@ fn row_3_wit_world() {
         &["runtime", "identity", "capabilities", "providers"],
     )
     .unwrap();
+    // `product-capsule-v2` imports eight interfaces. Unit 1 adds `modules`
+    // after `ui`. `inputs` and `instantiate` are operations of that
+    // interface, named in the closed inventory. This list is the eight
+    // import names.
     let v2_count = check_wit(
         &v2,
         "world product-capsule-v2",
@@ -445,6 +476,7 @@ fn row_3_wit_world() {
             "clock",
             "random",
             "ui",
+            "modules",
         ],
     )
     .unwrap();
@@ -458,6 +490,9 @@ fn row_3_wit_world() {
 #[test]
 fn row_3_scratch_wit_when_supplied() {
     if let Ok(path) = std::env::var("M3_TRIPWIRE_SCRATCH_WIT") {
+        // Same eight world imports as `row_3_wit_world`, including `modules`.
+        // `inputs` and `instantiate` are the operations of that interface,
+        // named in the closed inventory.
         check_wit(
             &fs::read_to_string(path).unwrap(),
             "world product-capsule-v2",
@@ -469,6 +504,7 @@ fn row_3_scratch_wit_when_supplied() {
                 "clock",
                 "random",
                 "ui",
+                "modules",
             ],
         )
         .unwrap();
@@ -557,11 +593,9 @@ fn row_4_guest_sdk_open_inventory() {
 
 #[test]
 fn row_5_component_linker() {
+    let root = repo().join("elastos/crates/elastos-compute/src");
     let mut paths = Vec::new();
-    walk_rust(
-        &repo().join("elastos/crates/elastos-compute/src"),
-        &mut paths,
-    );
+    walk_rust(&root, &mut paths);
     paths.sort();
     let mut calls = Vec::new();
     let mut wrappers = Vec::new();
@@ -577,12 +611,8 @@ fn row_5_component_linker() {
                 );
             }
             if active.contains(&parts(&["add_to_", "linker"])) {
-                calls.push(format!(
-                    "{}:{}:{}",
-                    path.display(),
-                    number + 1,
-                    active.trim()
-                ));
+                let file = path.strip_prefix(&root).unwrap();
+                calls.push(format!("{}: {}", file.display(), active.trim()));
             }
             if ["func_wrap", "func_new"]
                 .iter()
@@ -611,16 +641,33 @@ fn row_5_component_linker() {
             }
         }
     }
-    assert_eq!(calls.len(), 2, "linker call count changed: {calls:?}");
-    assert!(calls[0].contains(&parts(&["ProductCapsuleV1::", "add_to_linker"])));
-    assert!(calls[1].contains(&parts(&["ProductCapsuleV2::", "add_to_linker"])));
+    // Every line that links an interface into an app, whole and in order: the
+    // proof a paid app asks Home for, and the two Bus worlds.
+    let link = parts(&["add_to_", "linker"]);
+    let (host, proof) = ("providers/component.rs", "providers/component/access.rs");
+    assert_eq!(
+        calls,
+        [
+            format!("{proof}: pub(super) fn {link}(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {{"),
+            format!("{proof}: proof::{link}::<_, HasSelf<_>>(linker, |state| state)"),
+            format!("{host}: ProductCapsuleV1::{link}::<_, HasSelf<_>>(&mut linker, |state| state).map_err("),
+            format!("{host}: v2::ProductCapsuleV2::{link}::<_, HasSelf<_>>(&mut linker, |state| state)"),
+            format!("{host}: access::{link}(&mut linker)"),
+        ],
+        "the interfaces linked into an app changed"
+    );
+    // Only an app whose signed manifest names a paid item gets the proof.
+    let source = fs::read_to_string(root.join(host)).unwrap();
+    assert!(source.contains(&format!(
+        "if state.paid {{\n            access::{link}(&mut linker)"
+    )));
     assert!(
         wrappers.is_empty(),
         "host function wrappers changed: {wrappers:?}"
     );
     println!(
-        "component host Rust files={}; linked WASI interfaces=0; linked Bus worlds={}; host wrappers={}",
-        paths.len(), calls.len(), wrappers.len()
+        "component host Rust files={}; linked WASI interfaces=0; linked Bus worlds=2; linked proof interfaces=1; host wrappers={}",
+        paths.len(), wrappers.len()
     );
 }
 
@@ -640,11 +687,28 @@ fn summary() {
     let v1 = read("elastos/wit/elastos-bus-v1.wit");
     let v2 = read("elastos/wit-bus-v2/elastos-bus-v2.wit");
     let lists = admission_inventory();
+    // Unit 1 adds `elastos:bus/modules@2.0.0` (Bus v2 admission count 11) and
+    // the world import `modules` (eight imports). `inputs` and `instantiate`
+    // stay named in the closed inventory.
     println!(
         "tripwire summary: manifests scanned={scanned}, naming net/exit={}, lists={}, Bus v1 imports={}, Bus v2 imports={}",
         naming.len(),
         lists.len(),
         check_wit(&v1, "world product-capsule-v1", &["runtime", "identity", "capabilities", "providers"]).unwrap(),
-        check_wit(&v2, "world product-capsule-v2", &["runtime", "identity", "capabilities", "providers", "clock", "random", "ui"]).unwrap()
+        check_wit(
+            &v2,
+            "world product-capsule-v2",
+            &[
+                "runtime",
+                "identity",
+                "capabilities",
+                "providers",
+                "clock",
+                "random",
+                "ui",
+                "modules",
+            ],
+        )
+        .unwrap()
     );
 }

@@ -130,10 +130,7 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    if input
-        .resource
-        .starts_with(crate::resource_bridge::LAUNCH_NAMES)
-    {
+    if crate::resource_bridge::is_launch_resource(&input.resource) {
         return Err((
             StatusCode::NOT_FOUND,
             "no content launch binds this name".to_string(),
@@ -294,6 +291,8 @@ pub struct PendingRequestOutput {
     pub reason: String,
     pub requested_at: u64,
     pub expires_at: u64,
+    #[serde(flatten)]
+    pub(crate) asking: crate::runtime::AskingApp,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,12 +306,19 @@ pub struct ListPendingOutput {
 pub async fn list_pending(
     State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
+    runtime: Option<Extension<Arc<crate::runtime::Runtime>>>,
 ) -> Json<ListPendingOutput> {
-    let pending = state.pending_store.list_pending().await;
-
-    let requests = pending
-        .into_iter()
-        .map(|r| PendingRequestOutput {
+    let mut requests = Vec::new();
+    for r in state.pending_store.list_pending().await {
+        let asking = match &runtime {
+            Some(runtime) => {
+                let (session, resource) = (r.session_id.to_string(), r.resource.to_string());
+                runtime.asking_app(&session, &resource).await
+            }
+            None => Default::default(),
+        };
+        requests.push(PendingRequestOutput {
+            asking,
             request_id: r.id.to_string(),
             session_id: r.session_id.to_string(),
             resource: r.resource.to_string(),
@@ -320,8 +326,8 @@ pub async fn list_pending(
             reason: r.reason,
             requested_at: r.requested_at.unix_secs,
             expires_at: r.expires_at.unix_secs,
-        })
-        .collect();
+        });
+    }
 
     Json(ListPendingOutput { requests })
 }
@@ -871,9 +877,12 @@ pub async fn revoke_all_capabilities(
     State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
     Json(input): Json<RevokeAllInput>,
-) -> Json<RevokeAllOutput> {
+) -> Result<Json<RevokeAllOutput>, (StatusCode, String)> {
     let held = state.pending_store.list_requests().await;
-    let new_epoch = state.capability_manager.revoke_all(&input.reason);
+    let new_epoch = state
+        .capability_manager
+        .revoke_all(&input.reason)
+        .map_err(revoke_all_error)?;
 
     // Mark all granted requests as revoked
     state.pending_store.revoke_all_granted().await;
@@ -895,11 +904,31 @@ pub async fn revoke_all_capabilities(
         host_state.revoke_all();
     }
 
-    Json(RevokeAllOutput {
+    Ok(Json(RevokeAllOutput {
         success: true,
         new_epoch,
         reason: input.reason,
-    })
+    }))
+}
+
+fn revoke_all_error(error: std::io::Error) -> (StatusCode, String) {
+    use std::io::ErrorKind;
+    let message = match error.kind() {
+        ErrorKind::WouldBlock => {
+            "The capability store is busy. Try revoking all grants again.".into()
+        }
+        ErrorKind::Unsupported => {
+            return (
+                StatusCode::NOT_IMPLEMENTED,
+                "This platform cannot safely save a revocation epoch.".into(),
+            )
+        }
+        ErrorKind::InvalidData => format!("Cannot revoke all grants. {error}."),
+        _ => {
+            "Home could not save the revocation epoch. Check the capability store and retry.".into()
+        }
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, message)
 }
 
 // === Session Info ===
@@ -1310,6 +1339,112 @@ mod tests {
         assert_eq!(settler(&state, request.id.as_str()).await, Settler::Shell);
     }
 
+    #[test]
+    fn revoke_all_distinguishes_unsupported_and_failed_storage() {
+        use std::io::ErrorKind;
+        assert_eq!(
+            revoke_all_error(ErrorKind::Unsupported.into()),
+            (
+                StatusCode::NOT_IMPLEMENTED,
+                "This platform cannot safely save a revocation epoch.".into()
+            )
+        );
+        assert_eq!(
+            revoke_all_error(ErrorKind::PermissionDenied.into()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Home could not save the revocation epoch. Check the capability store and retry."
+                    .into()
+            )
+        );
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn revoke_all_refuses_busy_store_before_changing_grants() {
+        use axum::response::IntoResponse;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state();
+        state.capability_store =
+            Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        state.capability_manager = Arc::new(CapabilityManager::new(
+            state.capability_store.clone(),
+            state.capability_manager.audit_log().clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let (id, _) = grant_in(&state, "test", None, None).await;
+        let revoke = || {
+            revoke_all_capabilities(
+                State(state.clone()),
+                Extension(Session::new_shell("shell".into())),
+                Json(RevokeAllInput {
+                    reason: "reset".into(),
+                }),
+            )
+        };
+        let lock = std::fs::File::open(dir.path()).unwrap();
+        lock.try_lock().unwrap();
+        let response = revoke().await.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            "The capability store is busy. Try revoking all grants again."
+        );
+        assert_eq!(state.capability_manager.current_epoch(), 0);
+        assert!(state
+            .pending_store
+            .get_request(&id)
+            .await
+            .unwrap()
+            .is_granted());
+        let epoch = dir.path().join("epoch");
+        assert!(!epoch.exists());
+        drop(lock);
+        std::fs::write(&epoch, "bad").unwrap();
+        let response = revoke().await.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        assert_eq!(body, "Cannot revoke all grants. Invalid capability epoch.");
+        assert!(state
+            .pending_store
+            .get_request(&id)
+            .await
+            .unwrap()
+            .is_granted());
+        std::fs::write(&epoch, u64::MAX.to_string()).unwrap();
+        let response = revoke().await.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            "Cannot revoke all grants. Capability epoch exhausted."
+        );
+        std::fs::write(&epoch, "7").unwrap();
+        let response = revoke().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"success":true, "new_epoch":8, "reason":"reset"})
+        );
+        assert_eq!(std::fs::read(&epoch).unwrap(), b"8");
+        assert!(state
+            .pending_store
+            .get_request(&id)
+            .await
+            .unwrap()
+            .is_denied());
+    }
+
     #[tokio::test]
     async fn shell_revoke_route_records_the_shell_as_settler() {
         let state = test_state();
@@ -1513,7 +1648,7 @@ mod tests {
         let state = test_state();
         let manager = state.capability_manager.clone();
         let (old_epoch, _) = grant_in(&state, "session-a", None, None).await;
-        manager.revoke_all("key rotated"); // its record stays granted
+        manager.revoke_all("key rotated").unwrap(); // its record stays granted
         let (live_a, _) = grant_in(&state, "session-a", None, None).await;
         let (live_b, _) = grant_in(&state, "session-b", None, None).await;
         let (revoked, token) = grant_in(&state, "session-a", None, None).await;
@@ -1869,7 +2004,8 @@ mod tests {
             store.clone(),
             audit_log.clone(),
             metrics,
-        );
+        )
+        .unwrap();
         let bytes: [u8; 32] = std::fs::read(dir.path().join("signing_key"))
             .unwrap()
             .try_into()
@@ -2049,7 +2185,7 @@ mod tests {
         );
         let resource = ResourceId::new("elastos://content/publish");
         let (old_epoch, _) = grant_in(&state, "session-dead", None, None).await;
-        manager.revoke_all("key rotated");
+        manager.revoke_all("key rotated").unwrap();
         let (live, _) = grant_in(&state, "session-live", None, None).await;
         let (revoked, token) = grant_in(&state, "session-dead", None, None).await;
         manager
@@ -2411,6 +2547,10 @@ mod tests {
             ("elastos://launch/content/images/01.png", "read"),
             ("elastos://launch/output/playlist.json", "write"),
             ("elastos://launch/anything", "admin"),
+            ("localhost://launch/access-proof", "read"),
+            ("localhost://launch/*", "read"),
+            ("localhost://LaUnCh", "write"),
+            ("localhost://LAUNCH?item=7", "admin"),
         ] {
             let refused = request_capability(
                 State(state.clone()),

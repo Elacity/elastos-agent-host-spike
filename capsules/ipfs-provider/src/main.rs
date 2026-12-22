@@ -250,7 +250,15 @@ enum Request {
         #[serde(default)]
         config: serde_json::Value,
     },
+    RuntimeRemoveStoredCopy {
+        root: String,
+        cid: String,
+        id: String,
+        shared: bool,
+    },
     AddBytes {
+        #[serde(default)]
+        wrap: bool,
         data: String, // base64
         #[serde(default = "default_filename")]
         filename: String,
@@ -319,6 +327,8 @@ enum Request {
     },
     PinStatus {
         cid: String,
+        #[serde(default)]
+        include_indirect: bool,
         #[serde(default, rename = "_runtime_invocation")]
         _runtime_invocation: Option<serde_json::Value>,
     },
@@ -484,6 +494,7 @@ fn parse_request(line: &str) -> Result<Request, Response> {
                             | "runtime_check_capacity"
                             | "runtime_add_local_object"
                             | "runtime_export_car"
+                            | "runtime_remove_stored_copy"
                             | "runtime_public_import_car"
                             | "runtime_public_pin"
                             | "runtime_public_provide"
@@ -878,12 +889,25 @@ impl IpfsProvider {
                 }
             }
             Request::Init { config } => self.init(config),
+            Request::RuntimeRemoveStoredCopy {
+                root,
+                cid,
+                id,
+                shared,
+            } => match self.remove_stored_copy(&root, &cid, &id, shared) {
+                Some(deleted) => Response::ok(serde_json::json!(deleted)),
+                None => Response::error(
+                    "copy_unconfirmed",
+                    "Home could not confirm deletion of the stored copy.",
+                ),
+            },
             Request::AddBytes {
+                wrap,
                 data,
                 filename,
                 pin,
                 ..
-            } => self.add_bytes(&data, &filename, pin),
+            } => self.add_bytes(&data, &filename, pin, wrap),
             Request::AddPath { path, pin, .. } => self.add_path(&path, pin),
             Request::AddDirectory {
                 files,
@@ -920,7 +944,11 @@ impl IpfsProvider {
             Request::DownloadDirectory { cid, dest } => self.download_directory(&cid, &dest),
             Request::Pin { cid, .. } => self.pin(&cid),
             Request::Unpin { cid, .. } => self.unpin(&cid),
-            Request::PinStatus { cid, .. } => self.pin_status(&cid),
+            Request::PinStatus {
+                cid,
+                include_indirect,
+                ..
+            } => self.check_pin(&cid, include_indirect),
             Request::EnsureStarted { .. } => self.ensure_started(),
             Request::Health => self.health(),
             Request::Status => self.status(),
@@ -1343,7 +1371,7 @@ impl IpfsProvider {
 
     // ── Write ops ───────────────────────────────────────────────────
 
-    fn add_bytes(&mut self, data_b64: &str, filename: &str, pin: bool) -> Response {
+    fn add_bytes(&mut self, data_b64: &str, filename: &str, pin: bool, wrap: bool) -> Response {
         if let Err(e) = self.ensure_kubo() {
             return Response::error("kubo_unavailable", &e);
         }
@@ -1353,8 +1381,8 @@ impl IpfsProvider {
             Err(e) => return Response::error("invalid_base64", &e.to_string()),
         };
 
-        match self.kubo_add_bytes(&bytes, filename, pin) {
-            Ok(cid) => Response::ok(serde_json::json!({ "cid": cid })),
+        match self.kubo_add_bytes(&bytes, filename, pin, wrap) {
+            Ok(data) => Response::ok(data),
             Err(e) => Response::error("add_failed", &e),
         }
     }
@@ -1731,6 +1759,110 @@ impl IpfsProvider {
         }))
     }
 
+    // A private wrapper owns exactly one file. Collect its graph before unpinning.
+    // At 8 MiB the default importer has at most 32 chunks beneath the file.
+    // The three RPCs share 20 s less startup time inside the bridge's 30 s.
+    // Kubo checks other pins too. The 34-block limit bounds only our graph.
+    fn remove_stored_copy(
+        &mut self,
+        root: &str,
+        cid: &str,
+        id: &str,
+        shared: bool,
+    ) -> Option<bool> {
+        use serde_json::Value;
+        if !public_store::valid_cid_arg(root)
+            || !public_store::valid_cid_arg(cid)
+            || root == cid
+            || id.len() != 32
+            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        self.ensure_kubo().ok()?;
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .try_proxy_from_env(false)
+            .build();
+        let rpc = |op: &str, args: &[(&str, &str)]| {
+            let response = match agent
+                .post(&kubo_rpc_url(self.api_port, op, args))
+                .timeout(deadline.checked_duration_since(Instant::now())?)
+                .call()
+            {
+                Ok(response) if response.status() == 200 => response,
+                Err(ureq::Error::Status(500, response)) if op == "pin/rm" => response,
+                _ => return None,
+            };
+            let status = response.status();
+            let body = read_whole_content(response.into_reader(), op, 16384).ok()?;
+            Some((status, String::from_utf8(body).ok()?))
+        };
+        let (_, graph) = rpc(
+            "refs",
+            &[
+                ("arg", root),
+                ("recursive", "true"),
+                ("unique", "true"),
+                ("format", "<src>:<linkname>:<dst>"),
+                ("offline", "true"),
+            ],
+        )?;
+        let mut blocks = std::collections::BTreeSet::from([root.to_owned()]);
+        for line in graph.lines() {
+            let row: Value = serde_json::from_str(line).ok()?;
+            let mut edge = row["Ref"].as_str()?.splitn(3, ':');
+            let (parent, name, child) = (edge.next()?, edge.next()?, edge.next()?);
+            if row["Err"] != ""
+                || !public_store::valid_cid_arg(child)
+                || !((parent == root && name == id && child == cid)
+                    || (parent == cid && child != cid && name.is_empty()))
+                || !blocks.insert(child.to_owned())
+                || blocks.len() > 34
+            {
+                return None;
+            }
+        }
+        if !blocks.contains(cid) {
+            return None;
+        }
+        let (status, body) = rpc("pin/rm", &[("arg", root)])?;
+        let unpin: Value = serde_json::from_str(&body).ok()?;
+        // A retry can find the verified directory after its pin was removed.
+        // Only Kubo's explicit absence answer permits the same guarded block/rm.
+        let already_unpinned =
+            status == 500 && unpin["Message"] == "not pinned or pinned indirectly";
+        if !already_unpinned && (status != 200 || unpin["Pins"] != serde_json::json!([root])) {
+            return None;
+        }
+        if shared {
+            blocks.retain(|key| key == root);
+        }
+        // Kubo filters directly and indirectly pinned blocks under its GC lock.
+        let args: Vec<_> = blocks.iter().map(|key| ("arg", key.as_str())).collect();
+        let (_, removed) = rpc("block/rm", &args)?;
+        let mut deleted = !shared;
+        for line in removed.lines() {
+            let row: Value = serde_json::from_str(line).ok()?;
+            let hash = row["Hash"].as_str()?;
+            if !blocks.remove(hash) {
+                return None;
+            }
+            // Kubo omits Error on success.
+            if let Some(error) = row.get("Error") {
+                let error = error.as_str()?;
+                if !(error.starts_with("pinned via ") || error.starts_with("pinned: ")) {
+                    return None;
+                }
+                if hash == cid {
+                    deleted = false;
+                }
+            }
+        }
+        blocks.is_empty().then_some(deleted)
+    }
+
     // ── Pin/Unpin ───────────────────────────────────────────────────
 
     fn pin(&mut self, cid: &str) -> Response {
@@ -1760,6 +1892,10 @@ impl IpfsProvider {
     /// Whether this node pins `cid` recursively. Kubo answers from the local
     /// pin set offline, so the question never fetches the CID.
     fn pin_status(&mut self, cid: &str) -> Response {
+        self.check_pin(cid, false)
+    }
+
+    fn check_pin(&mut self, cid: &str, include_indirect: bool) -> Response {
         // The public store answers from its running daemon and never starts it.
         let ready = if self.public.is_some() {
             if self.public_running() && self.state == KuboState::Ready {
@@ -1776,21 +1912,36 @@ impl IpfsProvider {
         let url = kubo_rpc_url(
             self.api_port,
             "pin/ls",
-            &[("arg", cid), ("type", "recursive"), ("offline", "true")],
+            &[
+                ("arg", cid),
+                ("type", if include_indirect { "all" } else { "recursive" }),
+                ("offline", "true"),
+            ],
         );
         match ureq::post(&url).timeout(HTTP_TIMEOUT).call() {
             Ok(resp) if resp.status() == 200 => {
-                // A pin answer names the pin: one recursive entry under `Keys`.
-                let recursive = resp
-                    .into_string()
+                // Local reads can use a directory's pin. Ownership checks still
+                // require the requested file's own recursive pin.
+                let pinned = resp
+                    .into_json::<serde_json::Value>()
                     .ok()
-                    .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
-                    .and_then(|body| body.get("Keys")?.as_object().cloned())
-                    .is_some_and(|keys| keys.values().any(|pin| pin["Type"] == "recursive"));
-                if recursive {
+                    .is_some_and(|body| {
+                        // Kubo prints CIDv1 base32 in lowercase. CIDv0 is case-sensitive.
+                        let canonical = cid
+                            .starts_with(['b', 'B'])
+                            .then(|| cid.to_ascii_lowercase());
+                        let key = canonical.as_deref().unwrap_or(cid);
+                        let kind = body["Keys"][key]["Type"].as_str().unwrap_or_default();
+                        kind == "recursive"
+                            || (include_indirect
+                                && kind
+                                    .strip_prefix("indirect through ")
+                                    .is_some_and(public_store::valid_cid_arg))
+                    });
+                if pinned {
                     Response::ok(serde_json::json!({ "pinned": true }))
                 } else {
-                    Response::error("pin_status_failed", "Kubo returned no recursive pin")
+                    Response::error("pin_status_failed", "Kubo returned no matching pin")
                 }
             }
             Ok(resp) => Response::error("pin_status_failed", &format!("HTTP {}", resp.status())),
@@ -1958,7 +2109,13 @@ impl IpfsProvider {
 
     // ── Internal: Kubo API helpers ──────────────────────────────────
 
-    fn kubo_add_bytes(&self, bytes: &[u8], filename: &str, pin: bool) -> Result<String, String> {
+    fn kubo_add_bytes(
+        &self,
+        bytes: &[u8],
+        filename: &str,
+        pin: bool,
+        wrap: bool,
+    ) -> Result<serde_json::Value, String> {
         let boundary = format!("----elastos{}", now_unix_secs());
         let mut body = Vec::new();
 
@@ -1973,7 +2130,9 @@ impl IpfsProvider {
         body.extend_from_slice(bytes);
         write!(body, "\r\n--{}--\r\n", boundary).unwrap();
 
-        let url = kubo_rpc_url(self.api_port, "add", &[("pin", &pin.to_string())]);
+        let pin = pin.to_string();
+        let args = [("pin", pin.as_str()), ("wrap-with-directory", "true")];
+        let url = kubo_rpc_url(self.api_port, "add", if wrap { &args } else { &args[..1] });
 
         let resp = ureq::post(&url)
             .set(
@@ -1988,10 +2147,16 @@ impl IpfsProvider {
             return Err(format!("IPFS add failed: HTTP {}", resp.status()));
         }
 
+        if wrap {
+            let result = directory_add_result(resp, true, std::iter::once(filename))?;
+            return Ok(
+                serde_json::json!({"cid":result["file_cids"][filename], "stored_root":result["cid"]}),
+            );
+        }
         let body_str = resp
             .into_string()
             .map_err(|e| format!("Failed to read response: {}", e))?;
-        parse_add_response(&body_str)
+        Ok(serde_json::json!({"cid":parse_add_response(&body_str)?}))
     }
 
     fn kubo_add_path(&self, path: &Path, pin: bool) -> Result<String, String> {
@@ -6090,6 +6255,331 @@ mod tests {
     }
 
     #[test]
+    fn stored_copy_checks_ownership_and_bounds_before_unpinning() {
+        let id = "a".repeat(32);
+        let edge = format!(r#"{{"Ref":"root:{id}:file","Err":""}}"#);
+        let extra = (0..33)
+            .map(|i| format!(r#"{{"Ref":"file::chunk{i}","Err":""}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chunks = format!(
+            r#"{edge}
+{{"Ref":"file::chunk0","Err":""}}
+{{"Ref":"file::chunk1","Err":""}}"#
+        );
+        let cases = [
+            edge.replace(&id, &"b".repeat(32)),
+            edge.replace("file", "other"),
+            format!("{edge}\n{extra}"),
+            format!("{edge:16385}"),
+            edge.replace(&id, &id.to_uppercase()),
+            format!("{edge}\ninvalid"),
+        ];
+        let invalid = cases.iter().map(|graph| (graph, false, false));
+        for (graph, shared, pinned) in invalid.chain([
+            (&edge, false, false),
+            (&chunks, false, false),
+            (&chunks, true, false),
+            (&chunks, false, true),
+        ]) {
+            let graph = graph.to_owned();
+            let multi = graph == chunks;
+            let valid = graph == edge || multi;
+            let keys = match (shared, multi) {
+                (true, _) => "root",
+                (_, true) => "chunk0&arg=chunk1&arg=file&arg=root",
+                _ => "file&arg=root",
+            };
+            let server = canned_kubo(move |line| {
+                let body = if line.contains("/refs?") {
+                    graph.as_str()
+                } else if line.contains("/pin/rm?arg=root") {
+                    r#"{"Pins":["root"]}"#
+                } else if shared {
+                    r#"{"Hash":"root"}"#
+                } else if pinned {
+                    r#"{"Hash":"root"}
+{"Hash":"file","Error":"pinned via other"}
+{"Hash":"chunk0","Error":"pinned via other"}
+{"Hash":"chunk1","Error":"pinned via other"}"#
+                } else if multi {
+                    r#"{"Hash":"root"}
+{"Hash":"file"}
+{"Hash":"chunk0"}
+{"Hash":"chunk1"}"#
+                } else {
+                    "{\"Hash\":\"root\"}\n{\"Hash\":\"file\"}"
+                };
+                now_answer("200 OK", body)
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = bounded_cat_fixture_provider(dir.path(), server.port);
+            let answer = store.handle(request(
+                serde_json::json!({"op":"runtime_remove_stored_copy",
+                "root":"root","cid":"file","id":id,"shared":shared}),
+            ));
+            let calls = server.finish();
+            if valid {
+                let result = serde_json::to_value(answer).unwrap();
+                assert_eq!(result["data"], !shared && !pinned);
+                let expected = format!("POST /api/v0/block/rm?arg={keys} ");
+                assert!(calls[2].0.starts_with(&expected));
+            } else {
+                assert_eq!(error_code(&answer), "copy_unconfirmed");
+                assert_eq!(calls.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn stored_copy_rejects_invalid_arguments_without_contacting_storage() {
+        let id = "a".repeat(32);
+        let dir = tempfile::tempdir().unwrap();
+        let server = canned_kubo(|_| now_answer("200 OK", "{}"));
+        let mut store = bounded_cat_fixture_provider(dir.path(), server.port);
+        for (root, cid, token) in [
+            ("root?", "file", id.as_str()),
+            ("root", "file#", &id),
+            ("root", "root", &id),
+            ("root", "file", &id[..31]),
+            ("root", "file", &"b".repeat(33)),
+            ("root", "file", &"g".repeat(32)),
+        ] {
+            let result = store.handle(request(
+                serde_json::json!({"op":"runtime_remove_stored_copy",
+                "root":root, "cid":cid, "id":token, "shared":false}),
+            ));
+            assert_eq!(error_code(&result), "copy_unconfirmed");
+        }
+        assert!(server.finish().is_empty());
+    }
+
+    #[test]
+    fn stored_copy_retry_requires_confirmed_unpin_and_a_complete_removal_reply() {
+        let unpinned = r#"{"Pins":["root"]}"#;
+        let absent = r#"{"Message":"not pinned or pinned indirectly"}"#;
+        let removed = "{\"Hash\":\"root\"}\n{\"Hash\":\"file\"}";
+        for (status, pins, blocks, calls, ok) in [
+            ("200 OK", r#"{"Pins":["other"]}"#, removed, 2, false),
+            ("500 Error", r#"{"Message":"timeout"}"#, removed, 2, false),
+            ("500 Error", unpinned, removed, 2, false),
+            ("200 OK", absent, removed, 2, false),
+            ("503 Error", absent, removed, 2, false),
+            ("500 Error", absent, removed, 3, true),
+            ("200 OK", unpinned, r#"{"Hash":"root"}"#, 3, false),
+            (
+                "200 OK",
+                unpinned,
+                r#"{"Hash":"root"}
+{"Hash":"file","Error":"disk full"}"#,
+                3,
+                false,
+            ),
+        ] {
+            let id = "A".repeat(32);
+            let edge = format!(r#"{{"Ref":"root:{id}:file","Err":""}}"#);
+            let server = canned_kubo(move |line| {
+                if line.contains("/refs?") {
+                    now_answer("200 OK", &edge)
+                } else if line.contains("/pin/rm?") {
+                    now_answer(status, pins)
+                } else {
+                    now_answer("200 OK", blocks)
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = bounded_cat_fixture_provider(dir.path(), server.port);
+            let result = store.handle(request(
+                serde_json::json!({"op":"runtime_remove_stored_copy",
+                "root":"root", "cid":"file", "id":id, "shared":false}),
+            ));
+            assert_eq!(server.finish().len(), calls);
+            if ok {
+                assert_eq!(serde_json::to_value(result).unwrap()["data"], true);
+            } else {
+                assert_eq!(error_code(&result), "copy_unconfirmed");
+            }
+        }
+    }
+
+    #[test]
+    fn pin_status_accepts_indirect_only_for_local_reads() {
+        use serde_json::{json, to_value};
+        let lower = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let upper = lower.to_ascii_uppercase();
+        let mixed = upper.replacen('B', "b", 1);
+        for (cid, key, kind, ok) in [
+            (upper.as_str(), lower, "recursive", true),
+            (&mixed, lower, "indirect through root", true),
+            ("QmCase", "qmcase", "recursive", false),
+            ("file", "file", "indirect through root", true),
+            ("file", "other", "indirect through root", false),
+            ("file", "file", "indirect through ", false),
+            ("file", "file", "indirect through root?x#y", false),
+            ("file", "file", "Indirect through root", false),
+            ("file", "file", "direct", false),
+            ("file", "file", "recursive", true),
+        ] {
+            let body = json!({"Keys":{(key):{"Type":kind}}}).to_string();
+            let server = canned_kubo(move |_| now_answer("200 OK", &body));
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = bounded_cat_fixture_provider(dir.path(), server.port);
+            let ask = json!({"op":"pin_status", "cid":cid, "include_indirect":true});
+            let result = to_value(store.handle(request(ask))).unwrap();
+            let call = &server.finish()[0].0;
+            assert!(call.contains("type=all") && call.contains("offline=true"));
+            if ok {
+                assert_eq!(result["data"]["pinned"], true);
+            } else {
+                assert_eq!(result["code"], "pin_status_failed");
+            }
+        }
+    }
+
+    #[cfg(feature = "kubo-integration")]
+    #[test]
+    fn stored_copy_real_repository_preserves_other_pins_then_frees_the_bytes() {
+        use serde_json::{json, to_value, Value};
+        let binary = std::env::var_os("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = cold_fixture_provider(dir.path());
+        store.kubo_binary = Some(binary.into());
+        let test = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.ensure_kubo().unwrap();
+            let url = kubo_rpc_url(store.api_port, "refs/local", &[]);
+            // As many distinct dag-pb leaves as a 4 GiB model at 256 KiB per chunk.
+            // Small chunks exercise the pin walk without storing a model in CI.
+            let mut model = directory_part_header("fixture", "model");
+            for i in 0..16_384_u64 {
+                model.extend_from_slice(&i.to_le_bytes().repeat(8));
+            }
+            model.extend_from_slice(b"\r\n--fixture--\r\n");
+            let add_model = kubo_rpc_url(
+                store.api_port,
+                "add",
+                &[
+                    ("pin", "true"),
+                    ("cid-version", "0"),
+                    ("raw-leaves", "false"),
+                    ("chunker", "size-64"),
+                ],
+            );
+            let reply = ureq::post(&add_model)
+                .set("Content-Type", "multipart/form-data; boundary=fixture")
+                .timeout(HTTP_TIMEOUT)
+                .send_bytes(&model)
+                .unwrap();
+            let model_cid = parse_add_response(&reply.into_string().unwrap()).unwrap();
+            // Compare raw block keys with the initial isolated repository.
+            let limit = 2 * 1024 * 1024;
+            let oversized = io::repeat(0).take(limit + 1);
+            assert_eq!(
+                read_whole_content(oversized, "refs/local", limit).unwrap_err(),
+                format!("{WHOLE_CONTENT_TOO_LARGE} of {limit} bytes")
+            );
+            let local = || {
+                let reply = ureq::post(&url)
+                    .timeout(Duration::from_secs(5))
+                    .call()
+                    .unwrap();
+                let body = read_whole_content(reply.into_reader(), "refs/local", limit).unwrap();
+                let rows = serde_json::Deserializer::from_slice(&body).into_iter::<Value>();
+                rows.map(|row| {
+                    let row = row.unwrap();
+                    assert_eq!(row["Err"], "");
+                    row["Ref"].as_str().unwrap().to_owned()
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+            };
+            let initial = local();
+            assert!(initial.len() > 16_384);
+            let payload_blocks = || {
+                fs::read_dir(dir.path().join("ipfs-repo/blocks"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.is_dir())
+                    .flat_map(|path| fs::read_dir(path).unwrap())
+                    .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+                    .filter(|bytes| bytes.windows(64).any(|w| w == [5; 64]))
+                    .count()
+            };
+            let payload = vec![5; 300_000];
+            let bytes = BASE64.encode(&payload);
+            let mut add = |id: &str| {
+                let wire = json!({"op":"add_bytes","data":bytes,"filename":id,"wrap":true});
+                let result = to_value(store.handle(request(wire))).unwrap();
+                assert_eq!(result["status"], "ok", "{result}");
+                result["data"].clone()
+            };
+            let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+            let (first, second, third) = (add(&a), add(&b), add(&c));
+            let cid = first["cid"].as_str().unwrap();
+            assert_eq!(second["cid"], cid);
+            assert_ne!(first["stored_root"], second["stored_root"]);
+            assert_eq!(local().difference(&initial).count(), 6);
+            assert_eq!(payload_blocks(), 2);
+            let ask = json!({"op":"pin_status","cid":cid,"include_indirect":true});
+            for (id, item, shared, remaining) in [
+                (&a, &first, true, 5),
+                (&b, &second, false, 4),
+                (&c, &third, false, 0),
+            ] {
+                let deleted = remaining == 0;
+                let start = Instant::now();
+                let status = to_value(store.handle(request(ask.clone()))).unwrap();
+                let lookup = start.elapsed();
+                assert_eq!(status["data"]["pinned"], true);
+                let remove = request(serde_json::json!({"op":"runtime_remove_stored_copy",
+                    "root":item["stored_root"], "cid":cid,"id":id,"shared":shared}));
+                let start = Instant::now();
+                let result = serde_json::to_value(store.handle(remove)).unwrap();
+                let release = start.elapsed();
+                eprintln!(
+                    "{} blocks, pin/ls {lookup:?}, release {release:?}",
+                    initial.len()
+                );
+                assert!(lookup < Duration::from_secs(5) && release < Duration::from_secs(5));
+                assert_eq!(result["data"], deleted, "{result}");
+                assert_eq!(store.local_whole_bytes(cid, 300_000).is_ok(), !deleted);
+                assert_eq!(local().difference(&initial).count(), remaining);
+                assert_eq!(payload_blocks(), if deleted { 0 } else { 2 });
+            }
+            assert_eq!(local(), initial);
+            // Another person receives the published file in Chat. Its own pin
+            // keeps the exact bytes even after the last directory goes away.
+            let root = first["stored_root"].as_str().unwrap();
+            assert_eq!(
+                store.kubo_add_bytes(&payload, &a, true, true).unwrap()["stored_root"],
+                root
+            );
+            assert_eq!(
+                to_value(store.pin_status(cid)).unwrap()["data"]["pinned"],
+                false
+            );
+            assert_eq!(error_code(&store.pin(cid)), "ok");
+            assert_eq!(store.remove_stored_copy(root, cid, &a, false), Some(false));
+            assert_eq!(store.local_whole_bytes(cid, 300_000).unwrap(), payload);
+            assert_eq!(
+                to_value(store.pin_status(cid)).unwrap()["data"]["pinned"],
+                true
+            );
+            assert_eq!(error_code(&store.unpin(cid)), "ok");
+            // Interrupt after pin/rm and retry with the same verified graph.
+            let again = store.kubo_add_bytes(&payload, &a, true, true).unwrap();
+            assert_eq!(again["stored_root"], root);
+            assert_eq!(error_code(&store.unpin(root)), "ok");
+            assert_eq!(store.remove_stored_copy(root, cid, &a, false), Some(true));
+            assert_eq!(local(), initial);
+            assert_eq!(
+                to_value(store.pin_status(&model_cid)).unwrap()["data"]["pinned"],
+                true
+            );
+        }));
+        stop_fixture_daemon(&mut store);
+        test.unwrap();
+    }
+
+    #[test]
     fn pin_status_reads_the_local_pin_set_offline() {
         let root = tempfile::tempdir().unwrap();
         for (status, body, pinned) in [
@@ -8032,6 +8522,7 @@ mod tests {
                 &BASE64.encode(br#"{"name":"public metadata fixture"}"#),
                 "metadata.json",
                 true,
+                false,
             );
             let Response::Ok { data: Some(added) } = added else {
                 return Err(format!("private add: {added:?}"));

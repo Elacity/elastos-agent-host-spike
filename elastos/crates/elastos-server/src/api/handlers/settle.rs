@@ -26,6 +26,9 @@ const PENDING_REVOCATIONS: &str = "pending_revocations";
 /// start makes to apply the list.
 const PENDING_CAP: usize = 256;
 
+/// Room for a list of [`PENDING_CAP`] ids several times over.
+const PENDING_BYTES: u64 = 64 * 1024;
+
 /// Every read and replacement of a pending list in this process is made
 /// under this lock, so two ends that add at once both stay in the list.
 static PENDING_LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -43,8 +46,21 @@ fn pending_list_path(data_dir: &Path) -> PathBuf {
 /// empty. A list that cannot be read, or has a line that is not a token id,
 /// is an error: it is never taken as empty.
 fn read_pending_list(path: &Path) -> anyhow::Result<Vec<TokenId>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    use std::io::Read as _;
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let text = match options.read(true).open(path) {
+        Ok(file) => {
+            anyhow::ensure!(file.metadata()?.is_file(), "not a regular file");
+            let mut text = String::new();
+            file.take(PENDING_BYTES + 1).read_to_string(&mut text)?;
+            anyhow::ensure!(text.len() as u64 <= PENDING_BYTES, "too long");
+            text
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
@@ -104,6 +120,13 @@ fn drop_pending(data_dir: &Path, saved: &[TokenId]) -> anyhow::Result<()> {
     write_pending_list(&path, &rest)
 }
 
+/// Whether [`open_capability_store`] could read the pending list. It reads only.
+pub fn check_pending_list(data_dir: &Path) -> anyhow::Result<()> {
+    read_pending_list(&pending_list_path(data_dir))
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("pending revocations unreadable: {error}"))
+}
+
 /// Opens the capability store of the Home at `data_dir` and revokes every
 /// token in its pending list before returning it, in one pass. A token the
 /// saved store already holds costs no store save. Each save writes every
@@ -140,6 +163,16 @@ pub async fn open_capability_store(data_dir: &Path) -> anyhow::Result<Capability
     Ok(store)
 }
 
+/// An end that did not save. `detail` is the error callers already match.
+/// `unlisted` is every grant token that did not land on the pending list.
+/// The request is denied either way, so a later settle cannot see those ids.
+/// The caller writes `unlisted` itself.
+#[derive(Debug)]
+pub(crate) struct SettleMiss {
+    pub detail: String,
+    pub unlisted: Vec<TokenId>,
+}
+
 /// Deny every pending request and revoke every granted request of exactly
 /// `session_id`, settled by the Runtime with a reason that names `cause`.
 /// Tokens are revoked through `CapabilityManager::revoke`. Other sessions'
@@ -162,7 +195,16 @@ pub async fn settle_and_revoke(
     session_id: &str,
     cause: &str,
 ) -> Result<(), String> {
-    settle_and_revoke_guests(store, manager, data_dir, session_id, cause, None, None).await
+    settle_and_revoke_guests(store, manager, data_dir, session_id, cause, None, None)
+        .await
+        .map_err(|miss| miss.detail)
+}
+
+/// Writes grant token ids that an earlier end could not put on the pending
+/// list. The request is already denied, so this is the only copy of those ids.
+pub(crate) fn save_unlisted_revocations(data_dir: &Path, tokens: &[TokenId]) -> Result<(), String> {
+    keep_pending(data_dir, tokens)
+        .map_err(|error| format!("pending revocations not saved: {error}"))
 }
 
 /// [`settle_and_revoke`], and it tells `guests` that each grant of this session is revoked.
@@ -174,7 +216,7 @@ pub(crate) async fn settle_and_revoke_guests(
     cause: &str,
     host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
-) -> Result<(), String> {
+) -> Result<(), SettleMiss> {
     let reason = format!("instance ended: {cause}");
     for request in store.list_session_pending(session_id).await {
         // Fails only if the request left Pending after the listing; a grant
@@ -234,15 +276,17 @@ pub(crate) async fn settle_and_revoke_guests(
             }
         }
     }
-    match (unsaved, kept, data_dir.is_some()) {
-        (None, Ok(()), _) => Ok(()),
-        (Some(error), Ok(()), false) => Err(format!("{error}")),
-        (Some(error), Ok(()), true) => Err(format!("{error}; kept in pending revocations")),
-        (None, Err(list), _) => Err(format!("pending revocations not saved: {list}")),
+    let detail = match (&unsaved, &kept, data_dir.is_some()) {
+        (None, Ok(()), _) => return Ok(()),
+        (Some(error), Ok(()), false) => format!("{error}"),
+        (Some(error), Ok(()), true) => format!("{error}; kept in pending revocations"),
+        (None, Err(list), _) => format!("pending revocations not saved: {list}"),
         (Some(error), Err(list), _) => {
-            Err(format!("{error}; pending revocations not saved: {list}"))
+            format!("{error}; pending revocations not saved: {list}")
         }
-    }
+    };
+    let unlisted = if kept.is_err() { tokens } else { Vec::new() };
+    Err(SettleMiss { detail, unlisted })
 }
 
 #[cfg(unix)]
@@ -283,16 +327,13 @@ mod tests {
         state_over(Arc::new(saved.await.unwrap()), SigningKey::from_bytes(key))
     }
 
-    /// The store's replacement of its saved list cannot be renamed over a
-    /// folder, so every revoke save of the Home at `dir` fails until
-    /// [`unblock_store`] moves that folder aside.
     fn block_store(dir: &Path) {
-        std::fs::create_dir(capability_store_dir(dir).join("revoked_tokens")).unwrap();
+        std::fs::create_dir(capability_store_dir(dir).join("revoked_tokens.tmp")).unwrap();
     }
 
     fn unblock_store(dir: &Path) {
         let store = capability_store_dir(dir);
-        std::fs::rename(store.join("revoked_tokens"), store.join("blocked")).unwrap();
+        std::fs::rename(store.join("revoked_tokens.tmp"), store.join("blocked")).unwrap();
     }
 
     fn pending_list(dir: &Path) -> Vec<TokenId> {
@@ -419,7 +460,7 @@ mod tests {
             .validate(token, session, Action::Write, &resource, None)
             .await
     }
-    #[cfg(unix)]
+
     #[tokio::test]
     async fn settle_and_revoke_settles_only_the_named_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -458,7 +499,7 @@ mod tests {
         let b_check = validate(&state, "session-b", &b_token).await;
         assert_eq!(b_check, Ok(()), "B token still live");
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 2 row 1. A revoke whose save fails is returned to the
     /// caller; the token is refused in this process, its request still
     /// settles, and its id is kept in the pending revocation list. The saved
@@ -514,7 +555,7 @@ mod tests {
             );
         }
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 2 row 2. A start applies the pending list and keeps it
     /// while the store still cannot save; the first start whose saves
     /// succeed clears it. From then the saved store alone refuses the token,
@@ -612,41 +653,34 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
-        use std::io::Read;
-        use std::os::unix::ffi::OsStrExt;
-        use std::time::{Duration, Instant};
+        // 30s supervisor (5s kill); 15s (<30s) bounds poll waits (dir lock blocks; outer guards).
+        let (m, ms) = ("ELASTOS_SETTLE_W", std::time::Duration::from_millis);
+        if std::env::var(m).ok() != Some(std::os::unix::process::parent_id().to_string()) {
+            use {elastos_provider_fence::GroupChild as G, std::fs::*, tokio::time::timeout as t};
+            let (f, p) = (tempfile::NamedTempFile::new().unwrap(), std::process::id());
+            let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
+            let (o, g) = (f.reopen().unwrap(), || read_to_string(f.path()));
+            c.arg("list_and_the_store").env(m, p.to_string());
+            c.stdout(o.try_clone().unwrap()).stderr(o);
+            let mut ch = G::new(c.process_group(0).spawn().unwrap());
+            let Ok(Ok(st)) = t(ms(30_000), ch.wait()).await else {
+                let k = (ch.start_kill(), t(ms(5_000), ch.wait()).await);
+                panic!("30s:{k:?}\n{}", g().unwrap_or_default());
+            };
+            let out = g().unwrap_or_default();
+            return assert!(st.success() && out.contains("1 passed"), "{st:?}\n{out}");
+        }
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();
         let state = saved_state(dir.path(), &key).await;
         let (_, _, token) = seed(&state, "session-a").await;
-        // The store's save opens this name to write it; as a FIFO it holds
-        // the save there until it is opened to read.
-        let fifo = capability_store_dir(dir.path()).join("revoked_tokens.tmp");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let pending = state.pending_store.clone();
-        let manager = state.capability_manager.clone();
-        let home = dir.path().to_path_buf();
-        let end = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(settle_and_revoke(
-                &pending,
-                &manager,
-                Some(&home),
-                "session-a",
-                "trapped",
-            ))
-        });
-        let start = Instant::now();
-        while !pending_list(dir.path()).contains(token.id())
-            && start.elapsed() < Duration::from_secs(5)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!end.is_finished(), "the end is held in the store save");
+        let lk = std::fs::File::open(capability_store_dir(dir.path())).unwrap();
+        let (dl, _) = (std::time::Instant::now() + ms(15_000), lk.lock().unwrap());
+        let sl = || (std::thread::sleep(ms(10)), std::time::Instant::now() >= dl).1;
+        let (h, f) = (dir.path().to_owned(), tokio::runtime::Runtime::new);
+        let end = std::thread::spawn(move || f().unwrap().block_on(settle_session_a(&state, &h)));
+        while !pending_list(dir.path()).contains(token.id()) && !end.is_finished() && !sl() {}
+        assert!(pending_list(dir.path()).contains(token.id()) && !end.is_finished());
         let crashed = tempfile::tempdir().unwrap();
         let copy = capability_store_dir(crashed.path());
         std::fs::create_dir_all(&copy).unwrap();
@@ -656,10 +690,9 @@ mod tests {
                 std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
             }
         }
-        let mut written = Vec::new();
-        let mut save = std::fs::File::open(&fifo).unwrap();
-        save.read_to_end(&mut written).unwrap();
-        let settled = end.join().unwrap();
+        let _ = (drop(lk), (0..).find(|_| end.is_finished() || sl()));
+        let settled = end.is_finished().then(|| end.join().unwrap()).expect("15s");
+        assert_eq!(settled, Ok(()), "the store save completes once unblocked");
 
         let saved_alone = store_only(crashed.path(), &key).await;
         let alone = validate(&saved_alone, "session-a", &token).await;
@@ -671,13 +704,13 @@ mod tests {
             Err(ValidationError::TokenRevoked),
             "refused after a crash between the list and the store save"
         );
-        let left = pending_list(dir.path());
-        match settled {
-            Ok(()) => assert_eq!(left, Vec::new(), "a saved revoke leaves the list"),
-            Err(_) => assert_eq!(left, vec![*token.id()], "an unsaved one stays"),
-        }
+        assert_eq!(
+            pending_list(dir.path()),
+            Vec::new(),
+            "a saved revoke leaves the list"
+        );
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 3 row 2. The pending list holds at most [`PENDING_CAP`]
     /// ids, each once. An id already listed takes no room. An end whose ids
     /// do not fit is reported as not settled and leaves the list as it was,
@@ -740,7 +773,7 @@ mod tests {
             assert!(saved.is_token_revoked(id).await, "the store saved {id}");
         }
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 3 row 3. A start applies the list in one pass. An id the
     /// saved store already holds costs no store save and leaves the list; an
     /// id listed twice is applied once, and it stays listed while its save
@@ -753,8 +786,6 @@ mod tests {
         store.await.unwrap().revoke_token(held).await.unwrap();
         let list = format!("{held}\n{lacked}\n{lacked}\n");
         std::fs::write(pending_list_path(dir.path()), list).unwrap();
-        // The store's save writes this name first; as a folder it fails
-        // every save while the saved list still loads.
         std::fs::create_dir(capability_store_dir(dir.path()).join("revoked_tokens.tmp")).unwrap();
 
         let started = open_capability_store(dir.path()).await.unwrap();

@@ -913,6 +913,10 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
             .expect("the crates directory"),
     )
     .expect("the crates directory exists");
+    // build_cmd.rs compiles the componentizer's signer through #[path].
+    // Only that module has a census key outside crates/.
+    const SIGNER: &str = "tools/componentize/src/sign.rs";
+    let workspace = crates.parent().expect("the workspace directory");
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
@@ -926,11 +930,16 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut sources = BTreeMap::new();
     while let Some(path) = queue.pop() {
         let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
-        let file = path
-            .strip_prefix(&crates)
-            .expect("under the crates directory")
-            .to_string_lossy()
-            .replace('\\', "/");
+        // Compare relative components so the slash-separated key is never
+        // interpreted as part of a Windows verbatim path.
+        let file = if path.strip_prefix(workspace).ok() == Some(Path::new(SIGNER)) {
+            format!("../{SIGNER}")
+        } else {
+            path.strip_prefix(&crates)
+                .expect("under the crates directory")
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
         if sources.contains_key(&file) {
             continue;
         }
@@ -943,6 +952,71 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         sources.insert(file, text);
     }
     sources
+}
+
+#[test]
+fn explicit_paths_are_native_before_the_file_lookup() {
+    let dir = fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+        .unwrap()
+        .join("src");
+    let workspace = dir.ancestors().nth(3).unwrap();
+    let signer = workspace
+        .join("tools")
+        .join("componentize")
+        .join("src")
+        .join("sign.rs");
+    let relative = "../../../tools/./componentize//src/sign.rs";
+    assert_eq!(
+        source_path(&dir, relative).unwrap().as_os_str(),
+        signer.as_os_str()
+    );
+    let helper = dir.join("Helpers").join("myHelper").join("UPPER.rs");
+    assert_eq!(
+        source_path(&dir, "./Helpers//myHelper/./UPPER.rs")
+            .unwrap()
+            .as_os_str(),
+        helper.as_os_str()
+    );
+    assert_eq!(source_path(&dir, "build_cmd.rs/../main.rs"), None);
+}
+
+#[test]
+fn explicit_sources_stop_at_the_volume_root() {
+    let signer = fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/componentize/src/sign.rs"),
+    )
+    .unwrap();
+    let root = signer.ancestors().last().unwrap();
+    let relative = Path::new("..").join(signer.strip_prefix(root).unwrap());
+    assert_eq!(explicit_source(root, relative.to_str().unwrap()), None);
+}
+
+#[test]
+fn explicit_sources_resolve_to_the_canonical_signer() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // canonicalize gives us a verbatim source path on Windows.
+    let from = fs::canonicalize(manifest.join("src/build_cmd.rs")).unwrap();
+    let signer = fs::canonicalize(manifest.join("../../tools/componentize/src/sign.rs")).unwrap();
+    let module = r#"#[path = "../../../tools/componentize/src/sign.rs"]
+mod sign;"#;
+    let include = r#"include!("../../../tools/componentize/src/sign.rs");"#;
+    for declaration in [module, include] {
+        assert_eq!(
+            children(&from, declaration),
+            std::slice::from_ref(&signer),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn production_sources_include_the_shared_component_signer() {
+    // elastos-server/src/build_cmd.rs imports this module with #[path].
+    let signer = include_str!("../../../tools/componentize/src/sign.rs").replace("\r\n", "\n");
+    assert_eq!(
+        production_sources()["../tools/componentize/src/sign.rs"],
+        without_test_items(&signer)
+    );
 }
 
 /// Every module file and included file one source names.
@@ -971,8 +1045,7 @@ fn children(path: &Path, text: &str) -> Vec<PathBuf> {
         let rest = &text[at + "include!(".len()..];
         if let Some(relative) = quoted(rest) {
             if relative.ends_with(".rs") {
-                let candidate = dir.join(relative);
-                if candidate.is_file() {
+                if let Some(candidate) = explicit_source(dir, &relative) {
                     found.push(candidate);
                 }
             }
@@ -1008,14 +1081,36 @@ fn module_decl(line: &str) -> Option<&str> {
     Some(&name[..end])
 }
 
+/// A canonical Windows directory can be verbatim. Give the OS native
+/// components and resolve a link before stepping to its parent.
+fn source_path(dir: &Path, relative: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut path = dir.to_owned();
+    for part in Path::new(relative).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !path.is_dir() {
+                    return None;
+                }
+                path = fs::canonicalize(path).ok()?.parent()?.to_owned();
+            }
+            _ => path.push(part),
+        }
+    }
+    Some(path)
+}
+
+fn explicit_source(dir: &Path, relative: &str) -> Option<PathBuf> {
+    let path = fs::canonicalize(source_path(dir, relative)?).ok()?;
+    path.is_file().then_some(path)
+}
+
 /// The file a `mod name;` or `#[path]` declaration names.
 fn resolve_module(from: &Path, name: &str, path_attr: Option<&str>) -> Option<PathBuf> {
     let dir = from.parent()?;
-    if let Some(attr) = path_attr {
-        let candidate = dir.join(attr);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    if let Some(candidate) = path_attr.and_then(|attr| explicit_source(dir, attr)) {
+        return Some(candidate);
     }
     let base = from.file_name()?.to_string_lossy();
     let root = if base == "lib.rs" || base == "main.rs" || base == "mod.rs" {
@@ -1221,4 +1316,97 @@ fn production() { component.start_resident(&handle); }
 fn census_source_cannot_supply_its_own_spawn_site() {
     let own = include_str!("start_census_tests.rs");
     assert!(sites("start_census_tests.rs", own).is_empty());
+}
+
+// The source mask removes test code, comments and literals. Count calls in the
+// entire module as well as in the one body that owns each gate. This catches
+// extra callers, including a qualified Runtime::load_dev_unsigned_component.
+fn paid_loads_checked(code: &str) -> bool {
+    let code: String = code.split_whitespace().collect();
+    let body = |name: &str| {
+        let start = code.find(&format!("fn{name}("))?;
+        let open = start + code[start..].find('{')?;
+        Some(&code[open..skip_braced(code.as_bytes(), open)])
+    };
+    let gate = ".enforce_capsule_access_gate(";
+    let agent = "PAID_AGENT_REFUSAL";
+    let access = "manifest.access.is_some()";
+    let dev = "load_dev_unsigned_component(";
+    let load = "load_admitted(";
+    let sealed = "load_admitted_sealed(";
+    let bounded = "BOUNDED_V2_REFUSAL";
+    let ordered = |name, before: &str, after: &str| {
+        body(name).is_some_and(|text| {
+            matches!((text.find(before), text.find(after)), (Some(a), Some(b)) if a < b)
+                && text.matches(after).count() == 1
+        })
+    };
+    let signer = "run_signer";
+    let resident = "start_resident_by_bundle_observed";
+    let admitted = "run_local_admitted_mode";
+    let bounded_start = "start_by_bundle";
+    code.matches(dev).count() == 2 // definition and one call
+        && code.matches(load).count() == 4
+        && code.matches(sealed).count() == 1
+        && ordered(admitted, access, agent)
+        && ordered(admitted, agent, ".run_signer(")
+        && ordered(signer, "admitted_launch&&manifest.access.is_some()", agent)
+        && ordered(signer, agent, gate)
+        && ordered(signer, gate, dev)
+        && ordered(signer, gate, load)
+        && ordered("load_dev_unsigned_component", "UnsignedCapsules::Allowed", load)
+        && ordered(resident, gate, access)
+        && ordered(resident, access, load)
+        && ordered(bounded_start, bounded, sealed)
+        && ordered(bounded_start, bounded, load)
+}
+
+#[test]
+fn census_paid_loads_run_the_access_gate_before_load_admitted() {
+    let sources = production_sources();
+    let runtime = code_only(&sources["elastos-server/src/runtime.rs"]);
+    assert!(paid_loads_checked(&runtime));
+}
+
+#[test]
+fn paid_census_rejects_an_extra_unsigned_caller() {
+    let sources = production_sources();
+    let runtime = code_only(&sources["elastos-server/src/runtime.rs"]);
+    assert!(paid_loads_checked(&runtime));
+    for extra in [
+        "load_dev_unsigned_component",
+        "load_admitted_sealed",
+        "load_admitted",
+    ] {
+        let planted = format!("{runtime}\nfn other() {{ self.{extra}(); }}");
+        assert!(!paid_loads_checked(&planted), "{extra}");
+    }
+    for (name, word) in [
+        ("run_local_admitted_mode", "manifest.access.is_some()"),
+        ("run_local_admitted_mode", "PAID_AGENT_REFUSAL"),
+        ("run_local_admitted_mode", ".run_signer("),
+        ("run_signer", "admitted_launch && manifest.access.is_some()"),
+        ("run_signer", "PAID_AGENT_REFUSAL"),
+        ("run_signer", ".enforce_capsule_access_gate("),
+        ("run_signer", "load_dev_unsigned_component("),
+        ("load_dev_unsigned_component", "UnsignedCapsules::Allowed"),
+        (
+            "start_resident_by_bundle_observed",
+            ".enforce_capsule_access_gate(",
+        ),
+        (
+            "start_resident_by_bundle_observed",
+            "manifest.access.is_some()",
+        ),
+        ("start_by_bundle", "BOUNDED_V2_REFUSAL"),
+        ("start_by_bundle", "load_admitted_sealed("),
+        ("start_by_bundle", "load_admitted("),
+    ] {
+        let start = runtime.find(&format!("fn {name}(")).unwrap();
+        let at = start + runtime[start..].find(word).unwrap();
+        let mut moved = runtime.clone();
+        moved.replace_range(at..at + word.len(), "");
+        moved.push_str(&format!("\nfn elsewhere() {{ {word} }}"));
+        assert!(!paid_loads_checked(&moved), "{name}: {word}");
+    }
 }

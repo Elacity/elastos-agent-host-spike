@@ -11,6 +11,14 @@ const assertionValues = {
   stop_whole_engine_exit: "boolean", stop_runtime_unchanged: "boolean",
   engine_running_status: ["passed", "failed"], engine_stopped_status: ["passed", "failed"],
 };
+const engineControlReasons = ["no_engine", "engine_changed", "wrong_file", "wrong_owner", "engine_open", "control_failed"];
+export function publicEngineControlReason(reason) {
+  return engineControlReasons.includes(reason) ? reason : "invalid";
+}
+export function engineControlFailureLine(action, reason) {
+  const stage = action === "engine_stopped" ? "engine_stopped" : "engine_running";
+  return `engine control ${stage} ${publicEngineControlReason(reason)}`;
+}
 function safeObservation(check, value) {
   const type = Object.hasOwn(assertionValues, check) ? assertionValues[check] : null;
   if (type === "boolean" && typeof value === "boolean") return value;
@@ -91,7 +99,7 @@ export function observeModelRequests(page, currentCheck, print = console.log) {
 
 // Public proof uses fixed failure codes. Detailed browser errors belong to Home.
 export function publicJourneyFailure(error, stage, subcheck) {
-  const failure_stage = ["sign_in", "model_package_admission", "engine_absent_refusal", "installed_runtime_reply", "memory_refusal", "finite_resource_lifecycle", "finite_home_recovery", "model_stop_get_different", "model_interrupted_get_retry"].includes(stage) ? stage : "journey";
+  const failure_stage = ["sign_in", "model_package_admission", "engine_absent_refusal", "installed_runtime_reply", "engine_box_observation", "memory_refusal", "finite_resource_lifecycle", "finite_home_recovery", "model_stop_get_different", "model_interrupted_get_retry"].includes(stage) ? stage : "journey";
   const failure = error instanceof ModelUnavailable ? "model_unavailable" :
     error?.message?.includes("ERR_BLOCKED_BY_RESPONSE") ? "frame_blocked" :
     error?.name === "TimeoutError" ? "timeout" :
@@ -112,7 +120,9 @@ export function publicJourneyFailure(error, stage, subcheck) {
     observed: safeObservation(check, error.journeyActual),
     expected: safeObservation(check, error.journeyExpected),
   } : {};
-  return { failure_stage, failure, ...(failure_check ? { failure_check } : {}), ...detail };
+  const reason = ["engine_running_status", "engine_stopped_status"].includes(check) && error?.engineControlReason != null
+    ? { engine_control_reason: publicEngineControlReason(error.engineControlReason) } : {};
+  return { failure_stage, failure, ...(failure_check ? { failure_check } : {}), ...detail, ...reason };
 }
 
 // The Python runner sets HOME to the isolated fixture for every journey.

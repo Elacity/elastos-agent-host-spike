@@ -3,7 +3,7 @@ use super::{
     wipe::WipeReport, EnclaveError as E, EnclaveId, EnclaveKey, EnclaveKeyId,
     EnclaveRelPath as Rel, EnclaveStore,
 };
-use disk::{Root, SlotDisk};
+use disk::{Root, SlotDisk, SlotMark};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -53,6 +53,10 @@ impl EnclaveHandle {
             _ => Err(E::Closed),
         }
     }
+    /// Run this while the slot cannot be closed.
+    pub fn while_open<T>(&self, run: impl FnOnce() -> T) -> Res<T> {
+        self.access(|_, _| Ok(run()))
+    }
     pub fn read_file(&self, path: &Rel) -> Res<Zeroizing<Vec<u8>>> {
         self.access(|s, k| s.read_file(k, path))
     }
@@ -81,13 +85,15 @@ struct Slots {
     retired: BTreeMap<EnclaveId, Res<ShutdownReceipt>>,
     order: VecDeque<EnclaveId>,
     // Failed wipes still consume capacity, even after their result expires.
-    failed: usize,
+    // `None` for a slot that is removed and only lacks the disk's confirmation.
+    failed: BTreeMap<EnclaveId, Option<SlotMark>>,
 }
 impl Slots {
-    fn retire(&mut self, id: &EnclaveId, result: Res<ShutdownReceipt>) {
+    fn retire(&mut self, id: &EnclaveId, slot: SlotMark, result: Res<ShutdownReceipt>) {
         self.live.remove(id);
-        if result.is_err() {
-            self.failed += 1;
+        if let Err(error) = &result {
+            let left = (*error != E::RemovalUnconfirmed).then_some(slot);
+            self.failed.insert(id.clone(), left);
         }
         if self.order.len() == MAX_SHUTDOWN_RESULTS {
             let oldest = self.order.pop_front().expect("full shutdown history");
@@ -101,12 +107,19 @@ impl Slots {
 pub struct EnclaveManager {
     root: Root,
     slots: Mutex<Slots>,
+    /// One failed wipe is tried again at a time.
+    retrying: Mutex<()>,
+    #[cfg(test)]
+    retry_pause: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 impl EnclaveManager {
     pub fn new(data_dir: &Path) -> Res<Self> {
         Ok(Self {
             root: Root::open(data_dir)?,
             slots: Mutex::default(),
+            retrying: Mutex::default(),
+            #[cfg(test)]
+            retry_pause: Mutex::default(),
         })
     }
     pub fn create_enclave(&self, id: EnclaveId) -> Res<EnclaveHandle> {
@@ -115,10 +128,11 @@ impl EnclaveManager {
         if slots.closed {
             return Err(E::Closed);
         }
-        if slots.live.contains_key(&id) || slots.retired.contains_key(&id) {
+        let used = slots.live.contains_key(&id) || slots.retired.contains_key(&id);
+        if used || slots.failed.contains_key(&id) {
             return Err(E::UnsafeSlot("duplicate enclave id"));
         }
-        if slots.live.len() + slots.failed >= MAX_ACTIVE_ENCLAVES {
+        if slots.live.len() + slots.failed.len() >= MAX_ACTIVE_ENCLAVES {
             return Err(E::LimitExceeded("active enclaves".into()));
         }
         let key = EnclaveKey::generate()?;
@@ -136,7 +150,8 @@ impl EnclaveManager {
         })
     }
     /// Repeated calls return the original result while it is among the latest
-    /// 256 shutdowns. After eviction the ID is available for a new slot.
+    /// 256 shutdowns. After eviction the ID is available for a new slot, unless
+    /// its wipe still fails.
     pub fn shutdown_enclave(&self, id: &EnclaveId) -> Res<ShutdownReceipt> {
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let Some(slot) = slots.live.get(id).cloned() else {
@@ -145,6 +160,66 @@ impl EnclaveManager {
         slot.closing.store(true, SeqCst);
         drop(slots);
         self.shutdown_slot(id, &slot)
+    }
+
+    /// Try a failed wipe again, as a Home start does with a slot nobody holds.
+    /// Once this Home stops, that is left to the next one.
+    pub fn wipe_again(&self, id: &EnclaveId) -> Res<()> {
+        let _one = self.retrying.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = || self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots().closed {
+            return Err(E::Closed);
+        }
+        let Some(left) = slots().failed.get(id).copied() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(pause) = self.retry_pause.lock().unwrap().take() {
+            pause.wait();
+            pause.wait();
+        }
+        let result = match left {
+            None => self.root.confirm_removal(id),
+            // Only the very same folder counts, not another one of that name.
+            Some(slot) => self.root.recover(id, slot),
+        };
+        match &result {
+            Ok(()) => drop(slots().failed.remove(id)),
+            Err(E::RemovalUnconfirmed) => drop(slots().failed.insert(id.clone(), None)),
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn failed_wipes(&self) -> Vec<EnclaveId> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.failed.keys().cloned().collect()
+    }
+
+    /// Whether this slot still holds its place because its wipe failed.
+    pub fn is_unwiped(&self, id: &EnclaveId) -> bool {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.failed.contains_key(id)
+    }
+
+    /// Whether there is a free place now. With every place taken, try failed
+    /// wipes until one gives its place back.
+    pub fn free_a_place(&self) -> bool {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.live.len() + slots.failed.len() < MAX_ACTIVE_ENCLAVES {
+            return true;
+        }
+        // Read under the same lock. One that somebody else wiped since counts.
+        let failed: Vec<_> = slots.failed.keys().cloned().collect();
+        drop(slots);
+        failed.iter().any(|id| self.wipe_again(id).is_ok())
+    }
+
+    /// Give back the place of every failed wipe that works by now.
+    pub fn retry_failed_wipes(&self) {
+        for id in self.failed_wipes() {
+            let _ = self.wipe_again(&id);
+        }
     }
 
     // Always release the table lock before waiting for a slot's writer.
@@ -160,6 +235,7 @@ impl EnclaveManager {
         };
         drop(key);
         drop(store);
+        let mark = disk.mark();
         let mut report = WipeReport::default();
         let result = disk.wipe(&self.root, id, &mut report);
         let result = result.map(|()| ShutdownReceipt {
@@ -172,7 +248,7 @@ impl EnclaveManager {
         self.slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retire(id, result.clone());
+            .retire(id, mark, result.clone());
         drop(state);
         tracing::info!(enclave_id = %id, key_id = slot.key_id.as_str(),
             files_wiped = report.files_wiped, bytes_overwritten = report.bytes_overwritten,
@@ -181,6 +257,8 @@ impl EnclaveManager {
         result
     }
     /// Permanently close admission and wipe every slot published before closure.
+    /// A retry that is at work ends first, and no other begins, so nothing of
+    /// this Home still writes when its host lock is released.
     pub fn shutdown_all(&self) -> Vec<(EnclaveId, Res<ShutdownReceipt>)> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots.closed = true;
@@ -189,12 +267,15 @@ impl EnclaveManager {
             slot.closing.store(true, SeqCst);
         }
         drop(slots);
-        live.into_iter()
+        let wiped = live
+            .into_iter()
             .map(|(id, slot)| {
                 let result = self.shutdown_slot(&id, &slot);
                 (id, result)
             })
-            .collect()
+            .collect();
+        drop(self.retrying.lock().unwrap_or_else(|e| e.into_inner()));
+        wiped
     }
 }
 impl Drop for EnclaveManager {
@@ -231,6 +312,7 @@ pub(super) mod disk {
         #[cfg(test)]
         pub(super) before_store: Option<Box<dyn Fn() -> Res<()> + Send + Sync>>,
     }
+    pub(super) type SlotMark = FileIdentity;
     pub(super) struct SlotDisk {
         fd: OwnedFd,
         slot_id: FileIdentity,
@@ -296,6 +378,13 @@ pub(super) mod disk {
         }
         fn pinned(&self) -> Res<&OwnedFd> {
             self.fd.get().ok_or(E::NotFound)
+        }
+        pub(super) fn recover(&self, id: &EnclaveId, slot: SlotMark) -> Res<()> {
+            crate::enclave::recovery::recover_slot(self.pinned()?, id, slot)
+        }
+        pub(super) fn confirm_removal(&self, id: &EnclaveId) -> Res<()> {
+            let name = CString::new(id.as_str()).map_err(|_| E::InvalidEnclaveId)?;
+            confirm_removal(self.pinned()?, &name)
         }
         pub(super) fn create(&self, id: &EnclaveId) -> Res<(EnclaveStore, SlotDisk)> {
             check_home(fstat(&self.home)?)?;
@@ -402,6 +491,9 @@ pub(super) mod disk {
     }
 
     impl SlotDisk {
+        pub(super) fn mark(&self) -> SlotMark {
+            self.slot_id
+        }
         pub(super) fn wipe(self, root: &Root, id: &EnclaveId, report: &mut WipeReport) -> Res<()> {
             *report =
                 wipe_enclave_slot_contents(&self.fd, self.slot_id, LOCK).inspect_err(|_| {
@@ -431,6 +523,7 @@ mod disk {
     }
     pub(super) struct Root;
     pub(super) struct SlotDisk;
+    pub(super) type SlotMark = ();
     impl Root {
         pub(super) fn open(_: &Path) -> Res<Self> {
             Err(E::UnsupportedPlatform)
@@ -438,8 +531,15 @@ mod disk {
         pub(super) fn create(&self, _: &EnclaveId) -> Res<(EnclaveStore, SlotDisk)> {
             Err(E::UnsupportedPlatform)
         }
+        pub(super) fn recover(&self, _: &EnclaveId, _: SlotMark) -> Res<()> {
+            Err(E::UnsupportedPlatform)
+        }
+        pub(super) fn confirm_removal(&self, _: &EnclaveId) -> Res<()> {
+            Err(E::UnsupportedPlatform)
+        }
     }
     impl SlotDisk {
+        pub(super) fn mark(&self) -> SlotMark {}
         pub(super) fn wipe(self, _: &Root, _: &EnclaveId, _: &mut WipeReport) -> Res<()> {
             Err(E::UnsupportedPlatform)
         }
@@ -780,6 +880,147 @@ mod tests {
         assert_eq!(std::fs::read_dir(home.path().join("enclaves"))?.count(), 0);
         Ok(())
     }
+    /// Home removed the slot itself, so only the disk's word is missing. A slot
+    /// that went away for another reason stays failed.
+    #[test]
+    fn a_removal_the_disk_did_not_confirm_is_confirmed_later() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        let (removed, moved) = (EnclaveId::parse("removed")?, EnclaveId::parse("moved")?);
+        manager.create_enclave(removed.clone())?;
+        crate::enclave::wipe::FAIL_LAST_SYNC.set(true);
+        assert_eq!(
+            manager.shutdown_enclave(&removed),
+            Err(E::RemovalUnconfirmed)
+        );
+        assert!(!home.path().join("enclaves/removed").exists());
+        manager.wipe_again(&removed)?;
+        manager.create_enclave(moved.clone())?;
+        std::fs::rename(home.path().join("enclaves/moved"), home.path().join("away"))?;
+        assert!(manager.shutdown_enclave(&moved).is_err());
+        assert_eq!(manager.wipe_again(&moved), Err(E::NotFound));
+        // Something else of that name is not this slot. It is left alone.
+        let place = home.path().join("enclaves/moved");
+        std::fs::create_dir(&place)?;
+        std::fs::write(place.join("kept"), b"kept")?;
+        let changed = Err(E::UnsafeSlot("entry changed"));
+        assert_eq!(manager.wipe_again(&moved), changed);
+        assert_eq!(std::fs::read(place.join("kept"))?, b"kept");
+        std::fs::remove_dir_all(&place)?;
+        std::fs::write(&place, b"kept")?;
+        assert_eq!(manager.wipe_again(&moved), changed);
+        assert_eq!(std::fs::read(&place)?, b"kept");
+        assert!(manager.is_unwiped(&moved));
+        // The slot itself is wiped once it is back.
+        std::fs::remove_file(&place)?;
+        std::fs::rename(home.path().join("away"), &place)?;
+        manager.wipe_again(&moved)?;
+        assert!(!place.exists() && !manager.is_unwiped(&moved));
+        Ok(())
+    }
+
+    /// Two callers try the same failed wipe at once: both find it done, and its
+    /// place is free. Its id is not given out while the wipe still fails.
+    #[test]
+    fn two_retries_of_one_failed_wipe_do_not_disturb_each_other() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        let (area, away) = (home.path().join("enclaves"), home.path().join("away"));
+        for i in 0..50 {
+            let id = EnclaveId::parse(&format!("slot{i}"))?;
+            manager.create_enclave(id.clone())?;
+            std::fs::rename(area.join(id.as_str()), &away)?;
+            assert!(manager.shutdown_enclave(&id).is_err());
+            manager.slots.lock().unwrap().retired.clear();
+            assert_eq!(
+                manager.create_enclave(id.clone()).err(),
+                Some(E::UnsafeSlot("duplicate enclave id"))
+            );
+            std::fs::rename(&away, area.join(id.as_str()))?;
+            let start = std::sync::Barrier::new(2);
+            let retry = || {
+                start.wait();
+                manager.wipe_again(&id)
+            };
+            let both = std::thread::scope(|scope| {
+                let (one, two) = (scope.spawn(retry), scope.spawn(retry));
+                (one.join().unwrap(), two.join().unwrap())
+            });
+            assert_eq!(both, (Ok(()), Ok(())), "{i}");
+            assert!(!manager.is_unwiped(&id));
+        }
+        Ok(())
+    }
+
+    /// Slots whose folders were out of reach when they ended, and are back now.
+    fn failed_slots(manager: &EnclaveManager, home: &Path, names: &[String]) -> anyhow::Result<()> {
+        let (area, away) = (home.join("enclaves"), home.join("away"));
+        for name in names {
+            let id = EnclaveId::parse(name)?;
+            manager.create_enclave(id.clone())?;
+            std::fs::rename(area.join(name), &away)?;
+            assert!(manager.shutdown_enclave(&id).is_err());
+            std::fs::rename(&away, area.join(name))?;
+        }
+        Ok(())
+    }
+
+    /// Two starts find every place taken. The first frees one and has not taken
+    /// it yet when the second looks: the second may try too, and gets a place.
+    #[test]
+    fn a_place_that_another_start_freed_counts_too() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        let names: Vec<_> = (0..MAX_ACTIVE_ENCLAVES)
+            .map(|i| format!("slot{i}"))
+            .collect();
+        failed_slots(&manager, home.path(), &names)?;
+        let start = |id: &str| manager.create_enclave(EnclaveId::parse(id).unwrap()).err();
+        let taken = Some(E::LimitExceeded("active enclaves".into()));
+        assert_eq!((start("one"), start("two")), (taken.clone(), taken.clone()));
+        assert!(manager.free_a_place());
+        assert_eq!(manager.failed_wipes().len(), MAX_ACTIVE_ENCLAVES - 1);
+        assert!(manager.free_a_place());
+        assert_eq!((start("one"), start("two")), (None, taken));
+        assert!(manager.free_a_place());
+        assert_eq!(start("two"), None);
+        Ok(())
+    }
+
+    /// Home stops while a failed wipe is tried again. It waits for that one, and
+    /// the next is left for the next Home.
+    #[test]
+    fn a_stopping_home_waits_for_one_retry_and_begins_no_other() -> anyhow::Result<()> {
+        let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir()?;
+        let manager = EnclaveManager::new(home.path())?;
+        failed_slots(&manager, home.path(), &["a".into(), "b".into()])?;
+        let slot = |name: &str| home.path().join("enclaves").join(name).exists();
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        *manager.retry_pause.lock().unwrap() = Some(pause.clone());
+        std::thread::scope(|scope| {
+            scope.spawn(|| manager.retry_failed_wipes());
+            pause.wait();
+            let stop = scope.spawn(|| {
+                manager.shutdown_all();
+                (slot("a"), slot("b"))
+            });
+            while !manager.slots.lock().unwrap().closed {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let stopped_early = stop.is_finished();
+            pause.wait();
+            assert!(!stopped_early, "Home stopped during a retry");
+            assert_eq!(stop.join().unwrap(), (false, true));
+        });
+        assert!(slot("b"));
+        Ok(())
+    }
+
     #[test]
     fn failed_wipe_stays_closed_and_shutdown_all_continues() -> anyhow::Result<()> {
         let _guard = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

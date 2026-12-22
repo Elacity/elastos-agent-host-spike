@@ -29,6 +29,7 @@ use elastos_common::{
     ManifestAsk, PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
     ELASTOS_BUS_V2_CONTRACT,
 };
+use elastos_compute::providers::ModuleBundle;
 use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
 use serde::de::Error as _;
@@ -82,6 +83,22 @@ pub const CLOSURE_MAX_MEMBERS: usize = 16;
 /// depth 1 and the bundles it pins at depth 2.
 pub const CLOSURE_MAX_DEPTH: usize = 4;
 
+/// Why a part of an app is refused. The app's signed module record pins the
+/// name and the SHA-256 of each part it may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartRefusal {
+    Changed,
+    Missing,
+    NotPinned,
+    OtherSigner,
+    /// The part's own record is damaged or belongs to other bytes.
+    BadRecord,
+    /// The app started without a publisher this Home accepts.
+    Unsigned,
+    BadFile,
+    TooLarge,
+}
+
 /// Why a bundle was not admitted. Each has one fixed code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundleRefusal {
@@ -129,6 +146,8 @@ pub enum BundleRefusal {
     StartFailed(String),
     /// The admitted resident name belongs to a first-party or installed component.
     ResidentNameReserved,
+    /// This app is installed, and another of its versions is the active one.
+    NotActiveVersion,
     /// A requirement's name has a character outside letters, digits, `.`,
     /// `_` and `-`, or is `.` or `..`.
     RequirementNameInvalid(String),
@@ -138,8 +157,19 @@ pub enum BundleRefusal {
     /// The bundle staged under a pin is called something else than the
     /// requirement that pins it. The text is the name the bundle carries.
     RequirementMismatch(String),
+    /// The very same files are installed as another publisher's app.
+    InstalledFromAnotherPublisher,
+    /// The stored files of an app carry another publisher's signature. The text
+    /// is the key of the publisher the app is from.
+    PublisherChanged(String),
+    /// Installing runs the app once, and a paid app runs only for a holder.
+    PaidAppNotInstallable,
+    /// An installed app has no storage that ends with a visit.
+    ClosedToVisitors,
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
+    /// An app asks for the saved data of another app. The text is the ask.
+    AsksForAnotherAppsData(String),
     /// A content manifest holds a field that passive content does not. The
     /// text is the field's key.
     ContentNotPassive(String),
@@ -155,14 +185,16 @@ pub enum BundleRefusal {
     /// The listing of a content's files would be longer than a launch
     /// serves. The number is its length in bytes.
     ContentListingTooLong(usize),
-    /// `record.json` names other bytes than the manifest entrypoint.
+    /// The module record names other bytes than the unsigned entrypoint.
     RecordHashMismatch,
-    /// `record.json`'s `creator_did` is not the signer of the bundle.
+    /// The module creator differs from the bundle signer.
     RecordCreatorMismatch,
     /// A Carrier bundle has no `record.json`.
     RecordMissing,
-    /// `record.json` is not an `elastos.module.v1` record.
+    /// The module record failed verification.
     RecordUnparsed(String),
+    /// A part of the app, a file `modules/<name>.wasm`, is refused by name.
+    Part { name: String, why: PartRefusal },
     /// A pin sits deeper than [`CLOSURE_MAX_DEPTH`].
     ClosureTooDeep,
     /// A pin reaches one bundle more than [`CLOSURE_MAX_MEMBERS`].
@@ -173,9 +205,28 @@ pub enum BundleRefusal {
         name: String,
         refusal: Box<BundleRefusal>,
     },
+    /// The holder does not pass the paid-item check. The text is the denial.
+    AccessDenied(String),
+    /// The paid-item check could not run. The text is the denial.
+    AccessUnavailable(String),
 }
 
 impl BundleRefusal {
+    /// What the owner can do, in one place for Home's window, for Inbox and for
+    /// the terminal. `None` where only the code is known.
+    pub(crate) fn advice(&self) -> Option<String> {
+        match self {
+            BundleRefusal::Requirement { refusal, .. } => refusal.advice(),
+            BundleRefusal::InstalledFromAnotherPublisher => Some("These files are installed from another publisher. Remove that app first. Its saved data stays.".into()),
+            // Removing the app would not help: the other publisher's app has a
+            // folder of its own, and there the saved data looks lost.
+            BundleRefusal::PublisherChanged(key) => Some(format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")),
+            BundleRefusal::PaidAppNotInstallable => Some("Home cannot install a paid app yet.".into()),
+            BundleRefusal::ClosedToVisitors => Some("Visitors cannot open installed apps on this Home.".into()),
+            _ => None,
+        }
+    }
+
     /// The fixed code of this refusal.
     pub fn code(&self) -> &'static str {
         match self {
@@ -197,10 +248,18 @@ impl BundleRefusal {
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
             BundleRefusal::ResidentNameReserved => "resident_name_reserved",
+            BundleRefusal::NotActiveVersion => "bundle_not_active_version",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
             BundleRefusal::AskTooWide(_) => "bundle_ask_too_wide",
+            BundleRefusal::AsksForAnotherAppsData(_) => "bundle_asks_for_another_apps_data",
+            BundleRefusal::InstalledFromAnotherPublisher => {
+                "bundle_installed_from_another_publisher"
+            }
+            BundleRefusal::PublisherChanged(_) => "bundle_publisher_changed",
+            BundleRefusal::PaidAppNotInstallable => "bundle_paid_app_not_installable",
+            BundleRefusal::ClosedToVisitors => "bundle_closed_to_visitors",
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
@@ -210,9 +269,21 @@ impl BundleRefusal {
             BundleRefusal::RecordCreatorMismatch => "bundle_record_creator_mismatch",
             BundleRefusal::RecordMissing => "bundle_record_missing",
             BundleRefusal::RecordUnparsed(_) => "bundle_record_unparsed",
+            BundleRefusal::Part { why, .. } => match why {
+                PartRefusal::Changed => "bundle_part_changed",
+                PartRefusal::Missing => "bundle_part_missing",
+                PartRefusal::NotPinned => "bundle_part_not_pinned",
+                PartRefusal::OtherSigner => "bundle_part_other_signer",
+                PartRefusal::BadRecord => "bundle_part_bad_record",
+                PartRefusal::Unsigned => "bundle_part_unsigned",
+                PartRefusal::BadFile => "bundle_part_bad_file",
+                PartRefusal::TooLarge => "bundle_part_too_large",
+            },
             BundleRefusal::ClosureTooDeep => "bundle_closure_too_deep",
             BundleRefusal::ClosureTooMany => "bundle_closure_too_many",
             BundleRefusal::Requirement { refusal, .. } => refusal.code(),
+            BundleRefusal::AccessDenied(_) => "access_denied",
+            BundleRefusal::AccessUnavailable(_) => "access_unavailable",
         }
     }
 }
@@ -260,6 +331,9 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
             BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
             BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
+            BundleRefusal::NotActiveVersion => {
+                write!(f, "{code}: Home has another version of this app installed")
+            }
             BundleRefusal::RequirementNameInvalid(name) => write!(f, "{code}: {name:?}"),
             BundleRefusal::RequirementUnpinned(name) => write!(f, "{code}: {name}"),
             BundleRefusal::RequirementMismatch(found) => {
@@ -267,6 +341,15 @@ impl fmt::Display for BundleRefusal {
                     f,
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
+            }
+            BundleRefusal::InstalledFromAnotherPublisher
+            | BundleRefusal::PublisherChanged(_)
+            | BundleRefusal::PaidAppNotInstallable
+            | BundleRefusal::ClosedToVisitors => {
+                write!(f, "{code}: {}", self.advice().unwrap_or_default())
+            }
+            BundleRefusal::AsksForAnotherAppsData(resource) => {
+                write!(f, "{code}: {resource:?} is not this app's own folder")
             }
             BundleRefusal::AskTooWide(resource) => {
                 write!(f, "{code}: the ask for {resource:?} covers a whole scheme")
@@ -286,7 +369,7 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::RecordHashMismatch => {
                 write!(
                     f,
-                    "{code}: record.json names other bytes than the binary it ships"
+                    "{code}: the module record names different entrypoint bytes"
                 )
             }
             BundleRefusal::RecordCreatorMismatch => {
@@ -296,6 +379,23 @@ impl fmt::Display for BundleRefusal {
                 write!(f, "{code}: a Carrier bundle has no record.json")
             }
             BundleRefusal::RecordUnparsed(why) => write!(f, "{code}: {why}"),
+            BundleRefusal::Part { name, why } => {
+                let said = match why {
+                    PartRefusal::Changed => "was changed after the app was signed",
+                    PartRefusal::Missing => "is missing",
+                    PartRefusal::NotPinned => "is not one the app's signature names",
+                    PartRefusal::OtherSigner => "was signed by someone else",
+                    PartRefusal::BadRecord => {
+                        "has a signature of its own that is damaged or does not fit it"
+                    }
+                    PartRefusal::Unsigned => "has no signature this Home accepts",
+                    PartRefusal::BadFile => "is not a file an app can load",
+                    PartRefusal::TooLarge => {
+                        "is empty or too large; one part may have 2 MiB and all parts 8 MiB"
+                    }
+                };
+                write!(f, "{code}: the app's part \"{name}\" {said}")
+            }
             BundleRefusal::ClosureTooDeep => {
                 write!(f, "{code}: a pin sits below depth {CLOSURE_MAX_DEPTH}")
             }
@@ -305,6 +405,9 @@ impl fmt::Display for BundleRefusal {
             // The inner refusal's text begins with the code they share.
             BundleRefusal::Requirement { name, refusal } => {
                 write!(f, "{refusal} (requirement {name})")
+            }
+            BundleRefusal::AccessDenied(why) | BundleRefusal::AccessUnavailable(why) => {
+                write!(f, "{code}: {why}")
             }
         }
     }
@@ -436,6 +539,52 @@ pub struct AcceptedSignature {
     pub file: Vec<u8>,
 }
 
+/// Whether each stored bundle still carries the very signature it was admitted
+/// with. The caller holds the lock under which signatures are stored.
+#[cfg(unix)]
+pub(crate) fn check_stored_signatures(
+    data_dir: &Path,
+    admitted: &[(String, AcceptedSignature)],
+) -> Result<(), BundleRefusal> {
+    for (cid, signature) in admitted {
+        let id = cid
+            .parse()
+            .map_err(|_| BundleRefusal::CidFormInvalid(cid.clone()))?;
+        let mut stored = Vec::new();
+        std::fs::File::open(bundle_signature_path(data_dir, &id))
+            .and_then(|file| {
+                file.take(MAX_SIGNATURE_FILE_BYTES + 1)
+                    .read_to_end(&mut stored)
+            })
+            .map_err(|error| BundleRefusal::SignatureUnparsed(error.to_string()))?;
+        if stored == signature.file {
+            continue;
+        }
+        let now = serde_json::from_slice::<BundleSignatureFile>(&stored);
+        return Err(match now {
+            Ok(now) if now.signer_did != signature.signer_did => {
+                BundleRefusal::PublisherChanged(short_key(&signature.signer_did))
+            }
+            _ => BundleRefusal::SignatureUnparsed(
+                "the stored signature changed while the app was checked".into(),
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The key of a publisher as people compare it.
+pub(crate) fn short_key(publisher_did: &str) -> String {
+    let key = crate::crypto::decode_did_key(publisher_did);
+    key.map_or_else(
+        |_| "unknown".into(),
+        |key| crate::publisher_key::fingerprint(&key),
+    )
+}
+
+/// The CID and verified signer of each member, root first.
+pub(crate) type SignedMembers = Vec<(String, String)>;
+
 pub(crate) type BundleTrust<'a> = (&'a SignatureVerifier, &'a RevocationSet);
 
 pub(crate) fn store_revocations(data_dir: &Path) -> Result<RevocationSet, BundleRefusal> {
@@ -473,8 +622,9 @@ pub(crate) fn check_bundle_not_revoked(
 /// the fingerprint the person approved, and it never stands alone: the check
 /// accepts only when the key both decoded and verified the signature, and
 /// either this Home trusts that key or that key's fingerprint is the one on
-/// an approved row for that same DID. This is the one place in the server
-/// that asks whether a key is trusted.
+/// an approved row for that same DID. Whether a key is trusted is asked in
+/// `publisher_key_is_accepted`, which this check calls after the signature
+/// is verified. A catalog refresh uses that same function.
 ///
 /// The three ways the last steps fail — a key that does not decode, a
 /// signature that does not verify, and a key the Home does not trust — give
@@ -534,9 +684,8 @@ pub fn check_bundle_signature(
     record_work("signature check");
     let verified = crate::crypto::verify_digest_uncached(&key, &digest, &signature).is_ok();
     record_work("trust scan");
-    let trusted = verifier.trusts(&key);
-    let approved = signer_fingerprint_is_approved(verifier, &parsed.signer_did, &key);
-    if !(named_key && verified && (trusted || approved)) {
+    let accepted_key = publisher_key_is_accepted(verifier, &parsed.signer_did, &key);
+    if !(named_key && verified && accepted_key) {
         return Err(not_accepted(&computed));
     }
     Ok(AcceptedSignature {
@@ -556,8 +705,9 @@ static REFUSAL_KEY: LazyLock<VerifyingKey> =
 /// Every approved row is read. The fingerprint is the one `keys publisher`
 /// prints for `key`. The row's DID and that fingerprint both have to be the
 /// signer's, and the approval time has to be set. A weak key is not an
-/// approval.
-fn signer_fingerprint_is_approved(
+/// approval. Catalog refresh asks this before it reads from the publisher, so
+/// a base key alone does not update an app.
+pub(crate) fn signer_fingerprint_is_approved(
     verifier: &SignatureVerifier,
     signer_did: &str,
     key: &VerifyingKey,
@@ -571,6 +721,20 @@ fn signer_fingerprint_is_approved(
         approved |= same_publisher && same_fingerprint && has_approval_time;
     }
     approved && !key.is_weak()
+}
+
+/// Whether this Home accepts `key` for `signer_did`.
+///
+/// Trust is read, and every approved row is read. A weak key is not an
+/// approval. The signature check calls this after the signature is verified.
+pub(crate) fn publisher_key_is_accepted(
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    key: &VerifyingKey,
+) -> bool {
+    let trusted = verifier.trusts(key);
+    let approved = signer_fingerprint_is_approved(verifier, signer_did, key);
+    trusted || approved
 }
 
 /// The one refusal, and the one log line, for a signer that is not a
@@ -905,6 +1069,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
         destination.unwrap_or(home),
     )
     .await
+    .map(|_| ())
 }
 
 /// A release folder is bound by its signed archive. A local slot must carry
@@ -950,6 +1115,7 @@ pub(crate) struct AdmittedFolder {
     pub(crate) cid: String,
     pub(crate) manifest: Vec<u8>,
     pub(crate) publisher: Option<String>,
+    pub(crate) members: SignedMembers,
 }
 
 /// Bind a root to its publisher and close requirements within the remaining
@@ -995,7 +1161,7 @@ pub(crate) async fn admit_capsule(
                 .bundle
                 .entry(MANIFEST_FILE)
                 .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
-            close_release(
+            let members = close_release(
                 (&cid.to_string(), walked.bundle.manifest_name(), manifest),
                 (trust, &revocations),
                 budget_after(budget, &walked.report),
@@ -1009,6 +1175,7 @@ pub(crate) async fn admit_capsule(
                 cid: cid.to_string(),
                 manifest: manifest.to_vec(),
                 publisher: Some(signature.signer_did),
+                members,
             });
         }
     };
@@ -1141,7 +1308,7 @@ pub(crate) async fn admit_capsule(
             (manifest, walked.report)
         }
     };
-    close_release(
+    let members = close_release(
         (&record.bundle_cid, name, &manifest),
         (&trust, &store_revocations(data_dir)?),
         budget_after(budget, &report),
@@ -1155,6 +1322,7 @@ pub(crate) async fn admit_capsule(
         cid: record.bundle_cid.clone(),
         manifest,
         publisher: None,
+        members,
     })
 }
 
@@ -1168,7 +1336,7 @@ pub(crate) fn judge_release_closure(
     budget: Budget,
     store: &Path,
     release: RequirementRelease<'_>,
-) -> Result<(), BundleRefusal> {
+) -> Result<SignedMembers, BundleRefusal> {
     futures_lite::future::block_on(close_release(
         (root_pin, root_name, manifest),
         (trust, &store_revocations(store)?),
@@ -1199,14 +1367,23 @@ pub(crate) async fn admit_pinned_closure(
         store,
     )
     .await
+    .map(|_| ())
 }
 
-/// Validate a provider's manifest before judging its pins, preserving the
-/// staging refusal order after signature verification.
+/// Check modular imports and provider offers before staging. Only providers
+/// need an installation card.
 pub(crate) fn admit_staged_provider(
     bundle: &CheckedBundle,
 ) -> Result<Option<AdmittedBundle>, BundleRefusal> {
     if bundle.manifest_role() != "provider" {
+        if record_manifest(bundle.entry(MANIFEST_FILE))?.is_modular_bus() {
+            let app = admit_bundle_manifest(bundle)?;
+            crate::component::validate_component_imports_for_manifest(
+                &app.component,
+                &app.manifest,
+            )
+            .map_err(BundleRefusal::NotAComponent)?;
+        }
         return Ok(None);
     }
     let admitted = admit_bundle_manifest(bundle)?;
@@ -1217,35 +1394,13 @@ pub(crate) fn admit_staged_provider(
 }
 
 /// Bundle path of the module record.
-const MODULE_RECORD_FILE: &str = "record.json";
-/// `schema` of that record.
-const MODULE_RECORD_SCHEMA: &str = "elastos.module.v1";
-
-/// P2-12's record shape. S1 checks `creator_did` and `module_sha256` only.
-/// The record's own signature stays unchecked until that work lands.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModuleRecord {
-    schema: String,
-    name: String,
-    creator_did: String,
-    module_sha256: String,
-    dependencies: Vec<serde_json::Value>,
-    signature: String,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(bytes))
-}
+pub(crate) const MODULE_RECORD_FILE: &str = "record.json";
+/// Signing and admission refuse a record beside an app that has one inside.
+pub(crate) const RECORD_TWICE: &str =
+    "the app has its signed record inside; remove record.json and sign again";
 
 fn provides_is_carrier(provides: &str) -> bool {
     provides == "elastos://carrier" || provides == "elastos://carrier/*"
-}
-
-fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
-    let bytes = bundle.entry(MANIFEST_FILE)?;
-    ordinary_manifest(bytes).ok()
 }
 
 #[cfg(unix)]
@@ -1256,52 +1411,288 @@ fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
         .is_some_and(|provides| provides_is_carrier(&provides))
 }
 
-/// When `bundle` holds `record.json`, `module_sha256` must be the SHA-256 of
-/// the manifest entrypoint and `creator_did` must be `signer_did`, the signer
-/// admission already accepted. A Carrier bundle with no record is refused.
-/// `Runtime::admit_staged_bundle` and `admit_capsule` both call this. It
-/// opens no new trust path.
+fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusal> {
+    let bytes = bytes.ok_or_else(|| {
+        BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
+    })?;
+    ordinary_manifest(bytes).map_err(|error| BundleRefusal::ManifestInvalid(error.to_string()))
+}
+
+/// Folder of a component bundle that holds its parts, one `<name>.wasm` each.
+pub(crate) const PARTS_FOLDER: &str = "modules/";
+
+/// What an app brings beside its program: the files of its parts folder and
+/// its `record.json`, by bundle path. A start that does not keep the walk
+/// carries these on, so that it can check and load the app's parts.
+pub(crate) type AppFiles = Vec<(String, Vec<u8>)>;
+
+pub(crate) fn app_files(bundle: &CheckedBundle) -> AppFiles {
+    let files = bundle.entries().iter();
+    files
+        .filter(|entry| entry.path.starts_with(PARTS_FOLDER) || entry.path == MODULE_RECORD_FILE)
+        .map(|entry| (entry.path.clone(), entry.content.clone()))
+        .collect()
+}
+
+/// The same files of a development folder. Such a folder holds a whole project,
+/// so nothing else in it is read. A file over its own limit is read one byte
+/// past it, which [`app_parts`] and the record check then refuse.
+pub(crate) fn development_app_files(folder: &Path) -> Result<AppFiles, BundleRefusal> {
+    use std::io::Read;
+    let read = |path: &str, limit: usize| -> std::io::Result<Vec<u8>> {
+        let file = folder.join(path);
+        if !file.symlink_metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        let limit = limit as u64 + 1;
+        std::fs::File::open(file)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let store = |error: std::io::Error| BundleRefusal::Store(error.to_string());
+    let mut files = Vec::new();
+    match read(MODULE_RECORD_FILE, elastos_module_record::MAX_RECORD_BYTES) {
+        Ok(bytes) => files.push((MODULE_RECORD_FILE.to_string(), bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(store(error)),
+    }
+    // The build refuses the same two things: a folder behind a link, and more
+    // files than an app may have parts.
+    let parts = folder.join(PARTS_FOLDER.trim_end_matches('/'));
+    match parts.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(BundleRefusal::Walk {
+                code: "bundle_walk_not_regular_file",
+                detail: "modules must be a directory without links".into(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(store(error)),
+    }
+    let mut left = elastos_module_record::MAX_DEPENDENCIES_BYTES;
+    for (count, entry) in std::fs::read_dir(parts).map_err(store)?.enumerate() {
+        if count == elastos_module_record::MAX_DEPENDENCIES {
+            let why = "too many module dependencies";
+            return Err(BundleRefusal::RecordUnparsed(why.into()));
+        }
+        let name = entry.map_err(store)?.file_name();
+        let name = name.to_string_lossy().into_owned();
+        let refused = |name: &str, why| BundleRefusal::Part {
+            name: name.to_string(),
+            why,
+        };
+        let path = format!("{PARTS_FOLDER}{name}");
+        let bytes = read(&path, elastos_module_record::MAX_DEPENDENCY_BYTES)
+            .map_err(|_| refused(&name, PartRefusal::BadFile))?;
+        left = left.checked_sub(bytes.len()).ok_or_else(|| {
+            let part = name.strip_suffix(".wasm").unwrap_or(&name);
+            refused(part, PartRefusal::TooLarge)
+        })?;
+        files.push((path, bytes));
+    }
+    Ok(files)
+}
+
+/// The parts a bundle brings, by name. Every file in the parts folder is a
+/// part, so a file that cannot be one is refused.
+pub(crate) fn app_parts<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> Result<Vec<(String, Vec<u8>)>, BundleRefusal> {
+    let mut files: Vec<_> = files
+        .into_iter()
+        .filter_map(|(path, bytes)| Some((path.strip_prefix(PARTS_FOLDER)?, bytes)))
+        .collect();
+    // The part named in a refusal must not depend on the order of the files.
+    files.sort_unstable_by_key(|(file, _)| *file);
+    let mut parts = Vec::new();
+    let mut left = elastos_module_record::MAX_DEPENDENCIES_BYTES;
+    for (file, bytes) in files {
+        let refused = |name: &str, why| BundleRefusal::Part {
+            name: name.to_string(),
+            why,
+        };
+        let name = match file.strip_suffix(".wasm") {
+            Some(name) if elastos_module_record::check_dependency_name(name).is_ok() => name,
+            _ => return Err(refused(file, PartRefusal::BadFile)),
+        };
+        let size = bytes.len();
+        let fits = (1..=elastos_module_record::MAX_DEPENDENCY_BYTES).contains(&size);
+        left = left
+            .checked_sub(size)
+            .filter(|_| fits)
+            .ok_or_else(|| refused(name, PartRefusal::TooLarge))?;
+        parts.push((name.to_string(), bytes.to_vec()));
+    }
+    Ok(parts)
+}
+
+/// Authenticate both forms against the same publisher and unsigned bytes, and
+/// the parts against the pins in the record. Only the bundle walk supplies
+/// bytes. Every start route takes the app's parts from this answer, so a part
+/// that was not checked here cannot be loaded.
 pub(crate) fn admit_module_record(
     bundle: &CheckedBundle,
     signer_did: &str,
-) -> Result<(), BundleRefusal> {
-    let manifest = read_manifest(bundle);
-    let Some(bytes) = bundle.entry(MODULE_RECORD_FILE) else {
-        if manifest
-            .as_ref()
-            .and_then(|manifest| manifest.provides.as_deref())
+) -> Result<Option<ModuleBundle>, BundleRefusal> {
+    let manifest = record_manifest(bundle.entry(MANIFEST_FILE))?;
+    let sidecar = bundle.entry(MODULE_RECORD_FILE);
+    if sidecar.is_none()
+        && manifest
+            .provides
+            .as_deref()
             .is_some_and(provides_is_carrier)
-        {
-            return Err(BundleRefusal::RecordMissing);
-        }
-        return Ok(());
+    {
+        return Err(BundleRefusal::RecordMissing);
+    }
+    let parts = match manifest.is_component_capsule() {
+        true => app_parts(
+            bundle
+                .entries()
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.content.as_slice())),
+        )?,
+        false => Vec::new(),
     };
-    let record: ModuleRecord = serde_json::from_slice(bytes)
-        .map_err(|error| BundleRefusal::RecordUnparsed(error.to_string()))?;
-    if record.schema != MODULE_RECORD_SCHEMA {
-        return Err(BundleRefusal::RecordUnparsed(format!(
-            "schema is not {MODULE_RECORD_SCHEMA}"
-        )));
+    let entry = bundle.entry(&manifest.entrypoint);
+    if sidecar.is_none() && parts.is_empty() && !entry.is_some_and(|b| b.starts_with(b"\0asm")) {
+        return Ok(None);
     }
-    // Name, dependencies and signature ride in the signed bytes. S1 does not
-    // judge them. P2-12 checks the signature.
-    let _carried = (record.name, record.dependencies, record.signature);
-    if record.creator_did != signer_did {
-        return Err(BundleRefusal::RecordCreatorMismatch);
-    }
-    let manifest = manifest.ok_or_else(|| {
-        BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
-    })?;
-    let binary = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
+    let binary = entry.ok_or_else(|| {
         BundleRefusal::RecordUnparsed(format!(
             "entrypoint {:?} is not a file of the bundle",
             manifest.entrypoint
         ))
     })?;
-    if record.module_sha256 != sha256_hex(binary) {
-        return Err(BundleRefusal::RecordHashMismatch);
+    admit_entrypoint_records(binary, sidecar, parts, signer_did)
+}
+
+/// A bundle that brings parts loads them or does not start.
+pub(crate) fn refuse_unsigned_parts<'a>(
+    mut paths: impl Iterator<Item = &'a str>,
+) -> Option<BundleRefusal> {
+    let file = paths.find_map(|path| path.strip_prefix(PARTS_FOLDER))?;
+    Some(BundleRefusal::Part {
+        name: file.strip_suffix(".wasm").unwrap_or(file).to_string(),
+        why: PartRefusal::Unsigned,
+    })
+}
+
+/// Who the record inside `binary` says made it. Nothing is verified yet, so a
+/// record over the size limit is not parsed.
+fn claimed_creator(binary: &[u8]) -> Option<String> {
+    let (_, record) = elastos_module_record::split_module_record(binary).ok()?;
+    if record.len() > elastos_module_record::MAX_RECORD_BYTES {
+        return None;
     }
-    Ok(())
+    let record: serde_json::Value = serde_json::from_slice(record).ok()?;
+    Some(record.get("creator_did")?.as_str()?.to_string())
+}
+
+/// The part that makes a refused bundle differ from its own record, if one
+/// does. The creator is the one the record claims, so this only finds words
+/// for a refusal that already stands. It admits nothing.
+pub(crate) fn changed_part(bundle: &CheckedBundle) -> Option<BundleRefusal> {
+    let manifest = record_manifest(bundle.entry(MANIFEST_FILE)).ok()?;
+    let binary = bundle.entry(&manifest.entrypoint)?;
+    let creator = claimed_creator(binary)?;
+    admit_module_record(bundle, &creator)
+        .err()
+        .filter(|refusal| matches!(refusal, BundleRefusal::Part { .. }))
+}
+
+pub(crate) fn admit_entrypoint_records(
+    binary: &[u8],
+    sidecar: Option<&[u8]>,
+    parts: Vec<(String, Vec<u8>)>,
+    signer_did: &str,
+) -> Result<Option<ModuleBundle>, BundleRefusal> {
+    use elastos_module_record::{
+        split_module_record, verify_module_record, ModuleLoadError, ModuleRecordError,
+    };
+    let refused = |source: &'static str| {
+        move |error: ModuleRecordError| match error {
+            ModuleRecordError::NoncanonicalDid | ModuleRecordError::UntrustedCreator => {
+                BundleRefusal::RecordCreatorMismatch
+            }
+            ModuleRecordError::ModuleHashMismatch => BundleRefusal::RecordHashMismatch,
+            _ => BundleRefusal::RecordUnparsed(format!("{error} in {source}")),
+        }
+    };
+    // Count across nested modules too. Only a single outer record can
+    // be stripped by the signer and verifier.
+    let section = refused(elastos_module_record::SCHEMA);
+    let mut embedded = false;
+    if binary.starts_with(b"\0asm") {
+        for payload in wasmparser::Parser::new(0).parse_all(binary) {
+            let part = payload.map_err(|e| BundleRefusal::NotAComponent(e.to_string()))?;
+            if matches!(part, wasmparser::Payload::CustomSection(s) if s.name() == elastos_module_record::SCHEMA)
+            {
+                if embedded {
+                    return Err(section(ModuleRecordError::DuplicateRecordSection));
+                }
+                embedded = true;
+            }
+        }
+    }
+    let part = |name: &str, why| BundleRefusal::Part {
+        name: name.to_string(),
+        why,
+    };
+    if !embedded {
+        // Only the record inside the entrypoint reaches the app's own loader.
+        if let Some((name, _)) = parts.first() {
+            return Err(part(name, PartRefusal::NotPinned));
+        }
+        if let Some(record) = sidecar {
+            record_work("verify record");
+            verify_module_record(record, binary, &[], &[signer_did])
+                .map_err(refused(MODULE_RECORD_FILE))?;
+        }
+        return Ok(None);
+    }
+    record_work("split module");
+    split_module_record(binary).map_err(section)?;
+    record_work("verify record");
+    let admitted = ModuleBundle::new(binary.to_vec(), vec![signer_did.to_string()], parts)
+        .map_err(|error| match error {
+            ModuleLoadError::Record(error) => section(error),
+            ModuleLoadError::MissingDependency(name) => part(&name, PartRefusal::Missing),
+            ModuleLoadError::DependencyHashMismatch(name) => part(&name, PartRefusal::Changed),
+            ModuleLoadError::ExtraDependency(name)
+            | ModuleLoadError::DuplicateSuppliedDependency(name) => {
+                part(&name, PartRefusal::NotPinned)
+            }
+        })?;
+    for (name, bytes) in admitted.parts() {
+        // The app's pin authorizes a part. A part that also carries a record
+        // of its own has to carry the same publisher's.
+        match elastos_module_record::module_record_sections(bytes) {
+            Ok(0) => {}
+            Ok(_) => {
+                let signed_by =
+                    |did: &str| elastos_module_record::verify_signed_wasm(bytes, &[], &[did]);
+                if signed_by(signer_did).is_err() {
+                    // A name in a record says nothing until its signature holds.
+                    let other = claimed_creator(bytes).filter(|did| did != signer_did);
+                    let other = other.is_some_and(|did| signed_by(&did).is_ok());
+                    return Err(match other {
+                        true => part(name, PartRefusal::OtherSigner),
+                        false => part(name, PartRefusal::BadRecord),
+                    });
+                }
+            }
+            Err(_) => return Err(part(name, PartRefusal::BadFile)),
+        }
+    }
+    // The record inside is the app's record, so a second one is refused even
+    // when its bytes are the same.
+    if sidecar.is_some() {
+        return Err(BundleRefusal::RecordUnparsed(RECORD_TWICE.into()));
+    }
+    Ok((!admitted.is_empty()).then_some(admitted))
 }
 
 /// Close the pins of an already checked root before staging writes it.
@@ -1334,7 +1725,7 @@ async fn close_release(
     release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: &Path,
-) -> Result<(), BundleRefusal> {
+) -> Result<SignedMembers, BundleRefusal> {
     let (root_pin, root_name, manifest) = root;
     // A release back-edge names the same archive pin as its root; it must
     // revisit the stored edges, not fetch and walk the root a second time.
@@ -1345,17 +1736,19 @@ async fn close_release(
         ),
         RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
     };
-    let check_record = |row: &crate::capsule_record::AdmittedRow| {
+    let mut members = SignedMembers::new();
+    let check_record = |row: &crate::capsule_record::AdmittedRow, members: &mut SignedMembers| {
         if let RequirementRelease::Pins(pins) = release {
             let record = pins
                 .record(row)
                 .map_err(|e| release_refusal(row.name(), &e))?;
             check_bundle_not_revoked(revocations, &record.bundle_cid, &record.signer_did)?;
+            members.push((record.bundle_cid.clone(), record.signer_did.clone()));
         }
         Ok::<_, BundleRefusal>(())
     };
     if let Some(row) = &release_root {
-        check_record(row)?;
+        check_record(row, &mut members)?;
     }
     let root_pin = release_root
         .as_ref()
@@ -1365,6 +1758,7 @@ async fn close_release(
     let state = tokio::sync::Mutex::new((
         budget,
         crate::release_closure::Session::new(destination, fetch),
+        members,
     ));
     let state_ref = &state;
     judge_closure_async(
@@ -1377,7 +1771,7 @@ async fn close_release(
         },
         move |_, name, pin, closed| async move {
             let mut state = state_ref.lock().await;
-            let (budget, session) = &mut *state;
+            let (budget, session, members) = &mut *state;
             // A payload that differs from the signed archive is reported as a
             // byte mismatch. The record's bundle CID is compared after that,
             // so a folder whose files match and whose CID does not is still
@@ -1405,7 +1799,7 @@ async fn close_release(
                             recorded_folder_cid_matches(pins, destination, &row)?;
                         }
                     }
-                    check_record(&row)?;
+                    check_record(&row, members)?;
                     return requirement_pins(&manifest, release);
                 }
                 let walked = session
@@ -1429,6 +1823,7 @@ async fn close_release(
                     if std::fs::symlink_metadata(&signature).is_ok() {
                         let accepted = check_bundle_signature(&signature, &pin, trust)?;
                         check_bundle_not_revoked(revocations, pin, &accepted.signer_did)?;
+                        members.push((expected, accepted.signer_did));
                     }
                 }
                 if fetch.is_none() {
@@ -1436,7 +1831,7 @@ async fn close_release(
                         recorded_folder_cid_matches(pins, destination, &row)?;
                     }
                 }
-                check_record(&row)?;
+                check_record(&row, members)?;
                 (walked, release)
             } else {
                 let cid = LabCid::from_str(&pin)
@@ -1452,6 +1847,8 @@ async fn close_release(
                 let accepted =
                     check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
                 check_bundle_not_revoked(revocations, cid, &accepted.signer_did)?;
+                admit_module_record(&walked.bundle, &accepted.signer_did)?;
+                members.push((pin, accepted.signer_did));
                 // A store bundle is not a release member. An unpinned name
                 // inside it is refused even when the root has no records.
                 (walked, RequirementRelease::UnpinnedRefused)
@@ -1476,9 +1873,8 @@ async fn close_release(
         RequirementRelease::Pins(pins) => Some(pins),
         RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
     };
-    let published = state
-        .into_inner()
-        .1
+    let (_, session, members) = state.into_inner();
+    let published = session
         .publish(pins)
         .map_err(|error| publish_refusal(root_name, &error))?;
     if let Some(pins) = pins {
@@ -1486,7 +1882,7 @@ async fn close_release(
             recorded_folder_cid_matches(pins, destination, row)?;
         }
     }
-    Ok(())
+    Ok(members)
 }
 
 fn publish_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
@@ -1782,14 +2178,13 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// [`admit_bundle_manifest`]; what starts has its asks as its ceiling, or an
 /// empty one.
 ///
-/// `access`, a paid item's policy, is not on it either: nothing yet checks
-/// that the holder owns the item before the entrypoint compiles, so a bundle
-/// that names one is refused by name until that check exists.
+/// `access` is a paid item's policy. It grants no resource authority. The start
+/// checks that the person holds the item before the entrypoint compiles.
 ///
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
-pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
+pub const BUNDLE_MANIFEST_KEYS: [&str; 20] = [
     // What it is called.
     "schema",
     "name",
@@ -1804,6 +2199,7 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
     "runtime_abi",
     "bus_contract",
     "wit_world_sha256",
+    "wit_interfaces",
     "entrypoint",
     // Presentation. Home reads these; a start from the command line makes no
     // window and registers no projection.
@@ -1827,6 +2223,7 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
     // manifest type's own rules for asks hold here as everywhere. A capsule
     // whose manifest has none is started sealed and can ask for nothing.
     "asks",
+    "access",
 ];
 
 /// Extra keys accepted only for a provider bundle.
@@ -1934,6 +2331,17 @@ pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Er
     serde_json::from_value(unpinned)
 }
 
+const APP_NAME_RULE: &str = "an app's name may hold only letters, digits, dots, dashes and \
+     underscores, starts with a letter or digit, and is at most 64 characters long";
+
+pub(crate) fn plain_app_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// Decide, from the walked bytes alone, whether a start by CID takes this
 /// bundle's manifest. The order: every key as written is on
 /// [`BUNDLE_MANIFEST_KEYS`] or the provider-only extension, before typed parsing; the
@@ -1990,6 +2398,10 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         ));
     }
     manifest.validate().map_err(invalid)?;
+    // Home puts an app's name into its own sentences, and people choose by it.
+    if manifest.role == CapsuleRole::App && !plain_app_name(&manifest.name) {
+        return Err(invalid(APP_NAME_RULE.into()));
+    }
     // An ask names something under its scheme. One that, read as the bridge
     // reads a pattern, covers two different names directly under the scheme
     // covers the scheme: that is no ceiling, and this start refuses it. (A
@@ -2069,6 +2481,9 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
             manifest.bus_contract
         )));
     };
+    if keys.contains_key("access") && (kind != BundleKind::Program || manifest.access.is_none()) {
+        return Err(BundleRefusal::ManifestFieldRefused("access".into()));
+    }
     let component = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
         invalid(format!(
             "entrypoint {:?} is not a file of the bundle",
@@ -2387,6 +2802,60 @@ pub(crate) mod tests {
         std::fs::write(folder.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
         std::fs::write(folder.path().join("demo.wasm"), b"demo").unwrap();
         folder
+    }
+
+    /// Home puts an app's name into its own sentences, so a name is one plain
+    /// word. Every app of the release keeps to it.
+    #[test]
+    fn an_apps_name_is_one_plain_word() {
+        let admit = |name: &str| {
+            let folder = ns1_folder(None, "elastos://demo/read");
+            let path = folder.path().join(MANIFEST_FILE);
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["name"] = name.into();
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            admit_bundle_manifest(
+                &walk_folder(folder.path(), BUNDLE_WALK_BUDGET)
+                    .unwrap()
+                    .bundle,
+            )
+        };
+        let longest = "a".repeat(64);
+        for name in ["a", "7up", "notes-app", "Notes.2_x", &longest] {
+            assert_eq!(admit(name).unwrap().manifest.name, name);
+        }
+        let too_long = "a".repeat(65);
+        for name in [
+            "-notes",
+            ".notes",
+            "_notes",
+            " notes",
+            "notes ",
+            "my notes",
+            "notes\n",
+            "notes/app",
+            "n\u{f6}tes",
+            "notes\" (publisher key 1111)",
+            &too_long,
+        ] {
+            let refused = admit(name).unwrap_err().to_string();
+            assert!(refused.contains(APP_NAME_RULE), "{name:?}: {refused}");
+        }
+        let capsules = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules");
+        let mut apps = 0;
+        for entry in std::fs::read_dir(capsules).unwrap() {
+            let Ok(bytes) = std::fs::read(entry.unwrap().path().join(MANIFEST_FILE)) else {
+                continue;
+            };
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if manifest["role"] == "app" {
+                let name = manifest["name"].as_str().unwrap();
+                assert!(plain_app_name(name), "{name}");
+                apps += 1;
+            }
+        }
+        assert!(apps > 10, "only {apps} apps were read");
     }
 
     fn ns1_admit(provides: Option<&str>, ask: &str) -> Result<AdmittedBundle, BundleRefusal> {
@@ -2722,6 +3191,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn record_manifest_preserves_the_parse_error() {
+        let bytes = br#"{"requires":[{"name":"dep","kind":"capsule","cid":123}]}"#;
+        let cause = ordinary_manifest(bytes).unwrap_err();
+        assert_eq!(
+            record_manifest(Some(bytes)).unwrap_err().to_string(),
+            format!("bundle_manifest_invalid: {cause}")
+        );
+        assert_eq!(
+            record_manifest(None).unwrap_err().to_string(),
+            "bundle_record_unparsed: the bundle has no capsule.json"
+        );
+    }
+
+    #[test]
     fn ordinary_manifest_refuses_a_bad_pin_before_it_strips_one() {
         let numeric = br#"{"requires":[{"name":"dep","kind":"capsule","cid":123}]}"#;
         let error = ordinary_manifest(numeric).unwrap_err().to_string();
@@ -2749,6 +3232,272 @@ pub(crate) mod tests {
         hasher.update([0u8]);
         hasher.update(payload.as_bytes());
         hex::encode(key.sign(&hasher.finalize()).to_bytes())
+    }
+
+    fn record_component() -> Vec<u8> {
+        let mut types = wasm_encoder::TypeSection::new();
+        types.ty().function([], [wasm_encoder::ValType::I32]);
+        let mut module = wasm_encoder::Module::new();
+        module.section(&types);
+        let mut component = wasm_encoder::Component::new();
+        component.section(&wasm_encoder::ModuleSection(&module));
+        component.finish()
+    }
+
+    pub(crate) fn signed_record(module: &[u8], name: &str, signer: &SigningKey) -> Vec<u8> {
+        let mut record = serde_json::json!({
+            "creator_did": did(&signer.verifying_key()), "dependencies": [],
+            "module_sha256": hex::encode(Sha256::digest(module)),
+            "name": name, "schema": "elastos.module.v1"
+        });
+        record["signature"] = sign_by_hand(signer, "elastos.module.v1", &record.to_string()).into();
+        serde_json::to_vec(&record).unwrap()
+    }
+
+    pub(crate) fn embed_record(mut component: Vec<u8>, record: &[u8]) -> Vec<u8> {
+        use wasm_encoder::Encode;
+        component.push(0);
+        wasm_encoder::CustomSection {
+            name: "elastos.module.v1".into(),
+            data: record.into(),
+        }
+        .encode(&mut component);
+        component
+    }
+
+    fn record_bundle(component: &[u8], external: Option<&[u8]>) -> CheckedBundle {
+        let folder = ns1_folder(None, "elastos://inbox");
+        std::fs::write(folder.path().join("demo.wasm"), component).unwrap();
+        if let Some(record) = external {
+            std::fs::write(folder.path().join(MODULE_RECORD_FILE), record).unwrap();
+        }
+        walk_folder(folder.path(), BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .bundle
+    }
+
+    #[test]
+    fn admit_module_record_refuses_tampered_embedded_module_record_section() {
+        let signer = key(27);
+        let signer_did = did(&signer.verifying_key());
+        let mut component = record_component();
+        let record = signed_record(&component, "demo", &signer);
+        // Change the inner function result from i32 to i64. Both components are valid.
+        *component.last_mut().unwrap() = 0x7e;
+        let bundle = record_bundle(&embed_record(component, &record), None);
+        assert_eq!(
+            admit_module_record(&bundle, &signer_did).map(|_| ()),
+            Err(BundleRefusal::RecordHashMismatch)
+        );
+    }
+
+    fn check_records(binary: &[u8], external: Option<&[u8]>) -> Result<(), BundleRefusal> {
+        let bundle = record_bundle(binary, external);
+        admit_module_record(&bundle, &did(&key(27).verifying_key())).map(|parts| {
+            assert!(parts.is_none(), "this app has no parts");
+        })
+    }
+
+    fn forged_record(component: &[u8]) -> Vec<u8> {
+        let valid = signed_record(component, "demo", &key(27));
+        let mut record: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        record["signature"] = "00".repeat(64).into();
+        serde_json::to_vec(&record).unwrap()
+    }
+
+    #[test]
+    fn admit_module_record_refuses_forged_embedded_signature() {
+        let component = record_component();
+        let forged = forged_record(&component);
+        let result = check_records(&embed_record(component, &forged), None);
+        assert_eq!(
+            result,
+            Err(BundleRefusal::RecordUnparsed(
+                "bad signature in elastos.module.v1".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn admit_module_record_refuses_forged_external_signature() {
+        let component = record_component();
+        let forged = forged_record(&component);
+        let valid = signed_record(&component, "demo", &key(27));
+        let embedded = embed_record(component.clone(), &valid);
+        for (bytes, why) in [
+            (&component, "bad signature in record.json"),
+            (&embedded, RECORD_TWICE),
+        ] {
+            let result = check_records(bytes, Some(&forged));
+            assert_eq!(result, Err(BundleRefusal::RecordUnparsed(why.into())));
+        }
+    }
+
+    #[test]
+    fn admit_module_record_refuses_a_second_valid_record() {
+        let component = record_component();
+        let embedded = signed_record(&component, "demo", &key(27));
+        let other = signed_record(&component, "another", &key(27));
+        let app = embed_record(component, &embedded);
+        for beside in [&embedded, &other] {
+            let result = check_records(&app, Some(beside));
+            let twice = BundleRefusal::RecordUnparsed(RECORD_TWICE.into());
+            assert_eq!(result, Err(twice));
+        }
+    }
+
+    #[test]
+    fn admit_module_record_verifies_the_record_inside_once() {
+        let component = record_component();
+        let record = signed_record(&component, "demo", &key(27));
+        let embedded = embed_record(component, &record);
+        take_signature_check_work();
+        assert_eq!(check_records(&embedded, None), Ok(()));
+        assert_eq!(
+            take_signature_check_work(),
+            ["split module", "verify record"]
+        );
+    }
+
+    #[test]
+    fn admit_module_record_refuses_matching_forged_records() {
+        let component = record_component();
+        let forged = forged_record(&component);
+        let embedded = embed_record(component, &forged);
+        assert_eq!(
+            check_records(&embedded, Some(&forged)),
+            Err(BundleRefusal::RecordUnparsed(
+                "bad signature in elastos.module.v1".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn admit_module_record_accepts_a_record_inside_or_beside_or_neither() {
+        let component = record_component();
+        let record = signed_record(&component, "DemoModules_v1.2", &key(27));
+        let embedded = embed_record(component.clone(), &record);
+        for bytes in [&component, &embedded] {
+            assert_eq!(check_records(bytes, None), Ok(()));
+        }
+        assert_eq!(check_records(&component, Some(&record)), Ok(()));
+    }
+
+    #[test]
+    fn admit_module_record_checks_the_creator_against_the_bundle_signer() {
+        let component = record_component();
+        let other = signed_record(&component, "demo", &key(28));
+        let mut invalid: serde_json::Value = serde_json::from_slice(&other).unwrap();
+        invalid["creator_did"] = "invalid".into();
+        for record in [other, serde_json::to_vec(&invalid).unwrap()] {
+            let result = check_records(&embed_record(component.clone(), &record), None);
+            assert_eq!(result, Err(BundleRefusal::RecordCreatorMismatch));
+        }
+    }
+
+    #[test]
+    fn admit_module_record_refuses_malformed_duplicate_and_oversize_sections() {
+        let component = record_component();
+        let record = signed_record(&component, "demo", &key(27));
+        let embedded = embed_record(component.clone(), &record);
+        let mut truncated = embedded.clone();
+        truncated.pop();
+        let duplicate = embed_record(embedded, &record);
+        assert!(matches!(
+            check_records(&truncated, None),
+            Err(BundleRefusal::NotAComponent(_))
+        ));
+        for (bytes, reason) in [
+            (duplicate, "duplicate elastos.module.v1 custom section"),
+            (embed_record(component.clone(), b"{"), "record refused"),
+            (embed_record(component, &[0; 8193]), "oversize record"),
+        ] {
+            let result = check_records(&bytes, None);
+            let reason = format!("{reason} in elastos.module.v1");
+            assert_eq!(result, Err(BundleRefusal::RecordUnparsed(reason)));
+        }
+    }
+
+    /// Dropping the size check in `claimed_creator` parses the second record.
+    #[test]
+    fn an_unverified_record_over_the_limit_is_not_parsed() {
+        let named = |room: usize| {
+            let mut record = br#"{"creator_did":"did:key:someone"}"#.to_vec();
+            record.resize(room, b' ');
+            claimed_creator(&embed_record(record_component(), &record))
+        };
+        let limit = elastos_module_record::MAX_RECORD_BYTES;
+        assert_eq!(named(limit).as_deref(), Some("did:key:someone"));
+        assert_eq!(named(limit + 1), None);
+    }
+
+    /// A program that cannot be parsed to its end is refused at admission,
+    /// with a record and without one.
+    #[test]
+    fn a_program_that_does_not_parse_is_refused() {
+        let component = record_component();
+        let record = signed_record(&component, "demo", &key(27));
+        let embedded = embed_record(component.clone(), &record);
+        for broken in [
+            &b"\0asm"[..],
+            &component[..component.len() - 1],
+            &embedded[..embedded.len() - record.len()],
+        ] {
+            let result = check_records(broken, None);
+            assert!(matches!(result, Err(BundleRefusal::NotAComponent(_))));
+        }
+    }
+
+    #[test]
+    fn admit_module_record_hash_error_covers_both_record_locations() {
+        assert_eq!(
+            BundleRefusal::RecordHashMismatch.to_string(),
+            "bundle_record_hash_mismatch: the module record names different entrypoint bytes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn admit_module_record_stops_staging_before_any_write() {
+        let publisher = key(27);
+        let public = publisher.verifying_key();
+        let config = publisher_row(
+            &did(&public),
+            &crate::publisher_key::fingerprint(&public),
+            1_700_000_000,
+        );
+        let (runtime, home) = open_home(&config).await;
+        let data = home.path().join("new-home");
+        let source = ns1_folder(None, "elastos://inbox");
+        let component = record_component();
+        let forged = forged_record(&component);
+        let bytes = embed_record(component, &forged);
+        std::fs::write(source.path().join("demo.wasm"), bytes).unwrap();
+        let id = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+        let signature = bundle_signature_path(home.path(), &cid(&id));
+        std::fs::create_dir_all(signature.parent().unwrap()).unwrap();
+        std::fs::write(&signature, signed(&id, &publisher)).unwrap();
+        let err = crate::stage_cmd::stage_bundle(&runtime, &data, source.path(), &signature)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BundleRefusal::RecordUnparsed("bad signature in elastos.module.v1".into())
+        );
+        assert!(!data.exists());
+
+        let policy = AdmissionPolicy::Trusted {
+            trust: &trusting(&[&publisher]),
+            expected_cid: None,
+        };
+        let folder = CapsuleSource::Folder(source.path());
+        let error = admit_capsule(home.path(), folder, policy, BUNDLE_WALK_BUDGET, home.path())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            BundleRefusal::RecordUnparsed("bad signature in elastos.module.v1".into())
+        );
     }
 
     pub(crate) fn file_for(cid: &str, signer: &str, signature: &str) -> Vec<u8> {
