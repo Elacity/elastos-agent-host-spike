@@ -1,14 +1,14 @@
 // The owner's Home paints one stored document. Each block is an element.
 // Text is textContent. An image is its name, unless the caller supplies a
 // read of a grant the presenting app holds, and that read is a blob: URL.
-// Nothing here builds a script, a link, or a byte URL.
+// Media uses a Home-owned sandbox with an allow-listed data image.
 
 // What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
 const unavailableFrame = { nodes: [] };
 let nextWidgetId = 0;
 
-export function paintFrame(root, frame, readImage, press, authorized, submit, change) {
+export function paintFrame(root, frame, readImage, press, authorized, submit, change, picker) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -20,7 +20,13 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   // a screen reader's place stay where they were. All controls use the
   // current revision. Only the same app and sign-in can reuse a draft.
   const unavailable = frame === unavailableFrame;
-  const seen = JSON.stringify([app, nodes, unavailable]);
+  const seen = JSON.stringify([
+    app,
+    nodes,
+    unavailable,
+    typeof picker === "function",
+    typeof change === "function",
+  ]);
   const last = painted.get(root);
   const signedIn = typeof authorized !== "function" || authorized();
   const sameSession = last && last.app === app && signedIn &&
@@ -33,6 +39,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     last.press = press;
     last.submit = submit;
     last.change = change;
+    last.picker = picker;
     last.authorized = authorized;
     if (revisionChanged) {
       reenableConfirmedButtons(last);
@@ -155,6 +162,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     press,
     submit,
     change,
+    picker,
     drafts,
     authorized,
     readImage,
@@ -435,8 +443,10 @@ function paintBlock(doc, block, read, depth = 1) {
   if (kind === "status_badge") return paintStatusBadge(doc, block);
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "media-surface") return paintMedia(doc, block, read);
   if (kind === "toggle" || kind === "select") return paintChoice(doc, block, read);
   if (kind === "tabs") return paintTabs(doc, block, read);
+  if (kind === "file-picker-intent") return paintPicker(doc, block, read);
   if (kind === "modal-confirm") return paintConfirm(doc, block, read);
   if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
@@ -780,6 +790,137 @@ function paintConfirm(doc, block, read) {
   return wrap;
 }
 
+function paintPicker(doc, block, read) {
+  const wrap = box(doc.createElement("div"));
+  const opener = spans(doc.createElement("button"), block.spans, doc);
+  const dialog = box(doc.createElement("dialog"));
+  const title = doc.createElement("h3");
+  const files = box(doc.createElement("div"));
+  const status = statusLine(doc);
+  const feedback = statusLine(doc);
+  const button = (label) => {
+    const node = box(doc.createElement("button"));
+    node.type = "button";
+    node.textContent = label;
+    return node;
+  };
+  const cancel = button("Cancel");
+  const back = button("Up one folder");
+  const retry = button("Reload folder");
+  const more = button("More files");
+  title.id = "home-frame-picker-" + ++nextWidgetId;
+  dialog.setAttribute("aria-labelledby", title.id);
+  dialog.style.maxWidth = "min(32rem, 90vw)";
+  dialog.style.maxHeight = "85vh";
+  title.textContent = "Choose one file";
+  opener.type = "button";
+  opener.setAttribute("aria-haspopup", "dialog");
+  for (const node of [title, cancel, back, retry, status, files, more]) dialog.appendChild(node);
+  for (const node of [opener, dialog, feedback]) wrap.appendChild(node);
+  let directory = "";
+  let offset = 0;
+  let view = 0;
+  let answering = false;
+  const current = () => {
+    const state = painted.get(read.root);
+    if (!state?.modals.includes(modal) || !state.app || read.root.dataset.app !== state.app) return null;
+    if (state.revision <= 0 || typeof state.picker !== "function") return null;
+    if (typeof state.authorized === "function" && !state.authorized()) return null;
+    return state;
+  };
+  const close = (restoreFocus = true) => {
+    if (!dialog.open) return false;
+    view += 1;
+    dialog.close();
+    if (restoreFocus && current()) opener.focus();
+    return true;
+  };
+  const modal = { action: block.action, opener, close };
+  read.modals.push(modal);
+  read.controls.push({
+    rearm() {
+      answering = false;
+      feedback.textContent = "";
+      opener.disabled = block.disabled !== false || typeof block.action !== "string" || !current();
+      opener.setAttribute("aria-disabled", String(opener.disabled));
+    },
+  });
+  const send = ({ app, revision, picker }, choice) => picker({ app, revision, action: block.action, choice });
+  async function answer(choice) {
+    const state = current();
+    if (answering || !dialog.open || !state) return;
+    const turn = view;
+    answering = true;
+    status.textContent = "Sending your choice…";
+    try {
+      await send(state, choice);
+      if (turn !== view || !current()) return;
+      opener.setAttribute("aria-disabled", "true");
+      close();
+    } catch (error) {
+      if (turn !== view || !current()) return;
+      if (error.status === 409 && error.message.endsWith("the capability store is full")) {
+        status.textContent = "Home has reached its permission limit. Try again later or cancel.";
+        answering = false;
+      } else if (error.status === 409 && /app cannot read this file|selected file is not available|capability store is busy/.test(error.message)) {
+        status.textContent = "Home could not share this file. Choose another file or cancel.";
+        answering = false;
+      } else {
+        opener.setAttribute("aria-disabled", "true");
+        feedback.textContent = "Home could not confirm your choice. Open the app again to retry.";
+        close();
+      }
+    }
+  }
+  async function browse(folder, start = 0) {
+    const state = current();
+    if (!dialog.open || !state || answering) return;
+    const turn = ++view;
+    directory = folder;
+    offset = start;
+    back.disabled = !directory;
+    retry.hidden = more.hidden = true;
+    files.replaceChildren();
+    status.textContent = "Loading files…";
+    try {
+      const choice = { kind: "browse" };
+      if (directory) choice.directory = directory;
+      if (start) choice.start = start;
+      const { entries, next } = await send(state, choice);
+      if (turn !== view || !dialog.open || !current() || answering) return;
+      more.hidden = !Number.isSafeInteger(next);
+      more.onclick = () => browse(directory, next);
+      status.textContent = entries.length ? "" : "This page has no files.";
+      for (const entry of entries) {
+        const row = doc.createElement("div");
+        const item = button(entry.directory ? "Open folder " + entry.name : entry.name);
+        item.onclick = () => turn === view && (entry.directory
+          ? browse(entry.uri) : answer({ kind: "selected", uri: entry.uri }));
+        row.appendChild(item);
+        files.appendChild(row);
+      }
+    } catch {
+      if (turn !== view || !dialog.open || !current() || answering) return;
+      status.textContent = "Home could not load files in this folder.";
+      retry.hidden = false;
+    }
+  }
+  opener.onclick = () => {
+    if (!current() || opener.disabled || answering || dialog.open) return;
+    dialog.showModal();
+    cancel.focus();
+    return browse("");
+  };
+  back.onclick = () => browse(directory.split("/").slice(0, -1).join("/"));
+  retry.onclick = () => browse(directory, offset);
+  cancel.onclick = () => answer({ kind: "cancelled" });
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    return cancel.onclick();
+  };
+  return wrap;
+}
+
 const maxSubmitBytes = 1000;
 
 function paintComposer(doc, block, { root, drafts }) {
@@ -857,6 +998,27 @@ function paintComposer(doc, block, { root, drafts }) {
     else return form.onsubmit(event);
   };
   return form;
+}
+
+const mediaTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
+const maxMediaEncoded = 16 * 1024;
+function paintMedia(doc, block, read) {
+  const alt = typeof block.alt === "string" ? block.alt : "";
+  const { mime, bytes } = block;
+  if (!read.app || !mediaTypes.has(mime) || typeof bytes !== "string"
+    || !bytes.length || bytes.length > maxMediaEncoded || bytes.length % 4 !== 0
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(bytes) || /\s/.test(bytes)) {
+    const place = box(doc.createElement("p"));
+    place.textContent = alt;
+    return place;
+  }
+  const surface = box(doc.createElement("iframe"));
+  surface.title = alt || "App media";
+  surface.setAttribute("sandbox", "");
+  // Only fixed MIME strings and base64 enter this Home-owned document.
+  surface.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:">`
+    + `<img alt="" src="data:${mime};base64,${bytes}">`;
+  return surface;
 }
 
 function displayLimits() {
@@ -1044,6 +1206,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   let busy = false;
   let again = false;
   let lastApp = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+  let watch = null;
+  const watching = (app, epoch) => watch?.app === app && watch.epoch === epoch;
   const hidden = () => {
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
@@ -1123,6 +1287,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     // app while the read is in flight drops the late answer, so its blocks
     // and its picture reads stay under the app that started them.
     const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+    const epoch = root.dataset?.frameEpoch;
+    const after = watching(app, epoch) ? watch.revision : undefined;
     if (app !== lastApp) {
       lastApp = app;
       setStatus("");
@@ -1131,7 +1297,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
     try {
       const frame = await Promise.race([
-        Promise.resolve(readFrame(controller ? controller.signal : undefined)),
+        Promise.resolve(readFrame(controller ? controller.signal : undefined, after)),
         new Promise((_, reject) => {
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
@@ -1141,20 +1307,30 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       ]);
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (current !== app || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
+      if (current !== app || root.dataset?.frameEpoch !== epoch) return;
+      if (typeof authorized === "function" && !authorized()) {
+        if (after !== undefined) paintFrame(root, unavailableFrame);
+        watch = null;
+        return;
+      }
+      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change, options.picker);
       if (retryCurrent && !retryCurrent()) setStatus("");
+      watch = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes)
+        && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;
     } catch {
       failures += 1;
-      if (failures >= 2) {
+      if ((after !== undefined || failures >= 2) && root.dataset?.frameEpoch === epoch) {
         paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
       }
+      watch = null;
     } finally {
       clearDeadline(timer);
       busy = false;
       if (again && !hidden()) {
         again = false;
         tick();
+      } else if (watching(app, epoch) && options.watchMedia) {
+        scheduleDeadline(tick, 0);
       }
     }
   };

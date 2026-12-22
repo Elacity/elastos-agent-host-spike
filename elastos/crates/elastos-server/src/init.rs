@@ -98,8 +98,9 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     if !bus2 {
         println!("{}", elastos_common::bus_v1_deprecation_notice());
     }
+    println!("Created capsule '{}'", name);
+    println!();
     if bus2 {
-        println!("Bus v2 is a draft; a hash change needs a rebuild and reinstall");
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .env("RUSTUP_AUTO_INSTALL", "0")
@@ -114,13 +115,18 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
             .stdin(std::process::Stdio::null())
             .output()
             .is_ok_and(|output| output.status.success());
-        if let Some(line) = wasm_target_hint(sysroot.as_deref(), rustup_present) {
-            println!("{line}");
+        // On a Mac the Rust installer asks for the C compiler itself.
+        let missing = missing_tools_text(
+            is_on_path("cargo"),
+            sysroot.as_deref(),
+            rustup_present,
+            !cfg!(target_os = "linux") || is_on_path("cc"),
+        );
+        if !missing.is_empty() {
+            println!("{missing}\n");
         }
-        println!("The first Cargo build fetches crates unless they are cached locally.");
+        println!("Next, run these commands one after the other:\n");
     }
-    println!("Created capsule '{}'", name);
-    println!();
     if parent == Path::new(".") {
         println!("  cd {name}");
     } else {
@@ -128,7 +134,7 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
         println!("  cd -- {path}");
     }
     if bus2 {
-        println!("{}", bus2_launch_instructions());
+        println!("{}", BUS2_NEXT_STEPS);
     } else {
         println!("  cargo build --release --target wasm32-unknown-unknown");
         println!(
@@ -142,48 +148,66 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     Ok(())
 }
 
-fn bus2_build_instructions() -> String {
-    // `capsule sign` and `capsule dev` join this line once those subcommands exist.
-    "  elastos capsule build".to_string()
+/// What `capsule init` prints after the `cd` line: enough for a person who has
+/// only the installed program and Rust.
+const BUS2_NEXT_STEPS: &str = "  elastos capsule build
+  elastos capsule sign
+  elastos capsule dev
+
+build makes the app, sign signs it with your own key, and dev opens it in your
+browser. To stop the preview, press Ctrl-C in this terminal.
+
+Your app is src/lib.rs. After you change it, run:
+
+  elastos capsule build --replace
+  elastos capsule sign
+  elastos capsule dev
+
+An app can show one picture of at most 12 KiB per screen with the media-surface
+block. A normal photo is larger, and Home refuses it.
+
+The first build downloads a few Rust packages. The app format is still a draft:
+if a later ElastOS refuses this project, make a new one and copy src/lib.rs
+into it.";
+
+fn is_on_path(program: &str) -> bool {
+    let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).is_file()))
 }
 
-pub(crate) fn bus2_launch_instructions() -> String {
-    let build = bus2_build_instructions();
-    let body = serde_json::json!({ "cid": "<staged-cid>" });
-    format!(
-        "{build}\n\
-         Sign the built capsule, then approve its publisher in Home with your owner passkey.\n\
-           cd dist/bundle\n\
-           elastos sign-bundle . --out ../capsule.sig.json\n\
-         Set HOME_URL to the bare Home origin, for example http://localhost:61883 (without /home/).\n\
-         Open $HOME_URL/home/ and sign in as owner with your passkey.\n\
-         Use the signer's DID and a random 43-128 character URL-safe [A-Za-z0-9_-] requester secret:\n\
-           curl --fail-with-body \"$HOME_URL/api/home/publisher-trust/request\" -H \"Origin: $HOME_URL\" \\\n\
-             -H 'Content-Type: application/json' --data '{{\"did\":\"<signer-did>\",\"app_name\":\"<app-name>\",\"requester_secret\":\"<requester-secret>\"}}'\n\
-         Approve the request in Home with your passkey after comparing the DID and fingerprint.\n\
-           elastos stage-bundle . --signature ../capsule.sig.json\n\
-         Set HOME_OWNER_TOKEN to the Home-page token bound to your human admin passkey\n\
-         (copy x-elastos-home-token from a signed-in Home browser request, not --cli-launch-token).\n\
-         Replace <staged-cid> with the CID printed by stage-bundle.\n\
-           curl --fail-with-body -X POST \"$HOME_URL/api/apps/home/launch/resident\" \\\n\
-             -H \"x-elastos-home-token: $HOME_OWNER_TOKEN\" \\\n\
-             -H \"Referer: $HOME_URL/home/\" -H 'Sec-Fetch-Site: same-origin' \\\n\
-             -H \"Origin: $HOME_URL\" -H 'Content-Type: application/json' \\\n\
-             --data-raw '{body}'\n\
-         Replace <id> with the launch response's id. Read its frame through HTTP:\n\
-           curl --fail-with-body \"$HOME_URL/api/apps/home/frame?app=<id>\" \\\n\
-             -H \"x-elastos-home-token: $HOME_OWNER_TOKEN\" -H \"Origin: $HOME_URL\"\n\
-         Publisher revocation applies to future launches; the running resident continues."
-    )
+/// What to install on this computer before `capsule build`, or nothing.
+fn missing_tools_text(
+    cargo: bool,
+    sysroot: Option<&str>,
+    rustup: bool,
+    c_compiler: bool,
+) -> String {
+    let mut lines = Vec::new();
+    if !c_compiler {
+        lines.push("Rust needs a C compiler. On Ubuntu or Debian, run:");
+        lines.push("  sudo apt install build-essential");
+    }
+    if !cargo || (!rustup && !has_wasm_target(sysroot)) {
+        lines.push("Install Rust: open https://rustup.rs and follow the step it shows.");
+        lines.push("Then open a new terminal and run:");
+        lines.push("  rustup target add wasm32-unknown-unknown");
+    } else if !has_wasm_target(sysroot) {
+        lines.push("Rust needs one more part to build apps. Run:");
+        lines.push("  rustup target add wasm32-unknown-unknown");
+    }
+    lines.join("\n")
 }
 
-fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'static str> {
-    let present = sysroot
+fn has_wasm_target(sysroot: Option<&str>) -> bool {
+    sysroot
         .map(str::trim)
         .filter(|root| !root.is_empty())
-        .map(Path::new)
-        .is_some_and(|root| root.join("lib/rustlib/wasm32-unknown-unknown").is_dir());
-    (rustup_present && !present).then_some("rustup target add wasm32-unknown-unknown")
+        .is_some_and(|root| {
+            Path::new(root)
+                .join("lib/rustlib/wasm32-unknown-unknown")
+                .is_dir()
+        })
 }
 
 fn bus2_lock_text(name: &str) -> anyhow::Result<String> {
@@ -506,37 +530,39 @@ mod tests {
     }
 
     #[test]
-    fn printed_bus2_launch_body_matches_runtime_request() {
-        let instructions = bus2_launch_instructions();
-        assert!(instructions.starts_with("  elastos capsule build\nSign the built capsule"));
-        assert!(instructions
-            .contains("\ncd dist/bundle\nelastos sign-bundle . --out ../capsule.sig.json\n"));
-        assert!(instructions.contains("\nelastos stage-bundle . --signature ../capsule.sig.json\n"));
-        assert!(!instructions.contains("capsule sign"), "{instructions}");
-        assert!(!instructions.contains(" dev"), "{instructions}");
-        assert!(
-            !instructions.contains("ELASTOS_SOURCE")
-                && !instructions.contains("RUNTIME_API_URL")
-                && !instructions.contains("api/capsules"),
-            "{instructions}"
-        );
-        for command in ["sign-bundle", "stage-bundle", "publisher-trust/request"] {
-            assert!(instructions.contains(command));
+    fn printed_next_steps_are_the_three_shipped_commands_and_ask_for_no_secret() {
+        assert!(BUS2_NEXT_STEPS.starts_with(
+            "  elastos capsule build\n  elastos capsule sign\n  elastos capsule dev\n"
+        ));
+        let all = [
+            BUS2_NEXT_STEPS.to_string(),
+            missing_tools_text(false, None, false, false),
+            missing_tools_text(true, None, true, true),
+        ]
+        .join("\n");
+        for word in [
+            "curl",
+            "token",
+            "passkey",
+            "ELASTOS_SOURCE",
+            "$",
+            "Internet",
+            "network",
+            "Carrier",
+            "DID",
+        ] {
+            assert!(!all.contains(word), "{word}: {all}");
         }
-        assert!(instructions.contains("/api/apps/home/launch/resident"));
-        assert!(instructions.contains("/api/apps/home/frame?app=<id>"));
-        assert!(instructions.contains("owner passkey"));
-        assert!(instructions.contains("bare Home origin"));
-        assert!(instructions.contains("Open $HOME_URL/home/"));
-        assert!(instructions.contains("Referer: $HOME_URL/home/"));
-        assert!(instructions.contains("Sec-Fetch-Site: same-origin"));
-        assert!(instructions.contains("human admin passkey"));
-        assert!(instructions.contains("URL-safe [A-Za-z0-9_-]"));
-        assert!(instructions.contains("copy x-elastos-home-token"));
-        assert!(instructions.contains("signed-in Home browser request"));
-        assert!(instructions.contains("not --cli-launch-token"));
-        assert!(instructions.contains("x-elastos-home-token: $HOME_OWNER_TOKEN"));
-        let body = instructions
+    }
+
+    #[test]
+    fn documented_resident_launch_body_matches_runtime_request() {
+        // Read at run time: product sources do not embed notes.
+        let guide = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/CAPSULE_AUTHORING.md"),
+        )
+        .unwrap();
+        let body = guide
             .lines()
             .find_map(|line| line.trim().strip_prefix("--data-raw '"))
             .unwrap()
@@ -545,20 +571,6 @@ mod tests {
         assert_eq!(body, r#"{"cid":"<staged-cid>"}"#);
         serde_json::from_str::<crate::api::viewer_gateway::HomeLaunchContentRequest>(body).unwrap();
         serde_json::from_str::<crate::api::routes::ResidentLaunchRequest>(body).unwrap();
-    }
-
-    #[test]
-    fn printed_bus2_instructions_name_only_the_implemented_build_command() {
-        let instructions = bus2_build_instructions();
-        assert_eq!(instructions, "  elastos capsule build");
-        assert!(!instructions.contains("sign"), "{instructions}");
-        assert!(!instructions.contains(" dev"), "{instructions}");
-        assert!(
-            !instructions.contains("ELASTOS_SOURCE")
-                && !instructions.contains("RUNTIME_API_URL")
-                && !instructions.contains("api/capsules"),
-            "{instructions}"
-        );
     }
 
     #[test]
@@ -625,24 +637,30 @@ mod tests {
     }
 
     #[test]
-    fn missing_wasm_target_prints_exact_install_command() {
+    fn missing_tools_name_the_exact_step_for_this_computer() {
+        let target = "  rustup target add wasm32-unknown-unknown";
         let temp = tempfile::tempdir().unwrap();
-        for sysroot in [None, Some(""), Some(" \n\t"), temp.path().to_str()] {
-            assert_eq!(
-                wasm_target_hint(sysroot, true),
-                Some("rustup target add wasm32-unknown-unknown")
-            );
-        }
-        for sysroot in [None, Some(""), temp.path().to_str()] {
-            assert_eq!(wasm_target_hint(sysroot, false), None);
-        }
         std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-wasip1")).unwrap();
-        assert_eq!(
-            wasm_target_hint(temp.path().to_str(), true),
-            Some("rustup target add wasm32-unknown-unknown")
-        );
+        let root = temp.path().to_str();
+        for sysroot in [None, Some(""), Some(" \n\t"), root] {
+            let one_part = missing_tools_text(true, sysroot, true, true);
+            assert!(one_part.ends_with(target), "{one_part}");
+            assert!(!one_part.contains("rustup.rs"), "{one_part}");
+            // No Rust at all, or a Rust that has no rustup to add the part with.
+            for (cargo, rustup) in [(false, false), (true, false)] {
+                let all = missing_tools_text(cargo, sysroot, rustup, true);
+                assert!(all.contains("https://rustup.rs"), "{all}");
+                assert!(all.ends_with(target), "{all}");
+            }
+        }
         std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-unknown-unknown")).unwrap();
-        assert_eq!(wasm_target_hint(temp.path().to_str(), true), None);
+        assert_eq!(missing_tools_text(true, root, true, true), "");
+        assert_eq!(missing_tools_text(true, root, false, true), "");
+        let compiler = missing_tools_text(true, root, true, false);
+        assert!(
+            compiler.ends_with("apt install build-essential"),
+            "{compiler}"
+        );
     }
 
     #[test]

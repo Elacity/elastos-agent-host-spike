@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 product_data() {
   python3 scripts/capsule-authority-stable-check.py
   python3 -I scripts/capsule-builder-recipe-test.py
+  python3 -I scripts/cc2-cross-os-cid-check-test.py
   bash scripts/vendor-ui-tokens.sh --check
   python3 scripts/check-carrier-vendor.py
   python3 scripts/check-carrier-vendor-test.py
@@ -114,6 +115,7 @@ release() {
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
+  python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
   python3 scripts/ci-download-cache-test.py
   python3 scripts/components-release-integrity-check.py --self-test

@@ -226,7 +226,75 @@ input schema.
 
 ## Create and build
 
-### Small Component scaffold
+### A new app with the installed program
+
+This needs the installed `elastos` and Rust with the `wasm32-unknown-unknown`
+target. It needs no copy of this repository and no running Home.
+
+```bash
+elastos capsule init my-app
+cd my-app
+elastos capsule build
+elastos capsule sign
+elastos capsule dev
+```
+
+`init` writes a small app with a button and a text field in `src/lib.rs`, with
+every dependency pinned in `Cargo.lock`, and names any tool this computer still
+lacks. `build` writes the app to `dist/bundle` and prints its CID. `sign` makes
+your publisher key the first time, adds a signed record of the program to the
+bundle, and writes `dist/bundle.sig.json`; it prints the CID of the signed app. After a
+change, run `elastos capsule build --replace`, then `sign` and `dev` again.
+Without `--replace`, `build` keeps an existing `dist/bundle`.
+
+`dev` opens the app in your browser until Ctrl-C. It admits the bundle by the
+same checks as an installed Home and trusts only the key that signed on this
+computer, so it refuses an unsigned app, an app that changed after signing, and
+an app that somebody else signed. The preview listens on this computer only,
+keeps its files in a temporary folder that it removes at the end, and touches no
+installed Home. It has no providers, so an app that asks for a resource is
+refused it there. The command reads the public half of your publisher key; the
+private key stays out of the process that runs the app. `--no-open --json`
+prints the address and what was verified as one line.
+
+`elastos capsule sign` and `elastos capsule dev` work on macOS and Linux.
+
+### Install a signed app in Home
+
+`elastos stage-bundle` installs the bundle after its owner approved you as a
+publisher. Home has no page for these requests; an operator sends them over
+HTTP. Set `HOME_URL` to the bare Home origin, for example
+`http://localhost:61883`. Ask for the approval with the values that `sign`
+printed and a random secret of 43 to 128 characters from `[A-Za-z0-9_-]`:
+
+```bash
+curl --fail-with-body "$HOME_URL/api/home/publisher-trust/request" -H "Origin: $HOME_URL" \
+  -H 'Content-Type: application/json' --data '{"did":"<signer-did>","app_name":"<app-name>","requester_secret":"<requester-secret>"}'
+```
+
+The owner compares the fingerprint and approves the request in Home with a
+passkey. Then stage the app:
+
+```bash
+elastos stage-bundle dist/bundle --signature dist/bundle.sig.json
+```
+
+Start it as the signed-in owner. `HOME_OWNER_TOKEN` is the
+`x-elastos-home-token` value of a request that a signed-in Home page sends:
+
+```bash
+curl --fail-with-body -X POST "$HOME_URL/api/apps/home/launch/resident" \
+  -H "x-elastos-home-token: $HOME_OWNER_TOKEN" \
+  -H "Referer: $HOME_URL/home/" -H 'Sec-Fetch-Site: same-origin' \
+  -H "Origin: $HOME_URL" -H 'Content-Type: application/json' \
+  --data-raw '{"cid":"<staged-cid>"}'
+```
+
+The answer's `id` names the running app; read its screen at
+`$HOME_URL/api/apps/home/frame?app=<id>` with the same token and origin. Revoking
+the publisher applies to later starts; an app that already runs continues.
+
+### Component scaffold in a checkout
 
 From the repository root:
 
@@ -252,6 +320,73 @@ scripts/build-component-capsule.sh capsules/<name>
 The builder uses locked dependencies, an isolated target directory, the
 checked-in WIT hash, and stable path remapping. It writes the manifest
 entrypoint inside the capsule directory.
+
+### Build a Bus v2 bundle
+
+`elastos capsule build [--hermetic] [DIR] [--out DIR] [--json]` is
+**Self-contained**. It reads the capsule files and no Runtime coordinates.
+The default build uses the local Rust toolchain with the
+`wasm32-unknown-unknown` target. `elastos init` writes the pinned
+`Cargo.lock`. Keep it with the source so each host uses the same dependencies.
+
+```bash
+elastos init hello --type bus2
+elastos capsule build hello --json
+elastos stage-bundle hello/dist/bundle
+```
+
+The default input is the current directory. The command creates
+`DIR/dist/bundle` with the manifest, the Component and any declared icons.
+Use `--out` to select a new directory outside the source tree. If the
+destination exists, choose a fresh path. The JSON result contains
+`bundle_dir`, `bundle_cid` and `component_sha256`. The `cid` from
+`stage-bundle` without a signature should match `bundle_cid`.
+
+For cross-host builds, use Docker or Podman. The build runs in the official
+`linux/amd64` Rust image pinned in `tools/capsule-builder/builder-pin.json`.
+Apple Silicon needs support for running that platform, such as Rosetta in the
+Podman machine. The image has no `wasm32-unknown-unknown` library, so the CLI
+takes it from your own Rust 1.95.0 install and refuses it unless every file
+matches the pin. Fetch the image, the library and the locked crates first.
+
+```bash
+docker pull --platform=linux/amd64 "$(jq -r .builder_image tools/capsule-builder/builder-pin.json)"
+rustup toolchain install 1.95.0 --target wasm32-unknown-unknown
+cargo fetch --locked --manifest-path hello/Cargo.toml
+elastos capsule build --hermetic hello --out hello-hermetic --json
+```
+
+`--builder-image REF@sha256:<64 hex digits>` selects another local image,
+which must bring its own library. The builder uses `--vendor DIR`, then
+`hello/vendor` if present, or checks the cached crate archives against
+`Cargo.lock`. A vendor folder you supply is used as it is: only the cached
+archives are checked. The container compiles with network access disabled.
+
+The bundle CID and Component SHA-256 should match for the same source on
+macOS and Linux x86_64. CI builds both halves live from the same commit and
+compares them directly: Linux on every change, macOS on an Intel Mac when the
+build code, the pins, the starter app or the check changes, and every night.
+The rule that chooses when the macOS half runs may miss an input. It only saves
+machine time; the nightly run always builds both halves, and the release check
+refuses an older record.
+
+macOS is proven live on Intel and recorded on Apple chips. GitHub's Apple chip
+runners cannot start a Linux virtual machine, so that half is a record,
+`tools/capsule-builder/macos-receipt.json`, made on a Mac Studio. It is not a
+live CI build. CI fails when the record's starter source, lockfile, image,
+library, pin or `elastos` version differs, or when a fingerprint differs.
+
+When only the build code is newer than the record, a pull request and the
+merge queue pass with a warning. Until someone makes the record again, the
+newest build code is proven on Linux and Intel Macs only. A release needs a
+record made with its own build code; the release workflow refuses an older one.
+
+To make the receipt again, start Docker or Podman on an Apple Silicon Mac with
+the pinned image, then run this in the checkout and commit the result:
+
+```bash
+scripts/cc2-remake-macos-receipt.sh
+```
 
 ### Content scaffold
 
@@ -338,8 +473,47 @@ SHA-256(domain bytes, one zero byte, CID text bytes). If the slot is missing,
 `run` gives the staging command. The staged slot supplies the bytes that run.
 Empty folders are not part of a bundle's name or its stored bytes. The stage
 receipt names each empty folder the walk dropped.
+`elastos sign-bundle my-app-bundle` signs with this Home's publisher key
+instead. For a Component it first writes `record.json`, an
+`elastos.module.v1` record of the entrypoint signed by the same key, so the
+CID it signs covers that record. A `record.json` from another key stops it
+before it writes anything. An app that already carries a signed record inside
+gets no `record.json`, and the command says so.
 Data capsules use an in-process preview; microVM `run` still uses the operator
 runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
+
+### An app built from several parts
+
+A Bus v2 app can bring parts: core WebAssembly modules without imports, one
+file `modules/<name>.wasm` each, up to 2 MiB a part, 8 MiB together and 32
+parts. Build with the publisher key that will also sign the bundle:
+
+```bash
+elastos keys publisher
+elastos capsule build . --sign-key-file <the path it printed>
+elastos sign-bundle dist/bundle
+```
+
+The build writes a signed record into the app's program. It names each part
+and its SHA-256. Home checks it at install and at every start, and names the
+part it refuses: one that changed, is missing, is not in the record, or
+carries another publisher's record. The app reads its parts with
+`modules.inputs`, checks them, and runs one with `modules.instantiate`. A part
+runs on its app's fuel and memory, and ends when the app stops.
+[examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.
+
+## An app that is handed a file
+
+An app can ask for one file with the `file-picker-intent` block. Name in
+`asks` the folders it may be given files from. The person chooses a file or
+cancels, and the app hears `file-picked` or `cancelled`. It reads the file
+through `elastos://picker/selection` with the grant from the event. It never
+learns the file's name or folder. The grant ends when it is revoked, when the
+app stops, and when the person who shared the file signs out.
+
+With the `media-surface` block an app shows one PNG, JPEG or WebP picture per
+screen, from a file it has read. The limit is 12 KiB, so a normal photo does not
+fit. It is also 2048 by 2048 pixels, and the picture may not move. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
 
 ## Publish with the right gate
 

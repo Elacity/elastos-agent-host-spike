@@ -35,6 +35,8 @@ use crate::providers::bus2_ui::{Block, Choice, Frame, InputKind};
 use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 
 type HostAnswer = std::result::Result<String, String>;
+use super::module_instantiate::{PartRun, PART_FUEL, PART_MEMORY};
+use super::ModuleBundle;
 use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
 
 bindgen!({
@@ -52,7 +54,7 @@ mod v2 {
     });
 }
 
-type V2BusError = v2::elastos::bus::types::BusError;
+pub(super) type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
 const COMPONENT_FUEL: u64 = 100_000_000;
@@ -64,7 +66,7 @@ const COMPONENT_MEMORY_SIZE: usize = 128 * 1024 * 1024;
 /// component in this repository is under 1 MiB.
 pub const COMPONENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How long a load waits for the one compile slot before it gives up.
-const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// One deadline tick. Wasmtime calls this the engine "epoch"; this code says
 /// "tick", because "epoch" already names the capability revocation epoch.
 const DEADLINE_TICK: Duration = Duration::from_millis(10);
@@ -94,6 +96,8 @@ const V2_HOST_DEADLINE: Duration = Duration::from_secs(2);
 /// How long the frame route's client waits. A frame read that cannot check
 /// the book in this time answers empty, never the stored frame.
 pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
+
+static MEDIA_FRAME_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// A person's approval. The bridge polls the shell for 30 s; this is that
 /// same limit, so an answer inside it still reaches the guest.
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
@@ -200,6 +204,8 @@ pub enum LaunchRead {
 
 #[derive(Clone, Default)]
 struct LaunchContext {
+    /// Whose public identity this app may ask for.
+    principal_did: Option<String>,
     cid: Option<String>,
     session: String,
     device: Option<String>,
@@ -207,10 +213,15 @@ struct LaunchContext {
     spent_document: Option<String>,
 }
 
+#[cfg(test)]
+type ObservedContext = (Option<String>, String, Option<String>, Option<String>);
+
 struct ComponentActivation {
+    root_hash: [u8; 32],
+    bundle: Option<Arc<ModuleBundle>>,
     launch: LaunchContext,
     #[cfg(test)]
-    observed_context: Option<(Option<String>, String, Option<String>)>,
+    observed_context: Option<ObservedContext>,
     engine: Engine,
     component: Component,
     status: CapsuleStatus,
@@ -470,6 +481,7 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    modules: Option<(Arc<ModuleBundle>, Arc<Semaphore>)>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -523,13 +535,26 @@ struct ComponentState {
 }
 
 // Process-wide revisions keep a replacement activation distinct from its old frame.
-static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
+type IssuePickerGrant<'a> =
+    dyn Fn(&str) -> std::result::Result<(String, String), &'static str> + Sync + 'a;
+
+pub enum PickerInput<'a> {
+    Browse,
+    Cancel,
+    Select {
+        resource: &'a str,
+        issue: &'a IssuePickerGrant<'a>,
+    },
+}
 
 enum FrameInput<'a> {
     Press,
     Submit(&'a str),
     Change(&'a serde_json::Value),
+    Picker(PickerInput<'a>),
 }
+
+static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// The host's copy of one presented frame. The principal is the caller the
 /// shell read must match.
@@ -571,19 +596,39 @@ impl HostState {
         if let Some(book) = book {
             book.lock().expect("grant book").clear();
         }
-        self.frames.lock().expect("frames").remove(&id.0);
+        if self
+            .frames
+            .lock()
+            .expect("frames")
+            .remove(&id.0)
+            .is_some_and(|old| old.frame.has_live_media())
+        {
+            MEDIA_FRAME_CHANGED.notify_waiters();
+        }
     }
 
     pub fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
-        self.book(id)
-            .is_some_and(|book| book.lock().expect("grant book").holds_unexpired(grant))
+        self.book(id).is_some_and(|book| {
+            let book = book.lock().expect("grant book");
+            book.holds_unexpired(book.name_of(grant))
+        })
+    }
+
+    /// What the guest calls this grant. See [`GrantBook::name_of`].
+    pub fn guest_grant_name(&self, id: &CapsuleId, grant: &str) -> String {
+        self.book(id).map_or_else(
+            || grant.to_owned(),
+            |book| book.lock().expect("grant book").name_of(grant).to_owned(),
+        )
     }
 
     pub fn revoke_grant(&self, id: &CapsuleId, grant: &str) {
         let book = self.book(id);
         let _held = book.as_ref().map(|book| {
             let mut held = book.lock().expect("grant book");
-            held.revoke(grant);
+            let name = held.name_of(grant).to_owned();
+            held.revoke(&name);
+            blank_named(&self.frames, &id.0, &name);
             held
         });
         blank_named(&self.frames, &id.0, grant);
@@ -600,8 +645,36 @@ impl HostState {
         for (id, book) in books {
             let mut book = book.lock().expect("grant book");
             book.revoke_all_held();
-            self.frames.lock().expect("frames").remove(&id.0);
+            if self
+                .frames
+                .lock()
+                .expect("frames")
+                .remove(&id.0)
+                .is_some_and(|old| old.frame.has_live_media())
+            {
+                MEDIA_FRAME_CHANGED.notify_waiters();
+            }
         }
+    }
+
+    /// Wait briefly for replacement or loss of the live surface, then recheck
+    /// the caller and grant. Register before reading so a revoke cannot be lost.
+    pub async fn watch_v2_media(&self, principal: &str, app: &str, after: u64) {
+        let wait = async {
+            loop {
+                let notified = MEDIA_FRAME_CHANGED.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self
+                    .read_v2_frame(Some(principal), app)
+                    .is_some_and(|frame| frame.revision == after && frame.has_live_media())
+                {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(900), wait).await;
     }
 
     pub fn read_v2_frame(
@@ -722,6 +795,8 @@ pub struct ComponentProvider {
     /// The next v2 start task panics. Tests and the server's fixture feature set it.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub panic_next_v2: AtomicBool,
+    #[cfg(feature = "test-fixtures")]
+    pub close_next_picker_pipe: AtomicBool,
     /// v2 guest threads that have entered their run and not left it.
     #[cfg(test)]
     threads_live: Arc<AtomicUsize>,
@@ -771,6 +846,8 @@ impl ComponentProvider {
             worker_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-fixtures"))]
             panic_next_v2: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            close_next_picker_pipe: AtomicBool::new(false),
             #[cfg(test)]
             threads_live: Arc::new(AtomicUsize::new(0)),
         }
@@ -920,6 +997,24 @@ impl ComponentProvider {
         self.host_state.read_v2_frame(caller, id)
     }
 
+    pub async fn pick_v2_frame(
+        &self,
+        caller: &str,
+        app: &str,
+        revision: u64,
+        action: &str,
+        picker: PickerInput<'_>,
+    ) -> std::result::Result<(), &'static str> {
+        self.send_v2_frame_input(
+            Some(caller),
+            app,
+            revision,
+            action,
+            FrameInput::Picker(picker),
+        )
+        .await
+    }
+
     /// Consumes one declared action in the caller's current frame and sends
     /// it to that activation's event pipe. Each effect still needs its own grant.
     pub async fn press_v2_frame(
@@ -972,7 +1067,7 @@ impl ComponentProvider {
         let instance = instances
             .get(&CapsuleId::new(app))
             .ok_or("the app has stopped")?;
-        let book = instance.grants.lock().expect("grant book");
+        let mut book = instance.grants.lock().expect("grant book");
         if book.closed
             || instance.stop_requested.load(Ordering::Acquire)
             || instance.cancel_requested.load(Ordering::Acquire)
@@ -984,6 +1079,14 @@ impl ComponentProvider {
             .as_ref()
             .filter(|sender| !sender.is_closed())
             .ok_or("the guest event pipe is closed")?;
+        // Exercise the real send error after issue, without stopping the test guest.
+        #[cfg(feature = "test-fixtures")]
+        let (pipe, receiver) = (matches!(input, FrameInput::Picker(PickerInput::Select { .. }))
+            && self.close_next_picker_pipe.swap(false, Ordering::Relaxed))
+        .then(mpsc::unbounded_channel)
+        .unzip();
+        #[cfg(feature = "test-fixtures")]
+        let sender = pipe.as_ref().unwrap_or(sender);
         let mut frames = self.host_state.frames.lock().expect("frames");
         let stored = frames.get_mut(app).ok_or("the app has no frame")?;
         if stored.principal.as_deref() != caller {
@@ -993,6 +1096,7 @@ impl ComponentProvider {
             FrameInput::Press => (InputKind::Press, "button"),
             FrameInput::Submit(_) => (InputKind::Submit, "composer"),
             FrameInput::Change(_) => (InputKind::Change, "choice"),
+            FrameInput::Picker(_) => (InputKind::Picker, "button"),
         };
         let control = crate::providers::bus2_ui::control(&stored.frame.nodes, action, kind);
         let disabled = control.is_some_and(|(grant, disabled, _)| {
@@ -1005,7 +1109,7 @@ impl ComponentProvider {
             })
         {
             return Err(match kind {
-                InputKind::Press => "the button grant has expired",
+                InputKind::Press | InputKind::Picker => "the button grant has expired",
                 InputKind::Submit => "the composer grant has expired",
                 InputKind::Change => "the choice grant has expired",
             });
@@ -1018,12 +1122,42 @@ impl ComponentProvider {
             stored.pressed.contains(action),
             name,
         ) {
-            return Err(why);
+            return Err(
+                if matches!(input, FrameInput::Picker(_)) && why == "the button was already pressed"
+                {
+                    "the file picker request was already answered"
+                } else {
+                    why
+                },
+            );
         }
         use crate::providers::bus2_ui::ControlKind;
+        let kind = control.map(|(_, _, kind)| kind);
+        if matches!(kind, Some(ControlKind::Picker)) != matches!(input, FrameInput::Picker(_)) {
+            return Err("the action type does not match the file picker");
+        }
         use v2::elastos::bus::types::Event;
         let action = action.to_owned();
+        let mut picked = None;
         let event = match (input, control.map(|(_, _, kind)| kind)) {
+            (FrameInput::Picker(PickerInput::Browse), Some(ControlKind::Picker))
+                if !instance.sealed =>
+            {
+                return Ok(());
+            }
+            (FrameInput::Picker(PickerInput::Cancel), Some(ControlKind::Picker)) => {
+                Event::Cancelled(action.clone())
+            }
+            (
+                FrameInput::Picker(PickerInput::Select { resource, issue }),
+                Some(ControlKind::Picker),
+            ) if !instance.sealed => {
+                let (grant, exact) = issue(resource)?;
+                let name = format!("shared-file:{}", uuid::Uuid::new_v4());
+                picked = Some((name.clone(), grant, exact));
+                Event::FilePicked((action.clone(), name))
+            }
+            (FrameInput::Picker(_), _) => return Err("this app cannot use the file picker"),
             (FrameInput::Press, Some(ControlKind::Tab)) => Event::TabSelected(action.clone()),
             (FrameInput::Press, Some(ControlKind::Confirm)) => Event::Confirmed(action.clone()),
             (FrameInput::Press, Some(ControlKind::Press)) => Event::Pressed(action.clone()),
@@ -1045,9 +1179,15 @@ impl ComponentProvider {
             },
             _ => return Err("the control is not declared"),
         };
+        #[cfg(feature = "test-fixtures")]
+        drop(receiver);
         sender
             .send(event)
             .map_err(|_| "the guest event pipe is closed")?;
+        // A guest read takes this same book lock, so it sees the issued grant.
+        if let Some((name, grant, resource)) = picked {
+            book.hold_picked(&name, &grant, &resource);
+        }
         stored.pressed.insert(action);
         Ok(())
     }
@@ -1089,6 +1229,44 @@ impl ComponentProvider {
                 frame: crate::providers::bus2_ui::Frame { revision, nodes },
             },
         );
+    }
+
+    /// Exercise the guest read path against a running activation's book and Runtime bridge.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_picker_read(
+        &self,
+        id: &CapsuleId,
+        grant: &str,
+        resource: &str,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let principal = self.bridge_principal(id).await.unwrap();
+        let mut state = ComponentState::new(None, id.0.clone(), principal);
+        {
+            let instances = self.instances.read().await;
+            let instance = &instances[id];
+            state.sealed = instance.sealed;
+            state.grants = instance.grants.clone();
+            state.stop_requested = instance.stop_requested.clone();
+            state.cancel_requested = instance.cancel_requested.clone();
+        }
+        state.reads = self.read_budget.clone();
+        state.async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
+        let request = v2::elastos::bus::types::InvokeRequest {
+            operation: "read".into(),
+            resource: resource.into(),
+            grant: Some(self.host_state.guest_grant_name(id, grant)),
+            params: br#"{"max_bytes":64}"#.to_vec(),
+        };
+        let describe = |error| match error {
+            V2BusError::Denied(reason) => format!("denied: {reason}"),
+            other => format!("{other:?}"),
+        };
+        let pending = state.begin_read(&request, false).map_err(describe)?;
+        let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+        state
+            .finish_read(pending, raw)
+            .map(|read| read.bytes)
+            .map_err(describe)
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -1135,9 +1313,8 @@ impl ComponentProvider {
             tracing::warn!(capsule_id = %id, "grant revoke delivery had no event stream");
             return Ok(());
         };
-        if let Err(error) = sender.send(v2::elastos::bus::types::Event::GrantRevoked(
-            grant.to_string(),
-        )) {
+        let name = self.host_state.guest_grant_name(id, grant);
+        if let Err(error) = sender.send(v2::elastos::bus::types::Event::GrantRevoked(name)) {
             tracing::warn!(%error, capsule_id = %id, "grant revoke delivery");
             return Err(ElastosError::Compute(
                 "the guest is not reading events".into(),
@@ -1172,13 +1349,39 @@ impl ComponentProvider {
             .insert(capsule_id.clone(), principal_id);
     }
 
+    pub async fn set_module_bundle(&self, id: &CapsuleId, bundle: ModuleBundle) -> Result<()> {
+        let hash = elastos_module_record::content_sha256(&bundle.root);
+        let mut entries = self.instances.write().await;
+        let Some(entry) = entries.get_mut(id) else {
+            return Err(ElastosError::CapsuleNotFound(id.0.clone()));
+        };
+        if entry.status != CapsuleStatus::Loading || entry.starting {
+            return Err(ElastosError::Compute("module bundle is in use".into()));
+        }
+        if entry.root_hash != hash {
+            return Err(ElastosError::Compute("module bundle root mismatch".into()));
+        }
+        entry.bundle = Some(Arc::new(bundle));
+        Ok(())
+    }
+
     /// Runtime binds the admitted launch before the activation can start.
     pub async fn set_launch_context(
         &self,
         id: &CapsuleId,
         cid: Option<String>,
         device: Option<String>,
+        principal_did: Option<String>,
     ) -> Result<()> {
+        if let Some(did) = &principal_did {
+            if Some(did) == device.as_ref() {
+                return Err(ElastosError::Compute(
+                    "a person or an agent cannot have this computer's identity".into(),
+                ));
+            }
+            elastos_common::parse_did_shape(did)
+                .map_err(|err| ElastosError::Compute(err.to_string()))?;
+        }
         let mut entries = self.instances.write().await;
         let instance = entries
             .get_mut(id)
@@ -1189,6 +1392,7 @@ impl ComponentProvider {
             ));
         }
         instance.launch = LaunchContext {
+            principal_did,
             cid,
             session: id.0.clone(),
             device,
@@ -1411,7 +1615,7 @@ impl ComponentProvider {
     /// The shared engine for in-process v1 components.
     /// The v1 ABI uses none of these proposals, so they are off here as well as
     /// compiled out of the build (`threads`, `gc`, `stack-switching` in Cargo.toml).
-    fn engine() -> Result<Engine> {
+    pub(super) fn engine() -> Result<Engine> {
         Self::engine_for(EngineProfile::Standard)
     }
 
@@ -1429,7 +1633,7 @@ impl ComponentProvider {
                 // The Cargo feature makes async the Wasmtime default; v1 opts out.
                 config.wasm_component_model_async(false);
                 config.concurrency_support(false);
-                config.consume_fuel(true);
+                config.consume_fuel(true).max_wasm_stack(512 * 1024);
                 config.epoch_interruption(true);
                 config.wasm_features(
                     WasmFeatures::THREADS
@@ -1600,14 +1804,16 @@ impl ComponentProvider {
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
         let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
-        let (engine, component) =
-            tokio::task::spawn_blocking(move || -> Result<(Engine, Component)> {
+        let (engine, component, root_hash) =
+            tokio::task::spawn_blocking(move || -> Result<(Engine, Component, [u8; 32])> {
                 let _compile_permit = compile_permit;
                 #[cfg(test)]
                 if let Some(gate) = worker_gate {
                     gate.hold();
                 }
-                Self::compile_component(&bytes, is_v2)
+                let root_hash = elastos_module_record::content_sha256(&bytes);
+                let (engine, component) = Self::compile_component(&bytes, is_v2)?;
+                Ok((engine, component, root_hash))
             })
             .await
             .map_err(|err| {
@@ -1623,6 +1829,8 @@ impl ComponentProvider {
         instances.insert(
             id.clone(),
             ComponentActivation {
+                root_hash,
+                bundle: None,
                 launch: LaunchContext {
                     session: id.0.clone(),
                     ..LaunchContext::default()
@@ -1745,7 +1953,9 @@ impl ComponentProvider {
         let publish_hold = instance.publish_hold.take();
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
+        let slot = self.compile_slot.clone();
         let state = ComponentState {
+            modules: instance.bundle.clone().map(|b| (b, slot)),
             launch: instance.launch.clone(),
             sealed: instance.sealed,
             grants: instance.grants.clone(),
@@ -1772,7 +1982,9 @@ impl ComponentProvider {
             let mut state = state;
             let info = v2::elastos::bus::runtime::Host::info(&mut state);
             let identity = v2::elastos::bus::identity::Host::context(&mut state);
-            instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
+            let who = identity.principal_did;
+            instance.observed_context =
+                Some((info.capsule_cid, identity.session, identity.device, who));
             state
         };
         let (engine, component) = (instance.engine.clone(), instance.component.clone());
@@ -2361,6 +2573,13 @@ impl ComponentProvider {
         let stopped = control.stop_requested.load(Ordering::Acquire);
         match guest {
             Err(V2BusError::Denied(_)) if stopped => Ok(V2End::Stopped),
+            Err(V2BusError::Denied(message)) => {
+                // A person reads this one: the app's own words, on one line.
+                let words = message.replace(char::is_control, " ");
+                Err(ElastosError::Compute(format!(
+                    "the app ended: denied: {words}"
+                )))
+            }
             Err(err) => Err(ElastosError::Compute(format!(
                 "V2 lifecycle denied: {err:?}"
             ))),
@@ -3419,6 +3638,21 @@ fn v2_error(err: elastos::bus::types::BusError) -> V2BusError {
     }
 }
 
+/// The Runtime's refusal can spell out which file it was. A guest that was
+/// handed one shared file may not know.
+fn without_details(error: V2BusError) -> V2BusError {
+    let why = "Home could not read the shared file".to_owned();
+    match error {
+        V2BusError::Denied(_) => V2BusError::Denied(why),
+        V2BusError::NotFound(_) => V2BusError::NotFound(why),
+        V2BusError::Invalid(_) => V2BusError::Invalid(why),
+        V2BusError::Unavailable(_) => V2BusError::Unavailable(why),
+        V2BusError::Timeout(_) => V2BusError::Timeout(why),
+        V2BusError::Conflict(_) => V2BusError::Conflict(why),
+        V2BusError::Internal(_) => V2BusError::Internal(why),
+    }
+}
+
 fn window_bytes(data: &serde_json::Value) -> V2Result<Vec<u8>> {
     let Some(content) = data.get("content") else {
         return Err(V2BusError::Invalid("read result has no content".into()));
@@ -3434,7 +3668,7 @@ fn window_bytes(data: &serde_json::Value) -> V2Result<Vec<u8>> {
 }
 
 /// Standard base64, with padding. A JSON array of one number per byte is refused.
-fn decode_b64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_b64(text: &str) -> Option<Vec<u8>> {
     fn value(byte: u8) -> Option<u8> {
         match byte {
             b'A'..=b'Z' => Some(byte - b'A'),
@@ -3474,8 +3708,7 @@ fn decode_b64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
-fn encode_b64(bytes: &[u8]) -> String {
+pub(super) fn encode_b64(bytes: &[u8]) -> String {
     const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     let mut index = 0;
@@ -3609,6 +3842,7 @@ impl ComponentState {
         principal_id: Option<String>,
     ) -> Self {
         Self {
+            modules: None,
             sealed: false,
             hostcall,
             launch: LaunchContext {
@@ -3728,7 +3962,7 @@ impl ComponentState {
             .ok_or_else(|| {
                 V2BusError::Denied("resource invoke requires a capability grant".into())
             })?;
-        {
+        let (token, resource) = {
             let book = self.grants.lock().expect("grant book");
             if book.blocks_read(&grant) {
                 // Spent is the one refusal that still holds the grant. A
@@ -3740,11 +3974,17 @@ impl ComponentState {
                 };
                 return Err(V2BusError::Denied(format!("the grant is {why}")));
             }
-        }
+            let resource = book
+                .read_resource(&grant, &request.resource)
+                .ok_or_else(|| {
+                    V2BusError::Denied("the grant does not read that resource".into())
+                })?;
+            (book.token_of(&grant).to_owned(), resource.to_owned())
+        };
         let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
         let mut body = serde_json::json!({
-            "path": request.resource,
+            "path": resource,
             "offset": offset,
             "length": cap as u64 + u64::from(!ranged),
             "check_revision": true,
@@ -3758,10 +3998,10 @@ impl ComponentState {
         let line = guest_bus::bridge_envelope_json(
             1,
             guest_bus::invoke_request(guest_bus::InvokeRequest {
-                resource: request.resource.clone(),
+                resource,
                 operation: "read".into(),
                 body,
-                grant: Some(grant.clone()),
+                grant: Some(token),
             }),
         )
         .map_err(|err| V2BusError::Internal(err.to_string()))?;
@@ -3786,11 +4026,20 @@ impl ComponentState {
         let book = Arc::clone(&self.grants);
         let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
         let grant = pending.grant.clone();
+        let (shares, name) = (Arc::clone(&self.grants), pending.grant.clone());
+        let said = move |error| {
+            let book = shares.lock().expect("grant book");
+            match book.is_picked(&name) {
+                true if book.blocks_read(&name) => V2BusError::Denied("the grant is closed".into()),
+                true => without_details(error),
+                false => error,
+            }
+        };
         let finished = (move || {
-            let response = decode_bridge(raw).map_err(v2_error)?;
+            let response = decode_bridge(raw).map_err(|error| said(v2_error(error)))?;
             let (result, audit) = match response {
                 RuntimeResponse::ResourceResult { result, audit } => (result, audit),
-                other => return Err(v2_error(response_error(&other))),
+                other => return Err(said(v2_error(response_error(&other)))),
             };
             if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
                 let code = result
@@ -3803,9 +4052,9 @@ impl ComponentState {
                     .unwrap_or("read failed");
                 // A ranged read's revision mismatch is a conflict, as on the proof host; legacy reads keep Invalid.
                 if code == "stale_revision" || (pending.ranged && code == "revision_conflict") {
-                    return Err(V2BusError::Conflict(format!("{code}: {message}")));
+                    return Err(said(V2BusError::Conflict(format!("{code}: {message}"))));
                 }
-                return Err(v2_error(bus_error(code, message)));
+                return Err(said(v2_error(bus_error(code, message))));
             }
             let data = result.get("data").unwrap_or(&result);
             if book.lock().expect("grant book").blocks_read(&pending.grant) {
@@ -3889,7 +4138,8 @@ impl ComponentState {
         let mut bridges = Vec::new();
         for spend in [false, true] {
             for (grant, resource) in &grants {
-                bridges.push(self.open_bridge(grant_line(grant, resource, spend)));
+                let token = book.token_of(grant);
+                bridges.push(self.open_bridge(grant_line(token, resource, spend)));
             }
         }
         Ok((frame, bridges))
@@ -3946,21 +4196,25 @@ impl ComponentState {
             .map_err(|_| V2BusError::Unavailable("frame revisions exhausted".into()))?;
         let mut frame = frame;
         frame.revision = revision;
-        let first = frames
-            .insert(
-                self.capsule_id.clone(),
-                StoredFrame {
-                    revision,
-                    pressed: HashSet::new(),
-                    principal: self.principal_id.clone(),
-                    frame,
-                },
-            )
-            .is_none();
+        let previous = frames.insert(
+            self.capsule_id.clone(),
+            StoredFrame {
+                revision,
+                pressed: HashSet::new(),
+                principal: self.principal_id.clone(),
+                frame,
+            },
+        );
         drop(frames);
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.frame.has_live_media())
+        {
+            MEDIA_FRAME_CHANGED.notify_waiters();
+        }
         // The first stored frame tells the guest the surface opened.
         if let Some(events) = self.ui_events.as_ref().and_then(|weak| weak.upgrade()) {
-            if first {
+            if previous.is_none() {
                 let _ = events.send(v2::elastos::bus::types::Event::Opened);
             }
         }
@@ -4458,8 +4712,14 @@ impl v2::elastos::bus::runtime::Host for ComponentState {
 
 impl v2::elastos::bus::identity::Host for ComponentState {
     fn context(&mut self) -> v2::elastos::bus::identity::IdentityContext {
+        let allowed = self
+            .grants
+            .lock()
+            .expect("grant book")
+            .holds_read_of(elastos_common::localhost::PERSON_IDENTITY_URI);
         v2::elastos::bus::identity::IdentityContext {
             principal: self.principal_id.clone(),
+            principal_did: self.launch.principal_did.clone().filter(|_| allowed),
             capsule: self.capsule_id.clone(),
             session: self.launch.session.clone(),
             device: self.launch.device.clone(),
@@ -5129,6 +5389,116 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
     }
 }
 
+impl v2::elastos::bus::modules::Host for ComponentState {
+    fn inputs(
+        &mut self,
+    ) -> std::result::Result<
+        v2::elastos::bus::modules::BundleInputs,
+        v2::elastos::bus::types::BusError,
+    > {
+        use v2::elastos::bus::modules::{BundleInputs, ModuleInput};
+        let Some((b, _)) = &self.modules else {
+            return Err(V2BusError::NotFound("module bundle is missing".into()));
+        };
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        // Copied bytes cost the app one fuel each, as `random.fill` does.
+        if let Some(bucket) = &self.fuel_bucket {
+            bucket.lock().expect("fuel").charge_host(b.input_bytes());
+        }
+        let mut dependencies = Vec::with_capacity(b.dependencies.len());
+        for (name, bytes) in &b.dependencies {
+            dependencies.push(ModuleInput {
+                name: name.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(BundleInputs {
+            root: b.root.clone(),
+            dependencies,
+            trusted_creators: b.trusted_creators.clone(),
+        })
+    }
+}
+
+/// Take one part call's share of this app's fuel and memory. `copied` bytes
+/// came in with the call and cost one fuel each.
+fn begin_part(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    copied: usize,
+) -> V2Result<(Arc<ModuleBundle>, Arc<Semaphore>, PartRun)> {
+    let mut context = store.as_context_mut();
+    let state = context.data_mut();
+    let Some((bundle, slot)) = state.modules.clone() else {
+        return Err(V2BusError::Denied(
+            "a verified module bundle is required".into(),
+        ));
+    };
+    if state.book_closed() {
+        return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+    }
+    let Some(memory) = state.guest_memory.reserve_part(PART_MEMORY) else {
+        return Err(V2BusError::Denied(
+            "the app has no memory left to run another part".into(),
+        ));
+    };
+    let (stop, cancel) = (state.stop_requested.clone(), state.cancel_requested.clone());
+    let bucket = state.fuel_bucket.clone();
+    let mut fuel = PART_FUEL;
+    if let Some(bucket) = &bucket {
+        settle_guest_burn(bucket, &mut context);
+        let mut slot = bucket.lock().expect("fuel");
+        slot.charge_host(copied as u64);
+        fuel = slot.lend_part(PART_FUEL);
+        if let Err(name) = write_fuel(&mut context, slot.lent) {
+            slot.fault = Some(name);
+        }
+    }
+    let run = PartRun {
+        bucket,
+        fuel,
+        _memory: memory,
+        stop,
+        cancel,
+    };
+    Ok((bundle, slot, run))
+}
+
+impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn instantiate(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        name: String,
+        module: Vec<u8>,
+        input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, v2::elastos::bus::types::BusError> {
+        let (begun, opened, bucket, wake) = accessor.with(|mut access| {
+            let begun = begin_part(&mut access, module.len().saturating_add(input.len()));
+            let opened = charge_access(&mut access);
+            let state = access.get();
+            (begun, opened, state.fuel_bucket.clone(), state.wake.clone())
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let result = match begun {
+            Ok((bundle, slot, run)) => {
+                let (stop, cancel) = (run.stop.clone(), run.cancel.clone());
+                tokio::select! {
+                    biased;
+                    () = wait_for_flag(&stop, &cancel, &wake) => {
+                        Err(V2BusError::Denied(BOOK_CLOSED.into()))
+                    }
+                    result = super::module_instantiate::verify_and_run(
+                        bundle, slot, run, name, module, input,
+                    ) => result,
+                }
+            }
+            Err(err) => Err(err),
+        };
+        accessor.with(|mut access| release_access(&mut access));
+        result
+    }
+}
+
 fn present_error(err: crate::providers::bus2_ui::PresentError) -> V2BusError {
     match err {
         crate::providers::bus2_ui::PresentError::Invalid(message) => V2BusError::Invalid(message),
@@ -5193,7 +5563,11 @@ fn note_delivered_event(
 fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, grant: &str) {
     let mut frames = frames.lock().expect("frames");
     if let Some(stored) = frames.get_mut(capsule_id) {
+        let had_media = stored.frame.has_live_media();
         crate::providers::bus2_ui::blank_grant(&mut stored.frame, grant);
+        if had_media && !stored.frame.has_live_media() {
+            MEDIA_FRAME_CHANGED.notify_waiters();
+        }
     }
 }
 
@@ -5237,6 +5611,12 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
                 })
                 .collect(),
         },
+        Guest::FilePickerIntent(button) => Block::FilePickerIntent {
+            action: button.action,
+            spans: button.label.into_iter().map(host_span).collect(),
+            grant: button.grant,
+            disabled: false,
+        },
         Guest::ModalConfirm(confirm) => Block::ModalConfirm {
             spans: confirm.opener.label.into_iter().map(host_span).collect(),
             prompt: confirm.prompt.into_iter().map(host_span).collect(),
@@ -5259,6 +5639,12 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             disabled: false,
         },
         Guest::Rule => Block::Rule,
+        Guest::MediaSurface(surface) => Block::MediaSurface {
+            grant: surface.grant,
+            alt: surface.alt,
+            resource: String::new(),
+            media: None,
+        },
         Guest::Image(image) => Block::Image {
             grant: image.grant,
             alt: image.alt,
@@ -5547,6 +5933,109 @@ mod tests {
         }
     }
 
+    fn module_guest(child: &[u8]) -> Vec<u8> {
+        let source = include_str!("../../../../tests/fixtures/components/v2-part-call.wat");
+        let bytes: String = child.iter().map(|b| format!("\\{b:02x}")).collect();
+        let source = source
+            .replace("PART-LENGTH", &child.len().to_string())
+            .replace("PART-BYTES", &bytes);
+        wat::parse_str(source).unwrap()
+    }
+
+    #[tokio::test]
+    async fn modules_guest_runs_only_pinned_helper() {
+        let wat = r#"(module (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 16)
+            (func (export "run") (param i32 i32) (result i64)
+              local.get 0 local.get 0 i32.load8_u i32.const 1 i32.add i32.store8
+              i64.const 0x1000000001) (@custom "marker" "x"))"#;
+        let helper = wat::parse_str(wat).unwrap();
+        use super::super::module_instantiate::signed;
+        let certified = signed(helper.clone(), None).root;
+        for (pin, tamper) in [(&certified, false), (&helper, false), (&helper, true)] {
+            let mut child = pin.clone();
+            if tamper {
+                *child.last_mut().unwrap() ^= 1;
+            }
+            let provider = ComponentProvider::new();
+            let bundle = signed(module_guest(&child), Some(pin));
+            let handle = load_v2_fixture(&provider, bundle.root.clone()).await;
+            let id = &handle.id;
+            provider.set_module_bundle(id, bundle).await.unwrap();
+            let _resident = provider.start_resident(&handle).await.unwrap();
+            let ending = v2_ending(&provider, &handle).await;
+            if tamper {
+                let expected = "the app ended: denied: dependency hash mismatch: helper";
+                assert!(ending.ends_with(expected), "{ending}");
+            } else {
+                assert_eq!(ending, "returned");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn modules_attach_before_start() {
+        use super::super::module_instantiate::signed;
+        use v2::elastos::bus::modules::Host;
+        let bundle = || signed(v2_variant(&[]), Some(b"abc"));
+        let b = Arc::new(bundle());
+        let p = ComponentProvider::new();
+        let id = load_v2_fixture(&p, b.root.clone()).await.id;
+        let mut state = ComponentState::new(None, id.0.clone(), None);
+        state.modules = Some((b.clone(), p.compile_slot.clone()));
+        let inputs = state.inputs().unwrap();
+        assert_eq!(inputs.root, b.root);
+        assert_eq!(inputs.trusted_creators, b.trusted_creators);
+        assert_eq!(inputs.dependencies[0].name, "helper");
+        assert_eq!(inputs.dependencies[0].bytes, b"abc");
+        let other = signed(v2_variant(&[]), None);
+        let err = p.set_module_bundle(&id, other).await.unwrap_err();
+        assert!(err.to_string().ends_with("module bundle root mismatch"));
+        let loading = (true, CapsuleStatus::Loading);
+        for (starting, status) in [loading, (false, CapsuleStatus::Running)] {
+            let mut entries = p.instances.write().await;
+            let e = entries.get_mut(&id).unwrap();
+            assert!(e.bundle.is_none());
+            e.starting = starting;
+            e.status = status;
+            drop(entries);
+            let err = p.set_module_bundle(&id, bundle()).await.unwrap_err();
+            assert!(err.to_string().ends_with("module bundle is in use"));
+        }
+    }
+
+    #[tokio::test]
+    async fn modules_require_a_bundle() {
+        use v2::elastos::bus::modules::{Host, HostWithStore};
+
+        let mut state = ComponentState::new(None, "modules-stub".into(), None);
+        assert!(
+            matches!(state.inputs(), Err(V2BusError::NotFound(s)) if s == "module bundle is missing")
+        );
+
+        let mut store = Store::new(
+            &quiet_v2_engine(),
+            ComponentState::new(None, "modules-stub".into(), None),
+        );
+        store.set_fuel(1_000_000).expect("fuel");
+        let instantiate = store
+            .run_concurrent(async |accessor| {
+                <HasSelf<ComponentState> as HostWithStore<ComponentState>>::instantiate(
+                    accessor,
+                    "helper".into(),
+                    b"module-bytes".to_vec(),
+                    b"kit2-probe".to_vec(),
+                )
+                .await
+            })
+            .await
+            .expect("the hostcall returns a bus result")
+            .expect_err("missing bundle");
+        assert!(
+            matches!(instantiate, V2BusError::Denied(s) if s == "a verified module bundle is required")
+        );
+    }
+
     /// Linux counts the tasks in this directory. A missing directory is the
     /// macOS path, which uses `ps -M` instead.
     fn task_threads(dir: &std::path::Path) -> Option<usize> {
@@ -5811,6 +6300,16 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
+    /// The person allowed these apps to know who they are.
+    async fn allow_identity(provider: &ComponentProvider, apps: [&CapsuleHandle; 2]) {
+        let instances = provider.instances.read().await;
+        for app in apps {
+            let mut book = instances[&app.id].grants.lock().expect("grant book");
+            let name = elastos_common::localhost::PERSON_IDENTITY_URI;
+            assert!(book.hold("identity", name, "read"));
+        }
+    }
+
     #[tokio::test]
     async fn v2_launch_context_is_isolated_and_detects_a_copied_identity() {
         for copy_identity in [false, true] {
@@ -5819,17 +6318,31 @@ mod tests {
             let first = load_v2_fixture(&provider, bytes.clone()).await;
             let second = load_v2_fixture(&provider, bytes).await;
             let device = Some("did:key:existing-device".to_string());
+            let did = |cid: &str| Some(format!("did:key:{cid}"));
+            let same = "a person or an agent cannot have this computer's identity";
+            for (bad, message) in [
+                ("did:key:existing-device", same),
+                (" ", "the DID does not start with did:"),
+                ("did:key:", "the DID has no id after its method"),
+            ] {
+                let result = provider
+                    .set_launch_context(&first.id, None, device.clone(), Some(bad.into()))
+                    .await;
+                assert!(matches!(result, Err(ElastosError::Compute(reason)) if reason == message));
+            }
             let mut expected = Vec::new();
             for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
                 provider
                     .set_bridge_principal(&handle.id, Some("same-owner".into()))
                     .await;
                 provider
-                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone(), did(cid))
                     .await
                     .unwrap();
-                expected.push((Some(cid.to_string()), handle.id.0.clone(), device.clone()));
+                let id = handle.id.0.clone();
+                expected.push((Some(cid.to_owned()), id, device.clone(), did(cid)));
             }
+            allow_identity(&provider, [&first, &second]).await;
             assert_ne!(first.id, second.id);
             if copy_identity {
                 let mut entries = provider.instances.write().await;
@@ -5848,7 +6361,7 @@ mod tests {
             assert_eq!(isolation.is_err(), copy_identity);
             assert_eq!(observed[0], expected[0]);
             assert!(provider
-                .set_launch_context(&first.id, None, None)
+                .set_launch_context(&first.id, None, None, None)
                 .await
                 .is_err());
             provider.stop(&first).await.unwrap();
@@ -5864,10 +6377,11 @@ mod tests {
             let second = load_v2_fixture(&provider, bytes).await;
             for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
                 provider
-                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone(), did(cid))
                     .await
                     .unwrap();
             }
+            allow_identity(&provider, [&first, &second]).await;
             let expected = [&first, &second].map(|handle| handle.id.0.clone());
             if copy_identity {
                 let mut entries = provider.instances.write().await;
@@ -5889,7 +6403,7 @@ mod tests {
             }
             for (index, handle) in [&first, &second].into_iter().enumerate() {
                 let report = format!(
-                    "cid-{}|{}|{}|{}",
+                    "cid-{0}|did:key:cid-{0}|{1}|{2}|{3}",
                     if index == 0 { "first" } else { "second" },
                     handle.id.0,
                     expected[index],
@@ -5904,7 +6418,7 @@ mod tests {
             }
             if copy_identity {
                 let copied = format!(
-                    "cid-first|{}|{}|{}",
+                    "cid-first|did:key:cid-first|{}|{}|{}",
                     second.id.0,
                     first.id.0,
                     device.as_deref().unwrap()
@@ -6029,7 +6543,7 @@ mod tests {
         let ending = v2_ending(&provider, &handle).await;
         let expected = format!("M{uri}|");
         assert!(
-            ending.contains(&format!("Denied({expected:?})")),
+            ending.ends_with(&format!("denied: {expected}")),
             "the guest did not report the launch document: {ending}"
         );
         assert_eq!(
@@ -6193,7 +6707,7 @@ mod tests {
             let expected =
                 document.map_or_else(|| "Mlater|".to_string(), |uri| format!("M{uri}|Mlater|"));
             assert!(
-                ending.ends_with(&format!("Denied({expected:?})")),
+                ending.ends_with(&format!("denied: {expected}")),
                 "guest report: {ending}"
             );
             if let Some(uri) = document {
@@ -7979,6 +8493,117 @@ mod tests {
             .expect("the live grant is presented");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn media_requires_a_bounded_live_read_and_wakes_home_on_revoke_or_stop() {
+        use crate::providers::bus2_ui::{accept_frame, encode_frame, MAX_ANSWER_BYTES};
+        use std::future::Future;
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let app = handle.id.as_str();
+        let host = &provider.host_state;
+        let mut state =
+            ComponentState::new(Some(use_spent_host()), app.into(), Some("owner".into()));
+        state.grants = host.book(&handle.id).expect("live book");
+        state.frames = host.frames.clone();
+        let media = |id: &str| Block::MediaSurface {
+            grant: id.into(),
+            alt: "Photo".into(),
+            resource: String::new(),
+            media: None,
+        };
+        macro_rules! picture {
+            ($name:literal) => {
+                &include_bytes!(concat!(
+                    "../../../elastos-frame-rules/tests/pictures/",
+                    $name
+                ))[..]
+            };
+        }
+        let png = picture!("small.png");
+        let mut huge = png.to_vec();
+        huge[16..24].fill(0xFF);
+        {
+            let mut book = state.grants.lock().unwrap();
+            for (id, bytes) in [
+                ("oversize", &[0u8; 12 * 1024 + 1][..]),
+                ("svg", b"<svg/>"),
+                ("huge", &huge),
+                ("cut", &png[..30]),
+                ("jpeg", picture!("small.jpg")),
+                ("webp", picture!("small.webp")),
+                ("revoke", png),
+                ("stop", png),
+            ] {
+                book.hold_picked(id, id, "localhost://Users/self/Documents/photo");
+                book.note_bytes(id, bytes);
+            }
+            book.hold("unread", "localhost://Users/self/Documents/photo", "read");
+        }
+        for (id, reason) in [
+            ("absent", "is not a grant this guest holds"),
+            ("unread", "has no completed media read"),
+            ("oversize", "media exceeds 12288 bytes"),
+            ("svg", "media type is not allowed"),
+            ("huge", "media measures too many pixels"),
+            (
+                "cut",
+                "media measures too many pixels, or does not say how many",
+            ),
+        ] {
+            let error = state.present_document(vec![media(id)]).unwrap_err();
+            assert!(
+                format!("{error:?}").contains(&format!("{id} {reason}")),
+                "{error:?}"
+            );
+            assert!(host.read_v2_frame(Some("owner"), app).is_none());
+        }
+        for (id, mime) in [("jpeg", "image/jpeg"), ("webp", "image/webp")] {
+            state.present_document(vec![media(id)]).unwrap();
+            let frame = host.read_v2_frame(Some("owner"), app).unwrap();
+            let answer = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+            assert_eq!(answer.nodes[0]["mime"], mime);
+        }
+        for id in ["revoke", "stop"] {
+            state.present_document(vec![media(id)]).unwrap();
+            let frame = host.read_v2_frame(Some("owner"), app).unwrap();
+            let answer = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+            assert_eq!(answer.nodes[0]["mime"], "image/png");
+            assert_eq!(answer.nodes[0]["bytes"], encode_b64(png));
+            assert!(answer.nodes[0].get("grant").is_none());
+            assert!(host.read_v2_frame(Some("other"), app).is_none());
+            let watch = host.watch_v2_media("owner", app, frame.revision);
+            tokio::pin!(watch);
+            // Register the wait before changing the frame. A timeout instead
+            // of the wake would advance paused time and fail the assertion.
+            assert!(
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(watch.as_mut().poll(cx).is_pending())
+                })
+                .await
+            );
+            let before = tokio::time::Instant::now();
+            if id == "revoke" {
+                host.revoke_grant(&handle.id, id);
+            } else {
+                host.close_guest(&handle.id);
+            }
+            watch.await;
+            assert_eq!(tokio::time::Instant::now(), before);
+            let remaining = host.read_v2_frame(Some("owner"), app);
+            if id == "revoke" {
+                let remaining = encode_frame(&remaining.expect("empty place"));
+                let answer = accept_frame(&remaining, MAX_ANSWER_BYTES).unwrap();
+                assert!(answer.nodes[0]["bytes"].is_null());
+            } else {
+                assert!(remaining.is_none());
+            }
+        }
+    }
+
     fn image_count(frame: &crate::providers::bus2_ui::Frame) -> usize {
         view(&frame.nodes)
             .iter()
@@ -8400,10 +9025,8 @@ mod tests {
         mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
     ) {
         let provider = ComponentProvider::new();
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
-        ))
-        .unwrap();
+        // These dispatch tests use a test receiver, never a guest export.
+        let bytes = wat::parse_str("(component)").unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
         let (tx, rx) = mpsc::unbounded_channel();
         let mut state = ComponentState::new(None, handle.id.0.clone(), Some("person:a".into()));
@@ -8422,6 +9045,144 @@ mod tests {
             }])
             .unwrap();
         (provider, state, rx)
+    }
+
+    #[tokio::test]
+    async fn v2_file_picker_checks_the_frame_before_issuing_a_single_read_grant() {
+        use crate::providers::bus2_ui::{accept_frame, encode_frame, Span, MAX_ANSWER_BYTES};
+        use v2::elastos::bus::types::Event;
+
+        let (provider, mut state, mut rx) = press_fixture().await;
+        let app = state.capsule_id.clone();
+        let nodes = vec![Block::FilePickerIntent {
+            action: "attach".into(),
+            spans: vec![Span::Plain("Choose a file".into())],
+            grant: None,
+            disabled: false,
+        }];
+        let read = || provider.read_v2_frame(Some("person:a"), &app);
+        let base = read().await.unwrap().revision;
+        state.present_document(nodes.clone()).unwrap();
+        let frame = read().await.unwrap();
+        let wire = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+        assert_eq!(wire.nodes[0]["kind"], "file-picker-intent");
+
+        let chosen = "localhost://Users/a/Documents/chosen.txt";
+        let calls = AtomicUsize::new(0);
+        let issue = |resource: &str| {
+            assert_eq!(resource, "Documents/chosen.txt");
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(("picked-grant".into(), chosen.into()))
+        };
+        let select = || PickerInput::Select {
+            resource: "Documents/chosen.txt",
+            issue: &issue,
+        };
+        assert_eq!(
+            provider
+                .pick_v2_frame("person:a", &app, base, "attach", select())
+                .await,
+            Err("the frame revision is stale")
+        );
+        assert_eq!(
+            provider
+                .pick_v2_frame("person:b", &app, frame.revision, "attach", select())
+                .await,
+            Err("the frame belongs to another principal")
+        );
+        assert_eq!(
+            provider
+                .press_v2_frame(Some("person:a"), &app, frame.revision, "attach")
+                .await,
+            Err("the action type does not match the file picker")
+        );
+        provider
+            .pick_v2_frame(
+                "person:a",
+                &app,
+                frame.revision,
+                "attach",
+                PickerInput::Browse,
+            )
+            .await
+            .unwrap();
+        provider
+            .pick_v2_frame(
+                "person:a",
+                &app,
+                frame.revision,
+                "attach",
+                PickerInput::Cancel,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Cancelled(action)) if action == "attach"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(state.grants.lock().unwrap().blocks_read("picked-grant"));
+
+        state.present_document(nodes).unwrap();
+        let rev = read().await.unwrap().revision;
+        provider
+            .pick_v2_frame("person:a", &app, rev, "attach", select())
+            .await
+            .unwrap();
+        assert_eq!(
+            provider
+                .pick_v2_frame("person:a", &app, rev, "attach", select())
+                .await,
+            Err("the file picker request was already answered")
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let Ok(Event::FilePicked((action, name))) = rx.try_recv() else {
+            panic!("the app hears of the choice");
+        };
+        assert_eq!(action, "attach");
+        // The app gets a name for the grant, never the grant.
+        assert!(name.starts_with("shared-file:"), "{name}");
+        assert!(rx.try_recv().is_err());
+        let mut request = v2::elastos::bus::types::InvokeRequest {
+            resource: "localhost://Users/a/Documents/other.txt".into(),
+            operation: "read".into(),
+            grant: Some(name.clone()),
+            params: br#"{"max_bytes":8}"#.to_vec(),
+        };
+        assert!(
+            matches!(state.begin_read(&request, false), Err(V2BusError::Denied(why))
+            if why == "the grant does not read that resource")
+        );
+        // A refusal of the Runtime does not spell out which file it was.
+        state.hostcall = Some(Arc::new(move |line, _, _| {
+            assert!(!line.contains("shared-file:"));
+            Ok(format!(
+                r#"{{"id":1,"response":{{"type":"resource_result","result":{{"status":"error","code":"not_found","message":"no {chosen}"}}}}}}"#
+            ))
+        }));
+        let mut gone = request.clone();
+        gone.resource = "elastos://picker/selection".into();
+        assert!(
+            matches!(state.windowed_read(&gone, false), Err(V2BusError::NotFound(why))
+            if why == "Home could not read the shared file")
+        );
+        request.resource = "elastos://picker/selection".into();
+        state.hostcall = Some(Arc::new(move |line, _, principal| {
+            let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(principal, Some("person:a"));
+            assert_eq!(envelope["request"]["uri"], chosen);
+            assert_eq!(envelope["request"]["body"]["path"], chosen);
+            assert_eq!(envelope["request"]["token"], "picked-grant");
+            Ok(r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok","data":{"content":{"b64":"aGk="},"size":2}}}}"#.into())
+        }));
+        assert_eq!(state.windowed_read(&request, false).unwrap().bytes, b"hi");
+        provider
+            .deliver_grant_revoked(&CapsuleId::new(&app), "picked-grant")
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::GrantRevoked(ended)) if ended == name));
+        assert!(
+            matches!(state.begin_read(&request, false), Err(V2BusError::Denied(why))
+            if why == "the grant is closed")
+        );
     }
 
     #[tokio::test]
@@ -8979,10 +9740,11 @@ mod tests {
                 .await;
             provider.start(&guest).await.unwrap();
             let ending = invoke_ending(&provider, &guest).await;
-            assert!(
-                ending.ends_with(&format!(r#"{variant}("{code}: detail")"#)),
-                "{code}: {ending}"
-            );
+            let expected = match variant {
+                "Denied" => format!("denied: {code}: detail"),
+                _ => format!(r#"{variant}("{code}: detail")"#),
+            };
+            assert!(ending.ends_with(&expected), "{code}: {ending}");
         }
     }
 

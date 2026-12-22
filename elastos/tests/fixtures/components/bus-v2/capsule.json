@@ -8,7 +8,7 @@
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
   "bus_contract": "elastos:bus@2.0.0",
-  "wit_world_sha256": "644f6b804c47626cc72df76ec0489cf9ecbc00430c654e0afb49c15a54adad47",
+  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28",
   "execution": "component",
   "entrypoint": "bus-v2-conformance.component.wasm",
   "asks": [

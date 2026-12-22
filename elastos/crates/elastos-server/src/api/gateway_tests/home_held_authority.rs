@@ -1541,6 +1541,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/runtime.rs",
+        "grant_frame_file",
+        "capability_manager.grant",
+        1,
+        mark("delegated", "file read capability", "requesting app", "Home grants the app read access to the one file the person chose if the app's manifest permits that read"),
+    ),
+    row(
+        "elastos-server/src/runtime.rs",
         "start_by_bundle",
         "LaunchHeld::new",
         1,

@@ -1,6 +1,9 @@
 //! Grant and text rules for one typed document. The Runtime and the proof host
 //! both call these. This crate has no runtime, server, or wasmtime dependency.
 
+mod picture;
+pub use picture::{picture_measures_ok, picture_size, MAX_PICTURE_PIXELS};
+
 pub const MAX_BUTTONS: usize = 8;
 pub const MAX_ACTION_BYTES: usize = 64;
 
@@ -11,6 +14,9 @@ pub const MAX_DEPTH: usize = 2;
 pub const MAX_TEXT_BYTES: usize = 1000;
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 48 * 1024;
+/// The largest picture Home shows for an app. In base64 it takes 16 KiB of the
+/// answer above. A normal photo is larger.
+pub const MAX_PICTURE_BYTES: usize = 12 * 1024;
 pub const MAX_REVOKED: usize = 32;
 pub const MAX_QUOTE_PARAGRAPHS: usize = 32;
 pub const MAX_ROWS: usize = 32;
