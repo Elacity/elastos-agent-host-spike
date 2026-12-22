@@ -259,10 +259,15 @@ fn an_older_copy_or_a_missing_part_is_refused() {
 #[test]
 fn a_record_from_another_home_is_refused() {
     let (home, other) = (Home::with_events(2), Home::with_events(2));
-    fs::copy(other.state(), home.state()).unwrap();
-    home.refused("It was changed, or another key signed it.");
+    let (state, mark) = (fs::read(home.state()), fs::read(home.mark()));
     fs::copy(other.mark(), home.mark()).unwrap();
     home.refused("The signed end mark of the audit record was changed, or another key signed it.");
+    fs::copy(other.state(), home.state()).unwrap();
+    home.refused("It was changed, or another key signed it.");
+    fs::write(home.mark(), mark.unwrap()).unwrap();
+    home.refused("It was changed, or another key signed it.");
+    fs::write(home.state(), state.unwrap()).unwrap();
+    home.accepted();
 }
 
 #[test]
