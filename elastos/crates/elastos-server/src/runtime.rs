@@ -5893,14 +5893,15 @@ impl Runtime {
             self.hold_bundle_app(&handle, &app.publisher_did);
         }
         self.bind_paid_launch(&handle, paid).await;
-        self.start_loaded(
+        // On the heap: a start inside other work must fit a worker's stack.
+        Box::pin(self.start_loaded(
             provider,
             &mut handle,
             args,
             principal_id.map(crate::resource_bridge::BridgePrincipal::into_bridge_principal_string),
             admitted_model.map(|ceiling| (ceiling, live_run)),
             mode,
-        )
+        ))
         .await
         .inspect_err(|_| forget_bundle_app(&self.bundle_apps, &handle.id))
         .map_err(ElastosError::from)?;
@@ -6454,14 +6455,14 @@ impl Runtime {
             .clone()
             .map(|launch| LaunchHeld::new(&self.launch_contents, &handle.id.0, launch));
         self.hold_bundle_app(&handle, &program_signer);
-        let started = self.start_loaded(
+        let started = Box::pin(self.start_loaded(
             component,
             &mut handle,
             args,
             principal_id,
             None,
             LaunchMode::Bounded(members, Some(data_dir.to_path_buf())),
-        );
+        ));
         let started = started.await;
         forget_bundle_app(&self.bundle_apps, &handle.id);
         drop(held);
@@ -6491,8 +6492,9 @@ impl Runtime {
         principal: Option<BridgePrincipal>,
     ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
         let budget = bundle_admission::BUNDLE_WALK_BUDGET;
-        self.start_resident_by_bundle_observed(data_dir, cid, principal, budget, |_| {})
-            .await
+        let start =
+            self.start_resident_by_bundle_observed(data_dir, cid, principal, budget, |_| {});
+        Box::pin(start).await
     }
 
     pub(crate) async fn start_resident_by_bundle_observed(
@@ -6591,14 +6593,14 @@ impl Runtime {
             .map_err(failed)?;
         self.hold_bundle_app(&handle, &accepted.signer_did);
         self.bind_paid_launch(&handle, paid).await;
-        let started = self.start_loaded(
+        let started = Box::pin(self.start_loaded(
             component,
             &mut handle,
             Vec::new(),
             Some(principal.into_bridge_principal_string()),
             None,
             LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),
-        );
+        ));
         if let Err(failure) = started.await {
             forget_bundle_app(&self.bundle_apps, &handle.id);
             return Err(failure.into());

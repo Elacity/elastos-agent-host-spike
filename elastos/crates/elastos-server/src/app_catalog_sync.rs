@@ -266,7 +266,11 @@ pub async fn refresh_publisher_catalog(
     trusted(runtime, publisher_did).await?;
     // The gateway records the batch before sweeping the managed Home and
     // watched agents. Sweep the caller too, even if a managed stop failed.
-    let managed = crate::api::gateway::record_home_revocations(&dir, &catalog.revocations).await;
+    let managed = Box::pin(crate::api::gateway::record_home_revocations(
+        &dir,
+        &catalog.revocations,
+    ))
+    .await;
     let local = runtime.stop_revoked_bundles(&dir).await;
     managed.context(RefreshError::Unavailable)?;
     local.context(RefreshError::Unavailable)?;
@@ -311,13 +315,18 @@ pub async fn refresh_publisher_catalog(
                 carrier::FileSize::Exact(item.archive_size),
             )
             .await?;
-            stage(runtime, &dir, publisher_did, item, file)
+            Box::pin(stage(runtime, &dir, publisher_did, item, file))
                 .await
                 .context(RefreshError::Stage)?;
         }
         // A newer refresh may have completed while this one downloaded.
         let (_lock, _) = lock_cursor(&dir, cursor.clone()).await?;
-        app_install::offer_staged_update(runtime, &dir, &entry.bundle_cid).await?;
+        Box::pin(app_install::offer_staged_update(
+            runtime,
+            &dir,
+            &entry.bundle_cid,
+        ))
+        .await?;
     }
     Ok(catalog.sequence)
 }
