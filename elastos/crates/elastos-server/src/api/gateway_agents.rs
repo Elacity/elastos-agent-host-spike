@@ -573,11 +573,44 @@ pub(super) async fn agents_document(
     })())
 }
 
+/// The passkey step-up operation for turning agents on.
+const AGENTS_ENABLE_OPERATION: &str = "agents.enable";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnableRequest {
+    step_up_token: String,
+}
+
+/// The owner, who decides now, with the passkey, that agents can run here.
+/// Being signed in is not that decision. Turning agents off never asks.
+fn owner_who_allows_agents(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> anyhow::Result<AgentsOwner> {
+    let owner = agents_owner(state, headers)?;
+    crate::agents::refuse_unsound_file(&state.data_dir)?;
+    let request: EnableRequest = agents_request(body)?;
+    let launch = require_home_launch_token_binding(&state.data_dir, headers, &[SYSTEM_CAPSULE_ID])?;
+    consume_passkey_step_up_for_effect(
+        &state.data_dir,
+        request.step_up_token.trim(),
+        &launch,
+        AGENT_START_STEP_UP_MAX_AGE_SECS,
+        AGENTS_ENABLE_OPERATION,
+        &serde_json::json!({ "enabled": true }),
+        (false, |_| Ok(())),
+    )?;
+    Ok(owner)
+}
+
 pub(super) async fn agents_enable(
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
-    let owner = match agents_owner(&state, &headers) {
+    let owner = match owner_who_allows_agents(&state, &headers, &body) {
         Ok(owner) => owner,
         Err(error) => {
             return agents_response(Err(error) as anyhow::Result<serde_json::Value>);

@@ -1915,6 +1915,13 @@ fn caller_person<'a>(
     }
 }
 
+/// Refuses a build without agents, and an agent file that this Home cannot
+/// trust, before the owner is asked for anything.
+pub(crate) fn refuse_unsound_file(data_dir: &Path) -> anyhow::Result<()> {
+    require_build()?;
+    open(data_dir, false).map(drop)
+}
+
 /// Turns agents on or off for this Home. Returns the state it leaves.
 /// Turning them off keeps every record; create, list, rename and retire then refuse.
 pub(crate) fn set_enabled(

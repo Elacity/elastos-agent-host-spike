@@ -234,6 +234,7 @@ fn test_capsule_capability_requests_render_as_inbox_notifications() {
             resource: "elastos://content/publish".to_string(),
             action: "execute".to_string(),
             requested_at: 42,
+            ..Default::default()
         }],
     );
 
@@ -547,10 +548,8 @@ async fn test_capability_request_from_guest_launched_capsule_waits_for_admin() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_inbox_asks_each_person_alone_who_they_are() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let app = gateway_router(test_state(dir));
     let admin = passkey_authority_with_name(dir, Some("admin"));
     let guest = passkey_authority_with_name_role(
@@ -558,28 +557,11 @@ async fn test_inbox_asks_each_person_alone_who_they_are() {
         Some("guest"),
         crate::auth::RuntimePrincipalRole::Guest,
     );
-    // The person's identity, and Inbox as they open it.
-    let signed_in = |person: &str, session: &str, name: &str| {
-        crate::auth::store_test_principal_root_protection(dir, person);
-        crate::collaboration_profile_authority::test_plant_profile_authority(
-            dir,
-            person,
-            &crate::auth::principal_localhost_root(person),
-            name,
-            None,
-            now_ts(),
-        )
-        .unwrap();
-        let mut session = crate::principal_did::bind_active(dir, session).unwrap();
-        session.session_id = format!("auth:{}", uuid_like_token());
-        session.grant_id = format!("grant:{}", uuid_like_token());
-        session.apps = vec![INBOX_CAPSULE_ID.to_string()];
-        crate::auth::store_session_grant(dir, session.clone()).unwrap();
-        let inbox = issue_home_launch_token_for_auth_grant(dir, INBOX_CAPSULE_ID, &session);
-        (session.principal_did.unwrap(), inbox.unwrap())
-    };
-    let (admins, admin_inbox) = signed_in(&admin.principal_id, &admin.session_id, "Admin");
-    let (guests, guest_inbox) = signed_in(&guest.principal_id, &guest.session_id, "Guest");
+    for (person, name) in [(&admin, "Admin"), (&guest, "Guest")] {
+        provision_signed_profile(dir, person, name);
+    }
+    let (admins, admin_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &admin);
+    let (guests, guest_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &guest);
     assert_ne!(admins, guests);
     let runtime = CapabilityRuntime::start(dir).await;
     let count = |token: String| {

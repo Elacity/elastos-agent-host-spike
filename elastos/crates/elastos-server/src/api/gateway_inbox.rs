@@ -14,15 +14,14 @@ pub(super) async fn inbox_summary(
 
     let home_state = home_state(&state.data_dir);
     let mut notifications = home_state.notifications;
-    let contact_authority =
-        match super::gateway_home_system::load_configured_contact_authority_for_context(
-            &state.data_dir,
-            &context,
-            state.collaboration_discovery_service.as_ref(),
-        ) {
-            Ok(authority) => authority,
-            Err(err) => return inbox_error_response(err),
-        };
+    let contact_authority = match super::gateway_home_system::contact_authority_to_open_home(
+        &state.data_dir,
+        &context,
+        state.collaboration_discovery_service.as_ref(),
+    ) {
+        Ok(authority) => authority,
+        Err(err) => return inbox_error_response(err),
+    };
     if let Err(err) = super::gateway_home_system::apply_contact_request_notification_projection(
         &state.data_dir,
         contact_authority.as_ref(),
@@ -647,22 +646,11 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
         .map(|id| (id, false))
 }
 
-/// The rights that are only about the person an app runs for. A new right
-/// belongs to the administrators until somebody puts it here on purpose.
-/// BUS-2 adds its two, to send and to receive a person's messages.
-const ONLY_ABOUT_THE_PERSON: [&str; 1] = [elastos_common::localhost::PERSON_IDENTITY_URI];
-
 /// Who sees and answers an app's request. What is only about the person is
 /// answered by that person alone, guest or administrator. What touches the
 /// Home is answered by an administrator.
 fn may_answer(ask: &RuntimeCapabilityPendingRequest, viewer: Option<&str>, admin: bool) -> bool {
-    // Both spellings of a name are the same right, here and in the list.
-    use elastos_common::localhost::canonicalize_resource_uri as spelled;
-    let right = spelled(&ask.resource);
-    if ONLY_ABOUT_THE_PERSON
-        .iter()
-        .any(|name| spelled(name) == right)
-    {
+    if crate::principal_did::only_about_the_person(&ask.resource).is_some() {
         viewer.is_some() && ask.principal_did.as_deref() == viewer
     } else {
         admin
@@ -701,20 +689,41 @@ fn append_waiting_for_the_owner(
         source_app: SYSTEM_CAPSULE_ID.to_string(),
         kind: "capability_request".to_string(),
         title: "Waiting for the owner".to_string(),
-        body: "An app you opened asks for something that belongs to this Home. The owner of this \
-               Home has to allow it."
-            .to_string(),
+        body: format!(
+            "{} asks for something that belongs to this Home. The owner of this Home has to allow \
+             it.",
+            asking_name(&ask.asking)
+        ),
         severity: "info".to_string(),
         created_at: ask.requested_at,
         ..Default::default()
     });
 }
 
+/// The app that asks, as Home knows it, with its publisher's key right behind.
+/// An app chooses its own name, so it stands in quotes, where it cannot pass
+/// for Home's words.
+fn asking_name(asking: &crate::runtime::AskingApp) -> String {
+    if asking.app.is_empty() {
+        return "An app".to_string();
+    }
+    let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
+        Ok(key) => format!(
+            " (publisher key {})",
+            crate::publisher_key::fingerprint(&key)
+        ),
+        Err(_) => String::new(),
+    };
+    format!("{:?}{publisher}", asking.app)
+}
+
 fn capability_request_body(request: &RuntimeCapabilityPendingRequest) -> String {
     if crate::principal_did::is_the_question(&request.resource) {
-        return "An app wants to know your public identity. It is the same in every app and on \
-                every Home, so apps that know it can tell that you are the same person."
-            .to_string();
+        return format!(
+            "{} wants to know your public identity. It is the same in every app and on every \
+             Home, so apps that know it can tell that you are the same person.",
+            asking_name(&request.asking)
+        );
     }
     format!(
         "A capsule requests {} access to {}.",
@@ -928,7 +937,7 @@ async fn dispatch_inbox_action(
     let data_dir = &state.data_dir;
     // Entries one account owns, such as its direct messages, change only for
     // that account.
-    let viewer = super::gateway_home_system::load_profile_authority_for_context(data_dir, context)?
+    let viewer = super::gateway_home_system::profile_to_open_home(data_dir, context)
         .map(|profile| profile.document().profile_did.clone());
     if let Some(notification_id) = action_id.strip_prefix("notification-read:") {
         return Ok(
@@ -1975,6 +1984,7 @@ mod tests {
             resource: resource.into(),
             action: action.into(),
             requested_at: 1,
+            ..Default::default()
         }
     }
 
@@ -2156,11 +2166,23 @@ mod tests {
             }
             wants.principal_did = None;
             assert!(!may_answer(&wants, None, true));
+            // Two apps that ask at once do not read alike.
+            assert!(capability_request_body(&wants).starts_with("An app wants to know your public"));
+            let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+            wants.asking = crate::runtime::AskingApp {
+                app: "notes\" your public".into(),
+                publisher_did: crate::crypto::encode_signing_key_did(&key),
+            };
+            let key = crate::publisher_key::fingerprint(&key.verifying_key());
             let body = capability_request_body(&wants);
-            assert!(
-                body.contains("wants to know your public identity"),
-                "{body}"
-            );
+            let who = format!(r#""notes\" your public" (publisher key {key}) wants to know your"#);
+            assert!(body.starts_with(&who), "{body}");
+        }
+        // No other way to write it reaches an administrator.
+        for odd in crate::principal_did::ODD_SPELLINGS {
+            let mut wide = ask(odd, "read");
+            wide.principal_did = Some("did:key:alice".into());
+            assert!(!may_answer(&wide, Some("did:key:bob"), true), "{odd}");
         }
         // Any other request is an administrator's, also one from Alice's app.
         let mut other = ask("elastos://content", "read");
@@ -2183,6 +2205,7 @@ mod tests {
                 resource: "elastos://content".into(),
                 action: "read".into(),
                 requested_at: 1,
+                ..Default::default()
             }],
         );
         let entry = &notes.entries[0];

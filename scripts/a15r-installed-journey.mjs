@@ -331,6 +331,11 @@ async function stepUp(appToken, operation, request) {
   return done.json.step_up_token;
 }
 
+async function turnAgentsOn(appToken) {
+  const step = await stepUp(appToken, "agents.enable", { enabled: true });
+  return call("POST", "/api/apps/system/agents/enable", appToken, { step_up_token: step });
+}
+
 // Shared passkey and capsule helpers for the focused A4-R installed runner.
 export async function bookingOwner() {
   const playwright = loadPlaywright();
@@ -1660,7 +1665,7 @@ async function main() {
   const system = await launchApp(state.homeToken, "system");
   if (!system.token) halt("u3_agents_enabled", clip(system.reply.text));
   state.systemToken = system.token;
-  const enabled = await call("POST", "/api/apps/system/agents/enable", state.systemToken, {});
+  const enabled = await turnAgentsOn(state.systemToken);
   if (enabled.status !== 200 || enabled.json?.enabled !== true) {
     halt("u3_agents_enabled", { status: enabled.status, body: enabled.text.slice(0, 300) });
   }
@@ -3312,7 +3317,7 @@ async function runU3Create() {
   }
   pass("u3_agents_disabled_refused", { status: whileOff.status });
 
-  const enabledAgain = await call("POST", "/api/apps/system/agents/enable", state.systemToken, {});
+  const enabledAgain = await turnAgentsOn(state.systemToken);
   if (enabledAgain.status !== 200 || enabledAgain.json?.enabled !== true) {
     halt("u3_no_guest_no_mint", { status: enabledAgain.status, body: enabledAgain.text.slice(0, 240) });
   }

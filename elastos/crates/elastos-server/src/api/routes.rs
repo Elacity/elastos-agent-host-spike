@@ -3680,7 +3680,7 @@ pub(crate) mod tests {
             use elastos_runtime::session::Session;
             let state = self.capability_state();
             let shell = Extension(Session::new_shell("shell-vm".to_string()));
-            let body = list_pending(State(state), shell).await;
+            let body = list_pending(State(state), shell, None).await;
             serde_json::to_value(body.0).unwrap()["requests"]
                 .as_array()
                 .expect("the pending view is an array")
@@ -4645,7 +4645,16 @@ pub(crate) mod tests {
             cache_dir: data_dir.clone(),
             data_dir: data_dir.clone(),
         });
-        let enabled = post_system(&app, "/api/apps/system/agents/enable", &token, None).await;
+        let proof = gateway::issue_passkey_step_up_token_for_test(
+            &data_dir,
+            &token,
+            gateway::SYSTEM_CAPSULE_ID,
+            "agents.enable",
+            &serde_json::json!({ "enabled": true }),
+        )
+        .unwrap();
+        let allow = Some(serde_json::json!({ "step_up_token": proof }));
+        let enabled = post_system(&app, "/api/apps/system/agents/enable", &token, allow).await;
         assert_eq!(enabled.0, StatusCode::OK, "{}", enabled.1);
 
         let mut created = Vec::new();

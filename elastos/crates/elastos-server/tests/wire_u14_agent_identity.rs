@@ -487,7 +487,7 @@ async fn step_up(
     system_token: &str,
     key: &p256::ecdsa::SigningKey,
     credential_id: &str,
-    agent_id: &str,
+    (count, operation, request): (u32, &str, Value),
 ) -> String {
     let post = |step: &str| {
         client
@@ -499,7 +499,7 @@ async fn step_up(
     };
     let begun = checked(post("begin").json(&json!({
         "schema": "elastos.auth.passkey-step-up.begin.request/v1",
-        "app_token": system_token, "operation": "agent.start", "request": {"agent_id": agent_id}
+        "app_token": system_token, "operation": operation, "request": request
     })))
     .await;
     let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
@@ -507,7 +507,7 @@ async fn step_up(
         json!({"type": "webauthn.get", "challenge": challenge, "origin": origin}).to_string();
     let mut auth = Sha256::digest(RP.as_bytes()).to_vec();
     auth.push(0x05);
-    auth.extend_from_slice(&1u32.to_be_bytes());
+    auth.extend_from_slice(&count.to_be_bytes());
     let mut signed = auth.clone();
     signed.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
     let signature: p256::ecdsa::Signature = key.sign(&signed);
@@ -775,7 +775,24 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     };
 
     // 1. Enable agents on the live default-build binary.
-    let enable_resp = authed_post("/api/apps/system/agents/enable", serde_json::json!({}))
+    // Signed in is not enough: it asks for the passkey.
+    let unasked = authed_post("/api/apps/system/agents/enable", json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(unasked.status().is_client_error());
+    let allow = step_up(
+        &client,
+        &origin,
+        &home_token,
+        &system_token,
+        &key,
+        &credential_id,
+        (1, "agents.enable", json!({ "enabled": true })),
+    )
+    .await;
+    let allow = json!({ "step_up_token": allow });
+    let enable_resp = authed_post("/api/apps/system/agents/enable", allow)
         .send()
         .await
         .unwrap();
@@ -857,7 +874,7 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         &system_token,
         &key,
         &credential_id,
-        &agent_id,
+        (2, "agent.start", json!({ "agent_id": agent_id })),
     )
     .await;
     // Runtime launch has a 60 s deadline. The gateway request allows 75 s.

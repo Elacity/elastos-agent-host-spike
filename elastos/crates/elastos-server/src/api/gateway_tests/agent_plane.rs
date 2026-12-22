@@ -2379,6 +2379,40 @@ fn system_token(home: &Home) -> String {
     .unwrap()
 }
 
+/// System as the owner opens it after signing in with their passkey.
+fn passkey_system_token(home: &Home) -> String {
+    let mut state = crate::auth::load_auth_state(&home.data).unwrap();
+    let owner = state
+        .principals
+        .iter_mut()
+        .find(|principal| principal.principal_id == home.owner)
+        .expect("owner");
+    let proof = owner.proof_binding.id();
+    assert!(proof.starts_with("proof:passkey:"), "{proof}");
+    owner.proof_binding_id = proof.clone();
+    owner.role = crate::auth::RuntimePrincipalRole::Admin;
+    crate::auth::save_auth_state(&home.data, &state, None).unwrap();
+    let now = crate::auth::now_ts();
+    let session = elastos_runtime::auth::AuthSessionGrantV1 {
+        schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: format!("grant:{}", crate::api::gateway::uuid_like_token()),
+        session_id: format!("auth:{}", crate::api::gateway::uuid_like_token()),
+        principal_did: None,
+        principal_id: home.owner.clone(),
+        proof_binding_id: proof,
+        issued_at: now,
+        expires_at: now + 3600,
+        apps: vec![crate::api::gateway::SYSTEM_CAPSULE_ID.to_string()],
+    };
+    crate::auth::store_session_grant(&home.data, session.clone()).unwrap();
+    crate::api::gateway::issue_home_launch_token_for_auth_grant(
+        &home.data,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        &session,
+    )
+    .unwrap()
+}
+
 async fn home_http(addr: &str, token: &str, method: reqwest::Method, path: &str) -> (u16, String) {
     let mut request = reqwest::Client::new()
         .request(method.clone(), format!("http://{addr}{path}"))
@@ -2393,6 +2427,28 @@ async fn home_http(addr: &str, token: &str, method: reqwest::Method, path: &str)
     let response = request.send().await.unwrap();
     let status = response.status().as_u16();
     (status, response.text().await.unwrap())
+}
+
+/// The owner turns agents on, with the passkey.
+async fn turn_agents_on(addr: &str, data: &Path, token: &str) -> (u16, String) {
+    let proof = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        data,
+        token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "agents.enable",
+        &json!({ "enabled": true }),
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/apps/system/agents/enable"))
+        .header("host", addr)
+        .header("origin", "null")
+        .header("x-elastos-home-token", token)
+        .json(&json!({ "step_up_token": proof }))
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
 }
 
 /// The step-up token and body that remove the account behind `target`, asked
@@ -2706,7 +2762,7 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
         "step-held",
     )
     .expect("effect hold");
-    let token = system_token(&home);
+    let token = passkey_system_token(&home);
     let (off, off_body) = home_http(
         &gateway.addr,
         &token,
@@ -2718,13 +2774,7 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
     let before_enable = std::fs::read(crate::agents::agent_file_path(&home.data).unwrap()).unwrap();
     let enable_ok_before = enable_ok_count(&home.data);
     assert!(!crate::agents::home_enabled(&home.data));
-    let (on, on_body) = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    )
-    .await;
+    let (on, on_body) = turn_agents_on(&gateway.addr, &home.data, &token).await;
     assert_eq!(on, 409, "{on_body}");
     assert!(
         on_body.contains("the previous agent runtime is still stopping"),
@@ -2765,13 +2815,7 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
     }));
     assert_eq!(stopped_ok_count(&home.data, &session), 0);
     guard.release();
-    let (again, again_body) = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    )
-    .await;
+    let (again, again_body) = turn_agents_on(&gateway.addr, &home.data, &token).await;
     assert_eq!(again, 200, "{again_body}");
     assert!(crate::agents::home_enabled(&home.data));
     assert_eq!(enable_ok_count(&home.data), enable_ok_before + 1);
@@ -2868,7 +2912,7 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
 async fn two_enables_at_once_share_one_plane() {
     let home = Home::open();
     let gateway = Gateway::start(&home.data).await;
-    let token = system_token(&home);
+    let token = passkey_system_token(&home);
     let (off, off_body) = home_http(
         &gateway.addr,
         &token,
@@ -2877,18 +2921,8 @@ async fn two_enables_at_once_share_one_plane() {
     )
     .await;
     assert_eq!(off, 200, "{off_body}");
-    let first = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    );
-    let second = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    );
+    let first = turn_agents_on(&gateway.addr, &home.data, &token);
+    let second = turn_agents_on(&gateway.addr, &home.data, &token);
     let (left, right) = tokio::join!(first, second);
     assert_eq!(left.0, 200, "{left:?}");
     assert_eq!(right.0, 200, "{right:?}");
@@ -2917,13 +2951,8 @@ async fn enable_racing_startup_shares_one_plane() {
     stop_plane(&home.data).await;
     assert!(crate::agents::home_enabled(&home.data));
     assert!(crate::api::agent_plane::plane_runtime(&home.data).is_none());
-    let token = system_token(&home);
-    let enable = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    );
+    let token = passkey_system_token(&home);
+    let enable = turn_agents_on(&gateway.addr, &home.data, &token);
     let startup = crate::api::agent_plane::ensure_running(&home.data, None);
     let (http, started) = tokio::join!(enable, startup);
     assert_eq!(http.0, 200, "{http:?}");
