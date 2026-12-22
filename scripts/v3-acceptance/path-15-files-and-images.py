@@ -24,7 +24,7 @@ import v3home
 from v3home import ROOT, Case, NoResult, edit_manifest, one_line, script
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
-APP = "files-demo"
+APP, EVERY_BLOCK = "files-demo", "every-block"
 ASKS = [{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}]
 LIMIT_BYTES = 12 * 1024
 
@@ -57,16 +57,22 @@ def make_app(home):
     project = home.folder / APP
     shutil.copyfile(ROOT / "examples/app-files/lib.rs", project / "src/lib.rs")
     edit_manifest(project, asks=ASKS)
-    home.build_app(project)
-    return project / "dist/bundle"
+    return project
 
 
-def ship_app(home):
-    """Put the app in the release this Home's publisher signs, so every person here finds it in Home."""
-    shutil.copytree(make_app(home), home.data / "capsules" / APP)
+def program(home, used=lambda what: None):
+    return app_journey.Program(home.elastos, home.env, used)
+
+
+def ship_apps(home):
+    """Put both apps in the release this Home's publisher signs, so every person here finds them in Home."""
+    for project in (make_app(home), kit_journey.make_every_block(program(home), home.folder)):
+        home.build_app(project)
+        shutil.copytree(project / "dist/bundle", home.data / "capsules" / project.name)
     path = home.data / "components.json"
     manifest = json.loads(path.read_text())
-    manifest["external"][APP] = {"install_path": f"capsules/{APP}", "platforms": {home.platform_key(): {}}}
+    for app in (APP, EVERY_BLOCK):
+        manifest["external"][app] = {"install_path": f"capsules/{app}", "platforms": {home.platform_key(): {}}}
     path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
     home.release_key = home.folder / "release.key"
 
@@ -87,15 +93,15 @@ def ship_app(home):
     home.sign_release = sign_release
 
 
-def accept_app(home):
+def accept_app(home, app):
     """Home records the exact bytes it downloads. This Home has no place to download from, so it is given the same
     folder as a bundle that the release's key signed."""
-    folder = home.data / "capsules" / APP
+    folder = home.data / "capsules" / app
     cid = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)], check=True,
                          capture_output=True, text=True).stdout.strip()
     signed = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", home.release_key,
                                  stdin=cid.encode()))
-    signature = home.folder / f"{APP}.sig.json"
+    signature = home.folder / f"{app}.sig.json"
     signature.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
     accepted, why = home.stage(folder, signature)
     assert accepted, f"the app was refused: {why}"
@@ -138,11 +144,14 @@ class Person:
                                                         "data": base64.b64encode(data).decode()}, token=library)
         assert reply.status == 200 and reply.json.get("status") == "ok", f"{self.name} cannot save {name}: {reply}"
 
-    def open(self):
-        opened = self.home.ok("/api/apps/home/launch", {"target": APP, "query": {"home_origin": self.home.origin}})
+    def launch(self, app):
+        opened = self.home.ok("/api/apps/home/launch", {"target": app, "query": {"home_origin": self.home.origin}})
         assert opened.get("attach_kind") == "component" and opened.get("capsule_id"), \
-            f"{self.name} cannot open the app: {one_line(opened)}"
-        self.app = opened["capsule_id"]
+            f"{self.name} cannot open {app}: {one_line(opened)}"
+        return opened["capsule_id"]
+
+    def open(self):
+        self.app = self.launch(APP)
         return self.home.frame(self.app, "No file chosen yet.")
 
     def screen(self, want):
@@ -265,8 +274,9 @@ def browser(home, people):
 
 with Case("KIT-1") as case:
     with case.check("KIT-1") as proven:
-        home = case.home().install(ship_app)
-        accept_app(home)
+        home = case.home().install(ship_apps)
+        for app in (APP, EVERY_BLOCK):
+            accept_app(home, app)
         home.start()
         owner = Person(home, "Owner")
         owner.home.allow_guests()
@@ -290,14 +300,16 @@ with Case("KIT-1") as case:
             other.refused({"kind": "selected", "uri": "Documents/note.txt"}, screen, 409,
                           "the frame belongs to another principal", app=person.app)
         browser(home, (owner, guest))
+        # Both have the app with every block open before either uses it, so what one does could show up for the other.
+        kit_journey.in_home([(person.home, person.launch(EVERY_BLOCK)) for person, _ in people])
         for person, _ in people:
             person.choose("Documents/small.png", "The file is a picture.", person.home.frame(person.app))
             after_sign_out(person)
         # The kit last: its projects and previews need no Home, and use the program that this Home installed.
         kit = home.folder / "kit"
         kit.mkdir()
-        kit_journey.journey(app_journey.Program(home.elastos, home.env, lambda what: home.record(home.installed(), what)),
-                            kit, home.data)
-        proven("a new project used every kind of block and a part of its own, and renewed its library; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
+        kit_journey.journey(program(home, lambda what: home.record(home.installed(), what)), kit, home.data)
+        proven("a new project used every kind of block and a part of its own, and renewed its library; the owner and a guest "
+               "each used every block in Home; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
                "folder or a name; Home showed a picture of exactly 12 KiB and refused one byte more; the right ended at "
                "sign-out, and the picture left the pages that were open; and all of it was used in Home's page at desktop and phone size")
