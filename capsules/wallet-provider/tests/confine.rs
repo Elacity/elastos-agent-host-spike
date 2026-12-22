@@ -1193,11 +1193,16 @@ fn model_standin_suite(
     // started last can outlive it and leave the mark later.
     let engine_never_started = |step: &str| {
         let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
+        loop {
+            // Asked before the look, so the last look comes after the deadline.
+            let last = Instant::now() >= deadline;
             assert!(
                 !started.exists(),
                 "{label} ({step}): the provider must not start the engine file itself"
             );
+            if last {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     };
