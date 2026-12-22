@@ -148,7 +148,7 @@ impl std::error::Error for RefreshError {}
 
 // The publisher writes regular files, including GNU long names. Bound the expanded
 // stream (including extension records) as well as the compressed file.
-fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()> {
+fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry, pinned: bool) -> Result<()> {
     let budget = BUNDLE_WALK_BUDGET;
     let mut hash = Sha256::new();
     let size = std::io::copy(&mut file, &mut hash)?;
@@ -180,9 +180,11 @@ fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()
     let bundle = stage_cmd::staged_bundle(root)?;
     ensure!(bundle.cid().to_string() == entry.bundle_cid);
     let app = admission::admit_bundle_manifest(&bundle)?;
+    // What an app pins may also be a helper service that needs nothing itself.
+    let helper = pinned && app.kind == admission::BundleKind::Provider && app.pins.is_empty();
+    ensure!(helper || app.kind == admission::BundleKind::Program);
     ensure!(
-        app.kind == admission::BundleKind::Program
-            && app.manifest.name == entry.name
+        app.manifest.name == entry.name
             && app.manifest.version == entry.version
             && app.pins.iter().map(|(_, cid)| cid).eq(&entry.requires_cids)
     );
@@ -311,7 +313,8 @@ pub async fn refresh_publisher_catalog(
                 carrier::FileSize::Exact(item.archive_size),
             )
             .await?;
-            stage(runtime, &dir, publisher_did, item, file)
+            let pinned = item.bundle_cid != entry.bundle_cid;
+            stage(runtime, &dir, publisher_did, item, pinned, file)
                 .await
                 .context(RefreshError::Stage)?;
         }
@@ -352,6 +355,7 @@ async fn stage(
     dir: &Path,
     publisher: &str,
     entry: &CatalogAppEntry,
+    pinned: bool,
     file: fs::File,
 ) -> Result<()> {
     let scratch = tempfile::tempdir_in(dir)?;
@@ -364,7 +368,7 @@ async fn stage(
     ensure!(accepted.signer_did == publisher);
     let folder = root.clone();
     let expected = entry.clone();
-    tokio::task::spawn_blocking(move || unpack(file, &folder, &expected)).await??;
+    tokio::task::spawn_blocking(move || unpack(file, &folder, &expected, pinned)).await??;
     let staged = stage_cmd::stage_bundle(runtime, dir, &root, &signature).await?;
     ensure!(staged.cid == entry.bundle_cid && staged.signer_did == publisher);
     Ok(())

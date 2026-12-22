@@ -673,7 +673,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     while (answer.waiting && Date.now() < giveUpAt) {
       await new Promise((resolve) => window.setTimeout(resolve, 2000));
       const rows = await readFoundApps(ask).catch(() => []);
-      if (!rows.some((row) => row.id === app.id && row.trusted)) continue;
+      const row = rows.find((candidate) => candidate.id === app.id);
+      if (!row || row.asked) continue;
+      // The owner has answered. Only an approval goes on.
+      if (!row.trusted) break;
       answer = await attempt(() => installFoundApp({ ...ask, app }));
     }
     if (answer.waiting) answer = { failed: true, message: "The publisher was not approved. The app was not installed." };
@@ -1074,7 +1077,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // content Home can open, and signed models. Home views, services and helpers
   // Home cannot open are not listed.
   function listedInMarketplace(capsule) {
-    if (capsule.source === "signed-model-catalog") return true;
+    // An app the owner installed stays listed when it cannot open, so it can be removed.
+    if (capsule.source === "signed-model-catalog" || capsule.source === "installed-app") return true;
     return capsule.launchable === true && Boolean(capsule.launch_target) && String(capsule.role || "").toLowerCase() !== "shell";
   }
 
@@ -1092,7 +1096,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       })
       .filter(Boolean);
     return {
-      id: model ? `model:${capsule.cid}` : String(capsule.name || ""),
+      // Two publishers may use one name, so an installed app is named by both.
+      id: model ? `model:${capsule.cid}`
+        : capsule.source === "installed-app" ? `installed:${capsule.publisher_did}:${capsule.name}` : String(capsule.name || ""),
       modelCid: model ? capsule.cid : null,
       contentBytes: model ? capsule.content_size_bytes : null,
       modelFit: model ? String(capsule.model_memory_fit || "") : "",
@@ -1100,6 +1106,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // Runtime names a publisher only for a signed model or an installed item
       // whose package matches a record signed by a release key it trusts.
       developer: typeof capsule.publisher_did === "string" && capsule.publisher_did.startsWith("did:") ? capsule.publisher_did : "",
+      publisherKey: String(capsule.publisher_key || ""),
+      publisherApproved: capsule.publisher_approved === true,
       category: appCategory(capsule, role),
       description: model ? modelDescription(capsule) : publicDescription(capsule),
       version: String(capsule.version || ""),
@@ -3985,12 +3993,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function packageLabel(app) {
+    if (app.publisherKey) return "Signed by its publisher";
     if (app.modelCid) return "Catalog signature verified";
     return app.developer ? "Release signature verified" : "Publisher verification unavailable";
   }
 
   function trustLabel(stateValue) {
     const labels = {
+      "verified-at-install": "Signature checked when it was installed",
+      revoked: "Withdrawn by its publisher",
       "cid-with-manifest-signature": "Published content and manifest signature declared",
       "local-manifest-signature": "Local manifest signature declared",
       "cid-without-manifest-signature": "Published content declared",
@@ -4001,6 +4012,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function signatureLabel(app) {
     const labels = {
+      "verified-at-install": "Signature checked when it was installed",
       "manifest-signature-declared": "Manifest signature declared",
       "no-manifest-signature": "Manifest signature not declared",
     };

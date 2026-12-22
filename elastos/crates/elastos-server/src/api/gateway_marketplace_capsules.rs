@@ -55,12 +55,16 @@ pub(super) async fn capsules(
                 ..Default::default()
             };
             // The task finishes the removal even when the page closes.
-            tokio::spawn(async move {
+            let name = removal.app_name.clone();
+            let ended = tokio::spawn(async move {
                 gateway_home_runtime::remove_home_app(&home, removal).await
             })
             .await??;
-            return Ok((StatusCode::OK, json!({"removed": true, "saved_data": "kept"})));
+            return Ok((StatusCode::OK, removed_app_answer(&name, ended)));
         }
+        // Read before the approved publishers are, so an approval in between
+        // never looks like a refusal.
+        let asked = gateway_home_publisher_trust::waiting_publishers(home)?;
         let storage = elastos_storage::providers::LocalFSProvider::new(home).await?;
         let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
         runtime.configure_home_capsule_admission(home, &[], false).await?;
@@ -89,7 +93,11 @@ pub(super) async fn capsules(
             })
             .map(|n| {
                 let p = &n.payload;
-                let mut view = p.view(Some(n), p.trusted(trust.approved_publishers()));
+                let trusted = p.trusted(trust.approved_publishers());
+                let mut view = p.view(Some(n), trusted);
+                if !trusted && asked.contains(&p.publisher_did) {
+                    view["trust_state"] = json!("asked");
+                }
                 let mine = installed
                     .iter()
                     .find(|app| app.publisher_did == p.publisher_did && app.app_name == p.name);

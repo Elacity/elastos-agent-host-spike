@@ -23,7 +23,12 @@ export function sharedModelOffers(payload, now = Date.now() / 1000) {
 }
 
 const MODEL_FIT_LABELS = { fits: "Fits this device", insufficient: "Needs more memory", unavailable: "Memory not checked" };
+// Home verifies who signs its own release. The publisher of any other app is
+// one the owner approved by key, and nobody verified more than that key.
 export function detailPublisher(app) {
+  if (app.publisherKey) {
+    return `${app.publisherApproved ? "Publisher you approved" : "Publisher no longer approved"} · ${app.publisherKey}`;
+  }
   return app.developer ? "Verified publisher" : "";
 }
 export function rowSubtitle(app) {

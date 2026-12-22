@@ -99,9 +99,10 @@ pub fn publish_signed_third_party_bundle(
         ensure!(matches, "published_slot_mismatch");
         carrier::record_published_bundle(home, &id)?;
     }
-    // The same version goes into the signed catalog, so Homes that installed an
-    // earlier one get it with a refresh. An older version is refused here.
-    crate::app_catalog::publish_catalog_app(home, folder)?;
+    // The same version goes into the signed catalog with its helper, so Homes
+    // that installed an earlier one get both with a refresh. An older version
+    // is refused here.
+    crate::app_catalog::publish_app_and_helper(home, folder, provider)?;
     let path = root.join(format!("{cid}.notice"));
     crate::auth_state_files::write_secret_bytes_atomic(&path, &serde_json::to_vec(&notice)?)?;
     Ok(notice)

@@ -46,7 +46,7 @@ impl Listing {
         v["announcement"] = json!(announcement);
         v["trust_state"] = json!(if trusted { "trusted" } else { "untrusted" });
         v["install_state"] = json!("available");
-        v["human_asks"] = json!(summarize_manifest_asks(&self.asks).render());
+        v["human_asks"] = json!(summarize_app_asks(&self.name, &self.asks).render());
         if let Some(p) = &self.provider {
             v["provider"]["human_summary"] = json!(summarize_provider_install(p, None).render());
         }

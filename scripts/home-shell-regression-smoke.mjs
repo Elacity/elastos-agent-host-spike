@@ -1022,7 +1022,10 @@ assert(
     assert(toast.hidden === false && title.textContent === fixedTitle && body.textContent === fixedBody,
       `Home did not raise its fixed notification for a new ${kind}`,
       { kind, hidden: toast.hidden, title: title.textContent, body: body.textContent, fixedTitle });
-    toast.hidden = true;
+    shellSurface.maybeShowInboxRequestToast(after, after);
+    assert(toast.hidden === false, `Home hid its notification while the ${kind} still waits`, { kind });
+    shellSurface.maybeShowInboxRequestToast(after, before);
+    assert(toast.hidden === true, `Home kept its notification for an answered ${kind}`, { kind });
     shellSurface.maybeShowInboxRequestToast(after, after);
     assert(toast.hidden === true, `Home raised its notification again for the same ${kind}`, { kind });
   }

@@ -1,4 +1,4 @@
-"""Two installed Homes in one community, for path 13 and for marketplace_in_browser.py."""
+"""Installed Homes in one community, for path 13."""
 import contextlib
 import json
 import os
@@ -17,8 +17,8 @@ def fixed_home(case, name):
         lambda home: (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n'))
 
 
-def join_homes(alice, bob):
-    """Put both Homes in one community, with the installed program's own commands. Nobody passes an address on."""
+def join_homes(alice, *others):
+    """Put these Homes in one community, with the installed program's own commands. Nobody passes an address on."""
     work = alice.folder / "community"
     work.mkdir(mode=0o700)
     alice.start(env=DIRECT)
@@ -30,7 +30,7 @@ def join_homes(alice, bob):
                    "--output", work / "community.json")):
         alice.run("collaboration-config", *words)
     alice.stop()
-    for home in (alice, bob):
+    for home in (alice, *others):
         shutil.copyfile(work / "community.json", home.data / "collaboration-network-v1.json")
         os.chmod(home.data / "collaboration-network-v1.json", 0o600)
         home.start(env=DIRECT)

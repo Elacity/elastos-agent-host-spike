@@ -36,6 +36,25 @@ pub fn summarize_manifest_asks(asks: &[ManifestAsk]) -> HumanCapabilitySummary {
     out
 }
 
+/// What an app asks for, in the same words in Marketplace, in Inbox and in a
+/// terminal. Its own folder is named as such, not by its address.
+pub(crate) fn summarize_app_asks(name: &str, asks: &[ManifestAsk]) -> HumanCapabilitySummary {
+    let app = crate::app_data::AppData::new("", name);
+    let mut out = HumanCapabilitySummary::default();
+    for ask in asks {
+        let acts: Vec<_> = ask.actions.iter().map(|a| a.as_str()).collect();
+        let own = app.own_address(&ask.resource).ok();
+        out.push(match own.and_then(|own| app.own_place(&own)) {
+            Some(place) => format!("{} {place}.", lead_words(&acts)),
+            None => describe_ask(&ask.resource, &acts),
+        });
+    }
+    if out.lines.is_empty() {
+        out.push("This app declares no asks.");
+    }
+    out
+}
+
 /// Bundle CID and publisher always come from the full `request`.
 pub(crate) fn summarize_provider_install(
     request: &InstallRequest,
@@ -70,6 +89,15 @@ pub(crate) fn summarize_provider_install(
 }
 
 fn describe_ask(resource: &str, actions: &[&str]) -> String {
+    let lead = lead_words(actions);
+    match resource_phrase(resource) {
+        Some(phrase) => format!("{lead} {phrase}."),
+        None if resource.is_empty() => format!("{lead} the requested resource (empty)."),
+        None => format!("{lead} the requested resource {}.", esc(resource)),
+    }
+}
+
+fn lead_words(actions: &[&str]) -> String {
     let words: Vec<String> = actions
         .iter()
         .map(|&a| match a {
@@ -87,11 +115,7 @@ fn describe_ask(resource: &str, actions: &[&str]) -> String {
         [head @ .., last] => format!("{} and {last}", head.join(", ")),
     };
     lead[..1].make_ascii_uppercase();
-    match resource_phrase(resource) {
-        Some(phrase) => format!("{lead} {phrase}."),
-        None if resource.is_empty() => format!("{lead} the requested resource (empty)."),
-        None => format!("{lead} the requested resource {}.", esc(resource)),
-    }
+    lead
 }
 
 /// Drops empty and `.` segments like `ResourceId::normalize`; only final `*` is wildcard.
@@ -170,6 +194,22 @@ mod tests {
             asks: vec![],
             rights: rights.iter().map(|right| (*right).into()).collect(),
         }
+    }
+
+    #[test]
+    fn an_apps_own_folder_is_named_as_such() {
+        let asks: Vec<ManifestAsk> = serde_json::from_value(serde_json::json!([
+            {"resource": "localhost://Users/self/.AppData/notes/note.txt", "actions": ["read", "write"]},
+            {"resource": "localhost://Users/self/.AppData/notes/*", "actions": ["read"]},
+            {"resource": "localhost://Users/self/.AppData/tasks/*", "actions": ["read"]},
+            {"resource": "elastos://acme/*", "actions": ["read"]},
+        ]))
+        .unwrap();
+        assert_eq!(
+            summarize_app_asks("notes", &asks).render(),
+            "Read and write \"note.txt\" in its own folder.\nRead its own folder.\nRead personal \
+             files in self's .AppData/tasks folder and below.\nRead all of the acme service."
+        );
     }
 
     #[test]

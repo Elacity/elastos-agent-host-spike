@@ -26,7 +26,8 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
                 grant: Some(grant.id), params: br#"PARAMS"#.to_vec() }, None).await {
                 Err(error) => format!("VERSION call refused: {error:?}"),
                 Ok((status, body, trailer)) => {
-                    let body = body.collect().await;
+                    let mut body = body.collect().await;
+                    if "ACTION" == "write" && status.status == "ok" { body = b"Your note is saved.".to_vec(); }
                     match trailer.await {
                         Err(error) => format!("VERSION answer refused: {error:?}"),
                         Ok(()) => format!("VERSION ACTION {}: {}", status.status, String::from_utf8_lossy(&body)),

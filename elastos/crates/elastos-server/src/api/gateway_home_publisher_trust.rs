@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -186,19 +186,27 @@ fn add_request(
 /// The owner chose Install in Marketplace. Home shows the same card as for a
 /// terminal, but nobody waits with a secret. One card for each publisher.
 pub(super) fn ask_owner(data_dir: &Path, did: &str, app_name: &str) -> anyhow::Result<()> {
-    let waiting = table(data_dir)?
-        .lock()
-        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?
-        .values()
-        .any(|record| {
-            record.did == did && record.state == "waiting" && record.expires_at > now_ts()
-        });
-    if waiting {
+    if waiting_publishers(data_dir)?.contains(did) {
         return Ok(());
     }
     let mut nobody = [0u8; 32];
     getrandom::getrandom(&mut nobody).map_err(|_| anyhow::anyhow!("random source unavailable"))?;
     add_request(data_dir, did.into(), app_name.into(), nobody).map(|_| ())
+}
+/// The publishers whose card waits for the owner. An approval is written down
+/// before its card leaves this list.
+pub(super) fn waiting_publishers(data_dir: &Path) -> anyhow::Result<HashSet<String>> {
+    let home = table(data_dir)?;
+    let records = home
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+    let waiting =
+        |record: &&PublisherRequest| record.state == "waiting" && record.expires_at > now_ts();
+    let dids = records
+        .values()
+        .filter(waiting)
+        .map(|record| record.did.clone());
+    Ok(dids.collect())
 }
 pub(super) async fn waiting(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     blocking(move || {

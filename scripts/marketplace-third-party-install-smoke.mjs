@@ -15,19 +15,20 @@ const pages = join(root, "capsules/marketplace/browser");
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
 const publisher = "did:key:z6MkPublisher";
-const home = { trusted: false, installed: false, calls: [] };
+const home = { trusted: false, asked: false, installed: false, calls: [] };
 
 const offer = () => ({
   bundle_cid: "bafynotes", name: "notes-demo", version: "0.1.0", description: shots ? "Keeps your notes on your own Home." : "Keeps <b>one</b> note.",
   publisher_did: publisher, publisher_fingerprint: "ab12-cd34-ef56-7890",
-  trust_state: home.trusted ? "trusted" : "untrusted", install_state: home.installed ? "installed" : "available",
-  human_asks: "Read and change files in its own folder.\nRead all of the acme-notes service.",
+  trust_state: home.trusted ? "trusted" : home.asked ? "asked" : "untrusted", install_state: home.installed ? "installed" : "available",
+  human_asks: "Read and write \"note.txt\" in its own folder.\nRead all of the acme-notes service.",
   provider: { human_summary: "Its helper stores notes on this Home." },
   announcement: { payload: { name: "notes-demo" }, signature: "s" },
 });
 const installedApp = {
   name: "notes-demo", title: "Notes demo", version: "0.1.0", role: "app", installed: true, launchable: true,
   launch_target: "notes-demo", active_cid: "bafynotes", cid: "bafynotes", publisher_did: publisher, requires: [],
+  source: "installed-app", publisher_key: "ab12-cd34-ef56-7890", publisher_approved: true,
 };
 
 function answer(path, body) {
@@ -36,13 +37,16 @@ function answer(path, body) {
   if (path === "/api/capsules/interfaces") return [200, { interfaces: [] }];
   if (path === "/api/apps/marketplace/capsules") return [200, { capsules: [offer()] }];
   if (path === "/api/apps/marketplace/capsules/install") {
-    if (!home.trusted) return [409, { code: "publisher_trust_required" }];
+    if (!home.trusted) {
+      home.asked = true;
+      return [409, { code: "publisher_trust_required" }];
+    }
     home.installed = true;
     return [200, { active_cid: "bafynotes" }];
   }
   if (path === "/api/apps/marketplace/capsules/remove") {
     home.installed = false;
-    return [200, { removed: true, saved_data: "kept" }];
+    return [200, { removed: "notes-demo", saved_data: "kept", message: "The app is removed. Your saved data stays on this computer." }];
   }
   return [404, {}];
 }
@@ -82,7 +86,7 @@ const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
 try {
   for (const [name, viewport] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
-    Object.assign(home, { trusted: false, installed: false, calls: [] });
+    Object.assign(home, { trusted: false, asked: false, installed: false, calls: [] });
     const page = await browser.newPage({ viewport });
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
@@ -102,7 +106,7 @@ try {
     await row.locator(".store-row-title").click();
     const detail = app.locator("#detail-content");
     const text = await detail.innerText();
-    for (const words of ["ab12-cd34-ef56-7890", "New publisher", "Read and change files in its own folder.",
+    for (const words of ["ab12-cd34-ef56-7890", "New publisher", "Read and write \"note.txt\" in its own folder.",
       "Read all of the acme-notes service.", "Its helper stores notes on this Home.", offer().description,
       "Home asks you to approve this publisher"]) {
       assert.ok(text.includes(words), `${name}: the details do not show "${words}": ${text}`);
@@ -119,16 +123,23 @@ try {
     assert.equal(await row.locator(".store-pill").innerText(), "Installing…");
     assert.equal(await row.locator(".store-pill").isDisabled(), true);
     await shot("3-waiting");
+    // The owner says no. The button is free again at once, and a second try asks again.
+    home.asked = false;
+    await app.getByText("The publisher was not approved. The app was not installed.").waitFor({ timeout: 10000 });
+    assert.equal(await row.locator(".store-pill").innerText(), "Install");
+    await row.locator(".store-pill").click();
+    await app.getByText("Home asks if you trust this publisher.").waitFor();
     home.trusted = true;
     await app.getByText("notes-demo is installed. Approve its helper in Inbox").waitFor();
     const sent = home.calls.filter((call) => call.path.endsWith("/install"));
-    assert.equal(sent.length, 2);
-    assert.deepEqual(JSON.parse(sent[1].body), offer().announcement);
+    assert.equal(sent.length, 3);
+    assert.deepEqual(JSON.parse(sent[2].body), offer().announcement);
     await app.locator("#found-apps").waitFor({ state: "detached" });
     await shot("4-installed");
 
     // Open it from here, through Home.
-    const mine = app.locator('.store-row[data-app="notes-demo"]').first();
+    const mine = app.locator(".store-row[data-app^='installed:']").first();
+    assert.equal(await mine.locator(".store-row-sub").innerText(), "Publisher you approved · ab12-cd34-ef56-7890");
     await mine.getByRole("button", { name: "Open" }).click();
     await page.waitForFunction(() => window.asked.some((m) => m?.type === "home:open-target" && m.target === "notes-demo"));
 
@@ -137,7 +148,7 @@ try {
     await detail.getByRole("button", { name: "Remove" }).click();
     assert.equal(home.installed, true, `${name}: one press already removed the app`);
     await detail.getByRole("button", { name: "Remove this app?" }).click();
-    await app.getByText("The app is removed. Its saved data stays on this Home.").waitFor();
+    await app.getByText("The app is removed. Your saved data stays on this computer.").waitFor();
     await row.waitFor();
     assert.deepEqual(errors, []);
     await page.close();

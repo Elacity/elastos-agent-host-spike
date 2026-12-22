@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Bob, in a real browser on his installed Home: create his passkey, find the
-// app in Marketplace, install it, approve its publisher, open it, answer its
-// question in Inbox, and remove it. Every step is a click a person makes.
+// A person in a real browser on their installed Home: create the passkey, find
+// the app in Marketplace, install it, approve its publisher, open it, answer its
+// question in Inbox, and remove it. Every step is a click a person makes. Path
+// 13 of scripts/v3-acceptance runs this.
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
@@ -31,7 +32,7 @@ try {
     hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
   } });
   assert((await page.goto(`${base}/home/`)).ok(), "Home answers");
-  await page.locator("#home-unlock-name").fill("Bob", { timeout: 60000 });
+  await page.locator("#home-unlock-name").fill("Carol", { timeout: 60000 });
   await page.locator("#home-unlock-primary").click();
   await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
@@ -59,7 +60,7 @@ try {
   const detail = market.locator("#detail-content");
   await detail.getByText("What it asks for").waitFor();
   const text = await detail.innerText();
-  assert.ok(text.includes(key) && text.includes("New publisher") && /note/.test(text), `the details show: ${text}`);
+  assert.ok(text.includes(key) && text.includes("New publisher") && text.includes('Read and write "note.txt" in its own folder.'), `the details show: ${text}`);
   await shot("1-details");
 
   step = "install it and approve its publisher";
@@ -71,29 +72,33 @@ try {
   await card.getByRole("button", { name: "Trust publisher" }).click();
   await market.getByText(`${name} is installed.`).waitFor({ timeout: 60000 });
   if (await card.isVisible()) await card.getByRole("button", { name: /Close|Not now|Dismiss|Done/ }).first().click();
+  // Nobody verified this publisher. The person approved a key, and that is what it says.
+  const installed = market.locator(".store-row[data-app^='installed:']", { hasText: "Notes Demo" }).first();
+  assert.equal(await installed.locator(".store-row-sub").innerText(), `Publisher you approved · ${key}`);
   await shot("3-installed");
 
   step = "open it from Marketplace";
-  await market.locator(`.store-row[data-app="${name}"]`).first().getByRole("button", { name: "Open" }).click();
+  await installed.getByRole("button", { name: "Open" }).click();
 
   step = "answer its question in Inbox";
   const inbox = await open("inbox", /Inbox|Notifications/);
   await inbox.getByText(/note\.txt/).first().waitFor({ timeout: 25000 });
   await inbox.getByRole("button", { name: "Approve" }).first().click();
   await page.locator("#home-v2-frame", { hasText: shown }).waitFor({ state: "attached", timeout: 30000 });
+  await shell.locator("#home-notification-toast").waitFor({ state: "hidden", timeout: 15000 });
   assert.equal(await page.locator("#home-v2-frame [data-frame-part=heading]").innerText(), "Notes Demo");
   await shot("4-running");
   await page.locator("#home-v2-frame").getByRole("button", { name: "Close" }).click();
   await shell.getByRole("button", { name: "Close inbox" }).click();
 
   step = "remove it in Marketplace";
-  await market.locator(`.store-row[data-app="${name}"] .store-row-title`).first().click();
+  await installed.locator(".store-row-title").click();
   const mine = market.locator("#detail-content");
   await mine.getByRole("button", { name: "Remove" }).click();
   await mine.getByRole("button", { name: "Remove this app?" }).click();
-  await market.getByText("The app is removed. Its saved data stays on this Home.").waitFor({ timeout: 60000 });
+  await market.getByText("The app is removed. Your saved data stays on this computer.").waitFor({ timeout: 60000 });
   await shot("5-removed");
-  console.log("Bob finds the app, reads what it asks for, approves its publisher with his passkey, opens it, "
+  console.log("finds the app, reads what it asks for, approves its publisher with a passkey, opens it, "
     + "allows its note in Inbox and removes it");
 } catch (error) {
   await shot("stopped").catch(() => {});

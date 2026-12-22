@@ -49,6 +49,10 @@ pub struct InstalledAppRecord {
     /// Each installation has its own number. An update keeps it.
     #[serde(default)]
     pub install_number: u64,
+    /// Every helper service that came with a version of this app, also one that
+    /// still waits for its owner's answer. They go when the app goes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub helpers: BTreeSet<String>,
     pub updated_at: u64,
 }
 
@@ -249,16 +253,13 @@ pub(crate) fn room_for(data_dir: &Path, publisher_did: &str, app_name: &str) -> 
     Ok(())
 }
 
-/// The helper services one app's bundles pin. A pin can also be another app,
-/// and that one is never counted: it may be installed in its own right.
-fn helper_services(dir: &Path, app: &InstalledAppRecord) -> Result<BTreeSet<String>> {
+/// The helper services one version of an app pins. A pin can also be another
+/// app, and that one is never counted: it may be installed in its own right.
+fn helper_services(dir: &Path, cid: &str) -> Result<BTreeSet<String>> {
     use crate::bundle_admission::{admit_staged_provider, bundle_slot, pinned_provider_cids};
     let mut services = BTreeSet::new();
-    for cid in std::iter::once(&app.active_cid).chain(&app.previous_cid) {
-        let slot = bundle_slot(dir, &cid.parse()?);
-        if !slot.try_exists()? {
-            continue;
-        }
+    let slot = bundle_slot(dir, &cid.parse()?);
+    if slot.try_exists()? {
         for pin in pinned_provider_cids(&crate::stage_cmd::staged_bundle(&slot)?)? {
             let slot = bundle_slot(dir, &pin.parse()?);
             if slot.try_exists()?
@@ -272,16 +273,21 @@ fn helper_services(dir: &Path, app: &InstalledAppRecord) -> Result<BTreeSet<Stri
 }
 
 /// The helper services only this app uses. They go when the app is removed.
-pub(crate) fn unshared_services(dir: &Path, app: &InstalledAppRecord) -> Result<Vec<String>> {
-    let mut services = helper_services(dir, app)?;
-    for other in list_installed_apps(dir)? {
-        if other.publisher_did != app.publisher_did || other.app_name != app.app_name {
-            for shared in helper_services(dir, &other)? {
-                services.remove(&shared);
-            }
-        }
-    }
-    Ok(services.into_iter().collect())
+pub(crate) fn unshared_services(
+    apps: &[InstalledAppRecord],
+    app: &InstalledAppRecord,
+) -> Vec<String> {
+    let shared = |cid: &&String| {
+        apps.iter().any(|other| {
+            (&other.publisher_did, &other.app_name) != (&app.publisher_did, &app.app_name)
+                && other.helpers.contains(*cid)
+        })
+    };
+    app.helpers
+        .iter()
+        .filter(|cid| !shared(cid))
+        .cloned()
+        .collect()
 }
 
 /// The manifest of a staged app, from files that still match its CID.
@@ -308,10 +314,10 @@ pub fn describe_staged_app(data_dir: &Path, cid: &str) -> Result<String> {
     } else {
         text.push_str(" may ask you for these permissions:");
     }
-    for ask in &app.asks {
-        let actions = ask.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>();
-        let resource = ask.resource.escape_debug();
-        text.push_str(&format!("\n  {} on {resource}", actions.join(", ")));
+    if !app.asks.is_empty() {
+        for line in crate::capability_summary::summarize_app_asks(&app.name, &app.asks).lines {
+            text.push_str(&format!("\n  {}", line.text));
+        }
     }
     Ok(text)
 }
@@ -403,6 +409,7 @@ pub(crate) async fn install_admitted(
         declined_cid: None,
         publisher_ticket: None,
         install_number: 0,
+        helpers: BTreeSet::new(),
         updated_at: crate::auth::now_ts(),
     };
     tokio::task::spawn_blocking(move || commit(&dir, app, &members, request)).await?
@@ -429,6 +436,7 @@ fn commit(
         custody::open_regular_lock_file(&path.with_extension("json.lock"), "installed apps")?;
     let _lock = FileLock::exclusive(lock)?;
     crate::runtime::check_members(members, &crate::bundle_revocation::load_revocations(dir)?)?;
+    app.helpers = helper_services(dir, &app.active_cid)?;
     let mut ledger = read_ledger(dir)?;
     if let Request::Owner(Some(number)) = request {
         ensure!(ledger.number == number, APPS_CHANGED);
@@ -467,12 +475,14 @@ fn commit(
                 asks: app.approved_asks,
             });
             old.declined_cid = None;
+            old.helpers.append(&mut app.helpers);
             old.updated_at = app.updated_at;
             app = old.clone();
         } else {
             app.previous_cid = Some(old.active_cid.clone());
             app.publisher_ticket = old.publisher_ticket.clone();
             app.install_number = old.install_number;
+            app.helpers.append(&mut old.helpers);
             *old = app.clone();
         }
     } else {
@@ -481,7 +491,7 @@ fn commit(
         if request == Request::Refresh {
             return Ok(app);
         }
-        // On some systems both would share one folder for their saved data.
+        // A person could not tell the two apart.
         ensure!(
             !ledger.apps.iter().any(|old| {
                 old.app_name != app.app_name && old.app_name.eq_ignore_ascii_case(&app.app_name)
@@ -550,8 +560,8 @@ pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was
 pub(crate) const SAME_NAME: &str =
     "An installed app has the same name, with other capital letters. Remove that one first.";
 
-/// One installation that the owner removes. Its saved data always stays: the
-/// folder is named after the app alone, so other apps may use it too.
+/// One installation that the owner removes. Its saved data always stays, in the
+/// folder of this publisher's app.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Removal {
@@ -570,7 +580,7 @@ pub(crate) struct Removal {
 /// ends it when it starts again.
 pub(crate) fn begin_removal(dir: &Path, removal: &Removal) -> Result<()> {
     let begun = edit_ledger(dir, |ledger| {
-        let helpers = unshared_services(dir, removal.listed(&ledger.apps)?)?;
+        let helpers = unshared_services(&ledger.apps, removal.listed(&ledger.apps)?);
         ledger.apps.retain(|app| {
             app.publisher_did != removal.publisher_did || app.app_name != removal.app_name
         });
@@ -623,19 +633,13 @@ pub(crate) fn end_removal(dir: &Path, removal: &Removal) -> Result<()> {
 /// needs by now stays.
 pub(crate) fn left_helpers(dir: &Path, removal: &Removal) -> Result<Vec<String>> {
     let ledger = read_ledger(dir)?;
-    let mut needed = BTreeSet::new();
-    for app in &ledger.apps {
-        needed.extend(helper_services(dir, app)?);
-    }
     let open = ledger
         .open_removals
         .into_iter()
         .find(|open| open.is(removal));
-    let helpers = open.map(|open| open.helpers).unwrap_or_default();
-    Ok(helpers
-        .into_iter()
-        .filter(|cid| !needed.contains(cid))
-        .collect())
+    let mut helpers = open.map(|open| open.helpers).unwrap_or_default();
+    helpers.retain(|cid| !ledger.apps.iter().any(|app| app.helpers.contains(cid)));
+    Ok(helpers)
 }
 
 /// The removals a stopped Home left halfway.

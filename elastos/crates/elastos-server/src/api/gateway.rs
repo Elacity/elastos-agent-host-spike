@@ -1010,6 +1010,16 @@ struct AppRemoveRequest {
     install_number: u64,
 }
 
+/// What the owner reads after a removal. `ended` says that every copy stopped.
+fn removed_app_answer(name: &str, ended: bool) -> serde_json::Value {
+    let running = "A copy of it may still run. Home stops it when it starts next. ";
+    let message = format!(
+        "The app is removed. {}Your saved data stays on this computer. Installing the app again brings it back.",
+        if ended { "" } else { running }
+    );
+    serde_json::json!({"removed": name, "saved_data": "kept", "message": message})
+}
+
 async fn remove_home_app(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -1045,15 +1055,7 @@ async fn remove_home_app(
             .into_response()
     };
     match removed {
-        Ok(ended) => {
-            let running = "A copy of it may still run. Home stops it when it starts next. ";
-            let message = format!(
-                "The app is removed. {}Your saved data stays on this computer. Installing the app again brings it back.",
-                if ended { "" } else { running }
-            );
-            Json(serde_json::json!({"removed": name, "saved_data": "kept", "message": message}))
-                .into_response()
-        }
+        Ok(ended) => Json(removed_app_answer(&name, ended)).into_response(),
         Err(error) => match error.to_string().as_str() {
             NOT_INSTALLED => refuse(
                 StatusCode::NOT_FOUND,
@@ -2732,6 +2734,8 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     assert!(summary.contains("acme-notes") && summary.contains("isolated storage"));
     let refusal = call(&buyer, "/install", published.clone(), 409).await?;
     assert_eq!(refusal["code"], "publisher_trust_required");
+    let asked = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(asked["capsules"][0]["trust_state"], "asked");
     let auth = b.join("ElastOS/System/Auth");
     let ledger = auth.join("installed-apps.json");
     assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
@@ -2786,20 +2790,20 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     for id in [&pin, &cid] {
         assert!(b.join("capsules/by-cid").join(id).is_dir());
     }
+    // An installed app is no part of the release, so its list stays as it was.
+    assert_eq!(fs::read(b.join("components.json"))?, components);
     assert_eq!(crate::provider_install::pending(b)?[0].bundle_cid, pin);
     // One list holds the app, the one Home launches, updates and removes from.
     assert!(!auth.join("installed-capsules.json").exists());
     let apps = crate::app_install::list_installed_apps(b)?;
     assert_eq!((apps.len(), &apps[0].active_cid), (1, &cid));
     // The helper goes with the only app that uses it, and not before.
-    assert_eq!(
-        crate::app_install::unshared_services(b, &apps[0])?,
-        [pin.clone()]
-    );
+    let unshared = |apps: &[_]| crate::app_install::unshared_services(apps, &apps[0]);
+    assert_eq!(unshared(&apps), std::slice::from_ref(&pin));
     let mut twin = apps[0].clone();
     twin.app_name = "twin".into();
     let twin = crate::app_install::list_app_for_test(b, twin)?;
-    assert!(crate::app_install::unshared_services(b, &apps[0])?.is_empty());
+    assert!(unshared(&crate::app_install::list_installed_apps(b)?).is_empty());
     // A removal leaves the helper that another app still needs.
     crate::app_install::begin_removal(b, &twin)?;
     assert!(crate::app_install::left_helpers(b, &twin)?.is_empty());

@@ -1,5 +1,8 @@
 """Path 13: find, install and update an app that another person published (CC-3)."""
 import json
+import os
+import subprocess
+import sys
 
 import v3home
 from notes_app import APP, SAVE, SHOW, build
@@ -54,13 +57,29 @@ def approve_publisher(home, offer):
     home.ok(base + "approve", {"request_id": card["request_id"], "step_up_token": token})
 
 
+def click_through(home, offer):
+    """The same journey in a real browser: every step is a click on the page of this person's installed Home. It needs
+    `node` and, in ELASTOS_PLAYWRIGHT_MODULE, a browser library. The Linux test machines have no browser."""
+    if sys.platform != "darwin":
+        return "the clicks in a real browser are tried on macOS only"
+    if not os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"):
+        raise NoResult("no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
+    done = subprocess.run(
+        ["node", os.path.join(v3home.ROOT, "scripts/marketplace-installed-home-browser.mjs"), home.origin,
+         json.dumps({"name": APP, "key": offer["publisher_fingerprint"], "shown": "Your note is saved."})],
+        capture_output=True, text=True, timeout=600, env=dict(os.environ))
+    assert done.returncode == 0, f"the clicks in a real browser stopped: {(done.stderr or done.stdout)[-1500:]}"
+    assert (home.data / "capsules/by-cid" / offer["bundle_cid"]).is_dir(), "the clicked app is not on this Home"
+    return "in a real browser a third person " + done.stdout.strip().splitlines()[-1]
+
+
 def installed(home):
     return [(app["active_cid"], app["active_version"]) for app in home.ok("/api/home/apps")["apps"]]
 
 
 with Case("CC-3") as case:
     with case.check("CC-3") as proven:
-        alice, bob = fixed_home(case, "alice"), fixed_home(case, "bob")
+        alice, bob, carol = (fixed_home(case, name) for name in ("alice", "bob", "carol"))
         if "--bundle" not in alice.command("publish", "--help")[1]:
             raise NotConnected("the installed program cannot publish a signed app: `elastos publish` has no --bundle")
         alice.run("capsule", "init", APP)
@@ -69,9 +88,9 @@ with Case("CC-3") as case:
         alice.run("sign-bundle", first, "--out", alice.folder / "first.sig.json")  # makes this Home's publisher key
         code, _, err = alice.command("publish", first, "--bundle", "--key", alice.data / "publisher/signing.key")
         assert code and "Start Home once" in err, f"publishing before Home ever ran says: {err}"
-        join_homes(alice, bob)
+        join_homes(alice, bob, carol)
         bob.enrol("Bob")
-        one = publish(alice, first)  # both Homes are running
+        one = publish(alice, first)  # all three Homes are running
 
         # 1. Bob finds the app in his Marketplace, and reads what it asks for. Finding it changes nothing.
         market = Market(bob)
@@ -79,7 +98,7 @@ with Case("CC-3") as case:
         assert offer["bundle_cid"] == one["bundle_cid"], "another app than the published one was offered"
         state = (offer["trust_state"], offer["install_state"])
         assert state == ("untrusted", "available"), f"it says {one_line(offer)}"
-        assert "note" in offer["human_asks"], f"what it asks for is not shown: {offer['human_asks']}"
+        assert offer["human_asks"] == 'Read and write "note.txt" in its own folder.', f"it says {offer['human_asks']}"
         slots = bob.data / "capsules/by-cid"
         assert not slots.exists() and installed(bob) == [], "finding an app already stored something"
 
@@ -102,7 +121,10 @@ with Case("CC-3") as case:
         saved = bob.settle(app, ("0.1.0 ",))
         assert saved.startswith("0.1.0 write ok"), f"the installed app does not work: {saved}"
 
-        # 4. Alice publishes a new version. Bob's Home gets it with a refresh, and nobody tells it where to look.
+        # 4. Carol does the same with clicks on her page. Home shows her that nobody but she approved the publisher.
+        clicked = click_through(carol, offer)
+
+        # 5. Alice publishes a new version. Bob's Home gets it with a refresh, and nobody tells it where to look.
         two = publish(alice, build(alice, project, "0.2.0", SHOW))
         bob.run("catalog", "refresh", "--publisher", offer["publisher_did"])
         assert installed(bob) == [(two["bundle_cid"], "0.2.0")], f"the update did not land: {installed(bob)}"
@@ -113,9 +135,10 @@ with Case("CC-3") as case:
         # The Marketplace knows it too: no older version is offered again.
         assert market.offer("0.2.0")["install_state"] == "installed", "Marketplace offers what is installed"
 
-        # 5. Bob removes it in Marketplace.
+        # 6. Bob removes it in Marketplace.
         reply = market.remove(offer)
         assert reply.status == 200, f"the app cannot be removed: {reply}"
+        assert "Your saved data stays on this computer." in reply.json["message"], f"it says {reply}"
         frame = bob.get(f"/api/apps/home/frame?app={app}")
         assert frame.status != 200 or not frame.json.get("nodes"), "the removed app still runs"
         assert installed(bob) == [], "Home still lists the removed app"
@@ -123,4 +146,4 @@ with Case("CC-3") as case:
         assert reply.status != 200 or not reply.json.get("capsule_id"), f"the removed app opened: {reply}"
         proven("an app published on one Home appears in another Home's Marketplace with what it asks for; it installs "
                "only after the owner approves its publisher, opens from Home and saves a note; a new version arrives "
-               "by refresh and has the note; the owner can remove it")
+               "by refresh and has the note; the owner can remove it; " + clicked)

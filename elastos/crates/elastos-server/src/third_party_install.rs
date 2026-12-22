@@ -17,7 +17,7 @@ pub enum InstallOutcome {
     },
     /// This version asks for more. The owner decides in Inbox.
     PermissionsWaiting,
-    Installed(InstalledAppRecord),
+    Installed(Box<InstalledAppRecord>),
 }
 pub async fn install_discovered_capsule(
     runtime: &Runtime,
@@ -90,7 +90,7 @@ pub async fn install_discovered_capsule(
         app_install::remember_publisher(home, &p.publisher_did, ticket)?;
     }
     Ok(match app.active_cid == p.bundle_cid {
-        true => InstallOutcome::Installed(app),
+        true => InstallOutcome::Installed(Box::new(app)),
         false => InstallOutcome::PermissionsWaiting,
     })
 }

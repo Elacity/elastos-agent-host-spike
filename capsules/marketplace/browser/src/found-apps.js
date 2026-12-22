@@ -8,7 +8,8 @@ export function foundApps(body) {
   return rows
     .filter((row) => row && typeof row.bundle_cid === "string" && typeof row.name === "string" && row.announcement)
     .map((row) => ({
-      id: `found:${row.bundle_cid}`,
+      // Two publishers can offer the very same files, so the offer is named by both.
+      id: `found:${row.publisher_did}:${row.bundle_cid}`,
       cid: row.bundle_cid,
       name: row.name,
       version: String(row.version || ""),
@@ -16,6 +17,7 @@ export function foundApps(body) {
       publisher: String(row.publisher_did || ""),
       fingerprint: String(row.publisher_fingerprint || ""),
       trusted: row.trust_state === "trusted",
+      asked: row.trust_state === "asked",
       installState: String(row.install_state || "available"),
       asks: sentences(row.human_asks, "It asks for nothing."),
       helper: row.provider ? sentences(row.provider.human_summary, "It comes with a helper.") : [],
@@ -80,8 +82,9 @@ export async function removeInstalledApp({ fetch, token, app }) {
     headers: { "x-elastos-home-token": token, "content-type": "application/json" },
     body: JSON.stringify({ publisher_did: app.publisher_did, app_name: app.app_name }),
   });
+  const body = await response.json().catch(() => ({}));
   return response.ok
-    ? { done: true, message: "The app is removed. Its saved data stays on this Home." }
+    ? { done: true, message: String(body.message || "The app is removed.") }
     : { failed: true, message: response.status === 403
       ? "Only the owner of this Home can remove apps."
       : "The app was not removed. Close it and try again." };

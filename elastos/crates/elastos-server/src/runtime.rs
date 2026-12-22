@@ -361,7 +361,7 @@ pub(crate) fn reserved_resident_name(name: &str) -> bool {
         )
 }
 
-fn read_trusted_publishers_bounded(
+pub(crate) fn read_trusted_publishers_bounded(
     trust_dir: &Path,
 ) -> Vec<elastos_runtime::bootstrap::TrustedPublisher> {
     let table = match crate::config_file::read(trust_dir) {

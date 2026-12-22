@@ -14298,6 +14298,112 @@ async fn catalog_refresh_body_limit_is_exactly_1024_bytes() -> anyhow::Result<()
     Ok(())
 }
 
+/// A new version can bring its first helper. The refresh stages both, the
+/// owner is asked, and a removal before any answer takes the helper away too.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refresh_brings_an_apps_helper_and_a_removal_takes_it_away() -> anyhow::Result<()> {
+    use crate::app_catalog::publish_app_and_helper;
+    use crate::app_install::*;
+    use serde_json::json;
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let home = Home::trusting(&[]).await;
+    let data = home.data();
+    let source = catalog_source(&data, key.did())?;
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    home.runtime
+        .configure_capsule_admission(&data, &[], false)
+        .await?;
+    let old = stage_notes(&home, key.signing_key(), "0.1.0", &["read"]).await;
+    install_or_update_staged_app(&home.runtime, &data, &old).await?;
+
+    let helper = |name: &str, version: &str| {
+        let folder = remote.join(format!("{name}-{version}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("tool"), b"fixture").unwrap();
+        let manifest = json!({"schema": "elastos.capsule/v1", "version": version, "name": name,
+            "role": "provider", "type": "native-provider", "execution": "native-provider",
+            "runtime_abi": "elastos.provider-stdio/v1", "entrypoint": "tool",
+            "provides": "elastos://acme-notes/*",
+            "authority": {"reason": "Read notes", "audit_events": ["notes.read"], "capabilities": [
+                {"resource": "elastos://acme-notes/*", "actions": ["read"], "operations": ["get"]}],
+                "rights": [{"id": "storage", "rules": ["Store notes"]}]}});
+        std::fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+        folder
+    };
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let app = |name: &str, version: &str, helper: &std::path::Path| {
+        let asks = json!([{"resource": "elastos://acme-notes/*", "actions": ["read"]}]);
+        let mut app: serde_json::Value = serde_json::from_str(&v2_manifest(name, asks)).unwrap();
+        app["version"] = json!(version);
+        let file = std::fs::read_to_string(helper.join("capsule.json")).unwrap();
+        let service: serde_json::Value = serde_json::from_str(&file).unwrap();
+        app["requires"] = json!([{"name": service["name"], "kind": "capsule", "cid": bundle_cid(helper).unwrap()}]);
+        home.bundle(&format!("{name}-{version}"), &app.to_string(), &bytes)
+    };
+    let service = helper("notes-service", "0.1.0");
+    let pin = bundle_cid(&service)?;
+    publish_app_and_helper(remote, &app("notes-app", "0.2.0", &service), Some(&service))?;
+    CATALOG_LOOPBACK
+        .scope(
+            remote.to_owned(),
+            crate::app_catalog_sync::refresh_publisher_catalog(
+                &home.runtime,
+                &data,
+                key.did(),
+                &source,
+            ),
+        )
+        .await?;
+    let listed = list_installed_apps(&data)?.remove(0);
+    assert_eq!(listed.active_cid, old);
+    assert!(listed.pending_update.is_some());
+    assert_eq!(crate::provider_install::pending(&data)?[0].bundle_cid, pin);
+    assert!(home.slot_file(&pin, "tool").is_file());
+    let removal = Removal {
+        publisher_did: listed.publisher_did,
+        app_name: listed.app_name,
+        install_number: listed.install_number,
+        ..Default::default()
+    };
+    begin_removal(&data, &removal)?;
+    assert_eq!(left_helpers(&data, &removal)?, std::slice::from_ref(&pin));
+    crate::provider_install::uninstall_provider_bundle(&data, &pin).await?;
+    end_removal(&data, &removal)?;
+    assert!(crate::provider_install::pending(&data)?.is_empty());
+    assert!(!home.slot_file(&pin, "tool").exists());
+
+    // One helper name has one version in the catalog. A publisher cannot take
+    // it from under another app, and a helper never replaces an app.
+    publish_app_and_helper(remote, &app("tasks-app", "0.1.0", &service), Some(&service))?;
+    let newer = helper("notes-service", "0.2.0");
+    let refusal = |app: &std::path::Path, helper: &std::path::Path| {
+        let refused = publish_app_and_helper(remote, app, Some(helper));
+        refused.unwrap_err().to_string()
+    };
+    assert_eq!(
+        refusal(&app("notes-app", "0.3.0", &newer), &newer),
+        "Another app you publish still uses the earlier version of this helper"
+    );
+    let named_like_an_app = helper("tasks-app", "0.2.0");
+    assert_eq!(
+        refusal(
+            &app("notes-app", "0.4.0", &named_like_an_app),
+            &named_like_an_app
+        ),
+        "This helper has the name of an app you publish"
+    );
+    assert_eq!(
+        refusal(&app("notes-app", "0.5.0", &newer), &service),
+        "The app does not use this helper"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn app_catalog_refresh_stops_revoked_resident_and_retries_failed_update() -> anyhow::Result<()>

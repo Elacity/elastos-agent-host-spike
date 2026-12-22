@@ -21,6 +21,15 @@ test("a published app shows what it asks for and who published it", () => {
   assert.deepEqual(foundApps({}), []);
 });
 
+test("two publishers can offer the very same files, and each offer keeps its own publisher", () => {
+  const other = { ...row, publisher_did: "did:key:zOther", publisher_fingerprint: "ef56-7890", announcement: { signature: "o" } };
+  const offers = foundApps({ capsules: [row, other] });
+  assert.equal(new Set(offers.map((app) => app.id)).size, 2);
+  const chosen = offers.find((app) => app.id === offers[1].id);
+  assert.equal(chosen.fingerprint, "ef56-7890");
+  assert.deepEqual(chosen.announcement, other.announcement);
+});
+
 test("the button says Install, Update or nothing", () => {
   const button = (install_state) => foundAction(foundApps({ capsules: [{ ...row, install_state }] })[0]);
   assert.equal(button("available"), "Install");
@@ -58,6 +67,8 @@ test("every answer has a plain sentence, and a refusal never looks like success"
     assert.match(refused.message, words);
     assert.doesNotMatch(refused.message, /_|DID|network|Internet|Carrier/);
   }
+  const kept = "The app is removed. A copy of it may still run.";
+  assert.equal((await removeInstalledApp({ fetch: answer(200, { message: kept }), token: "t", app: {} })).message, kept);
   assert.equal((await removeInstalledApp({ fetch: answer(400, {}), token: "t", app: {} })).failed, true);
   await assert.rejects(readFoundApps({ fetch: answer(503, null), token: "t" }));
 });

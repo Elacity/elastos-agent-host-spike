@@ -2598,6 +2598,11 @@ const INBOX_REQUEST_TOAST_TITLES = new Map([
 const INBOX_REQUEST_TOAST_BODY = "A request waits for your answer in Inbox.";
 
 export function maybeShowInboxRequestToast(previousSummary, summary) {
+  // An answered request takes its toast with it.
+  if (lastHomeNotificationToastId && homeNotificationToast?.hidden === false
+    && !inboxRequestEntries(summary).some((item) => inboxRequestKey(item) === lastHomeNotificationToastId)) {
+    hideHomeNotificationToast();
+  }
   if (!previousSummary || !targetById(summary, "inbox")) {
     return;
   }
