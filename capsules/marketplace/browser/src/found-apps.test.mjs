@@ -55,12 +55,16 @@ test("every answer has a plain sentence, and a refusal never looks like success"
   const [app] = foundApps({ capsules: [row] });
   const done = await installFoundApp({ fetch: answer(200, {}), token: "t", app });
   assert.deepEqual(done, { done: true, message: "notes is installed." });
-  const helped = await installFoundApp({ fetch: answer(200, {}), token: "t", app: { ...app, helper: ["Reads notes."] } });
+  const helped = await installFoundApp({ fetch: answer(200, { helper_waiting: true }), token: "t", app });
   assert.match(helped.message, /Approve its helper in Inbox/);
   for (const [status, body, words] of [
+    [400, { code: "offer_ended" }, /offer has ended/],
+    [400, { code: "invalid_announcement" }, /not what its publisher announced/],
     [400, { code: "announcement_manifest_mismatch" }, /not what its publisher announced/],
     [400, { code: "installed_from_another_publisher" }, /from another publisher\. Remove that one first\./],
-    [400, { code: "something_new", message: null }, /may be offline/],
+    [400, { code: "publisher_not_reached", message: null }, /may be offline/],
+    [400, { code: "app_requires_bus_v2", message: null }, /older version of Home/],
+    [400, { code: "something_new", message: null }, /Something went wrong on this Home/],
     [400, { code: "something_new", message: "Get the app again from the publisher with the key ab12." }, /with the key ab12/],
     [403, {}, /Only the owner/],
   ]) {

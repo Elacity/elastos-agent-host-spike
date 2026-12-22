@@ -430,12 +430,15 @@ async fn receive_published_bundle<R: AsyncRead + Unpin>(
     tokio::task::spawn_blocking(move || {
         let walked = staged_bundle(&bundle_dir)?;
         if walked.cid() != asked {
-            bail!("fetched bundle CID mismatch");
+            bail!(FETCHED_OTHER_FILES);
         }
         Ok(temp)
     })
     .await?
 }
+
+/// The publisher's Home sent other files than the ones it was asked for.
+pub(crate) const FETCHED_OTHER_FILES: &str = "fetched bundle CID mismatch";
 
 fn safe_rel_path(path: &str) -> bool {
     path.len() <= STAGING_BUDGET.max_path_bytes

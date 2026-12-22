@@ -23,21 +23,9 @@ impl HumanCapabilitySummary {
     }
 }
 
-/// Empty `asks` means none declared, not no other permissions.
-pub fn summarize_manifest_asks(asks: &[ManifestAsk]) -> HumanCapabilitySummary {
-    let mut out = HumanCapabilitySummary::default();
-    for ask in asks {
-        let acts: Vec<_> = ask.actions.iter().map(|a| a.as_str()).collect();
-        out.push(describe_ask(&ask.resource, &acts));
-    }
-    if out.lines.is_empty() {
-        out.push("This app declares no asks.");
-    }
-    out
-}
-
 /// What an app asks for, in the same words in Marketplace, in Inbox and in a
-/// terminal. Its own folder is named as such, not by its address.
+/// terminal. Its own folder is named as such, not by its address. Empty `asks`
+/// means none declared, not no other permissions.
 pub(crate) fn summarize_app_asks(name: &str, asks: &[ManifestAsk]) -> HumanCapabilitySummary {
     let app = crate::app_data::AppData::new("", name);
     let mut out = HumanCapabilitySummary::default();
@@ -215,7 +203,7 @@ mod tests {
     #[test]
     fn summarizes_asks_scopes_rights_and_escaping() {
         assert_eq!(
-            summarize_manifest_asks(&[]).render(),
+            summarize_app_asks("notes", &[]).render(),
             "This app declares no asks."
         );
         for line in "\
@@ -243,7 +231,7 @@ elastos://*|Read the requested resource elastos://*.
             actions: AskAction::ALL.to_vec(),
         };
         assert_eq!(
-            summarize_manifest_asks(&[all]).render(),
+            summarize_app_asks("notes", &[all]).render(),
             "Read, write, run, message, delete, administer and buy through the n/p service."
         );
         let req = InstallRequest {

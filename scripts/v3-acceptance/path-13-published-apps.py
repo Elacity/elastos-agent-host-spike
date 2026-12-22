@@ -40,8 +40,10 @@ class Market:
         return self.home.app(LIST + "/install", offer["announcement"], token=self.token)
 
     def remove(self, offer):
-        return self.home.app(LIST + "/remove", {"publisher_did": offer["publisher_did"], "app_name": offer["name"]},
-                             token=self.token)
+        app, = self.home.ok("/api/home/apps")["apps"]
+        assert (app["publisher_did"], app["app_name"]) == (offer["publisher_did"], offer["name"]), f"Home lists {app}"
+        named = {key: app[key] for key in ("publisher_did", "app_name", "install_number")}
+        return self.home.app(LIST + "/remove", named, token=self.token)
 
 
 def approve_publisher(home, offer):
@@ -143,11 +145,19 @@ with Case("CC-3") as case:
         reply = market.remove(offer)
         assert reply.status == 200, f"the app cannot be removed: {reply}"
         assert "Your saved data stays on this computer." in reply.json["message"], f"it says {reply}"
-        frame = bob.get(f"/api/apps/home/frame?app={app}")
-        assert frame.status != 200 or not frame.json.get("nodes"), "the removed app still runs"
+        screen = bob.ok(f"/api/apps/home/frame?app={app}")  # a running app always shows one here
+        assert screen["revision"] == 0 and screen["nodes"] == [], "the removed app still runs"
         assert installed(bob) == [], "Home still lists the removed app"
         reply = bob.post("/api/apps/home/launch", {"target": APP, "query": {"home_origin": bob.origin}})
-        assert reply.status != 200 or not reply.json.get("capsule_id"), f"the removed app opened: {reply}"
+        assert 400 <= reply.status < 500 and not reply.json.get("capsule_id"), f"the removed app opened: {reply}"
+
+        # 7. He installs it again, and the note is still there.
+        reply = market.install(market.offer("0.2.0"))
+        assert reply.status == 200, f"the removed app does not install again: {reply}"
+        app = bob.open_from_launcher(APP, two["bundle_cid"])
+        shown = bob.settle(app, ("0.2.0 ",))
+        assert shown.startswith("0.2.0 read ok") and "first note" in shown, f"the removal lost the note: {shown}"
         proven("an app published on one Home appears in another Home's Marketplace with what it asks for; it installs "
                "only after the owner approves its publisher, opens from Home and saves a note; a new version arrives "
-               "by refresh and has the note; the owner can remove it; " + clicked)
+               "by refresh and has the note; the owner can remove it, and installing it "
+               "again brings the note back; " + clicked)

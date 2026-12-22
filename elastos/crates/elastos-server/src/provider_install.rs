@@ -456,6 +456,12 @@ pub(crate) fn record_staged_provider(
         || Ok(()),
     )
 }
+/// The helpers whose approval card waits in Inbox.
+pub(crate) fn waiting(data: &Path) -> anyhow::Result<Vec<String>> {
+    with_store(data, false, |store| {
+        Ok((store.pending.keys().cloned().collect(), false))
+    })
+}
 #[cfg(test)]
 #[rustfmt::skip]
 pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
@@ -1445,9 +1451,17 @@ fn remove_cids_from_store(store: &mut Store, cids: &[String]) -> bool {
 
 /// Remove an installed provider, including its approval and signed slot.
 pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result<()> {
+    uninstall_held(&lock_lifecycle(data).await?, data, cid).await
+}
+
+/// The same for a caller that holds the lock and looked at the list of apps.
+pub(crate) async fn uninstall_held(
+    held: &ProviderLifecycle,
+    data: &Path,
+    cid: &str,
+) -> anyhow::Result<()> {
     let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
     let cid = parsed.to_string();
-    let held = lock_lifecycle(data).await?;
     let hosts = &held.1;
     let cids = std::slice::from_ref(&cid);
     with_store(data, false, |store| {

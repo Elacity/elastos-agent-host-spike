@@ -14410,8 +14410,8 @@ async fn a_refresh_brings_an_apps_helper_and_a_removal_takes_it_away() -> anyhow
     let service = helper("notes-service", "0.1.0");
     let pin = bundle_cid(&service)?;
     publish_app_and_helper(remote, &app("notes-app", "0.2.0", &service), Some(&service))?;
-    CATALOG_LOOPBACK
-        .scope(
+    let refresh = || {
+        CATALOG_LOOPBACK.scope(
             remote.to_owned(),
             crate::app_catalog_sync::refresh_publisher_catalog(
                 &home.runtime,
@@ -14420,7 +14420,34 @@ async fn a_refresh_brings_an_apps_helper_and_a_removal_takes_it_away() -> anyhow
                 &source,
             ),
         )
-        .await?;
+    };
+    let waiting = || {
+        let asked = crate::provider_install::pending(&data).unwrap();
+        asked.into_iter().map(|a| a.bundle_cid).collect::<Vec<_>>()
+    };
+    refresh().await?;
+    assert_eq!(waiting(), std::slice::from_ref(&pin));
+    // The owner says no to that version, so nobody asks about its helper.
+    let offer = list_installed_apps(&data)?
+        .remove(0)
+        .pending_update
+        .unwrap();
+    decline_app_update(&data, &offer.cid).await?;
+    let kept = list_installed_apps(&data)?.remove(0);
+    assert_eq!((&kept.active_cid, kept.helpers.len()), (&old, 0));
+    assert!(waiting().is_empty() && !home.slot_file(&pin, "tool").exists());
+    // A newer version takes the place of one that still waits. Only the helper
+    // of the newer one stays.
+    let second = helper("notes-service", "0.1.1");
+    publish_app_and_helper(remote, &app("notes-app", "0.2.1", &second), Some(&second))?;
+    refresh().await?;
+    assert_eq!(waiting(), [bundle_cid(&second)?]);
+    let service = helper("notes-service", "0.1.2");
+    let pin = bundle_cid(&service)?;
+    publish_app_and_helper(remote, &app("notes-app", "0.2.2", &service), Some(&service))?;
+    refresh().await?;
+    assert_eq!(waiting(), std::slice::from_ref(&pin));
+    assert!(!home.slot_file(&bundle_cid(&second)?, "tool").exists());
     let listed = list_installed_apps(&data)?.remove(0);
     assert_eq!(listed.active_cid, old);
     assert!(listed.pending_update.is_some());

@@ -17,6 +17,8 @@ const update = {
   request_binding: { cid: "bafynotes", version: "0.2.0", asks: [] },
 };
 
+let summaries = 0;
+
 async function serve() {
   const server = http.createServer(async (request, response) => {
     const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token" };
@@ -29,6 +31,7 @@ async function serve() {
         style="border:0;width:100%;height:100vh" src="/apps/inbox/?presentation=${searchParams.get("view")}&home_origin=${home}#home_token=t"></iframe>`);
     }
     if (pathname === "/api/apps/inbox/summary") {
+      summaries += 1;
       return send(200, "application/json", JSON.stringify({ wallet_session: false,
         notifications: { attention_count: 1, unread_count: 1, entries: [update] } }));
     }
@@ -71,6 +74,16 @@ test("a refused update says at its card how to get the app back", async () => {
         });
         assert.equal(seen, true, `${view}: the end of the sentence is not on the screen`);
       }
+      // A refresh draws the cards again. The request still waits, so its answer stays.
+      const before = summaries;
+      const note = await inbox.locator(".entry-refusal").elementHandle();
+      await inbox.locator("#refresh").evaluate((button) => button.click());
+      await note.evaluate((node) => new Promise((gone) => {
+        const look = () => (node.isConnected ? setTimeout(look, 20) : gone());
+        look();
+      }));
+      assert.ok(summaries > before, `${view}: nothing was read again`);
+      assert.deepEqual(await inbox.locator(".entry-refusal").allInnerTexts(), [advice], `${view}: after a refresh`);
       if (process.env.SMOKE_SCREENSHOTS) await page.screenshot({ path: `${process.env.SMOKE_SCREENSHOTS}/inbox-refusal-${view}.png` });
       await page.close();
     }

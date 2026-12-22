@@ -70,7 +70,14 @@ fn is_current(published_at: u64) -> bool {
 }
 pub fn verify_capsule_announcement(n: &CapsuleAnnouncementV1) -> Result<()> {
     verify_notice(n)?;
-    ensure!(is_current(n.payload.published_at), "invalid_announcement");
+    if !is_current(n.payload.published_at) {
+        let old = n.payload.published_at < now_ts();
+        anyhow::bail!(if old {
+            "offer_ended"
+        } else {
+            "invalid_announcement"
+        });
+    }
     Ok(())
 }
 /// Sign one of this Home's own notices again with today's date.

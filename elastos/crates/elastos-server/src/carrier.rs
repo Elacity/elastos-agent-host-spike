@@ -75,6 +75,7 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 const DID_MESSAGE_TARGET: &str = "did-message";
 #[path = "carrier_bundle_transfer.rs"]
 mod bundle_transfer;
+pub(crate) use bundle_transfer::FETCHED_OTHER_FILES;
 #[path = "carrier_content_stream.rs"]
 mod content_stream;
 pub use content_stream::{receive_content_stream, request_content_stream};
@@ -903,9 +904,6 @@ pub(crate) async fn market(endpoint: &Endpoint) -> Result<Arc<Market>> {
     let peers = MARKETS.lock().await;
     let market = peers.get(&endpoint.id()).and_then(Weak::upgrade);
     market.context("discovery_unavailable")
-}
-pub(crate) async fn announce_capsule(endpoint: &Endpoint, n: &CapsuleAnnouncementV1) -> Result<()> {
-    market(endpoint).await?.1.broadcast(notice_frame(n)?).await
 }
 fn notice_frame(n: &CapsuleAnnouncementV1) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(

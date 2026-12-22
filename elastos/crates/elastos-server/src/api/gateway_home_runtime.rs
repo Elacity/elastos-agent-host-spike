@@ -2832,9 +2832,8 @@ async fn end_home_removal(
     stop_on_every_runtime(data_dir, HomeStop::App(removal)).await?;
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
     // Its helpers go last. While one is still here the removal is not ended.
-    for helper in crate::app_install::left_helpers(&dir, removal)? {
-        crate::provider_install::uninstall_provider_bundle(&dir, &helper).await?;
-    }
+    let helpers = crate::app_install::left_helpers(&dir, removal)?;
+    crate::app_install::drop_unlisted_helpers(&dir, &helpers).await?;
     crate::app_install::end_removal(&dir, removal)
 }
 

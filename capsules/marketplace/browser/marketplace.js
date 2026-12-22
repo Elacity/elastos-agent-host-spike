@@ -1114,7 +1114,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       installed,
       // Only an app from another publisher can be removed here.
       removable: capsule.active_cid && capsule.publisher_did
-        ? { publisher_did: capsule.publisher_did, app_name: String(capsule.name || "") } : null,
+        ? { publisher_did: capsule.publisher_did, app_name: String(capsule.name || ""), install_number: capsule.install_number }
+        : null,
       walletConnector,
       launchable,
       launchTarget: model ? "" : String(capsule.launch_target || ""),

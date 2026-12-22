@@ -28,7 +28,7 @@ const offer = () => ({
 const installedApp = {
   name: "notes-demo", title: "Notes demo", version: "0.1.0", role: "app", installed: true, launchable: true,
   launch_target: "notes-demo", active_cid: "bafynotes", cid: "bafynotes", publisher_did: publisher, requires: [],
-  source: "installed-app", publisher_key: "ab12-cd34-ef56-7890", publisher_approved: true,
+  source: "installed-app", install_number: 3, publisher_key: "ab12-cd34-ef56-7890", publisher_approved: true,
 };
 
 function answer(path, body) {
@@ -42,7 +42,7 @@ function answer(path, body) {
       return [409, { code: "publisher_trust_required" }];
     }
     home.installed = true;
-    return [200, { active_cid: "bafynotes" }];
+    return [200, { active_cid: "bafynotes", helper_waiting: true }];
   }
   if (path === "/api/apps/marketplace/capsules/remove") {
     home.installed = false;
@@ -149,6 +149,9 @@ try {
     assert.equal(home.installed, true, `${name}: one press already removed the app`);
     await detail.getByRole("button", { name: "Remove this app?" }).click();
     await app.getByText("The app is removed. Your saved data stays on this computer.").waitFor();
+    // The page named the installation it showed.
+    const removed = home.calls.find((call) => call.path === "/api/apps/marketplace/capsules/remove");
+    assert.deepEqual(JSON.parse(removed.body), { publisher_did: publisher, app_name: "notes-demo", install_number: 3 });
     await row.waitFor();
     assert.deepEqual(errors, []);
     await page.close();

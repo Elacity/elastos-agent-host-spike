@@ -43,13 +43,16 @@ export async function readFoundApps({ fetch, token }) {
 }
 
 const REFUSALS = {
-  invalid_announcement: "This offer has ended. The publisher has to publish the app again.",
+  offer_ended: "This offer has ended. The publisher has to publish the app again.",
+  invalid_announcement: "This offer is not what its publisher announced. The app was not installed.",
   announcement_manifest_mismatch: "This app is not what its publisher announced. It was not installed.",
   provider_pin_mismatch: "This app is not what its publisher announced. It was not installed.",
   publisher_mismatch: "Someone else signed this app. It was not installed.",
   resident_name_reserved: "This app uses the name of an app that belongs to Home. It was not installed.",
   installed_from_another_publisher: "This app is installed from another publisher. Remove that one first. Its saved data stays.",
   install_store_full: "This Home has no room for another app. Remove one first.",
+  publisher_not_reached: "The app was not installed. Its publisher may be offline. Try again later.",
+  app_requires_bus_v2: "This app was made for an older version of Home. It was not installed.",
   app_cannot_open: "This app cannot open on this Home. It was not installed.",
 };
 
@@ -62,7 +65,7 @@ export async function installFoundApp({ fetch, token, app }) {
   });
   const body = await response.json().catch(() => ({}));
   if (response.ok) {
-    return { done: true, message: app.helper.length
+    return { done: true, message: body.helper_waiting
       ? `${app.name} is installed. Approve its helper in Inbox before you open it.`
       : `${app.name} is installed.` };
   }
@@ -74,19 +77,19 @@ export async function installFoundApp({ fetch, token, app }) {
   }
   if (response.status === 403) return { failed: true, message: "Only the owner of this Home can install apps." };
   return { failed: true, message: REFUSALS[body.code] || body.message
-    || "The app was not installed. Its publisher may be offline. Try again later." };
+    || "The app was not installed. Something went wrong on this Home. Try again later." };
 }
 
 export async function removeInstalledApp({ fetch, token, app }) {
   const response = await fetch(`${LIST}/remove`, {
     method: "POST",
     headers: { "x-elastos-home-token": token, "content-type": "application/json" },
-    body: JSON.stringify({ publisher_did: app.publisher_did, app_name: app.app_name }),
+    body: JSON.stringify({ publisher_did: app.publisher_did, app_name: app.app_name, install_number: app.install_number }),
   });
   const body = await response.json().catch(() => ({}));
   return response.ok
     ? { done: true, message: String(body.message || "The app is removed.") }
     : { failed: true, message: response.status === 403
       ? "Only the owner of this Home can remove apps."
-      : "The app was not removed. Close it and try again." };
+      : String(body.message || "The app was not removed. Close it and try again.") };
 }

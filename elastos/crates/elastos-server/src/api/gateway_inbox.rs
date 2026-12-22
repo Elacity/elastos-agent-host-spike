@@ -964,11 +964,7 @@ async fn dispatch_inbox_action(
     if let Some(cid) = action_id.strip_prefix("app-update-deny:") {
         provider_install_owner(&state.data_dir, launch)?;
         let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
-        let cid = cid.to_owned();
-        tokio::task::spawn_blocking(move || {
-            crate::app_install::clear_pending_app_update(&dir, &cid)
-        })
-        .await??;
+        crate::app_install::decline_app_update(&dir, cid).await?;
         return Ok("Kept the current version.".into());
     }
     if let Some(cid) = action_id.strip_prefix("provider-install-approve:") {

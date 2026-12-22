@@ -41,11 +41,18 @@ pub async fn install_discovered_capsule(
         });
     }
     let peer = carrier::did_to_public_key(&p.holder_did).context("invalid_holder")?;
-    let client = carrier::CarrierClient::connect_known_endpoint(endpoint, peer.into(), 10).await?;
+    let away = "publisher_not_reached";
+    let client = carrier::CarrierClient::connect_known_endpoint(endpoint, peer.into(), 10)
+        .await
+        .context(away)?;
     let mut fetched = Vec::with_capacity(2);
     let mismatch = "announcement_manifest_mismatch";
     for cid in std::iter::once(&p.bundle_cid).chain(p.provider.iter().map(|s| &s.bundle_cid)) {
-        let temp = client.fetch_published_bundle_to_tempdir(cid).await?;
+        let temp = client.fetch_published_bundle_to_tempdir(cid).await;
+        let temp = temp.map_err(|error| {
+            let other = error.to_string() == carrier::FETCHED_OTHER_FILES;
+            error.context(if other { mismatch } else { away })
+        })?;
         let folder = temp.path().join("bundle");
         let signature = temp.path().join(format!("{cid}.sig.json"));
         let bundle = stage_cmd::staged_bundle(&folder)?;
@@ -85,11 +92,24 @@ pub async fn install_discovered_capsule(
             tracing::warn!(%error, app = %p.name, "The published app cannot open");
             anyhow::anyhow!("app_cannot_open")
         })?;
-    for (_, folder, sig, _temp) in fetched.into_iter().rev() {
-        stage_cmd::stage_bundle(runtime, home, &folder, &sig).await?;
+    // The helper goes first, because the app is refused without it.
+    let mut new_helpers = Vec::new();
+    let installed = async {
+        for (_, folder, sig, _temp) in fetched.into_iter().rev() {
+            let staged = stage_cmd::stage_bundle(runtime, home, &folder, &sig).await?;
+            if staged.files_written && staged.cid != p.bundle_cid {
+                new_helpers.push(staged.cid);
+            }
+        }
+        // The one list of installed apps. Home launches, updates and removes from it.
+        app_install::install_or_update_staged_app(runtime, home, &p.bundle_cid).await
     }
-    // The one list of installed apps. Home launches, updates and removes from it.
-    let app = app_install::install_or_update_staged_app(runtime, home, &p.bundle_cid).await?;
+    .await;
+    // Nobody is asked about a helper whose app was not installed.
+    if let Err(error) = app_install::drop_unlisted_helpers(home, &new_helpers).await {
+        tracing::warn!(%error, app = %p.name, "The helper of a refused app stays");
+    }
+    let app = installed?;
     if let Some(ticket) = ticket {
         app_install::remember_publisher(home, &p.publisher_did, ticket)?;
     }

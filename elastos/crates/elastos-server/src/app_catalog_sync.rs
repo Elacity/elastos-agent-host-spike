@@ -295,34 +295,69 @@ pub async fn refresh_publisher_catalog(
         {
             continue;
         }
+        let mut new_pins = Vec::new();
+        let offered = take_offer(
+            runtime,
+            &dir,
+            source,
+            &catalog,
+            &cursor,
+            entry,
+            &mut new_pins,
+        );
+        let offered = offered.await;
+        // Nobody is asked about a helper whose app did not take the offer.
+        if let Err(error) = app_install::drop_unlisted_helpers(&dir, &new_pins).await {
+            tracing::warn!(%error, app = %entry.name, "The helper of a refused update stays");
+        }
+        offered?;
+    }
+    Ok(catalog.sequence)
+}
+
+/// Stage a newer version with what it pins, and offer it to the owner's app.
+/// `new_pins` names the helper services that were not here before. On the heap,
+/// because a refresh runs deep in other work.
+fn take_offer<'a>(
+    runtime: &'a Runtime,
+    dir: &'a Path,
+    source: &'a TrustedSource,
+    catalog: &'a AppCatalogPayload,
+    cursor: &'a Cursor,
+    entry: &'a CatalogAppEntry,
+    new_pins: &'a mut Vec<String>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let publisher_did = &catalog.publisher_did;
+        let revoked =
+            bundle_revocation::load_revocations(dir).context(RefreshError::Unavailable)?;
         let mut order = Vec::new();
-        stage_order(&dir, &catalog, entry, &mut order, 1).context(RefreshError::Stage)?;
+        stage_order(dir, catalog, entry, &mut order, 1).context(RefreshError::Stage)?;
         for item in order {
-            if item.bundle_cid != entry.bundle_cid
-                && pin_already_staged(runtime, &dir, &item.bundle_cid)
+            let pinned = item.bundle_cid != entry.bundle_cid;
+            if pinned
+                && pin_already_staged(runtime, dir, &item.bundle_cid)
                     .await
                     .context(RefreshError::Stage)?
             {
                 continue;
             }
             admission::check_bundle_not_revoked(&revoked, &item.bundle_cid, publisher_did)?;
-            let file = fetch(
-                &dir,
-                source,
-                &item.archive_path,
-                carrier::FileSize::Exact(item.archive_size),
-            )
-            .await?;
-            let pinned = item.bundle_cid != entry.bundle_cid;
-            stage(runtime, &dir, publisher_did, item, pinned, file)
+            let size = carrier::FileSize::Exact(item.archive_size);
+            let file = fetch(dir, source, &item.archive_path, size).await?;
+            let staged = stage(runtime, dir, publisher_did, item, pinned, file)
                 .await
                 .context(RefreshError::Stage)?;
+            // What an app pins can also be an app, and that one stays.
+            if pinned && staged.files_written && app_install::is_service(dir, &staged.cid)? {
+                new_pins.push(staged.cid);
+            }
         }
         // A newer refresh may have completed while this one downloaded.
-        let (_lock, _) = lock_cursor(&dir, cursor.clone()).await?;
-        app_install::offer_staged_update(runtime, &dir, &entry.bundle_cid).await?;
-    }
-    Ok(catalog.sequence)
+        let (_lock, _) = lock_cursor(dir, cursor.clone()).await?;
+        app_install::offer_staged_update(runtime, dir, &entry.bundle_cid).await?;
+        Ok(())
+    })
 }
 
 fn stage_order<'a>(
@@ -357,7 +392,7 @@ async fn stage(
     entry: &CatalogAppEntry,
     pinned: bool,
     file: fs::File,
-) -> Result<()> {
+) -> Result<stage_cmd::Staged> {
     let scratch = tempfile::tempdir_in(dir)?;
     let root = scratch.path().join("bundle");
     let signature = scratch.path().join("signature.json");
@@ -371,5 +406,5 @@ async fn stage(
     tokio::task::spawn_blocking(move || unpack(file, &folder, &expected, pinned)).await??;
     let staged = stage_cmd::stage_bundle(runtime, dir, &root, &signature).await?;
     ensure!(staged.cid == entry.bundle_cid && staged.signer_did == publisher);
-    Ok(())
+    Ok(staged)
 }
