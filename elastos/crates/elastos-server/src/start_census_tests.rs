@@ -641,6 +641,13 @@ fn every_capsule_load_spawn_and_registration_is_listed_with_its_gate() {
 /// that has one: how often, and the gate before it.
 const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
     (
+        "elastos-compute/src/providers/component.rs",
+        "in_workers",
+        "launcher",
+        1,
+        "keeps the launcher that load_checked asks",
+    ),
+    (
         "elastos-server/src/setup/verified_executable.rs",
         "prepare_in_place",
         "prepare",
@@ -1029,7 +1036,7 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "elastos-compute/src/providers/component.rs",
         "load_checked",
         "launcher",
-        1,
+        2,
         "passes on what the loader above it admitted",
     ),
     (
@@ -1331,6 +1338,30 @@ const ENGINE_FILES: &[&str] = &[
     "elastos-compute/src/providers/module_instantiate.rs",
 ];
 
+/// The code without the white space that Rust allows around `::` and `as` and
+/// before `(` and `.`, so that a call split over lines reads like any other.
+fn tight(code: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(at) = rest.find(char::is_whitespace) {
+        out.push_str(&rest[..at]);
+        let next = rest[at..].trim_start();
+        let space = &rest[at..rest.len() - next.len()];
+        let ended = out.strip_suffix("as");
+        let after_as = ended.is_some_and(|before| !before.ends_with(word));
+        let started = next.strip_prefix("as");
+        let before_as = started.is_some_and(|after| !after.starts_with(word));
+        if after_as || before_as {
+            out.push(' ');
+        } else if !(out.ends_with("::") || ["::", "(", "."].iter().any(|s| next.starts_with(s))) {
+            out.push_str(space);
+        }
+        rest = next;
+    }
+    out + rest
+}
+
 /// Every mention of a way to a compiler: (file, function, name) and how often.
 fn compiler_mentions(
     sources: &BTreeMap<String, String>,
@@ -1338,7 +1369,7 @@ fn compiler_mentions(
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut found = BTreeMap::new();
     for (file, text) in sources {
-        let code = code_only(text);
+        let code = tight(&code_only(text));
         let private: &[&str] = match file.as_str() {
             "elastos-server/src/worker_load_home.rs" => {
                 &["compile", "spawn", "prepare", "launcher", "preparing"]
@@ -1350,16 +1381,20 @@ fn compiler_mentions(
             for (at, _) in code.match_indices(name) {
                 let (before, after) = (&code[..at], &code[at + name.len()..]);
                 let part = before.ends_with(word) || after.starts_with(word);
+                // `Type::name`, also where it is passed on without a call.
+                let of_type = before.strip_suffix("::").is_some_and(|path| {
+                    let of = path.rsplit(|c| !word(c)).next().unwrap_or_default();
+                    path.ends_with('>') || of.starts_with(|c: char| c.is_ascii_uppercase())
+                });
                 // Elsewhere a function of this name can be anything, a method not.
-                let method = file.starts_with("elastos-compute/")
-                    || file.ends_with("/worker_load_home.rs")
-                    || before.trim_end().ends_with('.')
-                    || before.strip_suffix("::").is_some_and(|path| {
-                        let of = path.rsplit(|c| !word(c)).next().unwrap_or_default();
-                        of.starts_with(|c: char| c.is_ascii_uppercase())
-                    });
+                let own =
+                    file.starts_with("elastos-compute/") || file.ends_with("/worker_load_home.rs");
+                let called = after.starts_with('(') && (own || before.ends_with('.'));
+                let passed_on = own
+                    && before.trim_end().ends_with(['=', '(', ','])
+                    && after.starts_with([';', ')', ',']);
                 let other = private.contains(name)
-                    && (before.ends_with("tokio::") || !after.starts_with('(') || !method);
+                    && (before.ends_with("tokio::") || !(of_type || called || passed_on));
                 if part || other || before.trim_end().ends_with("fn") {
                     continue;
                 }
@@ -1418,8 +1453,16 @@ fn listed_compiles() -> BTreeMap<(String, String, String), usize> {
     listed
 }
 
-/// A caller without a row is found, however it is written. Each one is added to
-/// a copy of the sources.
+/// This census finds the ordinary ways to write a call. It is a search in the
+/// text and not every possible one: a call through a trait, or through `Self`
+/// in another `impl`, can escape it. What stops an app that was not admitted is
+/// the gate at each prepare, load and start, and these tests prove it:
+/// `only_an_admitted_app_is_compiled_ahead`,
+/// `an_offered_app_is_admitted_before_it_is_opened`,
+/// `a_worker_without_its_signed_record_is_not_started` and
+/// `a_component_is_refused_on_every_install_and_start_route`.
+///
+/// Here each caller is added to a copy of the sources, and has to be found.
 #[test]
 fn an_added_way_to_a_compiler_is_found() {
     let sources = compiler_sources();
@@ -1427,6 +1470,35 @@ fn an_added_way_to_a_compiler_is_found() {
     assert_eq!(compiler_mentions(&sources), listed);
     let server = "elastos-server/src/";
     for (file, added) in [
+        (
+            "../../elastos-compute/src/providers/component/worker.rs",
+            "Component::\n        new(&e, b);",
+        ),
+        (
+            "../../elastos-compute/src/providers/component/worker.rs",
+            "Module :: deserialize(&e, b);",
+        ),
+        (
+            "../../elastos-compute/src/providers/component/worker.rs",
+            "use wasmtime::component::Component as\n        C; C::new(&e, b);",
+        ),
+        (
+            "../../elastos-compute/src/providers/component/worker.rs",
+            "type C = wasmtime :: component :: Component; C::new(&e, b);",
+        ),
+        (
+            "runtime.rs",
+            "let f = ComponentProvider::prepare; f(&c, b, m);",
+        ),
+        (
+            "runtime.rs",
+            "let f = <dyn AppPreparer>::prepare; f(p, d, h, b, m);",
+        ),
+        ("runtime.rs", "provider.prepare (b, m);"),
+        (
+            "worker_load_home.rs",
+            "let f = compile; f(h, w, n, s, m, e);",
+        ),
         ("api/routes.rs", "guests.load_admitted(b, m).await;"),
         (
             "api/routes.rs",
