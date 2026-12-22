@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The box checks refuse each opened box, on every host, without an engine."""
+import contextlib
 import ctypes
 import fcntl
 import json
@@ -455,6 +456,21 @@ class OneRule(unittest.TestCase):
         with self.assertRaisesRegex(BoxError, "it stayed") as raised:
             BOX["wait_until"](lambda: False, "it stayed")
         self.assertNotIsInstance(raised.exception, Unsure)
+
+    def test_a_missing_folder_never_passes_and_names_another_home_only_when_it_shows(self):
+        for others, message in ((("own", "dead"), "another Home cleaned up first, repeat"),
+                                (("own",), "the killed Runtime left no folder")):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as folder:
+                paths = {name: Path(folder) / name for name in ("own", "live", "dead")}
+                for path in paths.values():
+                    path.mkdir()
+                self.globals(loaded=lambda *_: ({}, {paths["own"]}), time=mock.Mock(wraps=time, sleep=lambda _: None),
+                             other_home_folder=lambda live: contextlib.nullcontext(paths["live" if live else "dead"]))
+                server = mock.Mock()
+                server.child.kill.side_effect = lambda: [paths[name].rmdir() for name in others]
+                with self.assertRaisesRegex(Unsure, message):
+                    BOX["kill_and_recover"](server, "a", "b")
+                server.start.assert_not_called()
 
     def test_a_stop_without_a_loaded_engine_proves_nothing(self):
         server = mock.Mock(data=Path("/nonexistent"))
