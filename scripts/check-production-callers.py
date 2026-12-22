@@ -16,6 +16,8 @@ built the way a release is built: no tests, default Cargo features only. Finding
 
 Known cases are in scripts/production-callers-allow.json, each with an owner and a reason. That list
 may only shrink: a listed case that is fixed must be removed, and `--base REF` refuses a new line.
+One exchange is allowed, because it narrows the list: when a part of a listed dead file is connected, the
+dead-module line of that file goes, and the functions that are still unreached get a line each.
 
 REPORT ONLY for now: a public function that nobody in the shipped program reaches, in a file where something else
 is reached. The ones of 22 Dec 2026 are in scripts/production-callers-unreached.txt. A new one is printed and fails
@@ -960,6 +962,14 @@ def base_files(root, ref):
     return [json.loads(file.stdout) if not file.returncode else None for file in shown]
 
 
+def narrowed(key, before, allowed, findings):
+    """Whether this new line only names what is left of a dead file that the base listed as a whole."""
+    rule, file, _name = key.split(" ", 2)
+    whole = [old for old in before if old.startswith(f"dead-module {file} ")]
+    return (rule == "unreachable-fn" and key in findings and findings[key]["file"] == file
+            and bool(whole) and not any(old in allowed for old in whole))
+
+
 def weaker(root, before, config):
     """Where the config checks less than it did. Adding checks is always fine."""
     def count(entries, check):
@@ -1028,6 +1038,8 @@ def main(argv=None):
         before, old_config = base_files(root, options.base)
         problems += weaker(root, old_config, config) if old_config else []
         for key in sorted(set(allowed) - set(before["allowed"] if before else allowed)):
+            if narrowed(key, before["allowed"], allowed, findings):
+                continue
             problems.append(f"{ALLOW}: `{key}` is a new line; connect the code instead (the list may only shrink)")
     known = {line for line in ((root / UNREACHED).read_text().splitlines() if (root / UNREACHED).is_file() else ())
              if line and not line.startswith("#")}
