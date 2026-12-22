@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import urllib.request
@@ -22,6 +23,7 @@ from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, one_line, 
 
 AGENTS, SUBMIT = "/api/apps/system/agents", "elastos://inspect/submit_agent_plan"
 PERSON = "localhost://people/self/identity"
+SHARED = "everyones-app"  # the app that is in this Home's release, so that every person here can open it
 RECORDS = "ElastOS/System/Auth/agent-records.json"
 OFF = "agents are not turned on for this Home"
 CHANGED = "agents are unavailable: the agent file does not match this Home's signed record"
@@ -157,6 +159,8 @@ def install(home):
         rows = home.data / "components.json"
         manifest = json.loads(rows.read_text())
         manifest["external"]["agent-probe"] = {"install_path": "capsules/agent-probe", "platforms": {"*": {}}}
+        shutil.copytree(build(home, SHARED, False), home.data / "capsules" / SHARED)
+        manifest["external"][SHARED] = {"install_path": f"capsules/{SHARED}", "platforms": {home.platform_key(): {}}}
         people = json.loads((ROOT / "components.json").read_text())["external"]["people"]
         manifest["external"]["people"] = people
         shutil.copytree(ROOT / "capsules/people", home.data / "capsules/people",
@@ -170,13 +174,26 @@ def install(home):
         def with_program(data, **options):
             # The publisher's key exists only while the release is signed.
             home.run("sign", data / "capsules/agent-probe", "--key", data / ".ci-publisher.key")
+            shutil.copy(data / ".ci-publisher.key", home.folder / "release.key")
             prepare(data, **options)
         signer.prepare_installed_components = with_program
         pinned = helper.stage_bundle_helper(Path(os.environ["V3_BIN"]) / "bundle-cid", parent=Path(os.environ["V3_SAFE"]))
         signer.sign_install(home.folder, home.data, home.elastos, lambda _home: home.env,
                             freeze_installed=True, bundle_cid_bin=pinned)
     home.sign_release = sign_release
-    return home.install(add_program)
+    home.install(add_program)
+    # Home records the exact bytes it downloads. This Home has no place to download from, so it is given the same
+    # folder as a bundle that the release's key signed.
+    folder, key, note = home.data / "capsules" / SHARED, home.folder / "release.key", home.folder / "shared.sig.json"
+    cid = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    signed = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", key,
+                                 stdin=cid.encode()))
+    note.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
+    key.unlink()
+    accepted, why = home.stage(folder, note)
+    assert accepted, f"the shared app was refused: {why}"
+    return home
 
 
 # -- what Home says ---------------------------------------------------------------------------------
@@ -250,34 +267,40 @@ def asked_for(person):
     return re.search(r'"capability-approve-request:([^"]+)"', summary.text) and summary.text
 
 
-def open_probe(home, bundle, name, answer, person=None, **changes):
-    """The owner adds a copy of the app. Then the person (the owner, if none is given) opens it and answers it:
-    (app id, what it said before, after, the request's id)."""
+def answer_probe(person, app, name, answer, owner=None):
+    """Read what the app says before the person answers it, give the answer, read what it says after:
+    (before, after, the request's id). With an `owner`, somebody else must not see or answer the request."""
+    inbox, asked = person.open_app("inbox"), None
+    before = who(json.dumps(person.frame(app, "before principal=" if answer else "refused principal=")))
+    if answer:
+        if not person.until(lambda: asked_for(person), 120):
+            raise NoResult(f"the person was never asked; the app shows {one_line(person.frame(app))}")
+        text = asked_for(person)
+        assert "wants to know your public identity" in text, f"the card does not say what is asked: {one_line(text)}"
+        assert json.dumps(json.dumps(name))[1:-1] in text, f"the card does not name the app: {one_line(text)}"
+        asked = re.search(r'"capability-approve-request:([^"]+)"', text).group(1)
+        action = {"action_id": f"capability-{answer}-request:{asked}"}
+        if owner:
+            assert not asked_for(owner), "the owner sees what another person's app asks that person"
+            taken = owner.app("/api/apps/inbox/actions", action, token=owner.open_app("inbox"))
+            assert taken.status == 403, f"the owner answered for another person: {taken}"
+        done = person.app("/api/apps/inbox/actions", action, token=inbox)
+        assert done.status == 200, f"the person's answer was not taken: {done}"
+    after = "allowed" if answer == "approve" else "refused"
+    return before, who(json.dumps(person.frame(app, f"{after} principal="))), asked
+
+
+def open_probe(home, bundle, name, answer, **changes):
+    """The owner adds a copy of the app, opens it and answers it: (app id, what it said before, after, the request)."""
     folder = home.folder / name / "copy"
     shutil.copytree(bundle, folder)
     edit_manifest(folder, name=name, **changes)
     accepted, cid = home.install_app(folder, name)
     assert accepted, f"the app was refused: {cid}"
-    owner, home = home, person or home
     launched = home.launch(cid)
     assert launched.status == 200, f"the app does not start: {launched}"
-    app, inbox, asked = launched.json["id"], home.open_app("inbox"), None
-    before = who(json.dumps(home.frame(app, "before principal=" if answer else "refused principal=")))
-    if answer:
-        if not home.until(lambda: asked_for(home), 120):
-            raise NoResult(f"the person was never asked; the app shows {one_line(home.frame(app))}")
-        text = asked_for(home)
-        assert "wants to know your public identity" in text, f"the card does not say what is asked: {one_line(text)}"
-        asked = re.search(r'"capability-approve-request:([^"]+)"', text).group(1)
-        action = {"action_id": f"capability-{answer}-request:{asked}"}
-        if person:
-            assert not asked_for(owner), "the owner sees what another person's app asks that person"
-            taken = owner.app("/api/apps/inbox/actions", action, token=owner.open_app("inbox"))
-            assert taken.status in (400, 403), f"the owner answered for another person: {taken}"
-        done = home.app("/api/apps/inbox/actions", action, token=inbox)
-        assert done.status == 200, f"the person's answer was not taken: {done}"
-    after = "allowed" if answer == "approve" else "refused"
-    return app, before, who(json.dumps(home.frame(app, f"{after} principal="))), asked
+    app = launched.json["id"]
+    return app, *answer_probe(home, app, name, answer)
 
 
 def person_half(case, home, done, bundle, look):
@@ -312,7 +335,9 @@ def person_half(case, home, done, bundle, look):
     guest.jar, guest.token = http.cookiejar.CookieJar(), ""
     other_person = guest.enrol("Guest").get("principal_did")
     look("another person has another identity", other_person in (None, person, computer), False)
-    _, before, after, _ = open_probe(home, bundle, "guests", "approve", person=guest)
+    opened = guest.ok("/api/apps/home/launch", {"target": SHARED, "query": {"home_origin": guest.origin}})
+    assert opened.get("capsule_id"), f"a guest cannot open an app of this Home: {one_line(opened)}"
+    before, after, _ = answer_probe(guest, opened["capsule_id"], SHARED, "approve", owner=home)
     look("their app learns their account", before["principal"], guest.principal)
     look("before they say yes, it does not learn who they are", before["identity"], "none")
     look("after they say yes, it learns them, not the owner", after["identity"], other_person)
