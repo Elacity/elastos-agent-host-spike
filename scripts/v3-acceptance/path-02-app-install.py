@@ -1,11 +1,13 @@
 """Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2)."""
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 
-from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said
+from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said, sha
 
 PACKAGES = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2"}
 
@@ -59,6 +61,155 @@ def add(home, bundle, cid):
     before = home.passkey.count
     home.add_app(bundle, cid)
     assert home.passkey.count == before + 1, "an app was added to Home without the owner's passkey"
+
+
+def flipped(path):
+    """Change one byte of an installed file: a function that puts it back."""
+    kept, mode = path.read_bytes(), path.stat().st_mode
+    path.chmod(mode | 0o600)
+    path.write_bytes(kept[:-1] + bytes([kept[-1] ^ 1]))
+    path.chmod(mode)
+
+    def put_back():
+        path.chmod(mode | 0o600)
+        path.write_bytes(kept)
+        path.chmod(mode)
+    return put_back
+
+
+def stand_in_kubo(home, label):
+    """A kubo that writes down each call and does just enough for ipfs-provider to start its daemon."""
+    return f"""#!/bin/sh
+echo "{label} kubo $*" >> '{home.folder / "kubo-ran"}'
+case "$1" in
+init) mkdir -p "$IPFS_PATH" && echo '{{}}' > "$IPFS_PATH/config" ;;
+daemon) exec sleep 60 ;;
+esac
+"""
+
+
+def with_kubo(home):
+    """Put a stand-in kubo into the release, in the shape of the shipped one."""
+    program = stand_in_kubo(home, "signed")
+    capsule, binary, key = home.data / "capsules/kubo", home.data / "bin/kubo", home.platform_key()
+    capsule.mkdir(parents=True)
+    (capsule / "ipfs").write_text(program)
+    (capsule / "capsule.json").write_text(json.dumps({
+        "schema": "elastos.capsule/v1", "name": "kubo", "version": "0.1.0", "role": "content", "type": "data",
+        "projections": ["content"], "entrypoint": "ipfs", "requires": []}))
+    binary.write_text(program)
+    binary.chmod(0o755)
+    row = {"release_path": "kubo.tar.gz", "extract_path": "kubo/ipfs", "install_path": "bin/kubo",
+           "checksum": "sha256:" + sha(binary)}
+    manifest = json.loads((home.data / "components.json").read_text())
+    manifest["external"]["kubo"] = {"platforms": {key: row}, "capsule_metadata": {
+        "role": "content", "type": "data", "install_path": "capsules/kubo",
+        "platforms": {key: dict(row, extract_path="kubo", install_path="capsules/kubo")}}}
+    (home.data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+
+
+def family(pid):
+    """This process and everything it started, also what runs in a process group of its own."""
+    parents = {}
+    for line in subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True).splitlines():
+        child, parent = map(int, line.split())
+        parents.setdefault(parent, []).append(child)
+    found = [pid]
+    for one in found:
+        found += parents.get(one, [])
+    return found
+
+
+def kubo_that_ran(home):
+    """Start ipfs-provider, which starts kubo itself, while the environment names another kubo:
+    (what the kubo that ran wrote down, what the command said)."""
+    ran, planted = home.folder / "kubo-ran", home.folder / "planted-kubo"
+    ran.write_text("")
+    planted.write_text(stand_in_kubo(home, "planted"))
+    planted.chmod(0o755)
+    program = home.installed()
+    with (home.folder / "provider.log").open("w") as log:
+        provider = subprocess.Popen([str(home.elastos), "run", "ipfs-provider"], stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=log, env=dict(home.env, ELASTOS_IPFS_KUBO_PATH=str(planted)),
+                                    cwd=home.folder, start_new_session=True)
+        with open(os.path.join(os.environ["V3_WORK"], "sessions"), "a") as sessions:  # what the runner must stop
+            sessions.write(f"{provider.pid}\n")
+        try:
+            if not home.until(lambda: "kubo daemon" in ran.read_text() or provider.poll() is not None, 120):
+                words = said((home.folder / "provider.log").read_text(errors="replace"))
+                raise NoResult(f"ipfs-provider neither started kubo's daemon nor ended: {ran.read_text()!r}; {words}")
+        finally:
+            # A provider that is left over would hold the lock that the next one waits for.
+            for one in reversed(family(provider.pid)):
+                try:
+                    os.kill(one, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            provider.wait(30)
+    home.record(program, "command run ipfs-provider")
+    return ran.read_text(), said((home.folder / "provider.log").read_text(errors="replace"))
+
+
+def programs_of_providers(home):
+    """A program that a provider starts itself is the signed one, also when the environment names another."""
+    ran, words = kubo_that_ran(home)
+    assert "signed kubo daemon" in ran and "planted" not in ran, \
+        f"ipfs-provider did not start the signed kubo: {ran or words}"
+    for file in ("bin/kubo", "capsules/kubo/ipfs", "bin/ipfs-provider"):
+        put_back = flipped(home.data / file)
+        try:
+            ran, words = kubo_that_ran(home)
+        finally:
+            put_back()
+        assert not ran, f"with a changed {file} a kubo ran: {ran}"
+    assert "signed kubo daemon" in kubo_that_ran(home)[0], "after the files were put back no kubo ran"
+
+
+SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
+
+
+def second_process(home, app):
+    """Start Home and open an app from its launcher: (which of the two providers started in the Runtime process that
+    runs apps, whether that process started at all, what it or Home said)."""
+    log = home.data / "logs/runtime.log"
+    home.stop()
+    log.write_text("")
+    before = home.log.stat().st_size
+    home.start()
+    launched = home.post("/api/apps/home/launch", {"target": app, "query": {"home_origin": home.origin}})
+
+    def decided():
+        text = log.read_text(errors="replace")
+        return all(line in text or f"Skipping {name}" in text for name, line in SECOND.items())
+    # Home checks some programs before it starts that process. Then only Home's own log names the reason.
+    runs = launched.status == 200 and bool(launched.json.get("capsule_id"))
+    if runs and not home.until(decided):
+        raise NoResult("the process that runs apps never said which providers it started")
+    text = log.read_text(errors="replace")
+    if not runs:
+        with home.log.open("rb") as own:
+            own.seek(before)
+            text = f"{own.read().decode(errors='replace')}\n{launched}"
+    return {name for name, line in SECOND.items() if line in text}, runs, text
+
+
+def providers_of_the_second_process(home, app):
+    started, runs, text = second_process(home, app)
+    assert runs and started == set(SECOND), f"where apps run, only {sorted(started)} started: {said(text)}"
+    for name in SECOND:
+        for file in (f"bin/{name}", f"capsules/{name}/capsule.json"):
+            put_back = flipped(home.data / file)
+            try:
+                started, runs, text = second_process(home, app)
+            finally:
+                put_back()
+            assert name not in started, f"{name} started although {file} was changed"
+            refusal = rf"Skipping {name}" if runs else rf"'{name}' at .* failed checksum verification"
+            assert re.search(refusal, text), f"nobody refused the changed {file}: {said(text)}"
+            assert not runs or started == set(SECOND) - {name}, f"a changed {file} also stopped the other provider"
+    started, runs, text = second_process(home, app)
+    assert runs and started == set(SECOND), \
+        f"after the files were put back only {sorted(started)} started: {said(text)}"
 
 
 def app_that_needs(home, bundle, name, part):
@@ -122,7 +273,7 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     _, bundle = home.new_app(title="The first app")
     signed, signature = home.sign(bundle)
 
-    with case.check("CORE-1"):
+    with case.check("CORE-1") as proven:
         home.refused(bundle, signature, "bundle_signature_not_accepted", "bundle_trust_set_empty")
         home.trust_publisher(signed)
         changed = copy(bundle, "changed")
@@ -161,11 +312,16 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         add(home, folder, whole)
         for name, content, title in (("notes-demo", cid, "The first app"), ("needs-part", whole, "The second app")):
             works(home, home.open_from_launcher(name, content), title)
-        # CORE-1 also promises this, and nothing above looks at it: a program that a provider starts itself is the
-        # signed one; the Runtime process that runs apps starts did-provider and wallet-provider, and refuses each when
-        # its file was changed; and an approved publisher cannot take the name of a release app.
-        raise NotConnected("everything tested here works, but the test is incomplete and cannot close CORE-1: programs "
-                           "started by providers, the providers of the second process, and release names are missing")
+        # An approved publisher cannot take the name of an app of the release.
+        named = copy(bundle, "release-name")
+        edit_manifest(named, name="inbox")
+        home.refused(named, home.sign(named)[1], "bundle_not_release_row")
+        programs_of_providers(case.home("providers").install(edit=with_kubo))
+        providers_of_the_second_process(home, "notes-demo")
+        proven("only a signed, unchanged app of an approved publisher installs, not under a release app's name; a "
+               "person can add it to Home only with the owner's yes and open it from the launcher; the parts it needs "
+               "must be there under their exact content and name; and the kubo that ipfs-provider starts, and the "
+               "did-provider and wallet-provider where apps run, are the signed ones")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")
