@@ -54,8 +54,9 @@ def build(home, project, version, action, params):
         code = code.replace(name, value)
     (project / "src/lib.rs").write_text(code)
     edit_manifest(project, version=version, asks=[{"resource": NOTE, "actions": ["read", "write"]}])
-    home.build_app(project)
-    return project / "dist/bundle"
+    bundle = home.folder / f"{APP}-{version}"  # the build makes a new folder and never replaces one
+    home.build_app(project, "--out", bundle)
+    return bundle
 
 
 def publish(home, bundle, name):
@@ -142,7 +143,8 @@ with Case("CC-4") as case:
         home = case.home("follower").install().start(env=DIRECT)
         publisher.start(env=DIRECT)
         home.enrol()
-        project, _ = publisher.new_app(APP)
+        publisher.run("capsule", "init", APP)
+        project = publisher.folder / APP
         _, other_bundle = publisher.new_app(OTHER, title="The other app")
 
         # 1. Follow the publisher, install its two apps and save a note in one of them.

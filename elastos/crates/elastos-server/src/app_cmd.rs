@@ -64,8 +64,7 @@ async fn ask_home(action: &str, body: Value) -> anyhow::Result<(u16, Value)> {
     // The same fresh passkey approval as home --cli-launch-token.
     let token = elastos_server::api::gateway::request_security_grant(base.as_str()).await?;
     let response = client
-        .post(url.clone())
-        .header("origin", url.origin().ascii_serialization())
+        .post(url)
         .header("x-elastos-home-token", token)
         // Installing checks the app, and removing waits until its copies stopped.
         .timeout(std::time::Duration::from_secs(180))

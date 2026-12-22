@@ -927,7 +927,7 @@ async fn install_home_app(
     Json(request): Json<AppInstallRequest>,
 ) -> Response {
     use crate::app_install;
-    if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
+    if home_resident_owner_context(&state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
@@ -974,7 +974,7 @@ async fn remove_home_app(
     headers: HeaderMap,
     Json(app): Json<AppRemoveRequest>,
 ) -> Response {
-    let Ok(owner) = gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers) else {
+    let Ok(owner) = home_resident_owner_context(&state.data_dir, &headers) else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let (name, delete_saved_state) = (app.app_name.clone(), app.delete_saved_state);

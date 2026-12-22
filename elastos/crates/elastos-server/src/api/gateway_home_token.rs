@@ -1562,6 +1562,8 @@ pub(super) fn require_gateway_launch_for(
             | "/api/home/launch/content"
             | "/api/apps/home/launch/open"
             | "/api/apps/home/launch/resident"
+            | "/api/home/apps/install"
+            | "/api/home/apps/remove"
     ) {
         return require_home_page_or_cli_launch_context(data_dir, headers).map(|_| ());
     }
