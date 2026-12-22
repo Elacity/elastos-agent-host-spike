@@ -139,10 +139,12 @@ impl OnchainDirectory {
     /// check cannot be forgotten by being somewhere else.
     pub(in crate::api::gateway) async fn post_graphql(
         &self,
+        data_dir: &FsPath,
         query: &str,
         variables: serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
         self.post_graphql_at(
+            data_dir,
             &self.endpoint(),
             query,
             variables,
@@ -152,8 +154,12 @@ impl OnchainDirectory {
     }
 
     /// `post_graphql` against `endpoint`, each request bounded by `timeouts`.
+    ///
+    /// Beside the approval, the owner's web access list must name the
+    /// address for as long as the question is open.
     pub(in crate::api::gateway) async fn post_graphql_at(
         &self,
+        data_dir: &FsPath,
         endpoint: &str,
         query: &str,
         variables: serde_json::Value,
@@ -162,7 +168,8 @@ impl OnchainDirectory {
         let body = serde_json::json!({ "query": query, "variables": variables });
         let mut attempt = 1;
         loop {
-            match self.post_graphql_once(endpoint, &body, timeouts).await {
+            let once = async { Ok(self.post_graphql_once(endpoint, &body, timeouts).await) };
+            match owner_web_access(data_dir, endpoint, once).await? {
                 Ok(payload) => return Ok(payload),
                 // A request that never connected or ran out of time is asked
                 // once more, on a fresh client: the first catalog read after
@@ -203,6 +210,8 @@ impl OnchainDirectory {
     ) -> Result<serde_json::Value, OnchainDirectoryFailure> {
         let client = crate::tls_provider::reqwest_client_builder()
             .connect_timeout(timeouts.connect)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeouts.total)
             .user_agent(self.user_agent)
             .build()

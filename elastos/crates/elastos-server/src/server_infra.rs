@@ -1579,6 +1579,26 @@ async fn start_did_provider_for_server(
     Ok(())
 }
 
+/// Home's chain helper answers apps, so it stays inside the owner's web access
+/// list. No system but macOS and Linux starts this helper.
+fn owner_allowed_chain(
+    bridge: Arc<provider::ProviderBridge>,
+    data_dir: &Path,
+    protected_network: Option<&serde_json::Value>,
+) -> Arc<dyn provider::Provider> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return Arc::new(elastos_server::chain_web_access::OwnerAllowedChain::new(
+        bridge,
+        data_dir,
+        protected_network,
+    ));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (data_dir, protected_network);
+        Arc::new(provider::CapsuleProvider::with_scheme(bridge, "chain"))
+    }
+}
+
 async fn setup_server_infrastructure_impl(
     spawn_host_providers: bool,
     ipfs_role: elastos_server::ipfs::IpfsHostRole,
@@ -2162,6 +2182,9 @@ async fn setup_server_infrastructure_impl(
             {
                 Ok(bridge) => {
                     let mut transport_ready = true;
+                    let protected_network = protected_chain_config
+                        .as_ref()
+                        .map(|config| config.extra["protected_content_network"].clone());
                     if let Some(config) = protected_chain_config {
                         match apply_following_chain_init(&bridge, config).await {
                             Ok(provider::bridge::ProviderResponse::Ok { .. }) => {}
@@ -2184,8 +2207,8 @@ async fn setup_server_infrastructure_impl(
                         }
                     }
                     if transport_ready {
-                        let chain_provider: Arc<dyn provider::Provider> =
-                            Arc::new(provider::CapsuleProvider::with_scheme(bridge, "chain"));
+                        let chain_provider =
+                            owner_allowed_chain(bridge, &data_dir, protected_network.as_ref());
                         if let Err(e) = provider_registry
                             .register_sub_provider("chain", chain_provider)
                             .await

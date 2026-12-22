@@ -152,3 +152,21 @@ ships, it moves into the table above.
   `call(to: did, service, operation, grant, params, body)`, answered in the same
   shape as `providers.invoke`. Until it ships, v2 guests keep the `peer/*`
   refusal above.
+
+## Publisher addresses that Home may ask
+
+When a publisher's stored ticket stops working, Home can ask the publisher's
+web address for a new one. It asks only an address that is on two lists.
+
+- The owner's list, in System > Models > Web access. A new Home has none, so
+  it asks nobody. The owner changes the list there, or with Allow in
+  Marketplace, and confirms with a passkey.
+- Home's signed list, `carrier/web-gateway-policy.sig.json`. Home writes and
+  signs it when the owner allows an address of a trusted publisher. Do not edit
+  it: Home does not use a changed list, and Carrier does not start with one.
+  It holds up to 16 addresses.
+
+An address that is not on both lists is never contacted. Reads from that
+publisher wait and can be tried again, and Inbox names the address. Removing it
+in System also ends a request that is open. An older `[carrier.web_gateway]`
+section in `config.toml` allows nothing; Home says so in its log.

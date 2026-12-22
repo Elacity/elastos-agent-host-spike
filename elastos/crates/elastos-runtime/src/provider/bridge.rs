@@ -157,6 +157,7 @@ pub struct BridgeTail {
     /// Chain's resolver file. Empty for every other helper. A restart keeps
     /// the new helper here, on the bridge the caller already holds.
     chain_resolver: std::sync::Mutex<Option<Arc<super::chain_resolver::ChainResolver>>>,
+    chain_routes: Option<Arc<std::sync::Mutex<super::chain_routes::ChainRouteState>>>,
     pub(super) resolv_opened: std::sync::OnceLock<Option<(u64, u64)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_brokers: Mutex<BrokerTasks>,
@@ -1668,7 +1669,8 @@ impl ProviderBridge {
         if component_key != "elastos-component-worker" {
             config.base_path = data_dir.to_string_lossy().into_owned();
         }
-        if component_key == "chain-provider" {
+        let chain = component_key == "chain-provider";
+        if chain {
             // A refused chain directory is refused before any executable work.
             Self::ensure_chain_provider_root(data_dir)?;
             // Closed list from this process. The helper applies it in Init.
@@ -1687,7 +1689,8 @@ impl ProviderBridge {
                 .map_err(BridgeError::Refused)?;
         let mut bridge = Self::bridge_from_launch(launched)?;
         bridge.tail.worker = component_key == "elastos-component-worker";
-        if attach_resolver && component_key == "chain-provider" {
+        bridge.tail.chain_routes = chain.then(Default::default);
+        if attach_resolver && chain {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
                 component_key,
                 authority,
@@ -1816,6 +1819,23 @@ impl ProviderBridge {
             )
         )
     ))]
+    pub(super) async fn chain_helper_pid(&self) -> Option<libc::pid_t> {
+        let live = self.chain_resolver()?.live()?;
+        let fork = live.fork.lock().await;
+        fork.as_ref().map(|child| child.pid().get())
+    }
+
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn chain_resolver_restarts(&self) -> u64 {
         self.chain_resolver()
             .map(|resolver| resolver.restarts())
@@ -1840,6 +1860,26 @@ impl ProviderBridge {
     ) -> Option<(serde_json::Value, Vec<serde_json::Value>, bool)> {
         self.chain_resolver()
             .map(|resolver| resolver.restart_plan())
+    }
+
+    /// The addresses the live chain helper may contact for `network`, or for
+    /// every network, as accepted by `chain_routes`.
+    pub fn chain_addresses(&self, network: Option<&str>) -> Vec<String> {
+        let live = self.chain_resolver().and_then(|r| r.live());
+        let routes = &live.as_deref().unwrap_or(self).tail.chain_routes;
+        routes.as_ref().map_or_else(Vec::new, |routes| {
+            let routes = routes.lock().unwrap_or_else(|err| err.into_inner());
+            routes.addresses(network)
+        })
+    }
+
+    /// Ends the request that `helper` noted, with its connection and any other
+    /// request of that helper. The next request starts a clean one. Other
+    /// providers' helpers are left alone.
+    pub async fn end_chain_requests(&self, helper: &super::chain_resolver::ChainHelper) {
+        if let (Some(resolver), Some(seen)) = (self.chain_resolver(), helper.generation()) {
+            resolver.stop(self, seen).await;
+        }
     }
 
     /// Kill the forked helper without a protocol shutdown. A call that is
@@ -2832,7 +2872,8 @@ impl ProviderBridge {
                 target: None,
             });
         };
-        let (target, observed) = resolver.before(self).await?;
+        let (target, observed) = resolver.before(self, REQUEST_TIMEOUT).await?;
+        super::chain_resolver::ChainHelper::takes(observed);
         self.race_restart_during_dispatch().await?;
         Ok(ChainHop {
             observed,
@@ -2852,7 +2893,7 @@ impl ProviderBridge {
             let _ = std::fs::rename(&next, &path);
         }
         if let Some(resolver) = self.chain_resolver() {
-            resolver.before(self).await?;
+            resolver.before(self, REQUEST_TIMEOUT).await?;
         }
         Ok(())
     }
@@ -2876,7 +2917,7 @@ impl ProviderBridge {
             let _ = std::fs::rename(&next, &path);
         }
         if let Some(resolver) = self.chain_resolver() {
-            resolver.before(self).await?;
+            resolver.before(self, REQUEST_TIMEOUT).await?;
         }
         Ok(())
     }
@@ -2914,6 +2955,7 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
+        let routes = self.chain_routes.clone();
         // Cancellation still detaches the whole write/drain transaction. Carry
         // only its diagnostic context across that task boundary.
         let request_span = tracing::Span::current();
@@ -2926,14 +2968,11 @@ impl ProviderBridge {
             // Serialize first so the op can be named in the trace even when
             // the request is an untyped JSON value.
             let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
-            let op = serde_json::from_str::<serde_json::Value>(&json)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("op")
-                        .and_then(|op| op.as_str().map(str::to_string))
-                })
-                .unwrap_or_else(|| "?".to_string());
+            drop(request);
+            let mut parsed = serde_json::from_str::<serde_json::Value>(&json).map_err(BridgeError::Serde)?;
+            let op = parsed["op"].as_str().unwrap_or("?").to_owned();
+            let config = (routes.is_some() && op == "init").then(|| parsed["config"].take());
+            drop(parsed);
             let started = std::time::Instant::now();
             // A raw request has no timeout (media preparation and custody
             // rounds legitimately run long) and holds this bridge's I/O
@@ -3000,6 +3039,13 @@ impl ProviderBridge {
                 );
             }
             let result: Result<String, BridgeError> = async {
+                let refused = || BridgeError::Refused(super::registry::CHAIN_ROUTES_REFUSED.into());
+                // Lock the pipe before route state so queued calls see refusal. Drop state before await.
+                if op != "shutdown" && routes.as_ref().is_some_and(|state| {
+                    state.lock().unwrap_or_else(|p| p.into_inner()).refused
+                }) {
+                    return Err(refused());
+                }
                 let dispatch_guard = match fence {
                     Some(fence) => Some(fence.enter().await.map_err(BridgeError::DispatchRefused)?),
                     None => None,
@@ -3033,6 +3079,15 @@ impl ProviderBridge {
                     .map_err(BridgeError::Io)?;
                 if n == 0 {
                     return Err(BridgeError::ProcessExited);
+                }
+                if let (Some(routes), Some(config)) = (routes, config.as_ref()) {
+                    let extra = config.get("extra").unwrap_or(config);
+                    let reply = serde_json::from_str(&line).map_err(BridgeError::Serde)?;
+                    let mut routes = routes.lock().unwrap_or_else(|p| p.into_inner());
+                    if routes.accept(config, &extra["operator_settings"], &reply).is_none() {
+                        routes.refused = true;
+                        return Err(refused());
+                    }
                 }
                 Ok(line)
             }
@@ -3116,14 +3171,16 @@ impl ProviderBridge {
         self.shutdown_started
             .store(true, std::sync::atomic::Ordering::Release);
         let _shutdown = self.shutdown_lock.lock().await;
+        // First the helper that runs now: the one this bridge started may be
+        // ended, and marked so, long before it.
+        if let Some(resolver) = self.chain_resolver() {
+            resolver.shutdown_replacement().await;
+        }
         if self
             .shutdown_completed
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(());
-        }
-        if let Some(resolver) = self.chain_resolver() {
-            resolver.shutdown_replacement().await;
         }
         #[cfg(unix)]
         self.helper_owner.lock().await.take();
@@ -3564,6 +3621,143 @@ impl Provider for CapsuleProvider {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{chain_resolver::replay_inits, chain_routes::*, ProviderRegistry};
+    use serde_json::{json, Value};
+    const ESC: &str = "esc-mainnet";
+    const OUTSIDE: &str = "https://evil.example";
+    const ERROR: &str = "www_chain_routes_refused";
+    const BASE: &str = "https://base.example.test";
+    fn reply_bridge(reply: Value) -> ProviderBridge {
+        let input = std::io::Cursor::new(format!("{reply}\n"));
+        ProviderBridge::from_io(input, tokio::io::sink())
+    }
+    #[tokio::test]
+    async fn chain_init_requires_routes() {
+        let legacy = json!({"provider":"chain","network_count":4});
+        for data in [legacy, json!([]), Value::Null] {
+            let mut b = reply_bridge(json!({"status":"ok","data":data}));
+            b.tail.chain_routes = Some(Default::default());
+            let result = b.send_raw(&json!({"op":"init","config":{}})).await;
+            assert!(matches!(result, Err(BridgeError::Refused(s)) if s == ERROR));
+        }
+    }
+    #[tokio::test]
+    async fn non_chain_request_is_released_before_dispatch() {
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct Write(Value, #[serde(skip)] Arc<()>);
+        let req = Write(json!({"op":"write"}), Arc::new(()));
+        let owner = Arc::downgrade(&req.1);
+        let fence = super::super::dispatch::DispatchFence::new(move || {
+            assert!(owner.upgrade().is_none());
+            Ok(())
+        });
+        let b = reply_bridge(json!({"status":"ok"}));
+        b.send_json_line(req, None, Some(fence)).await.unwrap();
+    }
+    #[tokio::test]
+    async fn non_chain_init_keeps_its_own_networks_and_routes() {
+        let r = json!({"status":"ok","data":{"provider":"chain","routes":{"Local: Home":"🌍"}}});
+        let init = json!({"op":"init","config":{"networks":{"local":true}}});
+        let b = reply_bridge(r.clone());
+        assert_eq!(b.send_raw(&init).await.unwrap(), r);
+    }
+    fn second_config() -> ProviderConfig {
+        let fixture = include_str!("../../../../tests/fixtures/chain-second-init.json");
+        let extra: Value = serde_json::from_str(fixture).unwrap();
+        serde_json::from_value(json!({"extra":extra})).unwrap()
+    }
+    // Verify all Init frames and the final shutdown, including registry-driven shutdown.
+    macro_rules! init_case {
+        ($name:ident, $id:expr, $url:expr, $count:literal, $b:ident => $steps:block $(, $first:expr)?) => {
+            #[tokio::test]
+            async fn $name() {
+                let routes = DEFAULTS.map(|(n,k,pin)| route(n,k,if n == $id { $url } else { pin }));
+                let reply = json!({"status":"ok","data":{"routes":routes}});
+                let input = format!("{reply}\n").repeat($count) + "{\"status\":\"ok\"}\n";
+                let (reader, writer) = tokio::io::duplex(8192);
+                let mut bridge = ProviderBridge::from_io(std::io::Cursor::new(input), writer);
+                bridge.tail.chain_routes = Some(Default::default());
+                let $b = Arc::new(bridge);
+                $steps
+                $b.shutdown().await.unwrap();
+                drop($b);
+                let mut lines = tokio::io::BufReader::new(reader).lines();
+                for op in [ "init"; $count ].into_iter().chain(["shutdown"]) {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(frame["op"], op);
+                    $(if op == "init" { assert_eq!(frame["config"], $first); })?
+                }
+                assert!(lines.next_line().await.unwrap().is_none());
+            }
+        };
+        ($name:ident, $url:expr, $b:ident => $call:expr, $matches:pat $(if $guard:expr)? $(, $first:expr)?) => {
+            init_case!($name, ESC, $url, 1, $b => { assert!(matches!($call.await, $matches $(if $guard)?)); } $(, $first)?);
+        };
+    }
+    init_case!(chain_start_init_routes_outside_the_allowed_set_are_refused, OUTSIDE, b =>
+        b.init_provider(Default::default(), INIT_TIMEOUT), Err(BridgeError::InitFailed(s)) if s.contains(ERROR));
+    init_case!(chain_following_init_routes_outside_the_allowed_set_are_refused, OUTSIDE, b =>
+        b.accept_following_init(second_config()), Err(BridgeError::Refused(s)) if s == ERROR);
+    init_case!(chain_raw_refresh_init_routes_outside_the_allowed_set_are_refused, OUTSIDE, b =>
+        b.send_raw(&json!({"op":"init","config":{}})), Err(BridgeError::Refused(s)) if s == ERROR);
+    init_case!(chain_replay_init_routes_outside_the_allowed_set_are_refused, OUTSIDE, b =>
+        replay_inits(&b, &[json!({}),json!({"extra":{}})]), Err(BridgeError::Refused(s)) if s == ERROR, json!({}));
+    init_case!(chain_init_routes_that_match_are_accepted, "https://primary.example.invalid", b =>
+        b.accept_following_init(second_config()), Ok(ProviderResponse::Ok { .. }));
+    init_case!(chain_init_routes_reject_old_pin, "https://api.elastos.io/esc", b =>
+        b.accept_following_init(second_config()), Err(BridgeError::Refused(s)) if s == ERROR);
+    init_case!(chain_flat_init_routes_use_operator_settings, "base-mainnet", BASE, 1, b => {
+        assert_eq!(b.send_raw(&json!({"op":"init","config":{"operator_settings":{"BASE_RPC_URL":BASE}}})).await.unwrap()["status"], "ok");
+    });
+    init_case!(chain_refused_refresh_blocks_the_pipe_until_shutdown, "base-mainnet", BASE, 2, b => {
+        let init = |url| json!({"op":"init","config":{"operator_settings":{"BASE_RPC_URL":url}}});
+        assert_eq!(b.send_raw(&init(BASE)).await.unwrap()["status"], "ok");
+        for req in [init(OUTSIDE), init(BASE), json!({"op":"balance"})] {
+            assert!(matches!(b.send_raw(&req).await, Err(BridgeError::Refused(s)) if s == ERROR));
+        }
+        assert!(matches!(b.accept_following_init(Default::default()).await, Err(BridgeError::Refused(s)) if s == ERROR));
+    });
+    init_case!(chain_init_routes_keep_override_without_operator_settings, "base-mainnet", BASE, 2, b => {
+        if std::env::var("BASE_RPC_URL").as_deref() != Ok(OUTSIDE) {
+            let name = "provider::bridge::tests::chain_init_routes_keep_override_without_operator_settings";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name]).env("BASE_RPC_URL", OUTSIDE).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+            return;
+        }
+        for config in [json!({"extra":{"operator_settings":{"BASE_RPC_URL":BASE}}}), json!({})] {
+            assert_eq!(b.send_raw(&json!({"op":"init","config":config})).await.unwrap()["status"], "ok");
+        }
+    });
+    async fn refused_refresh(b: Arc<ProviderBridge>) {
+        let reg = ProviderRegistry::new();
+        let chain = Arc::new(CapsuleProvider::with_scheme(b, "chain"));
+        reg.register_sub_provider("chain", chain).await.unwrap();
+        let result = reg.refresh_chain_configuration(&Default::default()).await;
+        assert!(matches!(result, Err(ProviderError::Provider(s)) if s == ERROR));
+        assert!(reg.sub_provider_schemes().await.is_empty());
+    }
+    init_case!(chain_refused_refresh_retires_the_registered_provider, ESC, OUTSIDE, 1, b => {
+        refused_refresh(b.clone()).await;
+        assert!(b.shutdown_completed.load(std::sync::atomic::Ordering::Acquire));
+    });
+    #[tokio::test]
+    async fn chain_retirement_warns_on_shutdown_error() {
+        use tracing_subscriber::prelude::*;
+        let events = BridgeTraceCapture::default();
+        let subscriber = tracing_subscriber::registry().with(events.clone());
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        let mut b = reply_bridge(json!({"status":"ok"}));
+        b.tail.chain_routes = Some(Default::default());
+        refused_refresh(Arc::new(b)).await;
+        assert!(events.0.lock().unwrap().iter().any(|e| e["level"] == "WARN"
+            && e["message"] == "Chain provider shutdown failed after route refusal"
+            && e["error"] == "provider error: provider process exited unexpectedly"));
+    }
+
     async fn check_spawn_progress(route: &str) {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("refused");

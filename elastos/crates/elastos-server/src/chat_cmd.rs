@@ -963,7 +963,7 @@ async fn resolve_chat_bootstrap(
     let Some(source) = config.default_source() else {
         return Ok(None);
     };
-    Ok(live_source_bootstrap_ticket(source)
+    Ok(live_source_bootstrap_ticket(data_dir, source)
         .await
         .or_else(|| bootstrap_ticket_from_config(&config))
         .map(ChatBootstrap::TrustedSourceSeed))

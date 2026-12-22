@@ -1,4 +1,5 @@
 use super::*;
+use crate::carrier::web_gateway_policy::TooManyGateways;
 use crate::carrier_www::{get_policy, set_policy_if, InvalidPolicy, Policy};
 
 #[derive(Deserialize)]
@@ -61,6 +62,8 @@ pub(super) async fn save(
     .map_err(|error| {
         if error.is::<InvalidPolicy>() {
             StatusCode::BAD_REQUEST
+        } else if error.is::<TooManyGateways>() {
+            StatusCode::UNPROCESSABLE_ENTITY
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         }

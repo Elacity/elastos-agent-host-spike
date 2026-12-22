@@ -29,14 +29,14 @@ to the launch path. The following launch sites are in
 
 - Wallet and DID use confined starts (`server_infra.rs:525,1542`). macOS uses
   Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
-  (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1522`).
+  (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1523`).
 - The localhost, object and chain providers use path allow-lists
-  (`server_infra.rs:584,916,1409,1828,2160`), enforced by the same kind of box.
-- Runtime confines the model provider (`server_infra.rs:1997,2011`) and starts
+  (`server_infra.rs:584,916,1409,1848,2180`), enforced by the same kind of box.
+- Runtime confines the model provider (`server_infra.rs:2017,2031`) and starts
   `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585`).
   Both use Seatbelt on macOS and Landlock and seccomp on Linux.
 - Other paths, including the block graph, IPFS and WebSpace providers
-  (`server_infra.rs:1786,1877`), still use ordinary host processes with the
+  (`server_infra.rs:1806,1897`), still use ordinary host processes with the
   Runtime user's rights. So does the trusted shell helper. See the
   [isolation boundary](../SECURITY.md#current-isolation-and-target-boundary).
 

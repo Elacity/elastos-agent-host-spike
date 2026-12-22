@@ -717,6 +717,7 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
 }
 
 /// What the directory test server does with one accepted connection.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 enum DirectoryReply {
     /// Accept and never answer: the request times out, as the first catalog
     /// read after a page load did on the installed Home (R49).
@@ -727,6 +728,7 @@ enum DirectoryReply {
 
 /// A local GraphQL endpoint answering each accepted connection in turn, and
 /// how many connections it accepted.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn spawn_directory_server(
     replies: Vec<DirectoryReply>,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -778,6 +780,7 @@ async fn spawn_directory_server(
     (format!("http://{addr}/graphql"), accepted)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn short_directory_timeouts() -> OnchainDirectoryTimeouts {
     OnchainDirectoryTimeouts {
         connect: std::time::Duration::from_millis(250),
@@ -785,19 +788,103 @@ fn short_directory_timeouts() -> OnchainDirectoryTimeouts {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const DIRECTORY_CATALOG_ANSWER: &str = r#"{"data":{"result":{"total":0,"data":[]}}}"#;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn approved_market_directory() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     MARKET_DIRECTORY
         .store_policy(dir.path(), "principal-directory-test", 1)
         .unwrap();
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
     dir
+}
+
+/// Prices and the directory follow no redirect, and a request in progress ends
+/// when the owner removes its address.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_page_reads_follow_no_redirect_and_end_with_the_permission() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = approved_market_directory();
+    store_wallet_price_http_policy(dir.path(), "owner", 1).unwrap();
+    let allow = |hosts: Vec<String>| {
+        crate::carrier_www::set_policy(dir.path(), true, Some(hosts)).unwrap();
+    };
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let moved = format!(
+        "HTTP/1.1 307 Moved\r\nLocation: http://{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        elsewhere.local_addr().unwrap()
+    );
+    for prices in [true, false] {
+        for redirect in [true, false] {
+            allow(vec!["127.0.0.1".into()]);
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", source.local_addr().unwrap());
+            let ask = async {
+                if prices {
+                    let answer = fetch_wallet_prices_at(dir.path(), 1, &url).await;
+                    answer.map(|_| ()).unwrap_err().to_string()
+                } else {
+                    let limits = OnchainDirectoryTimeouts::DEFAULT;
+                    let answer = fetch_market_catalog_at(dir.path(), &[], &url, limits).await;
+                    answer.map(|_| ()).unwrap_err().to_string()
+                }
+            };
+            let serve = async {
+                let (mut open, _) = source.accept().await.unwrap();
+                let _ = open.read(&mut [0; 4096]).await.unwrap();
+                if redirect {
+                    open.write_all(moved.as_bytes()).await.unwrap();
+                } else {
+                    allow(vec![]);
+                    while open.read(&mut [0; 4096]).await.is_ok_and(|n| n > 0) {}
+                }
+            };
+            let both = async { tokio::join!(ask, serve) };
+            let limit = std::time::Duration::from_secs(3);
+            let (error, ()) = tokio::time::timeout(limit, both)
+                .await
+                .expect("ends at once");
+            let expected = if redirect {
+                "307"
+            } else {
+                "does not allow web access"
+            };
+            assert!(error.contains(expected), "{prices} {redirect}: {error}");
+        }
+    }
+    let nobody = std::time::Duration::from_millis(100);
+    assert!(tokio::time::timeout(nobody, elsewhere.accept())
+        .await
+        .is_err());
+}
+
+/// An approved source is still asked only at an address on the owner's web
+/// access list.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_directory_needs_its_address_on_the_web_access_list() {
+    let (endpoint, accepted) =
+        spawn_directory_server(vec![DirectoryReply::Answer(200, DIRECTORY_CATALOG_ANSWER)]).await;
+    let dir = approved_market_directory();
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["other.example".into()])).unwrap();
+    let ask = || fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts());
+    let error = ask().await.expect_err("the address is not on the list");
+    assert!(error
+        .to_string()
+        .contains("does not allow web access to 127.0.0.1"));
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
+    ask().await.expect("the owner allowed the address");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// R49: a read whose first request dies in transport -- here it times out,
 /// as the first catalog read after a page load did -- is asked once more with
 /// a fresh client, and the second answer is the catalog.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn test_directory_retries_once_after_a_transport_error() {
     let (endpoint, accepted) = spawn_directory_server(vec![
@@ -816,6 +903,7 @@ async fn test_directory_retries_once_after_a_transport_error() {
 /// R49: two transport failures in a row are the catalog's existing
 /// unavailable answer -- no items, a note, and no approval asked for -- and
 /// never a third request. A connection refused is a transport error too.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn test_directory_is_unavailable_after_two_transport_errors() {
     let (endpoint, accepted) =
@@ -854,6 +942,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
 
 /// R49: an HTTP answer is an answer. A 4xx or 5xx is reported as it came,
 /// never asked again.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn test_directory_does_not_retry_an_http_error_status() {
     for status in [422u16, 503] {

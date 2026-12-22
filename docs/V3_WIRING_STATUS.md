@@ -22,16 +22,16 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | What it does | Production caller | In `elastos` |
 | --- | --- | --- |
 | CORE-2 opens browser Home and checks the installation marker | wired `require_legacy_home_launch` at `elastos/crates/elastos-server/src/update_controller.rs:935` | Yes on Unix. A managed root requires the system service (`update_controller.rs:147-158`). |
-| CORE-2 hands the gateway a public identity from a separate authority | not yet wired — only fixtures connect `ManagedStartup` to the startup channel and prepare managed files (U02) | No. `server_infra.rs:1018` and `localhost_file_migration.rs:2054` use `cfg(all(test, unix))`. The message types compile via `lib.rs:65`. |
+| CORE-2 hands the gateway a public identity from a separate authority | not yet wired — only fixtures connect `ManagedStartup` to the startup channel and prepare managed files (U02) | No. `server_infra.rs:1018` and `localhost_file_migration.rs:2054` use `cfg(all(test, unix))`. The message types compile via `lib.rs:67`. |
 | SEC-CON starts Wallet with its admitted rights | wired `spawn_confined` at `elastos/crates/elastos-server/src/server_infra.rs:525` | Yes on supported hosts |
 | SEC-CON starts the DID provider with its admitted rights | wired `spawn_confined` at `elastos/crates/elastos-server/src/server_infra.rs:1542` | Yes on supported hosts |
-| SEC-CON limits file access for localhost, object and chain | wired `spawn_path_allow` at `elastos/crates/elastos-server/src/server_infra.rs:584` | Yes on Unix. Call sites in `server_infra.rs:916,1828,2160` and a separate chain start at `server_infra.rs:1409`. |
-| SEC-CON-1 confines the model provider on macOS | wired `spawn_confined_model` at `elastos/crates/elastos-server/src/server_infra.rs:1997` | Yes on macOS |
-| SEC-CON-1 confines the model provider on Linux | wired `spawn_confined_model_linux` at `elastos/crates/elastos-server/src/server_infra.rs:2011` | Yes on Linux |
+| SEC-CON limits file access for localhost, object and chain | wired `spawn_path_allow` at `elastos/crates/elastos-server/src/server_infra.rs:584` | Yes on Unix. Call sites in `server_infra.rs:916,1848,2180` and a separate chain start at `server_infra.rs:1409`. |
+| SEC-CON-1 confines the model provider on macOS | wired `spawn_confined_model` at `elastos/crates/elastos-server/src/server_infra.rs:2017` | Yes on macOS |
+| SEC-CON-1 confines the model provider on Linux | wired `spawn_confined_model_linux` at `elastos/crates/elastos-server/src/server_infra.rs:2031` | Yes on Linux |
 | SEC-CON-1 starts the separate inference engine under Runtime control | wired `start` at `elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585` | Yes on supported hosts. The engine is a separate executable. |
 | SEC-CON recovers verified provider copies at host startup | wired `recover_verified_copies` at `elastos/crates/elastos-server/src/host_lock.rs:205` | Yes on macOS and Linux |
 | SEC-CON-2 applies confinement to operator IPFS and tunnel commands | not yet wired — these commands still use ordinary spawn at `main.rs:2049,2064,2101` (U01) | No for these calls. The general launcher compiles. |
-| SEC-ENC captures host trust at startup | wired `capture_host_trust_at_startup` at `elastos/crates/elastos-server/src/server_infra.rs:1599` | Yes |
+| SEC-ENC captures host trust at startup | wired `capture_host_trust_at_startup` at `elastos/crates/elastos-server/src/server_infra.rs:1619` | Yes |
 | CORE-1 checks installed browser assets before serving them | wired `admit_browser_capsule_folder` at `elastos/crates/elastos-server/src/api/browser_capsules.rs:238` | Yes |
 | CORE-1 verifies the local Browser VM image when selected | wired `verified_launch_image` at `elastos/crates/elastos-server/src/api/gateway_browser_engine.rs:31` | Yes. The VM image is separate. |
 | CORE-1 checks the files and dependencies acquired by the supervisor | wired `verify_acquired_capsule_closure` at `elastos/crates/elastos-server/src/supervisor.rs:853` | Yes |
@@ -48,7 +48,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | BUS-1 admits and links modular guests | not yet wired — staging and the import check accept `wit_interfaces`, and loading refuses it at `elastos-compute/src/providers/component.rs:2117` (U04) | No modular linker. The refusal compiles. |
 | BUS-2 enforces the Bus v1 cutoff at component admission | wired `enforce_bus_v1_sunset_for_today` at `elastos/crates/elastos-server/src/component.rs:199` | Yes |
 | CC-3 stages a provider for owner approval | wired `stage_provider` at `elastos/crates/elastos-server/src/stage_cmd.rs:256` | Yes. Grant storage requires Unix. |
-| CC-3 shows pending provider requests in Inbox | wired `pending_cards` at `elastos/crates/elastos-server/src/api/gateway_inbox.rs:152` | Yes |
+| CC-3 shows pending provider requests in Inbox | wired `pending_cards` at `elastos/crates/elastos-server/src/api/gateway_inbox.rs:179` | Yes |
 | CC-3 starts approved providers with confinement | wired `spawn_confined` at `elastos/crates/elastos-server/src/provider_install.rs:1814` | Yes on supported hosts |
 | CC-3 watches for approvals and replacements while Home runs | wired `watch_updates` at `elastos/crates/elastos-server/src/gateway_cmd.rs:146` | Yes. See also `gateway_cmd.rs:248` and `serve_cmd.rs:159,550`. |
 | CC-4 checks stored publisher revocations before admission | wired `check_bundle_not_revoked` at `elastos/crates/elastos-server/src/runtime.rs:3301` | Yes. Launch checks include `runtime.rs:2478,5060,5511`. |
@@ -86,12 +86,12 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | SEC-NSU binds object reads to the supplied key | not yet wired — the envelope store and access classification run only in fixtures (U09) | No. `object_store.rs:250` and `object_authority.rs:62` use `cfg(all(test, unix))`. |
 | SEC-NSU extends Home lock to Wallet keys and active apps | not yet wired — the vault lock at `home_key_custody.rs:380-385` has narrower scope (U10) | No combined lock path |
 | BUS-2 resolves a guest message recipient to a device | not yet wired — only tests attach `RuntimeDidRouteResolver` and the guest inbox lacks a host binding (U15) | Yes for the resolver at `did_route_resolver.rs:107` |
-| WEB-1 checks the optional host policy for hosted model calls | wired `check_allowed` at `elastos/crates/elastos-server/src/api/model_provider_egress.rs:510` | Yes on Linux and macOS. Only macOS starts this listener (`server_infra.rs:2051-2053`). An absent policy adds no restriction (`carrier_www.rs:130-156`). |
-| BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2271` | Yes. This reads local TOML. |
+| WEB-1 checks the owner's list of allowed hosts for hosted model calls | wired `check_allowed` at `elastos/crates/elastos-server/src/api/model_provider_egress.rs:510` | Yes on Linux and macOS. Only macOS starts this listener (`server_infra.rs:2071-2073`). Without a saved list every host is refused (`carrier_www.rs:147-173`). |
+| BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2365` | Yes. This reads local TOML. |
 | WEB-1 requires an owner-approved, signed gateway policy | not yet wired — startup checks configuration without a signed envelope (U16) | No signature requirement |
 | Peer service checks the installed capsule before starting its helper | wired `verify_installed_release_capsule` at `elastos/crates/elastos-server/src/carrier_service.rs:285` | Yes |
 | Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2401` | Yes for classification. Dynamic loading is deferred beyond this release. |
-| SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:2816` | Yes |
+| SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:2911` | Yes |
 | SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:160` |
 | UPG-1 checks archive records for explicit rollback | wired `validate_rollback_archive_records` at `elastos/crates/elastos-server/src/update.rs:1420` | Yes |
 | UPG-1 recovers an interrupted update during restart | wired `pending_restart_recovery` at `elastos/crates/elastos-server/src/update_controller.rs:205` | Yes |
@@ -102,7 +102,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CC-1 signs a bundle CID with the publisher key | wired `sign_bundle` at `elastos/crates/elastos-server/src/trust_cmd.rs:60` | Yes |
 | KIT-2 signs a record of the app and its parts during the build | wired `sign_validated_wasm` at `elastos/crates/elastos-server/src/build_cmd.rs:145` | Yes. Host path check of the parts at `build_cmd.rs:208`. |
 | KIT-1 scaffolds the guest SDK in a reproducible build | not yet wired — the builder uses the single Bus v2 WIT file at `build_cmd.rs:27` (U17) | No. The guest SDK and the builder image are separate. |
-| CC-1 serves the embedded preview through `dev_loader_router` | not yet wired — the CLI has no preview server to mount the router (U18) | Yes for the loader at `dev_loader.rs:48,99` via `lib.rs:93` |
+| CC-1 serves the embedded preview through `dev_loader_router` | not yet wired — the CLI has no preview server to mount the router (U18) | Yes for the loader at `dev_loader.rs:48,99` via `lib.rs:95` |
 | SEC-AUD verifies a signed internal review with `verify_signed_audit_record` | wired `verify_signed_audit_record` at `elastos/crates/elastos-server/src/security_cmd.rs:282` | Yes. `elastos security verify-audit` runs it. No signed review exists yet. |
 
 PERF-1 measures performance (`scripts/perf1-gate.py`), E2E-1 records journeys

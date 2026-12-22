@@ -15,6 +15,8 @@ mod bridge_protocol;
 #[cfg(unix)]
 mod chain_resolver;
 #[cfg(unix)]
+mod chain_routes;
+#[cfg(unix)]
 mod checked_executable;
 #[cfg(windows)]
 #[path = "checked_executable_windows.rs"]
@@ -82,6 +84,8 @@ pub use bridge::{
     ProviderConfig as BridgeProviderConfig,
 };
 pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
+#[cfg(unix)]
+pub use chain_resolver::ChainHelper;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};

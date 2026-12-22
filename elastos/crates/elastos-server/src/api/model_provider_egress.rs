@@ -2103,6 +2103,7 @@ mod tests {
     }
 
     fn admin_proof(dir: &Path) -> String {
+        www::set_policy(dir, true, None).unwrap();
         let mut identity = elastos_identity::IdentityManager::new(dir.to_path_buf()).unwrap();
         let secret = crate::auth::random_secret_hex();
         let owner = crate::auth::OwnerAdmission {
