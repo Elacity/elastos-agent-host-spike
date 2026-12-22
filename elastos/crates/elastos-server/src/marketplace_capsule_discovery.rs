@@ -187,10 +187,7 @@ fn marketplace_limits_signed_discovery() -> Result<()> {
         payload: old,
         signature,
     };
-    assert_eq!(
-        code(verify_capsule_announcement(&old)),
-        "invalid_announcement"
-    );
+    assert_eq!(code(verify_capsule_announcement(&old)), "offer_ended");
     verify_capsule_announcement(&renew_notice(&key, old.clone())?)?;
     let other = tempfile::tempdir()?;
     let other = publisher_key::open_publisher_key(other.path())?;
