@@ -4618,8 +4618,14 @@ async fn handle_request_with_launch(
                         "response": resource_error_response("principal_context_required", &message),
                     }));
                 }
+                let agents = ctx.principal_id.as_deref();
                 if let Some(reason) =
-                    crate::principal_did::why_it_cannot_ask(resource, ctx.principal_did.as_deref())
+                    crate::principal_did::why_an_agent_cannot_ask(agents, resource).or_else(|| {
+                        crate::principal_did::why_it_cannot_ask(
+                            resource,
+                            ctx.principal_did.as_deref(),
+                        )
+                    })
                 {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -9437,6 +9443,35 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(answer["response"]["code"], "denied", "{resource}: {answer}");
             assert_eq!(answer["response"]["message"], reason, "{resource}");
+            assert!(pending.list_requests().await.is_empty(), "{resource}");
+        }
+    }
+
+    /// An agent has an identity of its own, and still cannot ask for a person's:
+    /// nobody is asked, so nobody can give it by mistake.
+    #[tokio::test]
+    async fn an_agent_cannot_ask_who_the_person_is() {
+        let names = ["localhost://people/self/identity"]
+            .into_iter()
+            .chain(crate::principal_did::ODD_SPELLINGS);
+        for resource in names {
+            let mut bridge = bridge_context();
+            bridge.principal_id = Some("agent:v2:0123456789abcdef0123456789abcdef".into());
+            bridge.principal_did = Some("did:key:agent".into());
+            bridge.manifest_capabilities = any_action(vec![resource.into()]);
+            let line = serde_json::json!({
+                "id": 48,
+                "request": {"type": "request_capability", "resource": resource, "action": "read"},
+            });
+            let pending = bridge.pending_store.clone();
+            let answer = handle_request(&line.to_string(), &Some(bridge))
+                .await
+                .unwrap();
+            assert_eq!(answer["response"]["code"], "denied", "{resource}: {answer}");
+            assert_eq!(
+                answer["response"]["message"],
+                "an agent knows its own identity and cannot ask for the person's"
+            );
             assert!(pending.list_requests().await.is_empty(), "{resource}");
         }
     }

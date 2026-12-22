@@ -122,6 +122,17 @@ pub(crate) fn why_it_cannot_ask(resource: &str, did: Option<&str>) -> Option<&'s
         .then_some("this app runs for nobody with a public identity")
 }
 
+/// An agent is told its own identity and never the person's. It cannot ask for
+/// what is only about a person, so no yes can give it that by mistake.
+pub(crate) fn why_an_agent_cannot_ask(
+    principal: Option<&str>,
+    resource: &str,
+) -> Option<&'static str> {
+    let agent = principal.is_some_and(|id| crate::auth::validate_agent_id(id).is_ok());
+    (agent && only_about_the_person(resource).is_some())
+        .then_some("an agent knows its own identity and cannot ask for the person's")
+}
+
 /// The other ways to write "who are you?" that a grant would still answer.
 #[cfg(test)]
 pub(crate) const ODD_SPELLINGS: [&str; 7] = [
