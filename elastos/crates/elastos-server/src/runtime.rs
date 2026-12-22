@@ -74,17 +74,82 @@ fn take_planted_host_panic() -> bool {
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
 pub const CAPSULE_STARTING: &str = "starting";
-/// How long a launch waits for an app's worker to be ready. Home's page asks
-/// with a limit of five seconds, and gets an answer before that.
-const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// The one answer to an activation's start: it is ready to run, or it ended
+/// before that, with the cause.
+type StartAnswer = tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>;
 
-/// Answers with the cause if an activation fails before it runs, and closes
-/// without one when it runs or is stopped.
-struct FailedStart(tokio::sync::oneshot::Receiver<String>);
+/// A listed activation and the launches that wait for it, all under the one
+/// lock of [`Runtime::openings`]. Joining, leaving, taking the answer and the
+/// decision to end it are each one step there.
+struct Opening {
+    answer: StartAnswer,
+    /// The launches that started or joined it and have not left.
+    waiting: usize,
+    /// A launch took the answer, so a person sees the app or its failure.
+    shown: bool,
+    /// Every launch left first. It is being stopped; nobody can join it.
+    ending: bool,
+}
+
+/// A launch's hold on its app. It takes the answer or it leaves. When the last
+/// one leaves an app that nobody was shown, the app ends, ready or not.
+pub(crate) struct Launch {
+    runtime: Arc<Runtime>,
+    id: String,
+    /// `None` for an app that was compiled before its launch was answered.
+    answer: Option<StartAnswer>,
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        let mut openings = self.runtime.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(&self.id) else {
+            return;
+        };
+        opening.waiting = opening.waiting.saturating_sub(1);
+        if opening.waiting > 0 || opening.shown || opening.ending {
+            return;
+        }
+        opening.ending = true;
+        let (runtime, id) = (self.runtime.clone(), std::mem::take(&mut self.id));
+        tokio::spawn(async move {
+            let why = "nobody waited for it to open";
+            let _ = runtime.stop_capsule_with_reason(&id, why).await;
+        });
+    }
+}
+
+impl Launch {
+    /// Waits until the app is ready to run, and returns the status to tell. An
+    /// app in a process of its own compiles there, after its launch let go of
+    /// every lock; the worker's own deadline bounds that. A start that failed,
+    /// or was stopped before that, is an error with its cause, and its entry
+    /// is taken off the list. An agent's end needs its launch lock, so the
+    /// caller holds none.
+    pub(crate) async fn opened(mut self) -> std::result::Result<&'static str, String> {
+        let Some(answer) = self.answer.as_mut() else {
+            return Ok(CAPSULE_STARTING);
+        };
+        let answer = match answer.wait_for(Option::is_some).await {
+            Ok(answer) => answer.clone().expect("an answer"),
+            Err(_) => Err("its start was lost".into()),
+        };
+        // Nothing is awaited between the answer and this mark.
+        if let Some(opening) = (self.runtime.openings.lock().expect("openings")).get_mut(&self.id) {
+            opening.shown = true;
+        }
+        let Err(cause) = answer else {
+            return Ok(CAPSULE_RUNNING);
+        };
+        self.runtime.running_capsules.write().await.remove(&self.id);
+        Err(format!("the app did not start: {cause}"))
+    }
+}
 /// Dock and Launcher name the Documents capsule. A document open names a file.
 pub(crate) const DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT: &str =
     "documents launch requires a selected document";
-/// The status of an activation whose guest entered `run`.
+/// The status of an activation whose guest is compiled, linked and handed to
+/// its `run`.
 pub const CAPSULE_RUNNING: &str = "running";
 /// The status of an activation that ended.
 pub const CAPSULE_STOPPED: &str = "stopped";
@@ -713,6 +778,8 @@ pub struct Runtime {
     /// activation's ending watcher so the entry it wrote at admission can be
     /// ended without the Runtime handle.
     running_capsules: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
+    /// The starts of listed activations, for [`Launch`].
+    openings: StdMutex<HashMap<String, Opening>>,
     /// Agent starts share this gate so a replay cannot pass between grant
     /// consumption and registration of its running session. The activation's
     /// end holds the same mutex: it puts the start tuple on the one stop
@@ -2636,6 +2703,7 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            openings: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             plan_book: new_plan_book(),
@@ -2676,6 +2744,7 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            openings: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             plan_book: new_plan_book(),
@@ -5293,7 +5362,7 @@ impl Runtime {
                     } else {
                         false
                     };
-                    if !open_fresh {
+                    if !open_fresh && self.join_opening(&info.id) {
                         return Ok((handle, Signer::Reused(info.status)));
                     }
                 }
@@ -6298,7 +6367,8 @@ impl Runtime {
     ) -> Result<Option<RunningCapsuleInfo>> {
         let turn = self.resident_turn_for_principal(principal.turn_key());
         let _guard = turn.lock().await;
-        self.reuse_single_resident("documents", principal).await
+        let live = self.reuse_single_resident("documents", principal).await?;
+        Ok(live.filter(|info| self.join_opening(&info.id)))
     }
 
     /// Under the caller's launch turn, keep the live resident with a visible frame.
@@ -6320,6 +6390,7 @@ impl Runtime {
                         .is_some_and(|h| single_v2_app(&h.manifest))
             })
             .filter(|info| !self.activation_is_stopping(&info.id))
+            .filter(|info| !self.opening_is_ending(&info.id))
             .collect();
         if running.is_empty() {
             return Ok(None);
@@ -6445,24 +6516,27 @@ impl Runtime {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
             drop(register_hold);
-            let compiles_at_start = component.compiles_at_start();
-            let FailedStart(failed) = self.watch_activation(
+            let (opened, answer) = tokio::sync::watch::channel(None);
+            if component.compiles_at_start() {
+                let listed = self.running_capsules.read().await;
+                let mut openings = self.openings.lock().expect("openings");
+                openings.retain(|id, opening| opening.waiting > 0 || listed.contains_key(id));
+                let opening = Opening {
+                    answer,
+                    waiting: 1,
+                    shown: false,
+                    ending: false,
+                };
+                openings.insert(id.0.clone(), opening);
+            }
+            self.watch_activation(
                 id.clone(),
                 handle.clone(),
                 component,
                 held.expect("detached context"),
+                opened,
             );
             drop(_documents_guard);
-            // Nobody is told that an app started when its worker could not
-            // compile it. A slow start is still "starting" after this wait.
-            if compiles_at_start {
-                if let Ok(Ok(cause)) = tokio::time::timeout(OPENING_WAIT, failed).await {
-                    self.running_capsules.write().await.remove(&id.0);
-                    return Err(ElastosError::Compute(format!(
-                        "the app did not start: {cause}"
-                    )));
-                }
-            }
             return Ok(());
         }
 
@@ -6739,11 +6813,10 @@ impl Runtime {
         handle: CapsuleHandle,
         component: Arc<ComponentProvider>,
         held: ActivationContextHeld,
-    ) -> FailedStart {
+        opened: tokio::sync::watch::Sender<Option<std::result::Result<(), String>>>,
+    ) {
         use elastos_compute::providers::ActivationOutcome;
 
-        let (opened, failed) = tokio::sync::oneshot::channel();
-        let mut opened = Some(opened);
         let registry = self.running_capsules.clone();
         tokio::spawn(async move {
             // A stop that arrived while the activation was still starting: the
@@ -6752,6 +6825,7 @@ impl Runtime {
             pause_watch(&held.plant_key, "sees-stop").await;
             if let Some(cause) = held.requested_stop() {
                 held.end_instance(CAPSULE_STOPPED, &cause).await;
+                opened.send_replace(Some(Err(cause)));
                 return;
             }
             #[cfg(all(test, unix))]
@@ -6784,7 +6858,7 @@ impl Runtime {
                     if let Some(info) = registry.write().await.get_mut(&id.0) {
                         info.status = CAPSULE_RUNNING.to_string();
                     }
-                    opened = None;
+                    opened.send_replace(Some(Ok(())));
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
                     Ok(activation.ended().await)
@@ -6837,11 +6911,44 @@ impl Runtime {
                 },
             };
             held.end_instance(status, &cause).await;
-            if let Some(opened) = opened.filter(|_| status == CAPSULE_FAILED) {
-                let _ = opened.send(cause);
-            }
+            // Said once: an activation that ran has its answer already.
+            opened.send_if_modified(|answer| {
+                let first = answer.is_none();
+                answer.get_or_insert(Err(cause));
+                first
+            });
         });
-        FailedStart(failed)
+    }
+
+    /// The hold of a launch on the app it started, or joined with
+    /// [`Runtime::join_opening`]. Both have counted it already.
+    pub(crate) fn launch(self: &Arc<Self>, id: &str) -> Launch {
+        let openings = self.openings.lock().expect("openings");
+        Launch {
+            runtime: self.clone(),
+            id: id.to_owned(),
+            answer: openings.get(id).map(|opening| opening.answer.clone()),
+        }
+    }
+
+    pub(crate) fn opening_is_ending(&self, id: &str) -> bool {
+        let openings = self.openings.lock().expect("openings");
+        openings.get(id).is_some_and(|opening| opening.ending)
+    }
+
+    /// Counts one more launch of a live app. False when the app is ending or
+    /// has failed: that launch starts a fresh one.
+    fn join_opening(&self, id: &str) -> bool {
+        let compiled_before = |component: &Arc<ComponentProvider>| !component.compiles_at_start();
+        let mut openings = self.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(id) else {
+            return (self.component_provider.as_ref()).is_none_or(compiled_before);
+        };
+        if opening.ending || matches!(&*opening.answer.borrow(), Some(Err(_))) {
+            return false;
+        }
+        opening.waiting += 1;
+        true
     }
 
     /// Check that all providers required by a capsule are registered
@@ -13350,7 +13457,8 @@ pub(crate) mod tests {
             })
             .await;
         let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component, held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component, held, opened);
         (Arc::new(runtime), handle, temp, pause)
     }
 
@@ -13621,7 +13729,14 @@ pub(crate) mod tests {
         if panic_start {
             component.panic_next_v2.store(true, Ordering::Release);
         }
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(
+            handle.id.clone(),
+            handle.clone(),
+            component.clone(),
+            held,
+            opened,
+        );
         (runtime, component, handle, temp)
     }
 
@@ -13777,7 +13892,14 @@ pub(crate) mod tests {
             })
             .await;
         let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(
+            handle.id.clone(),
+            handle.clone(),
+            component.clone(),
+            held,
+            opened,
+        );
         tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
             .await
             .expect("the parked invoke reaches the bridge");
@@ -13841,7 +13963,14 @@ pub(crate) mod tests {
             })
             .await;
         let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(
+            handle.id.clone(),
+            handle.clone(),
+            component.clone(),
+            held,
+            opened,
+        );
         tokio::time::timeout(std::time::Duration::from_secs(2), hold.0.notified())
             .await
             .expect("start did not reach the publish gap");

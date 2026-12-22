@@ -1753,6 +1753,11 @@ async fn start_agent(
         ))
         .into());
     }
+    // The row says how far the start got. What the agent's program then does
+    // is not known here; its end has a row of its own.
+    let mut reason = agent_start_reason(&request.agent_id, &launch, &host, &host_sha256, None);
+    let ready = started.status == crate::runtime::CAPSULE_RUNNING;
+    reason["reached"] = if ready { "ready to run" } else { "starting" }.into();
     if let Err(audit_error) = append_agent_lifecycle_audit(
         &state.data_dir,
         "agent.start.completed",
@@ -1763,7 +1768,7 @@ async fn start_agent(
             session_id: Some(&started.session_id),
         },
         "ok",
-        agent_start_reason(&request.agent_id, &launch, &host, &host_sha256, None),
+        reason,
     ) {
         // The launch succeeded and the completion row was not stored. The
         // settle stop ends only the session this Start made, named by

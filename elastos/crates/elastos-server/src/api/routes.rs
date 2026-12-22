@@ -682,12 +682,17 @@ pub async fn launch_capsule(
             ));
         };
         return match runtime.reuse_documents_resident(launcher).await {
-            Ok(Some(info)) => Ok(Json(LaunchResponse {
-                id: info.id.clone(),
-                name: info.name,
-                status: info.status,
-                session_id: info.session_id,
-            })),
+            Ok(Some(info)) => {
+                // Nothing is awaited between the join and this hold.
+                let opened = runtime.launch(&info.id).opened().await;
+                let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+                Ok(Json(LaunchResponse {
+                    id: info.id.clone(),
+                    name: info.name,
+                    status: joined_status(opened, info.status),
+                    session_id: info.session_id,
+                }))
+            }
             Ok(None) => Err((
                 StatusCode::BAD_REQUEST,
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
@@ -699,57 +704,70 @@ pub async fn launch_capsule(
     // bridge an agent's own id, and from the bytes admission walked. Every
     // other launch is exactly as it was.
     //
-    // A component answers at admission with a `starting` entry and its
-    // session. The worker changes it to `running` on `started`, and records
-    // the status and cause when the guest ends.
-    let started = match admission {
-        Some(admission) => {
-            let (agent_id, owner, host_cid, launch_id, expires_at) =
-                agent_audit.as_ref().expect("agent admission has a grant");
-            runtime
-                .start_agent_once(
-                    path,
-                    admission,
-                    crate::runtime::AgentStartFacts {
-                        agent_id,
-                        owner,
-                        host_cid,
-                        launch_id,
-                        expires_at: *expires_at,
-                        data_dir: data_dir
-                            .as_deref()
-                            .expect("an admitted agent launch has this Home's data directory"),
-                    },
-                )
-                .await
-        }
-        None => {
-            runtime
-                .start_local_with_signer(
-                    path,
-                    vec![],
-                    launcher,
-                    grant_name.as_deref(),
-                    document_uri
-                        .map(LaunchInput::Document)
-                        .or_else(|| req.launch_selector.map(LaunchInput::Selector)),
-                )
-                .await
-        }
-    };
+    // A component is listed at admission with a `starting` entry and its
+    // session. The worker changes it to `running` on `started`, which this
+    // launch waits for, and records the status and cause when the guest ends.
+    let path = path.to_owned();
+    let (starting, audit) = (runtime.clone(), agent_audit.clone());
+    let started = whole_start(async move {
+        let runtime = starting;
+        let started = match admission {
+            Some(admission) => {
+                let (agent_id, owner, host_cid, launch_id, expires_at) =
+                    audit.as_ref().expect("agent admission has a grant");
+                runtime
+                    .start_agent_once(
+                        &path,
+                        admission,
+                        crate::runtime::AgentStartFacts {
+                            agent_id,
+                            owner,
+                            host_cid,
+                            launch_id,
+                            expires_at: *expires_at,
+                            data_dir: data_dir
+                                .as_deref()
+                                .expect("an admitted agent launch has this Home's data directory"),
+                        },
+                    )
+                    .await
+            }
+            None => {
+                runtime
+                    .start_local_with_signer(
+                        &path,
+                        vec![],
+                        launcher,
+                        grant_name.as_deref(),
+                        document_uri
+                            .map(LaunchInput::Document)
+                            .or_else(|| req.launch_selector.map(LaunchInput::Selector)),
+                    )
+                    .await
+            }
+        };
+        started.map(|(handle, signer)| {
+            let launch = runtime.launch(&handle.id.0);
+            (handle, signer, launch)
+        })
+    })
+    .await?;
 
     match started {
-        Ok((handle, signer)) => {
+        Ok((handle, signer, launch)) => {
+            // Nothing is told, recorded or signed as started before it is ready.
+            let opened = launch.opened().await;
+            let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             if let crate::runtime::Signer::Reused(status) = signer {
                 return Ok(Json(LaunchResponse {
                     id: handle.id.0.clone(),
                     name: handle.manifest.name,
-                    status,
+                    status: joined_status(opened, status),
                     session_id: handle.id.0,
                 }));
             }
             let status = if handle.manifest.is_component_capsule() {
-                crate::runtime::CAPSULE_STARTING
+                opened
             } else {
                 "launched"
             };
@@ -794,6 +812,25 @@ pub async fn launch_capsule(
             Err((StatusCode::CONFLICT, message))
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+/// Runs a start to its end, also when its request goes away meanwhile. Then the
+/// hold in its result is dropped here, and that ends an app nobody waits for.
+pub(crate) async fn whole_start<T: Send + 'static>(
+    start: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
+    let started = tokio::spawn(start).await;
+    started.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+/// What a launch says of an app that was already there. If that one was still
+/// starting, this launch has waited for it.
+fn joined_status(opened: &'static str, then: String) -> String {
+    if opened == crate::runtime::CAPSULE_RUNNING {
+        opened.into()
+    } else {
+        then
     }
 }
 
@@ -1472,18 +1509,25 @@ pub async fn resident_launch(
         super::gateway::require_internal_shell_resident_principal(&data_dir, &headers, &req.cid)
             .map_err(|err| (StatusCode::FORBIDDEN, err.to_string()))?;
     let owner = principal.principal_str().to_string();
-    let (handle, accepted) = runtime
-        .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
-        .await
-        .map_err(|err| match err {
-            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
-                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
-            }
-            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
-                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
-            }
-            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
-        })?;
+    let (starting, cid) = (runtime.clone(), req.cid.clone());
+    let (handle, accepted, launch) = whole_start(async move {
+        let started = starting.start_resident_by_bundle(&data_dir, &cid, Some(principal));
+        let (handle, accepted) = started.await?;
+        let launch = starting.launch(&handle.id.0);
+        Ok((handle, accepted, launch))
+    })
+    .await?
+    .map_err(|err| match err {
+        crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
+            (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+        }
+        crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
+            (StatusCode::BAD_REQUEST, "cid_mismatch".into())
+        }
+        err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
+    })?;
+    let opened = launch.opened().await;
+    let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
     audit_log.emit(AuditEvent::CapsuleLaunch {
         timestamp: SecureTimestamp::now(),
         capsule_id: handle.id.0.clone(),
@@ -1499,7 +1543,7 @@ pub async fn resident_launch(
     Ok(Json(LaunchResponse {
         id: handle.id.0.clone(),
         name: handle.manifest.name,
-        status: crate::runtime::CAPSULE_STARTING.into(),
+        status: opened.into(),
         session_id: handle.id.0,
     }))
 }
