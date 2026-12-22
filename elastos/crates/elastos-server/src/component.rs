@@ -30,6 +30,14 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:messaging/inbox@0.1.0",
 ];
 
+/// The proof interface is separate from the free Bus world. Its core module
+/// exposes only what wit-bindgen makes of `holder` and the asynchronous `check`.
+pub const ELASTOS_ACCESS_IMPORT: &str = "elastos:access/proof@0.1.0";
+const ACCESS_CORE_BUILTINS: &[(&str, &str)] = &[
+    (ELASTOS_ACCESS_IMPORT, "holder"),
+    (ELASTOS_ACCESS_IMPORT, "[async-lower]check"),
+];
+
 /// Exact core builtins for the generated Bus v2 async guest, by module and name.
 /// wit-component 0.254.2 `src/dummy.rs:423-438` supplies the root names;
 /// wit-bindgen 0.60 `src/interface.rs:732-745` supplies the lifecycle stream
@@ -198,7 +206,7 @@ pub(crate) fn validate_component_imports_for_manifest(
     if contract == ELASTOS_BUS_V1_CONTRACT {
         enforce_bus_v1_sunset_for_today()?;
     }
-    validate_component_imports_for_contract(bytes, contract)
+    validate_imports(bytes, contract, manifest.access.is_some())
 }
 
 fn validate_modular_component_imports(
@@ -217,12 +225,20 @@ fn validate_modular_component_imports(
         }
     }
     let allowed: Vec<_> = names.iter().map(String::as_str).collect();
-    check_imports(bytes, &allowed, true, true)
+    check_imports(bytes, &allowed, true, true, false)
 }
 
 pub fn validate_component_imports_for_contract(
     bytes: &[u8],
     contract: &str,
+) -> std::result::Result<(), String> {
+    validate_imports(bytes, contract, false)
+}
+
+fn validate_imports(
+    bytes: &[u8],
+    contract: &str,
+    has_access: bool,
 ) -> std::result::Result<(), String> {
     let allowed = match contract {
         ELASTOS_BUS_V1_CONTRACT => ALLOWED_BUS_IMPORTS,
@@ -245,7 +261,8 @@ pub fn validate_component_imports_for_contract(
         return Err("component mixes Bus v1 and Bus v2 imports".to_string());
     }
 
-    check_imports(bytes, allowed, contract == ELASTOS_BUS_V2_CONTRACT, false)
+    let v2 = contract == ELASTOS_BUS_V2_CONTRACT;
+    check_imports(bytes, allowed, v2, false, v2 && has_access)
 }
 
 fn check_imports(
@@ -253,6 +270,7 @@ fn check_imports(
     allowed: &[&str],
     v2: bool,
     modular: bool,
+    paid_v2: bool,
 ) -> std::result::Result<(), String> {
     let mut depth = 0usize;
     let mut lifecycle = false;
@@ -301,11 +319,14 @@ fn check_imports(
                         }
                         continue;
                     }
-                    if !allowed.contains(&name) {
+                    if !(allowed.contains(&name) || paid_v2 && name == ELASTOS_ACCESS_IMPORT) {
+                        let mut interfaces = allowed.join(", ");
+                        if paid_v2 {
+                            interfaces.push_str(", ");
+                            interfaces.push_str(ELASTOS_ACCESS_IMPORT);
+                        }
                         return Err(format!(
-                            "component import \"{}\" is not allowed; allowed imports: {}",
-                            name,
-                            allowed.join(", ")
+                            "component import \"{name}\" is not allowed; allowed imports: {interfaces}"
                         ));
                     }
                     if !matches!(import.ty, ComponentTypeRef::Instance(_)) {
@@ -361,8 +382,23 @@ fn check_imports(
                     let import = import.map_err(|err| {
                         format!("failed to parse component core import section: {err}")
                     })?;
-                    let builtins = if v2 { ALLOWED_V2_CORE_BUILTINS } else { &[] };
-                    validate_core_import(import.module, import.name, allowed, builtins, modular)?;
+                    // Keep proof operations out of the module-wide Bus allowlist.
+                    let builtins = if paid_v2 && import.module == ELASTOS_ACCESS_IMPORT {
+                        ACCESS_CORE_BUILTINS
+                    } else if v2 {
+                        ALLOWED_V2_CORE_BUILTINS
+                    } else {
+                        &[]
+                    };
+                    validate_core_import(import.module, import.name, allowed, builtins, modular)
+                        .map_err(|err| {
+                            match err.strip_suffix("use elastos:bus component imports only") {
+                                Some(reason) if paid_v2 => format!(
+                                "{reason}use elastos:bus component imports or the proof interface"
+                            ),
+                                _ => err,
+                            }
+                        })?;
                 }
             }
             Payload::CustomSection(section) if section.name() == MODULE_RECORD_SECTION => {
@@ -1657,6 +1693,164 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    fn paid_v2_manifest() -> CapsuleManifest {
+        let mut manifest: CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v2/capsule.json"
+        ))
+        .unwrap();
+        manifest.access = Some(elastos_common::AccessPolicy {
+            chain: "base-mainnet".into(),
+            contract: format!("0x{}", "ab".repeat(20)),
+            item_id: "7".into(),
+        });
+        manifest.validate().unwrap();
+        manifest
+    }
+
+    #[test]
+    fn access_proof_requires_a_paid_bus_v2_manifest() {
+        let name = "elastos:access/proof@0.1.0";
+        let wasm = wat_imports(&[name]);
+        let mut manifest = paid_v2_manifest();
+        assert_eq!(
+            validate_component_imports_for_manifest(&wasm, &manifest),
+            Ok(())
+        );
+
+        let refusal = |allowed: &[&str]| {
+            format!(
+                "component import \"{name}\" is not allowed; allowed imports: {}",
+                allowed.join(", ")
+            )
+        };
+        manifest.access = None;
+        manifest.validate().unwrap();
+        assert_eq!(
+            validate_component_imports_for_manifest(&wasm, &manifest),
+            Err(refusal(ALLOWED_BUS_V2_IMPORTS))
+        );
+        assert_eq!(
+            validate_component_imports_for_contract(&wasm, ELASTOS_BUS_V2_CONTRACT),
+            Err(refusal(ALLOWED_BUS_V2_IMPORTS))
+        );
+        elastos_common::with_utc_ymd_override("2027-03-30", || {
+            for contract in [Some(ELASTOS_BUS_V1_CONTRACT), None] {
+                for mut v1 in [bus_manifest(contract), paid_v2_manifest()] {
+                    v1.bus_contract = contract.map(String::from);
+                    assert_eq!(
+                        validate_component_imports_for_manifest(&wasm, &v1),
+                        Err(refusal(ALLOWED_BUS_IMPORTS))
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn access_proof_requires_the_exact_interface_instance() {
+        let paid = paid_v2_manifest();
+        let wrong_kind = component_with_imports(&[(
+            "elastos:access/proof@0.1.0",
+            EncodedComponentTypeRef::Func(0),
+        )]);
+        assert_eq!(
+            validate_component_imports_for_manifest(&wrong_kind, &paid).unwrap_err(),
+            "component import \"elastos:access/proof@0.1.0\" must be an interface instance import"
+        );
+        for name in [
+            "ELASTOS:ACCESS/PROOF@0.1.0",
+            "elastos:access/Proof@0.1.0",
+            "elastos:access/proofs@0.1.0",
+            "elastos:access/proofCheck@0.1.0",
+            "elastos:access/proof@0.1.1",
+            "elastos:access/proof@0.1.0?",
+            "elastos:access/proof@0.1.0#",
+            "elastos:access//proof@0.1.0",
+            "elastos:access/./proof@0.1.0",
+            "elastos:access/../proof@0.1.0",
+            "[::1]",
+            "",
+        ] {
+            let wasm = component_with_imports(&[(name, EncodedComponentTypeRef::Instance(0))]);
+            assert_eq!(
+                validate_component_imports_for_manifest(&wasm, &paid).unwrap_err(),
+                format!(
+                    "component import \"{name}\" is not allowed; allowed imports: {}, elastos:access/proof@0.1.0",
+                    ALLOWED_BUS_V2_IMPORTS.join(", ")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn access_proof_core_import_requires_the_exact_paid_async_lower() {
+        let module = "elastos:access/proof@0.1.0";
+        let core = |module: &str, name: &str| {
+            wat::parse_str(format!(
+                r#"(component (core module (import "{module}" "{name}" (func))))"#
+            ))
+            .unwrap()
+        };
+        let check = "[async-lower]check";
+        let wasm = core(module, check);
+        let paid = paid_v2_manifest();
+        for wasm in [&wasm, &core(module, "holder")] {
+            assert_eq!(validate_component_imports_for_manifest(wasm, &paid), Ok(()));
+        }
+        for (module, name) in [
+            (module, "Holder"),
+            (module, "holders"),
+            (module, "[async-lower]holder"),
+            ("elastos:access/proof@0.1.1", "holder"),
+            (module, "check"),
+            (module, "[async-lower]Check"),
+            (module, "[async-lower]checks"),
+            (module, "[async-lower]check-now"),
+            ("elastos:access/proof@0.1.1", check),
+            ("elastos:access/proofs@0.1.0", check),
+        ] {
+            assert_eq!(
+                validate_component_imports_for_manifest(&core(module, name), &paid).unwrap_err(),
+                format!("component core module import \"{module}::{name}\" is not allowed; use elastos:bus component imports or the proof interface")
+            );
+        }
+        let refusal = format!("component core module import \"{module}::{check}\" is not allowed; use elastos:bus component imports only");
+        let free = bus_manifest(Some(ELASTOS_BUS_V2_CONTRACT));
+        assert_eq!(
+            validate_component_imports_for_manifest(&wasm, &free).unwrap_err(),
+            refusal
+        );
+        assert_eq!(
+            validate_component_imports_for_contract(&wasm, ELASTOS_BUS_V2_CONTRACT).unwrap_err(),
+            refusal
+        );
+        let mut v1 = paid;
+        v1.bus_contract = Some(ELASTOS_BUS_V1_CONTRACT.into());
+        elastos_common::with_utc_ymd_override("2027-03-30", || {
+            assert_eq!(
+                validate_component_imports_for_manifest(&wasm, &v1).unwrap_err(),
+                refusal
+            );
+        });
+    }
+
+    #[test]
+    fn access_proof_keeps_bus_v2_builtins_and_forbidden_import_checks() {
+        let paid = paid_v2_manifest();
+        let module = "elastos:access/proof@0.1.0";
+        let guest = v2_generated_shape(36, &[(module, "[async-lower]check")]);
+        assert_eq!(
+            validate_component_imports_for_manifest(&guest, &paid),
+            Ok(())
+        );
+
+        let forbidden = v2_generated_shape(36, &[(module, "fd_read")]);
+        assert_eq!(
+            validate_component_imports_for_manifest(&forbidden, &paid).unwrap_err(),
+            "component core module import \"elastos:access/proof@0.1.0::fd_read\" is forbidden"
+        );
+    }
+
     #[test]
     fn validate_component_imports_for_manifest_admits_bus_v1_before_removal_and_refuses_on_or_after(
     ) {
@@ -1879,6 +2073,31 @@ mod tests {
             let bytes = wat::parse_str(source.replace("$requested", &len.to_string())).unwrap();
             validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT).unwrap();
         }
+    }
+
+    /// The committed paid app is the program its policy lets in. Without the
+    /// policy the same bytes are refused for the proof interface by name.
+    #[test]
+    fn the_built_paid_fixture_needs_its_policy_to_pass_import_check() {
+        let wasm = include_bytes!(
+            "../../../tests/fixtures/components/bus-v2-paid/bus-v2-paid.component.wasm"
+        );
+        let mut manifest: CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v2-paid/capsule.json"
+        ))
+        .unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(
+            validate_component_imports_for_manifest(wasm, &manifest),
+            Ok(())
+        );
+        manifest.access = None;
+        manifest.validate().unwrap();
+        let refusal = validate_component_imports_for_manifest(wasm, &manifest).unwrap_err();
+        assert!(
+            refusal.starts_with("component import \"elastos:access/proof@0.1.0\" is not allowed"),
+            "{refusal}"
+        );
     }
 
     #[test]

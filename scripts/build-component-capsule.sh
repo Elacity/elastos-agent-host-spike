@@ -126,6 +126,8 @@ CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
 COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    # The v2 encoder accepts the optional proof interface. Runtime checks
+    # manifest.access at admission. Both kinds of guest pin the same Bus WIT.
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
 fi
 if [[ -n "$sign_file" ]]; then

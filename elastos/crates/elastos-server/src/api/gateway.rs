@@ -214,9 +214,12 @@ use gateway_esp::*;
 use gateway_home_external_link::*;
 #[cfg(test)]
 pub(crate) use gateway_home_runtime::end_open_removals;
-pub(crate) use gateway_home_runtime::is_wallet_connector_capsule_id;
 pub use gateway_home_runtime::record_home_revocations;
 use gateway_home_runtime::*;
+pub(in crate::api) use gateway_home_runtime::{
+    finish_home_launch, home_launch_client, launch_unconfirmed, mark_home_launch_dispatched,
+};
+pub(crate) use gateway_home_runtime::{is_wallet_connector_capsule_id, HOME_LAUNCH_LIMIT};
 use gateway_home_shared_content::*;
 use gateway_onchain_directory::*;
 pub(crate) use gateway_walletconnect::clear_principal_storage as clear_walletconnect_principal_storage;

@@ -997,12 +997,44 @@ pub struct HomeLaunchContentRequest {
     cid: String,
 }
 
-pub(crate) const CAPSULE_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(70);
+/// Runtime's answer to one launch request. The request has no limit of its
+/// own: `finish_home_launch` ends the whole launch. A Runtime that never got
+/// the request is not running; after that a lost answer decides nothing.
+async fn launch_answer(
+    request: reqwest::RequestBuilder,
+) -> Result<(StatusCode, Option<axum::http::HeaderValue>, Bytes), (StatusCode, String)> {
+    let lost = |error: reqwest::Error| match error.is_connect() {
+        true => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local runtime is not running".to_string(),
+        ),
+        false => (StatusCode::GATEWAY_TIMEOUT, "launch_unconfirmed".into()),
+    };
+    let request = request.timeout(super::gateway::HOME_LAUNCH_LIMIT);
+    super::gateway::mark_home_launch_dispatched();
+    let answer = request.send().await.map_err(lost)?;
+    let status = answer.status();
+    let content_type = answer.headers().get("content-type").cloned();
+    let bytes = answer.bytes().await.map_err(lost)?;
+    // A body without a stated length can end anywhere and still look whole.
+    let cut = |error: serde_json::Error| error.is_eof();
+    if status == StatusCode::OK && serde_json::from_slice::<Value>(&bytes).is_err_and(cut) {
+        return Err((StatusCode::GATEWAY_TIMEOUT, "launch_unconfirmed".into()));
+    }
+    Ok((status, content_type, bytes))
+}
 
-pub(crate) fn capsule_launch_client_builder() -> reqwest::ClientBuilder {
-    crate::tls_provider::reqwest_client_builder()
-        .timeout(CAPSULE_LAUNCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
+/// Whether an answer of Runtime's names the app it started.
+fn names_the_app(bytes: &[u8]) -> bool {
+    let answer = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    answer["id"].as_str().is_some_and(|id| !id.is_empty())
+}
+
+fn launch_refusal((status, text): (StatusCode, String)) -> Response {
+    match status {
+        StatusCode::GATEWAY_TIMEOUT => super::gateway::launch_unconfirmed().into_response(),
+        _ => (status, text).into_response(),
+    }
 }
 
 /// Start one staged resident for the human Home owner.
@@ -1030,39 +1062,42 @@ pub async fn home_launch_resident(
         Ok(grant) => grant,
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
-    let result = async {
+    let launch = async {
         crate::runtime_control::ensure_runtime_for_home(&state.data_dir).await?;
         let coords = load_live_runtime_coords(&state.data_dir)
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-        let client = capsule_launch_client_builder().build()?;
+        let client = super::gateway::home_launch_client()?;
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;
-        let answer = client
+        let request = client
             .post(format!("{}/api/launch/resident", coords.api_url))
             .bearer_auth(shell)
             .header("x-elastos-home-token", grant)
-            .json(&json!({"cid": request.cid}))
-            .send()
-            .await?;
-        let status = answer.status();
-        let content_type = answer.headers().get("content-type").cloned();
-        let bytes = answer.bytes().await?;
+            .json(&json!({"cid": request.cid}));
+        let (status, content_type, bytes) = match launch_answer(request).await {
+            Ok(answer) => answer,
+            Err(refusal) => return Ok(launch_refusal(refusal)),
+        };
+        if status == StatusCode::OK && !names_the_app(&bytes) {
+            return Ok(super::gateway::launch_unconfirmed().into_response());
+        }
         let mut response = (status, bytes).into_response();
         if let Some(content_type) = content_type {
             response.headers_mut().insert("content-type", content_type);
         }
         Ok::<_, anyhow::Error>(response)
-    }
-    .await;
-    result.unwrap_or_else(|_| {
-        (
+    };
+    match super::gateway::finish_home_launch(async { Ok(launch.await) }).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "runtime resident launch unavailable",
         )
-            .into_response()
-    })
+            .into_response(),
+        Err(late) => late.into_response(),
+    }
 }
 
 /// What the Runtime's open answers.
@@ -1090,9 +1125,11 @@ pub async fn home_launch_content(
         Ok(context) => context,
         Err(err) => return viewer_error_response(err),
     };
-    let opened = match open_at_runtime(&state.data_dir, &context, &request.cid).await {
-        Ok(opened) => opened,
-        Err((status, refusal)) => return (status, refusal).into_response(),
+    let launch = async { Ok(open_at_runtime(&state.data_dir, &context, &request.cid).await) };
+    let opened = match super::gateway::finish_home_launch(launch).await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(refusal)) => return launch_refusal(refusal),
+        Err(late) => return late.into_response(),
     };
     let token = match issue_launch_page_token(
         &state.data_dir,
@@ -1131,8 +1168,7 @@ async fn open_at_runtime(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| unavailable("local runtime is not running"))?;
-    let client = capsule_launch_client_builder()
-        .build()
+    let client = super::gateway::home_launch_client()
         .map_err(|_| unavailable("runtime client unavailable"))?;
     let shell =
         gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
@@ -1141,17 +1177,14 @@ async fn open_at_runtime(
     let grant =
         issue_home_projection_launch_token_with_context(data_dir, "home", "home-shell", context)
             .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let answer = client
+    let request = client
         .post(format!("{}/api/launch/open", coords.api_url))
         .header(axum::http::header::AUTHORIZATION, format!("Bearer {shell}"))
         .header("x-elastos-home-token", grant)
-        .json(&json!({ "cid": cid }))
-        .send()
-        .await
-        .map_err(|_| unavailable("runtime open failed"))?;
-    let status = StatusCode::from_u16(answer.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        .json(&json!({ "cid": cid }));
+    let (status, _, bytes) = launch_answer(request).await?;
     if status != StatusCode::OK {
-        let refusal = answer.text().await.unwrap_or_default();
+        let refusal = String::from_utf8_lossy(&bytes).into_owned();
         return Err((status, refusal));
     }
     let odd = || {
@@ -1160,7 +1193,7 @@ async fn open_at_runtime(
             "runtime open answered oddly".to_string(),
         )
     };
-    let opened = answer.json::<RuntimeOpened>().await.map_err(|_| odd())?;
+    let opened: RuntimeOpened = serde_json::from_slice(&bytes).map_err(|_| odd())?;
     // Only an answer of the right shape is used for a token and an address: a
     // launch id of 32 hex, one plain page name, a plain entrypoint path.
     let launch_id = opened.id.len() == 32 && opened.id.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -1780,5 +1813,68 @@ mod r8d_passkey_rows {
             "capsules/archive-manager/capsule.json",
             "components.json",
         ]);
+    }
+}
+
+#[cfg(test)]
+mod launch_answer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_lost_launch_answer_is_neither_a_failure_nor_a_success() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let client = super::super::gateway::home_launch_client().unwrap();
+        let ask = || launch_answer(client.post(&url).body("one launch"));
+        // Bound but not listening: Runtime never got the request.
+        let refused = ask().await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+        // Once a request went out, the end of the budget is "not confirmed".
+        let late = super::super::gateway::finish_home_launch::<()>(async {
+            let _ = ask().await;
+            tokio::time::pause();
+            std::future::pending().await
+        });
+        assert_eq!(late.await.unwrap_err().0, StatusCode::GATEWAY_TIMEOUT);
+        tokio::time::resume();
+
+        let listener = socket.listen(1).unwrap();
+        for (answer, status) in [
+            ("", None),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{", None),
+            ("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{", None),
+            ("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", None),
+            (
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno",
+                Some(403),
+            ),
+        ] {
+            let runtime = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), b'P');
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+                while stream.read_u8().await.is_ok() {}
+            };
+            match (tokio::join!(ask(), runtime).0, status) {
+                (Ok((got, _, bytes)), Some(want)) => {
+                    assert_eq!((got.as_u16(), &bytes[..]), (want, &b"no"[..]));
+                }
+                (Err(lost), None) => {
+                    let lost = launch_refusal(lost);
+                    assert_eq!(lost.status(), StatusCode::GATEWAY_TIMEOUT);
+                    let body = axum::body::to_bytes(lost.into_body(), 1024).await.unwrap();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["code"], "launch_unconfirmed");
+                }
+                (got, _) => panic!("{answer:?}: {}", got.is_ok()),
+            }
+        }
+        assert!(names_the_app(br#"{"id":"component-1"}"#));
+        for nameless in ["{", "{}", r#"{"id":""}"#, r#"{"id":7}"#, "[]", ""] {
+            assert!(!names_the_app(nameless.as_bytes()), "{nameless}");
+        }
     }
 }

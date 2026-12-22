@@ -14,7 +14,7 @@ use elastos_runtime::primitives::SecureTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::resource_bridge::BridgePrincipal;
-use crate::runtime::{LaunchInput, Runtime};
+use crate::runtime::{LaunchError, LaunchInput, Runtime};
 
 const SERVER_VERSION: &str = env!("ELASTOS_VERSION");
 
@@ -893,6 +893,7 @@ pub async fn launch_capsule(
                     },
                 )
                 .await
+                .map_err(LaunchError::Other)
         }
         None => {
             runtime
@@ -957,14 +958,119 @@ pub async fn launch_capsule(
                 session_id: handle.id.0,
             }))
         }
-        Err(elastos_common::ElastosError::InvalidManifest(message))
+        Err(LaunchError::Other(elastos_common::ElastosError::InvalidManifest(message)))
             if message == crate::runtime::Runtime::AGENT_STOPPING
                 || message == crate::runtime::Runtime::AGENT_ALREADY_RUNNING
                 || message == crate::resource_bridge::PLAN_WAIT_FULL =>
         {
             Err((StatusCode::CONFLICT, message))
         }
-        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+        Err(e) => {
+            if let Some(refusal) = launch_access_http_refusal(&e) {
+                return Err(refusal);
+            }
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
+    }
+}
+
+fn launch_access_http_refusal(err: &LaunchError) -> Option<(StatusCode, String)> {
+    let LaunchError::Access(denial) = err else {
+        return None;
+    };
+    let status = if crate::runtime::access_check_unavailable(denial) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    Some((status, format!("{}: {denial}", denial.code())))
+}
+
+fn resident_launch_refusal(err: crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
+    match err {
+        crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
+            (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+        }
+        crate::bundle_admission::BundleRefusal::NotActiveVersion => {
+            (StatusCode::FORBIDDEN, err.to_string())
+        }
+        crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
+            (StatusCode::BAD_REQUEST, "cid_mismatch".into())
+        }
+        crate::bundle_admission::BundleRefusal::AccessDenied(_) => {
+            (StatusCode::FORBIDDEN, err.to_string())
+        }
+        crate::bundle_admission::BundleRefusal::AccessUnavailable(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+        }
+        err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
+    }
+}
+
+#[cfg(test)]
+mod access_http_refusal_tests {
+    use super::*;
+    use crate::access_gate::AccessDenial;
+    use crate::runtime::{bundle_access_refusal, elastos_access_error};
+    use elastos_common::ElastosError;
+
+    #[test]
+    fn launch_and_resident_map_paid_refusals_to_403_and_503() {
+        use AccessDenial::*;
+        use StatusCode as Http;
+        for (denial, status) in [
+            (PrincipalRequired, Http::FORBIDDEN),
+            (NoVerifiedWallet, Http::FORBIDDEN),
+            (OwnershipDenied, Http::FORBIDDEN),
+            (NotConfigured, Http::SERVICE_UNAVAILABLE),
+            (
+                UnsupportedChain("base-mainnet".into()),
+                Http::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Unavailable("node A: busy 🔄".into()),
+                Http::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let text = denial.to_string();
+            let code = if status == Http::FORBIDDEN {
+                "access_denied"
+            } else {
+                "access_unavailable"
+            };
+            let err = LaunchError::Access(denial.clone());
+            assert_eq!(
+                launch_access_http_refusal(&err),
+                Some((status, format!("{}: {text}", denial.code())))
+            );
+            let answer = launch_access_http_refusal(&err).unwrap().1;
+            assert_eq!(AccessDenial::code_of(&answer), Some(denial.code()));
+            assert_eq!(AccessDenial::code_of(&text), None);
+            let common = elastos_access_error(denial.clone());
+            assert_eq!(err.to_string(), common.to_string());
+            assert!(match common {
+                ElastosError::PermissionDenied(msg) => status == Http::FORBIDDEN && msg == text,
+                ElastosError::Compute(msg) => status == Http::SERVICE_UNAVAILABLE && msg == text,
+                _ => false,
+            });
+            let refusal = bundle_access_refusal(denial);
+            assert_eq!(refusal.code(), code);
+            assert_eq!(
+                resident_launch_refusal(refusal),
+                (status, format!("{code}: {text}"))
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_compute_error_is_not_a_paid_refusal() {
+        for error in [
+            ElastosError::Compute("busy".into()),
+            ElastosError::Compute(AccessDenial::Unavailable("other task".into()).to_string()),
+            ElastosError::PermissionDenied(AccessDenial::OwnershipDenied.to_string()),
+        ] {
+            assert_eq!(launch_access_http_refusal(&LaunchError::Other(error)), None);
+        }
     }
 }
 
@@ -1655,18 +1761,7 @@ pub async fn resident_launch(
     let (handle, accepted) = runtime
         .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
         .await
-        .map_err(|err| match err {
-            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
-                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
-            }
-            err @ crate::bundle_admission::BundleRefusal::NotActiveVersion => {
-                (StatusCode::FORBIDDEN, err.to_string())
-            }
-            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
-                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
-            }
-            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
-        })?;
+        .map_err(resident_launch_refusal)?;
     audit_log.emit(AuditEvent::CapsuleLaunch {
         timestamp: SecureTimestamp::now(),
         capsule_id: handle.id.0.clone(),

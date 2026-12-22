@@ -482,6 +482,34 @@ fn assert_ran(home: &Path, cid: &str, name: &str) {
     );
 }
 
+/// `run --bundle` has no signed-in person and starts no resident, so it never
+/// runs a paid app. The program here is no program, so a refusal that came
+/// after a load would name the load.
+#[cfg(unix)]
+#[test]
+fn paid_bundle_cli_is_refused_before_load() {
+    let key = SigningKey::from_bytes(&[71; 32]);
+    let (home, _) = trusted_home(&key);
+    let mut app: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    app["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
+    app["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+    app["access"] = serde_json::json!({
+        "chain":"base-mainnet", "contract":format!("0x{}", "ab".repeat(20)), "item_id":"7"
+    });
+    let source = folder(home.path(), &app.to_string());
+    fs::write(source.join("my-app.component.wasm"), b"not-valid-wasm").unwrap();
+    let staged = stage_signed(home.path(), &source, &key);
+    let cid = staged["cid"].as_str().unwrap();
+    let result = command(home.path(), &["run", "--bundle", cid]);
+    let output = text(&result);
+    assert!(!result.status.success(), "{output}");
+    let refusal = format!(
+        "bundle_start_failed: {}",
+        elastos_server::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert!(output.contains(&refusal), "{output}");
+}
+
 /// The installed `run --bundle` is a second process. It accepts the slot it
 /// staged, then refuses that same slot after one byte of the root changes.
 #[cfg(unix)]
