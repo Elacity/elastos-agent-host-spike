@@ -174,8 +174,13 @@ async fn a_development_home_gives_a_signed_app_its_part() {
     let helper = part("a");
     let component = loader_app(&helper, &publisher);
     let folder = app(&home, "dev", &component, &[("greeting.wasm", &helper)]);
-    // A development folder can hold anything else beside the app.
-    fs::create_dir(folder.join("src")).unwrap();
+    // A development folder is a whole project. What else it holds, here more
+    // than a bundle may have, is not read.
+    fs::create_dir(folder.join("target")).unwrap();
+    let other = fs::File::create(folder.join("target/build")).unwrap();
+    other
+        .set_len(BUNDLE_WALK_BUDGET.max_total_bytes + 1)
+        .unwrap();
     let start = || {
         let person = Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
         home.runtime

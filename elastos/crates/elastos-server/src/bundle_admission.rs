@@ -1311,17 +1311,53 @@ pub(crate) fn app_files(bundle: &CheckedBundle) -> AppFiles {
         .collect()
 }
 
-/// The same files of a development folder, which no start walks as a whole.
-/// A folder without them can hold anything else and is not walked here.
+/// The same files of a development folder. Such a folder holds a whole project,
+/// so nothing else in it is read. A file over its own limit is read one byte
+/// past it, which [`app_parts`] and the record check then refuse.
 pub(crate) fn development_app_files(folder: &Path) -> Result<AppFiles, BundleRefusal> {
-    let brings = [PARTS_FOLDER.trim_end_matches('/'), MODULE_RECORD_FILE];
-    if !brings
-        .iter()
-        .any(|name| folder.join(name).symlink_metadata().is_ok())
-    {
-        return Ok(Vec::new());
+    use std::io::Read;
+    let read = |path: &str, limit: usize| -> std::io::Result<Vec<u8>> {
+        let file = folder.join(path);
+        if !file.symlink_metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        let limit = limit as u64 + 1;
+        std::fs::File::open(file)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let store = |error: std::io::Error| BundleRefusal::Store(error.to_string());
+    let mut files = Vec::new();
+    match read(MODULE_RECORD_FILE, elastos_module_record::MAX_RECORD_BYTES) {
+        Ok(bytes) => files.push((MODULE_RECORD_FILE.to_string(), bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(store(error)),
     }
-    walk_folder(folder, BUNDLE_WALK_BUDGET).map(|walked| app_files(&walked.bundle))
+    let entries = match std::fs::read_dir(folder.join(PARTS_FOLDER)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(store(error)),
+    };
+    let mut left = elastos_module_record::MAX_DEPENDENCIES_BYTES;
+    for entry in entries {
+        let name = entry.map_err(store)?.file_name();
+        let name = name.to_string_lossy().into_owned();
+        let refused = |name: &str, why| BundleRefusal::Part {
+            name: name.to_string(),
+            why,
+        };
+        let path = format!("{PARTS_FOLDER}{name}");
+        let bytes = read(&path, elastos_module_record::MAX_DEPENDENCY_BYTES)
+            .map_err(|_| refused(&name, PartRefusal::BadFile))?;
+        left = left.checked_sub(bytes.len()).ok_or_else(|| {
+            let part = name.strip_suffix(".wasm").unwrap_or(&name);
+            refused(part, PartRefusal::TooLarge)
+        })?;
+        files.push((path, bytes));
+    }
+    Ok(files)
 }
 
 /// The parts a bundle brings, by name. Every file in the parts folder is a
