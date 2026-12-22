@@ -623,42 +623,35 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
     Ok(PrincipalRootScanMode::Readiness)
 }
 
-/// The scan before an update or an Undo moves files. Either can run from a
-/// terminal, in a process of its own that has no passphrase. A locked Home needs
-/// no key when every file is protected already; otherwise it goes no further.
-pub(super) fn preflight_for_update(
+/// The command that protects old files needs the key, which a locked Home has not.
+pub(crate) fn explain_locked_home(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<super::PrincipalRootMigrationRequiredV1>() {
+        return anyhow!("This Home is locked and some of its files are not protected yet. Open and unlock Home, save those files again, then try again.");
+    }
+    error
+}
+
+/// What an update or an Undo still has to protect. Either can run from a
+/// terminal, in a process of its own that has no passphrase. A locked Home then
+/// has to pass the same readiness check as at its start, with nothing left to do.
+pub(super) fn roots_to_protect(
     data_dir: &Path,
     declarations: &[PrincipalRootUpgradeDeclarationV1],
-) -> anyhow::Result<super::PrincipalRootUpgradePreflight> {
+) -> anyhow::Result<(Vec<String>, Vec<PrincipalRootMigrationPlanV1>)> {
     #[cfg(unix)]
     if archive_key_state(data_dir)?.locked {
-        let mode = readiness_scan_mode(data_dir)?;
-        let preflight =
-            super::preflight_declared_principal_root_upgrade(data_dir, declarations, mode)?;
-        anyhow::ensure!(
-            preflight.unencrypted.is_none(),
-            "This Home is locked and some of its files are not protected yet. Open and unlock Home, save those files again, then try again."
-        );
-        return Ok(preflight);
+        // The caller holds the locks that Home's own start check takes.
+        let notices = readiness_from_snapshot(data_dir, declarations, &verify_ready(data_dir)?)
+            .map_err(explain_locked_home)?;
+        return Ok((notices, Vec::new()));
     }
-    super::preflight_declared_principal_root_upgrade(
+    let preflight = super::preflight_declared_principal_root_upgrade(
         data_dir,
         declarations,
         PrincipalRootScanMode::Plan,
-    )
-}
-
-/// The same answer before anything is activated. An unlocked Home protects its
-/// remaining files later, once no other process can write them.
-#[cfg(unix)]
-pub(crate) fn locked_home_allows_update(
-    data_dir: &Path,
-    declarations: impl FnOnce() -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
-) -> anyhow::Result<()> {
-    if archive_key_state(data_dir)?.locked {
-        preflight_for_update(data_dir, &declarations()?)?;
-    }
-    Ok(())
+    )?;
+    let notices = preflight.notices.iter().map(ToString::to_string).collect();
+    Ok((notices, preflight.plans))
 }
 
 fn readiness_from_snapshot(
@@ -925,15 +918,10 @@ pub(crate) mod locked_startup {
                 || Ok(vec![declaration.clone()]),
             )
         };
-        locked_home_allows_update(&dir, || Ok(vec![declaration.clone()]))?;
         assert_eq!(update("first")?.status, "already_ready");
         std::fs::write(path.with_file_name("plain.md"), b"not protected")?;
-        for error in [
-            locked_home_allows_update(&dir, || Ok(vec![declaration.clone()])).unwrap_err(),
-            update("second").unwrap_err(),
-        ] {
-            assert!(error.to_string().contains("not protected yet"), "{error:#}");
-        }
+        let error = update("second").unwrap_err();
+        assert!(error.to_string().contains("not protected yet"), "{error:#}");
         assert!(!HomeKeyVault::is_unlocked(&dir));
         assert_eq!(std::fs::read_dir(dir.join("backups"))?.count(), 0);
         Ok(())

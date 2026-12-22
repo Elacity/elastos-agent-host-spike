@@ -10737,9 +10737,7 @@ where
         );
     }
 
-    let preflight = reads::preflight_for_update(data_dir, &declarations)?;
-    let notices: Vec<String> = preflight.notices.iter().map(ToString::to_string).collect();
-    let plans = preflight.plans;
+    let (notices, plans) = reads::roots_to_protect(data_dir, &declarations)?;
     if plans.is_empty() {
         return Ok(PrincipalRootUpgradeReceiptV1 {
             schema: PRINCIPAL_ROOT_UPGRADE_RECEIPT_SCHEMA.to_string(),

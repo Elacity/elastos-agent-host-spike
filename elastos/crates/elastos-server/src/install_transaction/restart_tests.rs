@@ -391,6 +391,16 @@ fn candidate_success_retains_verified_rollback_until_exact_generation_is_ready()
         .record_ready(&claim.generation, CANDIDATE_PID)
         .is_err());
     assert_eq!(fixture.snapshot(), before);
+    // A record that was not proven good counts as a start that failed.
+    writer.withdraw_ready().unwrap();
+    assert_eq!(
+        writer.restart_record().unwrap().phase,
+        RestartPhase::CandidateRunning
+    );
+    assert!(writer.finish_restart().is_err());
+    writer
+        .record_ready(&claim.generation, CANDIDATE_PID)
+        .unwrap();
     writer.finish_restart().unwrap();
 
     fixture.assert_release(&writer, false);

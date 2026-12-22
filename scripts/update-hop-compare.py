@@ -619,6 +619,7 @@ def run(config, output):
 
 
 CLI_MODE = "cli-install-update"
+CLI_BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
 CLI_REFUSALS = ("wrong-signer-head", "wrong-signer-release", "tampered-binary", "wrong-platform", "wrong-version")
 # A signed release whose components name a kind this Runtime does not know needs the
 # publisher's install command (#89); it is offered only to an installed Home.
@@ -970,7 +971,7 @@ def cli_admit(config, local_rehearsal=None):
         build = cli_json(cli_path(root, manifest["build"]))
         need(build["schema"] == "elastos.update-hop.build/v1" and build["status"] == "passed"
              and build["cleanup"]["passed"] and build["source"] == manifest["source"]
-             and build["command"] == ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"], "compiled CI hop provenance differs")
+             and build["command"] == CLI_BUILD_COMMAND, "compiled CI hop provenance differs")
         need(build.get("proof_scope", "ci-rehearsal") == scope, "compiled hop proof scope differs")
         if local_rehearsal is not None:
             need(build.get("reference") == local_rehearsal, "compiled local hop reference differs")
@@ -1250,7 +1251,7 @@ def cli_build_hop(root, runtime, previous, local_rehearsal=None, target_version=
     old.chmod(0o755)
     cli_native_executable(old, release_platform)
     processes = CliProcesses(root)
-    command = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
+    command = CLI_BUILD_COMMAND
     receipt = {"schema": "elastos.update-hop.build/v1", "source": source, "command": command,
                "target_version": new_version, "status": "failed"}
     if local_rehearsal is not None:
@@ -3501,9 +3502,13 @@ def cli_install_gateway(home_path, present):
     os.replace(partial, path)
 
 
+def cli_refusal_boundary(case):
+    return {"tampered-binary": "SHA-256", "wrong-platform": "platform", "wrong-version": "version",
+            CLI_INSTALLER_CASE: "installer"}.get(case, "sign")
+
+
 def cli_refusal(case, command, stdout, stderr, unchanged):
-    boundary = {"tampered-binary": "SHA-256", "wrong-platform": "platform", "wrong-version": "version",
-                CLI_INSTALLER_CASE: "installer"}.get(case, "sign")
+    boundary = cli_refusal_boundary(case)
     binary_started = any(label in stdout for label in ("Downloading binary", "Downloading ElastOS for"))
     components_started = any(label in stdout for label in ("Downloading components", "Downloading the update file list"))
     # An unavailable holder, invalid CID or an unrelated failure is not a refusal proof.
@@ -5243,6 +5248,107 @@ def cli_staged_inventory_file(path, inventory):
     return False
 
 
+def cli_exact(record, expected, label):
+    """Refuse a record with an unknown or missing field, or with a value other than the one it
+    must have. A function in `expected` tests a value that differs with each run."""
+    need(isinstance(record, dict), "missing " + label)
+    differs = sorted(set(record) ^ set(expected))
+    need(not differs, label + " has unknown or missing fields: " + ", ".join(map(str, differs)))
+    for key, wanted in expected.items():
+        value = record[key]
+        need(wanted(value) if callable(wanted) else type(value) is type(wanted) and value == wanted, label + " differs: " + str(key))
+
+
+def cli_check_exact_records(result, home, target, next_version):
+    """The start state, the builds, every command and the shutdown, field by field. The checks
+    before this one name what a person would miss; this one leaves no room for other evidence."""
+    def sha256(value):
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+    def text(value):
+        return isinstance(value, str) and value != ""
+
+    def count(value):
+        return type(value) is int and value >= 0
+
+    def process(value):
+        return isinstance(value, dict) and all(type(value.get(key)) is int and value[key] > 0 for key in ("pid", "group")) \
+            and text(value.get("start"))
+
+    def reply(code, **fields):
+        return {"exit": code, "timed_out": False, "pid": count, "elapsed_ms": count,
+                "stdout_sha256": sha256, "stderr_sha256": sha256, **fields}
+
+    def reaped(label):
+        return lambda value: cli_exact(value, {"passed": True, "errors": [], "remaining_pids": [], "ended": lambda row: isinstance(row, list),
+                                               "owned_processes": lambda row: isinstance(row, list)}, label) is None
+
+    pin, build, local = cli_previous_pin(), result["build"], result.get("proof_scope") == "local-rehearsal"
+    optional = {"target_version": target} if "target_version" in result else {}
+    cli_exact(result["previous_release"], {key: pin[key] for key in ("version", "release_cid", "release_sha256")}, "previous release")
+    cli_exact(build, {"schema": "elastos.update-hop.build/v1", "source": result["source"], "command": CLI_BUILD_COMMAND,
+                      "status": "passed", "cleanup": reaped("build cleanup"), **optional,
+                      **({"proof_scope": "local-rehearsal", "reference": result["reference"]} if local else {}),
+                      **dict.fromkeys(("old", "new", CLI_SYSTEM_PHASE), lambda row: isinstance(row, dict))}, "build record")
+    stamps = {"commit", "tree"}
+    for name, version, fields in (
+            ("old", pin["version"], {"release_sha256": pin["release_sha256"], "version_environment": None}),
+            ("new", target, {"version_environment": target}), (CLI_SYSTEM_PHASE, next_version, {"version_environment": next_version})):
+        cli_exact(build[name], {"version": version, "sha256": sha256, **fields, "source": result["source"] if name != "old" else (
+            lambda row: isinstance(row, dict) and set(row) == stamps and all(re.fullmatch("[0-9a-f]{40}", str(row[key])) for key in stamps))},
+            name + " build")
+        if name in result:
+            cli_exact(result[name], {"version": version, "source": build[name]["source"], "binary_sha256": build[name]["sha256"],
+                                     "version_environment": fields["version_environment"]}, name + " release")
+    need(len({build[name]["sha256"] for name in ("old", "new", CLI_SYSTEM_PHASE)}) == 3, "two builds are the same program")
+    # The Home that starts the journey: the pinned release, ready and healthy, and stopped cleanly at the end.
+    ended = dict.fromkeys(("reaped", "groups_absent", "ports_released", "locks_released", "coordinates_removed", "data_preserved"), True)
+    cli_exact(home, {"status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home",
+                     "authenticated_health": True, "home_url": "http://localhost:8090/home/",
+                     "api_url": lambda value: re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", str(value)) is not None,
+                     "generation": lambda value: re.fullmatch("[0-9a-f]{32}", str(value)) is not None,
+                     "controller": process, "host": process, "controller_sha256": build["old"]["sha256"],
+                     **dict.fromkeys(("controller_receipt_sha256", "gateway_coords_sha256", "home_sha256",
+                                      "controller_stdout_sha256", "controller_stderr_sha256"), sha256),
+                     "controller_exit": 0, "cleanup": {"controller_exit": 0, **ended},
+                     "desktop_opener": lambda row: isinstance(row, dict) and row.get("suppressed") is True,
+                     **dict.fromkeys(("interruption", "system", "undo", "post_update_rollback", "user_data_zero_loss", "v3_migration"),
+                                     lambda row: isinstance(row, dict))}, "initial Home")
+    undo, older = home["undo"], {"version": pin["version"], "head_cid": text, "release_files_unchanged": True, "home_kept": True}
+    # `elastos` ends a refusal with 1. A signal, a timeout or a crash is not a refusal.
+    cli_exact(undo["refused_plain_update"], reply(1, boundary="older than installed release"), "plain downgrade refusal")
+    cli_exact(undo["rollback"], reply(0), "Undo command")
+    cli_exact(undo["refused_pre_records"], reply(1, boundary=CLI_PRE_RECORDS_REFUSAL, **older), "pre-records refusal")
+    cli_exact(undo["refused_unsigned_rollback"], reply(1, boundary=CLI_UNSIGNED_REFUSAL, **older), "unsigned refusal")
+
+    def refusals(cases):
+        return {case: reply(lambda code: type(code) is int and 0 < code < 124, status="passed", preserved=True,
+                            boundary=cli_refusal_boundary(case.removesuffix("-check"))) for case in cases}
+    passed = reply(0, status="passed")
+    checks = {"m1-install": {"positive": passed, **refusals(CLI_REFUSALS)},
+              "m2-discovery": {"check": passed, "apply": passed, "repeat-noop": passed,
+                               "repeat": {**passed, "custody_additions": lambda row: isinstance(row, list)},
+                               **refusals((*CLI_REFUSALS, CLI_INSTALLER_CASE, "wrong-signer-head-check", "wrong-signer-release-check"))}}
+    others = {"m1-install": {"initial-home"}, "m2-discovery": {CLI_UBUNTU_CASE} if result["platform"].endswith("-linux") else set()}
+    for name, rows in checks.items():
+        path = result["paths"][name]
+        cli_exact(path, {"status": "passed", "checks": lambda row: isinstance(row, dict)}, name)
+        need(set(path["checks"]) == set(rows) | others[name], name + " has unknown or missing checks: "
+             + ", ".join(sorted(set(path["checks"]) ^ (set(rows) | others[name]))))
+        for case, row in rows.items():
+            cli_exact(path["checks"][case], row, name + " " + case)
+    cli_exact(result["transport"], {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0}, "transport")
+    need(isinstance(result["holder_output"], list) and all(row.get("clean") is True for row in result["holder_output"]), "holder output differs")
+    reaped("cleanup")(result["cleanup"])
+    cli_exact(result, {"schema": "elastos.update-hop.result/v1", "status": "passed", "mode": CLI_MODE, "proof_kind": "real-runtime",
+                       "platform": result["platform"], "previous_release": result["previous_release"], **optional,
+                       **dict.fromkeys(("signer_did", "channel", "proof_scope", "reference", "started_at", "approval"), text),
+                       "manifest_sha256": sha256, "retrieval_reference": lambda value: isinstance(value, str),
+                       **dict.fromkeys(("source", "old", "new", "build", "paths", "coordination", "setup", "crash_rollback", "cleanup", "transport"),
+                                       lambda row: isinstance(row, dict)),
+                       **dict.fromkeys(("candidate_support", "holder_output"), lambda row: isinstance(row, list))}, "result")
+
+
 def cli_check_result(result, platform):
     """The CI verdict on a run's result.json, which the job summary shows: the journey passed
     along the supported path from the pinned published release (its System installed the
@@ -5253,6 +5359,7 @@ def cli_check_result(result, platform):
          "update hop failed: " + str(result.get("failure", "status " + str(result.get("status")))))
     need(platform in CLI_PLATFORMS and result.get("platform") == platform,
          "the result is not for this host's release platform")
+    need(set(result["paths"]) == {"m1-install", "m2-discovery"}, "unknown or missing path")
     home = result["paths"]["m1-install"]["checks"]["initial-home"]
     need(home["system"].get("did_provider_started") is True,
          "the updated Home did not start the confined DID helper")
@@ -5268,17 +5375,8 @@ def cli_check_result(result, platform):
         need(previous["version"] == cli_previous_pin()["version"], "hop target requires the pinned starting version")
     target = cli_next_version(previous["version"], result.get("target_version"))
     need(result["new"]["version"] == target, "installed release differs from the hop target version")
-    # Every run copies its build record here, so a result without one proves nothing.
-    build = result.get("build")
-    need(isinstance(build, dict) and build.get("status") == "passed" and build.get("cleanup", {}).get("passed") is True
-         and len({build.get(name, {}).get("sha256") for name in ("old", "new", CLI_SYSTEM_PHASE)} - {None}) == 3, "missing build record")
-    need(all(path.get("status") == "passed" for path in result["paths"].values()), "a path of the journey failed")
-    ended = home.get("cleanup", {})
-    need(ended.get("controller_exit") == 0 and all(ended.get(key) is True for key in (
-        "reaped", "groups_absent", "ports_released", "locks_released", "coordinates_removed", "data_preserved")),
-        "the updated Home did not stop cleanly")
     need(cli_recorded_target(result, previous["version"]) == target, "result target version differs")
-    cli_check_build_versions(build, target, previous["version"])
+    cli_check_build_versions(result.get("build"), target, previous["version"])
     published = home["system"].get("published_system", {})
     need(published.get("phase") == "updated" and published.get("from") == previous["version"]
          and published.get("to") == result["new"]["version"],
@@ -5336,6 +5434,7 @@ def cli_check_result(result, platform):
     cleanup = result.get("cleanup")
     need(isinstance(cleanup, dict) and cleanup.get("passed") is True and cleanup.get("remaining_pids") == [],
          "crash journey left fixture processes behind")
+    cli_check_exact_records(result, home, target, next_version)
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
             "cli_installer_required": CLI_INSTALLER_CASE, "system_installer_required": CLI_INSTALLER_CASE,

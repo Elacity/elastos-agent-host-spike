@@ -3815,12 +3815,43 @@ struct RealRestartOwner {
     candidate_exit: Option<std::process::ExitStatus>,
     candidate_phase: Option<RestartPhase>,
     interrupt_at: Option<RestartPhase>,
-    /// End the candidate after it proved itself ready.
-    end_ready_candidate: bool,
+    end_candidate: EndCandidate,
+}
+
+/// When a candidate that proved itself ready ends.
+#[derive(Clone, Copy, PartialEq)]
+enum EndCandidate {
+    Never,
+    BeforeTheRecord,
+    /// The record on disk already says ready.
+    AfterTheRecord,
+}
+
+fn end_child(controller: &Controller) -> Result<()> {
+    let child = controller.child.as_ref().context("no child to end")?;
+    unsafe { libc::kill(child.pid() as i32, libc::SIGKILL) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while child.observed_exit()?.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child did not end"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 impl crate::update::RestartOwner for RealRestartOwner {
     fn started_home_runs(&self) -> Result<()> {
+        if self.starts == [RestartPhase::CandidateStartClaimed] {
+            // The controller decides only once the record is on disk.
+            let journal = self.controller.receipt.binary.parent().unwrap();
+            let journal = fs::read_to_string(journal.join(".elastos.update-journal.json")).unwrap();
+            assert!(journal.contains("candidate_ready"), "{journal}");
+            if self.end_candidate == EndCandidate::AfterTheRecord {
+                end_child(&self.controller)?;
+            }
+        }
         self.controller.started_home_runs()
     }
     fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
@@ -3880,12 +3911,8 @@ impl crate::update::RestartOwner for RealRestartOwner {
                     (pid, process_start(pid).or(recorded.process_start))
                 });
             }
-            if candidate && result.is_ok() && self.end_ready_candidate {
-                let child = self.controller.child.as_ref().unwrap();
-                unsafe { libc::kill(child.pid() as i32, libc::SIGKILL) };
-                while child.observed_exit()?.is_none() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+            if candidate && result.is_ok() && self.end_candidate == EndCandidate::BeforeTheRecord {
+                end_child(&self.controller)?;
             }
             let ready_phase = if candidate {
                 RestartPhase::CandidateReady
@@ -4219,7 +4246,7 @@ async fn versioned_restart_scenario(
         candidate_exit: None,
         candidate_phase: None,
         interrupt_at: None,
-        end_ready_candidate: false,
+        end_candidate: EndCandidate::Never,
     };
     if start_initial {
         if let Err(error) = owner.controller.start_initial().await {
@@ -4784,58 +4811,73 @@ async fn a_home_proved_ready_just_after_the_deadline_is_rolled_back() {
     }
 }
 
-/// A new Home answers, then ends before it is recorded as good. It is not: the
-/// previous release comes back by itself.
+/// A new Home answers, but is not proven good once its record is on disk: it
+/// ended before the record, or while it was written, or the record itself may
+/// not last. The previous release comes back by itself each time, also when the
+/// file already says ready.
 #[tokio::test]
-async fn a_home_that_ends_between_ready_and_recorded_is_rolled_back() {
+async fn a_home_not_proven_good_after_its_record_is_rolled_back() {
+    use crate::install_transaction::JOURNAL_SYNC_FAULT;
+    const ENDED: &str = "Home ended before it was recorded as ready.";
     let heavy = crate::test_support::enter_heavy_test().await;
-    let mut scenario = restart_scenario(
-        &heavy,
-        |_| {
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
-                fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")
-            )
-        },
-        0,
-        None,
-    )
-    .await;
-    scenario.owner.end_ready_candidate = true;
-    let fixture = &scenario.fixture;
-    let result = crate::update::run_restarting_update(
-        &fixture.data,
-        &scenario.fetch,
-        scenario.request.head_cid,
-        &mut scenario.owner,
-    )
-    .await;
-    let owner = &mut scenario.owner;
-    owner.controller.publish_apply_result(&result).unwrap();
-    let restored = status(&fixture.data).unwrap().unwrap();
-    owner.controller.stop_child().await.unwrap();
-    assert!(
-        fixture.data.join("candidate-ready").exists(),
-        "the new Home never became ready, so this proves nothing"
-    );
-    assert_eq!(
-        result.unwrap_err().root_cause().to_string(),
-        "Home ended before it was recorded as ready."
-    );
-    assert_eq!(
-        owner.starts,
-        [
-            RestartPhase::CandidateStartClaimed,
-            RestartPhase::PreviousStartClaimed
-        ]
-    );
-    assert_eq!(restored.phase, "restored");
-    assert_eq!(restored.current_version, "0.7.0");
-    assert!(!InstallTransaction::has_pending_recovery(
-        &owner.controller.receipt.binary
-    ));
-    for (path, bytes) in scenario.old {
-        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+    for (end, lost_sync, reason) in [
+        (EndCandidate::BeforeTheRecord, false, ENDED),
+        (EndCandidate::AfterTheRecord, false, ENDED),
+        (
+            EndCandidate::Never,
+            true,
+            "fixture lost the journal folder's sync",
+        ),
+    ] {
+        let mut scenario = restart_scenario(
+            &heavy,
+            |_| {
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+                    fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")
+                )
+            },
+            0,
+            None,
+        )
+        .await;
+        scenario.owner.end_candidate = end;
+        if lost_sync {
+            JOURNAL_SYNC_FAULT.with(|fault| fault.set(Some(RestartPhase::CandidateReady)));
+        }
+        let fixture = &scenario.fixture;
+        let result = crate::update::run_restarting_update(
+            &fixture.data,
+            &scenario.fetch,
+            scenario.request.head_cid,
+            &mut scenario.owner,
+        )
+        .await;
+        assert_eq!(JOURNAL_SYNC_FAULT.with(|fault| fault.take()), None);
+        let owner = &mut scenario.owner;
+        owner.controller.publish_apply_result(&result).unwrap();
+        let restored = status(&fixture.data).unwrap().unwrap();
+        owner.controller.stop_child().await.unwrap();
+        assert!(
+            fixture.data.join("candidate-ready").exists(),
+            "the new Home never became ready, so this proves nothing"
+        );
+        assert_eq!(result.unwrap_err().root_cause().to_string(), reason);
+        assert_eq!(
+            owner.starts,
+            [
+                RestartPhase::CandidateStartClaimed,
+                RestartPhase::PreviousStartClaimed
+            ]
+        );
+        assert_eq!(restored.phase, "restored");
+        assert_eq!(restored.current_version, "0.7.0");
+        assert!(!InstallTransaction::has_pending_recovery(
+            &owner.controller.receipt.binary
+        ));
+        for (path, bytes) in scenario.old {
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+        }
     }
 }
 
@@ -8633,7 +8675,7 @@ async fn linked_start_controller_fixture() {
                 candidate_exit: None,
                 candidate_phase: None,
                 interrupt_at: Some(RestartPhase::CandidateReady),
-                end_ready_candidate: false,
+                end_candidate: EndCandidate::Never,
             };
             let stopped = tokio::spawn(async move {
                 crate::update::on_heap(|| {

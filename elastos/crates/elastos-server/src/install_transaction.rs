@@ -1120,6 +1120,19 @@ impl InstallTransaction {
         self.write_journal(&journal)
     }
 
+    /// The record says ready, but the Home was not proven good. Any later step,
+    /// also a new controller, then treats it as a start that failed.
+    pub(crate) fn withdraw_ready(&self) -> anyhow::Result<()> {
+        let mut journal = self.read_journal()?.context("restart journal missing")?;
+        let restart = journal.restart.as_mut().context("restart record missing")?;
+        restart.phase = match restart.phase {
+            RestartPhase::CandidateReady => RestartPhase::CandidateRunning,
+            RestartPhase::PreviousReady => RestartPhase::PreviousRunning,
+            _ => return Ok(()),
+        };
+        self.write_journal(&journal)
+    }
+
     /// [`Self::restore_for_restart`], then check the restored support.
     pub(crate) fn auto_rollback_failed_generation(&self) -> anyhow::Result<()> {
         self.restore_for_restart()?;
@@ -1442,6 +1455,14 @@ impl InstallTransaction {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, self.journal_path())?;
+        #[cfg(all(test, unix))]
+        if let Some(restart) = &journal.restart {
+            let fault = JOURNAL_SYNC_FAULT.with(|slot| slot.get());
+            if fault == Some(restart.phase) {
+                JOURNAL_SYNC_FAULT.with(|slot| slot.set(None));
+                bail!("fixture lost the journal folder's sync");
+            }
+        }
         sync_directory(self.binary.parent().unwrap())
     }
 
@@ -2291,6 +2312,8 @@ thread_local! {
 thread_local! {
     /// ETXTBSY results observed on this thread, so tests prove the retry ran.
     pub(crate) static TEXT_FILE_BUSY_SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fail once after the rename that records this phase, as a lost folder sync.
+    pub(crate) static JOURNAL_SYNC_FAULT: std::cell::Cell<Option<RestartPhase>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(all(test, windows))]

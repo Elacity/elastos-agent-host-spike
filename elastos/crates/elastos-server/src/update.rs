@@ -1832,7 +1832,7 @@ async fn run_upgrade_with_restart(
             (ReleaseFile::ReleaseManifest, release_bytes.as_slice()),
         ];
         #[cfg(unix)]
-        crate::api::auth_gateway::locked_home_allows_update(data_dir)?;
+        crate::api::auth_gateway::verify_locked_home_ready(data_dir)?;
         transaction.preflight_prepare(&files, &previous.head, &previous.release)?;
         on_heap(|| verify_candidate_before_migration(&transaction, &binary_data, version)).await?;
         crate::installed_release::load_or_migrate_for_update(
@@ -2252,17 +2252,37 @@ pub(crate) fn verify_restart_support(transaction: &InstallTransaction) -> anyhow
     Ok(())
 }
 
-/// Record a Home that proved itself ready as good. The support check takes time,
-/// so the Home must still run after it.
+/// Record a Home that proved itself ready as good. The decision falls after the
+/// record is on disk: it is read back, and the Home must still run then.
+/// Whatever is not proven good at that moment is withdrawn, also if the file
+/// already says ready, so the caller and any later start go back.
 pub(crate) fn finish_ready_restart(
     transaction: &InstallTransaction,
     still_runs: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     verify_restart_support(transaction)?;
-    let record = transaction.restart_record()?;
-    let pid = record.pid.context("ready host identity is missing")?;
-    still_runs()?;
-    transaction.record_ready(&record.generation, pid)
+    let started = transaction.restart_record()?;
+    let pid = started.pid.context("ready host identity is missing")?;
+    let decided = (|| {
+        transaction.record_ready(&started.generation, pid)?;
+        let recorded = transaction.restart_record()?;
+        anyhow::ensure!(
+            matches!(
+                recorded.phase,
+                RestartPhase::CandidateReady | RestartPhase::PreviousReady
+            ) && recorded.generation == started.generation
+                && recorded.pid == started.pid
+                && recorded.process_start == started.process_start,
+            "The record of the ready Home differs from the Home that was started."
+        );
+        still_runs()
+    })();
+    if decided.is_err() {
+        if let Err(error) = transaction.withdraw_ready() {
+            eprintln!("Home could not correct its update record: {error:#}");
+        }
+    }
+    decided
 }
 
 /// The owner stopped its failed previous Home, which proves that generation gone,
@@ -5669,7 +5689,13 @@ mod tests {
             std::fs::write(folder.join("result"), result).unwrap();
             return;
         }
-        for unprotected in [false, true] {
+        // The reason names what is left to do; the journal is a move of files
+        // that stopped after its last file and before its own end.
+        for refusal in [
+            None,
+            Some("not protected yet"),
+            Some("migration is incomplete"),
+        ] {
             let (fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
             let previous_binary = std::fs::read(&binary).unwrap();
             let previous =
@@ -5682,8 +5708,16 @@ mod tests {
             let (_, document) =
                 crate::auth::reads::locked_startup::locked_root(&data.canonicalize().unwrap())
                     .unwrap();
-            if unprotected {
-                std::fs::write(document.with_file_name("plain.md"), b"not protected").unwrap();
+            match refusal {
+                Some("not protected yet") => {
+                    std::fs::write(document.with_file_name("plain.md"), b"not protected").unwrap()
+                }
+                Some(_) => std::fs::write(
+                    data.join("ElastOS/System/Auth/principal-root-migration-journal.json"),
+                    b"{}",
+                )
+                .unwrap(),
+                None => {}
             }
             let key = data.join("ElastOS/System/Auth/recovery-archive.key.enc");
             let kept = [document, key].map(|path| (std::fs::read(&path).unwrap(), path));
@@ -5705,11 +5739,11 @@ mod tests {
             // The update prints this line once it has activated the files.
             assert_eq!(
                 printed.contains("Installed binary:"),
-                !unprotected,
+                refusal.is_none(),
                 "{result}\n{printed}"
             );
-            if unprotected {
-                assert!(result.contains("not protected yet"), "{result}");
+            if let Some(refusal) = refusal {
+                assert!(result.contains(refusal), "{result}");
                 assert_eq!(release_files(&data, &binary), installed);
             } else {
                 assert_eq!(result, "undone", "{printed}");
