@@ -18295,6 +18295,29 @@ async fn test_library_provider_runtime_custody_publish_gates_on_content_type() {
 }
 
 #[tokio::test]
+async fn protect_and_list_checks_the_previous_publication_before_minting() {
+    use sha2::Digest as _;
+    let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
+    let app = gateway_router(library_test_state_without_content(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let owner = &authority.principal_id;
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    crate::auth::store_test_principal_root_protection(dir.path(), owner);
+    let root = crate::auth::principal_localhost_root(owner);
+    let uri = format!("{root}/Documents/clip.mp4");
+    write_library_bytes(&app, &token, &uri, b"source").await;
+    let records = library_publish_records_dir(dir.path(), owner);
+    std::fs::create_dir_all(&records).unwrap();
+    let key = hex::encode(sha2::Sha256::digest(uri.as_bytes()));
+    let saved = records.join(format!("{key}.json"));
+    std::fs::write(&saved, b"unreadable").unwrap();
+    let (_, payload) = publish_runtime_custody(&app, &token, &uri).await;
+    assert_eq!(payload["code"], "copy_record_unreadable", "{payload}");
+    assert_eq!(std::fs::read(saved).unwrap(), b"unreadable");
+}
+
+#[tokio::test]
 async fn test_library_provider_refuses_protected_publish_until_protected_content_is_enabled() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state_without_content(dir.path()).await);

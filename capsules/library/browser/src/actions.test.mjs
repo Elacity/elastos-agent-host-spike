@@ -528,9 +528,11 @@ test("Library renders pending, denied, unavailable, and failed protection states
     ["Runtime custody creator mint was denied", "Protection for movie.mp4 was denied."],
     ["Runtime custody composition is unavailable", "Protection for movie.mp4 is unavailable."],
     ["unexpected failure", "Protection for movie.mp4 failed."],
+    ["record", "Home could not read the previous publication. Save a copy under a new name to share it.", "copy_record_unreadable"],
+    ["save", "Home could not save the previous stored copy record.", "copy_record_failed"],
   ];
 
-  for (const [message, expected] of cases) {
+  for (const [message, expected, code] of cases) {
     const statuses = [];
     const reloads = [];
     const actions = makeActions({
@@ -538,7 +540,7 @@ test("Library renders pending, denied, unavailable, and failed protection states
         reloads.push("reload");
       },
       async providerApi() {
-        throw new Error(message);
+        throw Object.assign(new Error(message), { code });
       },
       setStatus(status) {
         statuses.push(status);
@@ -734,6 +736,7 @@ test("Library Publish maps each error code to plain words", async () => {
     unsupported: "This file can't be shared from here.",
     unavailable: "Sharing isn't available right now. Try again.",
     changed_since_publish: "This file changed after you shared it. Stop sharing it first, then share it again.",
+    copy_record_unreadable: "Home could not read the previous publication. Save a copy under a new name to share it.",
     library_error: "Guide.md could not be shared. Try again.",
   };
   for (const [code, text] of Object.entries(expected)) {
@@ -927,5 +930,22 @@ test("Unpublish keeps individual and mixed results when the folder cannot reload
   for (selection of [[plain, protectedFile], [protectedFile, plain]]) {
     await assert.rejects(actions.unpublishSelectedObjects(), /refresh failed/);
     assert.equal(status, "Stopped sharing 2 items. Home could not confirm deletion for every item. Copies others downloaded stay with them.");
+  }
+});
+
+test("Unpublish distinguishes confirmed mixed results from an unknown result", async () => {
+  const file = (uri) => ({ uri, published: true, capabilities: ["unpublish"] });
+  const deleted = "Home deleted the stored copy.";
+  const kept = "Home kept the stored copy because another item uses it.";
+  let status;
+  for (const notes of [[deleted, kept], [kept, deleted, kept], [deleted, kept, ""]]) {
+    const actions = makeActions({
+      selectedObjects: () => notes.map((_, i) => file(`localhost://Documents/${i}`)),
+      setStatus: text => { status = text; },
+      providerApi: async (_, { uri }) => ({ availability: { note: notes[uri.split("/").at(-1)] } }),
+    });
+    await actions.unpublishSelectedObjects();
+    const result = notes.includes("") ? "Home could not confirm deletion for every item." : "Home deleted some stored copies and kept others because another item uses them.";
+    assert.equal(status, `Stopped sharing ${notes.length} items. ${result} Copies others downloaded stay with them.`);
   }
 });

@@ -1249,7 +1249,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
 }
 
 /// A file operation that moves or checks publication records (rename, move,
-/// trash, restore, delete) runs under `PUBLICATIONS`, so a publish never
+/// share, trash, restore, delete) runs under `PUBLICATIONS`, so a publish never
 /// writes a record for a file that moved meanwhile.
 async fn handle_library_request_serialized(
     data_dir: PathBuf,
@@ -1258,6 +1258,7 @@ async fn handle_library_request_serialized(
     let touches_records = matches!(
         request,
         ObjectProviderRequest::Rename { .. }
+            | ObjectProviderRequest::Share { .. }
             | ObjectProviderRequest::Move { .. }
             | ObjectProviderRequest::Trash { .. }
             | ObjectProviderRequest::Restore { .. }
@@ -2770,6 +2771,10 @@ async fn library_publish_in_context(
                 "Runtime custody creator mint requires verified gateway Wallet authority"
             );
         };
+        {
+            let _serialized = PUBLICATIONS.lock().await;
+            prepare_publication_replacement(data_dir, context, &target.uri)?;
+        }
         // A new mint of a file never waits on an earlier attempt at it: Creator
         // asks for one explicitly, and whatever attempt is unfinished is set
         // aside first so this one starts with an identity of its own.
@@ -2850,7 +2855,12 @@ async fn library_publish_in_context(
             }
         };
         let record = runtime_custody_publish_record(&target.uri, &facts);
-        write_publish_record_in_context(data_dir, context, &record)?;
+        {
+            // Source lock then PUBLICATIONS only for the final record write.
+            // The preflight releases PUBLICATIONS before the mint starts.
+            let _serialized = PUBLICATIONS.lock().await;
+            write_publish_record_in_context(data_dir, context, &record)?;
+        }
         // MC-F1: the listing is persisted and its publication recorded, so
         // the members of its pool can now read it back to keep a copy.
         // STAB-18: the publish answers without waiting for them; each member
@@ -2983,24 +2993,13 @@ async fn publish_plain_library_file(
     publish_plain_locked(data_dir, registry, context, target, if_revision, None).await
 }
 
-async fn publish_plain_locked(
+/// Save pending cleanup outside the served index before a new pin, mint or move.
+fn prepare_publication_replacement(
     data_dir: &Path,
-    registry: &ProviderRegistry,
     context: &LibraryContext<'_>,
-    target: &LibraryTarget,
-    if_revision: Option<&str>,
-    publication_id: Option<String>,
-) -> anyhow::Result<LibraryFilePublication> {
-    let (bytes, revision) = read_publish_source(data_dir, context, target, if_revision)?;
-    let name = target
-        .uri
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("object.bin")
-        .to_string();
-    let size_bytes = bytes.len() as u64;
-    let previous = match read_publish_record_in_context(data_dir, context, &target.uri) {
+    uri: &str,
+) -> anyhow::Result<Option<LibraryPublishRecord>> {
+    let previous = match read_publish_record_in_context(data_dir, context, uri) {
         Ok(record) => Some(record),
         Err(e)
             if e.downcast_ref::<std::io::Error>()
@@ -3011,11 +3010,10 @@ async fn publish_plain_locked(
         Err(_) => {
             return Err(library_refusal(
                 "copy_record_unreadable",
-                "Home could not read the previous publication.",
+                "Home could not read the previous publication. Save a copy under a new name to share it.",
             ))
         }
     };
-    // Keep pending withdrawals outside the served index before pinning new bytes.
     if let Some(old) = previous.as_ref().filter(|r| !record_is_published(r)) {
         if let Some(root) = old
             .stored_root
@@ -3035,6 +3033,27 @@ async fn publish_plain_locked(
                 .map_err(failed)?;
         }
     }
+    Ok(previous)
+}
+
+async fn publish_plain_locked(
+    data_dir: &Path,
+    registry: &ProviderRegistry,
+    context: &LibraryContext<'_>,
+    target: &LibraryTarget,
+    if_revision: Option<&str>,
+    publication_id: Option<String>,
+) -> anyhow::Result<LibraryFilePublication> {
+    let (bytes, revision) = read_publish_source(data_dir, context, target, if_revision)?;
+    let name = target
+        .uri
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("object.bin")
+        .to_string();
+    let size_bytes = bytes.len() as u64;
+    let previous = prepare_publication_replacement(data_dir, context, &target.uri)?;
     if let Some(record) = previous.filter(record_is_published) {
         if record_is_runtime_custody(&record) {
             return Err(library_unsupported(
@@ -5011,6 +5030,7 @@ fn move_publish_record(
         &LibraryContext::existing(data_dir, principal_id)?,
         from_uri,
         to_uri,
+        || Ok(()),
     )
 }
 
@@ -9498,14 +9518,11 @@ fn move_library_file_in_context(
     from: &LibraryTarget,
     to: &LibraryTarget,
 ) -> anyhow::Result<()> {
-    rule.file(&to.uri)?;
-    let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
-    if let Some(parent) = to.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    context.write(data_dir, &to.uri, &to.path, &bytes, false)?;
-    fs::remove_file(&from.path)?;
-    move_publish_record_in_context(data_dir, context, &from.uri, &to.uri)
+    move_publish_record_in_context(data_dir, context, &from.uri, &to.uri, || {
+        copy_library_file_in_context(data_dir, context, rule, from, to)?;
+        fs::remove_file(&from.path)?;
+        Ok(())
+    })
 }
 
 fn check_revision_in_context(
@@ -9717,6 +9734,10 @@ fn write_publish_record_in_context(
     // in between serves less, never more.
     let root = context.root().to_string();
     let active = record_is_published(record);
+    if record_is_runtime_custody(record) {
+        // A withdrawal can finish while the creator waits for the Wallet.
+        prepare_publication_replacement(data_dir, context, &record.object_uri)?;
+    }
     if !active {
         set_published_index_entry(data_dir, context.principal_id(), record, false)?;
     }
@@ -10222,30 +10243,38 @@ fn remove_publish_record_in_context(
 /// A plain publication moves with its file on rename and move, so Unpublish
 /// keeps control of it. Protected publications keep their records as before.
 ///
-/// The old record goes before the new one, and the index names the new place
-/// only inside that write. A crash in between leaves one record or none.
+/// Only active records must leave the old index before the new write.
+/// A withdrawn record can safely stay until the destination is durable.
 fn move_publish_record_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
+    move_file: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let Ok(mut record) = read_publish_record_in_context(data_dir, context, from_uri) else {
-        return Ok(());
+        return move_file();
     };
     if record_is_runtime_custody(&record) {
-        return Ok(());
+        return move_file();
     }
-    if record_is_published(&record) {
+    prepare_publication_replacement(data_dir, context, to_uri)?;
+    move_file()?;
+    let active = record_is_published(&record);
+    if active {
         set_published_index_entry(data_dir, context.principal_id(), &record, false)?;
+        remove_publish_record_in_context(data_dir, context, from_uri)?;
     }
-    remove_publish_record_in_context(data_dir, context, from_uri)?;
     stop_before_new_publish_record()?;
     record.object_uri = to_uri.to_string();
     if let Some(object_uri) = record.content_security.get_mut("object_uri") {
         *object_uri = Value::String(to_uri.to_string());
     }
-    write_publish_record_in_context(data_dir, context, &record)
+    write_publish_record_in_context(data_dir, context, &record)?;
+    if !active {
+        remove_publish_record_in_context(data_dir, context, from_uri)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -14287,6 +14316,96 @@ pub(crate) mod publish_tests {
             assert_eq!(saved.publication_id, old.publication_id);
             assert_eq!(saved.cid, old.cid);
             assert!(!record_is_published(&saved));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_waits_for_the_publication_record_writer() {
+        let home = home("did:key:z6MkShareWait").await;
+        home.write("Documents/a.txt", b"file").await;
+        home.publish("Documents/a.txt").await;
+        let share = home.call("share", json!({"uri":home.uri("Documents/a.txt")}));
+        tokio::pin!(share);
+        let writer = PUBLICATIONS.lock().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut share)
+                .await
+                .is_err()
+        );
+        drop(writer);
+        assert_eq!(share.await["status"], "ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protected_publish_and_reused_trash_preserve_pending_copies_before_replacement() {
+        for trash in [false, true] {
+            let home = home("did:key:z6MkReuseCopy").await;
+            let dir = home.dir.path();
+            let path = "Documents/clip.mp4";
+            let uri = home.uri(path);
+            let target = home.uri(if trash { ".Trash/clip.mp4" } else { path });
+            let read = |uri: &str| read_publish_record(dir, home.principal, uri).unwrap();
+            home.write(path, b"old").await;
+            home.publish(path).await;
+            let mut old = read(&uri);
+            old.stored_root = Some("old-root".into());
+            old.unpublished_at = Some(now_ts());
+            old.availability = json!({"status":"withdrawn"});
+            write_publish_record(dir, home.principal, &old).unwrap();
+            let mut next = old.clone();
+            next.stored_root = None;
+            next.cid = "sealed".to_string();
+            next.unpublished_at = None;
+            next.availability = json!({"status":"local_pinned"});
+            next.content_security["published_payload"] = json!(RUNTIME_CUSTODY_PUBLISHED_PAYLOAD);
+            if trash {
+                arm_move_gap(1);
+                let stopped = move_publish_record(dir, home.principal, &uri, &target);
+                assert_eq!(
+                    stopped.unwrap_err().to_string(),
+                    "move publish stopped before the new record"
+                );
+                assert_eq!(read(&uri).stored_root, old.stored_root);
+                assert_eq!(home.call("trash", json!({"uri":uri})).await["status"], "ok");
+                let empty = home.call("empty_trash", json!({})).await;
+                assert_eq!(empty["data"]["deleted_count"], 1, "{empty}");
+                home.write(path, b"new").await;
+                home.publish(path).await;
+                let result = home.call("unpublish", json!({"uri":uri})).await;
+                assert_eq!(result["status"], "ok", "{result}");
+            }
+            let folder = home.uri(&format!("{LIBRARY_RUNTIME_DIR}/Retained"));
+            let blocked = rooted_localhost_fs_path(dir, &folder).unwrap();
+            fs::write(&blocked, b"occupied").unwrap();
+            for refuse in [true, false] {
+                if !refuse {
+                    fs::remove_file(&blocked).unwrap();
+                }
+                let result = if trash {
+                    home.call("trash", json!({"uri":uri})).await
+                } else {
+                    match write_publish_record(dir, home.principal, &next) {
+                        Ok(()) => json!({"status":"ok"}),
+                        Err(e) => provider_error_from("library_error", &e),
+                    }
+                };
+                if refuse {
+                    assert_refused(&result, "copy_record_failed");
+                    assert!(home.path(path).is_file());
+                    assert_eq!(read(&target).stored_root, old.stored_root);
+                } else {
+                    assert_eq!(result["status"], "ok", "{result}");
+                }
+            }
+            let key = hex::encode(Sha256::digest(b"old-root"));
+            let saved: LibraryPublishRecord =
+                read_runtime_json(dir, home.principal, &format!("{folder}/{key}.json")).unwrap();
+            assert_eq!(saved.object_uri, target);
+            assert_eq!(saved.publication_id, old.publication_id);
+            assert_eq!(saved.stored_root, old.stored_root);
+            assert_ne!(read(&target).stored_root, old.stored_root);
         }
     }
 
