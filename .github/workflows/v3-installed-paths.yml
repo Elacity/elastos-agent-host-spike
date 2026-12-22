@@ -1,0 +1,67 @@
+name: v3 checks in the installed program
+
+# Installs a release build of `elastos` in clean Homes and tries the 15 paths of
+# the v3 plan (scripts/v3-installed-binary-acceptance.sh). The table is the
+# answer to "which v3 checks really work"; unit tests cannot say that.
+#
+# This is the Linux x86-64 third. A check is closed only when it passes here, on a
+# Mac (ARM64) and on Linux ARM64 for the same commit: scripts/v3-acceptance/combine.py
+# puts the three together.
+#
+# It reports and blocks nothing: it is not a required check and no pull request
+# waits for it, so a change of the product alone does not start it before it is
+# on the branch above. The next step, once the core has landed: run it for every
+# product change on Linux x86-64, Linux ARM64 and macOS ARM64, put the results
+# together with combine.py --require-all, and make that a required check.
+on:
+  push:
+    branches: [spike/agent-host]
+  schedule:
+    # 04:23 Bangkok, after the example gates.
+    - cron: "23 21 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/v3-installed-paths.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v3-installed-paths-${{ github.event_name == 'pull_request' && github.ref || github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  v3-installed-paths:
+    name: v3-installed-paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Only the link time differs from a release: no features, no test hooks.
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # The branch itself, not its trial merge, so that the result names the commit the Mac run names.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: fetch the pinned builder image for CC-2
+        # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
+        continue-on-error: true
+        run: docker pull --platform=linux/amd64 "$(jq -er .builder_image tools/capsule-builder/builder-pin.json)"
+      - name: install the program and try the 15 paths
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
+          scripts/v3-installed-binary-acceptance.sh --out "$RUNNER_TEMP/v3-acceptance"
+      - name: upload the table
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: v3-installed-paths
+          path: ${{ runner.temp }}/v3-acceptance
+          retention-days: 14
+          if-no-files-found: error

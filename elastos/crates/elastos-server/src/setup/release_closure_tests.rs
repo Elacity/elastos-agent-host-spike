@@ -4044,6 +4044,184 @@ async fn browser_admission_rechecks_a_cached_app_after_revocation() {
     );
 }
 
+/// Home writes these folders while it runs: sign-in state beside the
+/// revocations, and wallet, library and publisher files beside the release.
+/// That must not refuse a page being served, or check a cached app again.
+#[tokio::test]
+async fn browser_admission_serves_an_app_while_home_saves_its_own_state() {
+    for saved in [
+        "ElastOS/System/Auth/auth-state.json",
+        "ElastOS/System/device-launch-grant.json",
+        "ElastOS/SystemServices/Wallet/store.json",
+        "ElastOS/SystemServices/Publisher/objects.json",
+        "ElastOS/Documents/note.txt",
+    ] {
+        let (home, _) =
+            install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+        for folder in ["ElastOS/System/Auth", "ElastOS/SystemServices/Publisher"] {
+            fs::create_dir_all(home.data.join(folder)).unwrap();
+        }
+        cached_browser(&home.data).await;
+        let admitted = admit_browser_capsule_folder(&home.data, "browser")
+            .await
+            .unwrap();
+        let snapshot = std::sync::Arc::clone(&admitted.snapshot);
+        // Home saves by writing a temporary file and renaming it.
+        let path = home.data.join(saved);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path.with_extension("tmp"), b"{}").unwrap();
+        fs::rename(path.with_extension("tmp"), &path).unwrap();
+        assert!(
+            snapshot.inputs_match(),
+            "saving {saved} refused an app that was being checked"
+        );
+        admitted
+            .read_asset(home.data.join("capsules/browser/capsule.json"))
+            .await
+            .unwrap_or_else(|error| panic!("saving {saved} refused an app page: {error:#}"));
+        let next = admit_browser_capsule_folder(&home.data, "browser")
+            .await
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &next.snapshot), "{saved}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct WarningWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarningWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn captured_warnings() -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    crate::isolated_test_subscriber::IsolatedTestSubscriber,
+) {
+    let writer = WarningWriter::default();
+    let output = std::sync::Arc::clone(&writer.0);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    (
+        output,
+        crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber),
+    )
+}
+
+/// The folder's own time no longer counts, so the revocation file must: the
+/// first one ever written, and a later one, both written during a check.
+#[tokio::test]
+async fn browser_admission_refuses_an_app_revoked_while_it_is_checked() {
+    for first in [true, false] {
+        let root = browser_archive(serde_json::json!([]));
+        let (home, admission, _) =
+            signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+        install_row(&home, &admission, "browser", &root, true).await;
+        fs::create_dir_all(home.data.join("ElastOS/System/Auth")).unwrap();
+        if !first {
+            crate::bundle_revocation::record_revocations(&home.data, &[]).unwrap();
+        }
+        assert_ne!(
+            home.data.join(crate::bundle_revocation::FILE).exists(),
+            first
+        );
+        cached_browser(&home.data).await;
+        let admitted = admit_browser_capsule_folder(&home.data, "browser")
+            .await
+            .unwrap();
+        let cid = revoke_release_member(&home.data, &admission, "browser");
+        assert!(!admitted.snapshot.inputs_match(), "first={first}");
+        let (log, guard) = captured_warnings();
+        let read = admitted
+            .read_asset(home.data.join("capsules/browser/capsule.json"))
+            .await;
+        drop(guard);
+        assert!(read.is_err(), "a revoked app's page was served");
+        // One line says why the page failed, and names nothing but the app.
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("the inputs of browser changed"), "{log}");
+        assert!(!log.contains(home.data.to_str().unwrap()) && !log.contains(&cid));
+        let error = admit_browser_capsule_folder(&home.data, "browser")
+            .await
+            .err()
+            .expect("cached app opened after its revocation");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&cid),
+            "{text}"
+        );
+    }
+}
+
+/// An input that changes inside the first check refuses that page only, and one
+/// line says why. A name from the address cannot add a line of its own.
+#[tokio::test]
+async fn browser_admission_names_the_app_whose_inputs_changed_during_the_check() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let config = home.data.join("config.toml");
+    crate::setup::during_next_browser_check(&home.data, move || {
+        fs::write(config, b"# changed\n").unwrap();
+    });
+    let (log, guard) = captured_warnings();
+    let refused = admit_browser_capsule_folder(&home.data, "browser").await;
+    drop(guard);
+    let error = refused.err().expect("changed inputs were admitted");
+    assert!(error.is::<InputsChanged>(), "{error:#}");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("the inputs of browser changed"), "{log}");
+    assert!(!log.contains(home.data.to_str().unwrap()), "{log}");
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_ok());
+    let forged = InputsChanged("a\nb".into()).to_string();
+    assert_eq!(forged.lines().count(), 1, "{forged}");
+}
+
+/// Replacing one of those folders, or opening it to others, still counts.
+#[tokio::test]
+async fn browser_admission_rechecks_a_replaced_or_opened_state_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    for folder in ["ElastOS/System/Auth", "ElastOS/SystemServices/Publisher"] {
+        for replaced in [true, false] {
+            let (home, _) = install_browser_admission_fixture(
+                "browser",
+                browser_archive(serde_json::json!([])),
+            );
+            for folder in ["ElastOS/System/Auth", "ElastOS/SystemServices/Publisher"] {
+                fs::create_dir_all(home.data.join(folder)).unwrap();
+            }
+            cached_browser(&home.data).await;
+            let admitted = admit_browser_capsule_folder(&home.data, "browser")
+                .await
+                .unwrap();
+            let path = home.data.join(folder);
+            if replaced {
+                fs::rename(&path, path.with_file_name("previous")).unwrap();
+                fs::create_dir(&path).unwrap();
+            } else {
+                let mode = fs::metadata(&path).unwrap().permissions().mode();
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode ^ 0o020)).unwrap();
+            }
+            assert!(
+                !admitted.snapshot.inputs_match(),
+                "{folder}, replaced={replaced}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn browser_admission_rechecks_the_parent_of_an_absent_revocation_store() {
     let (home, _) =

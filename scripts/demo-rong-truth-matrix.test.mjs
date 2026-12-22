@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -110,10 +111,12 @@ test("truth-in-labeling matrix aligns security-boundary rows with SECURITY.md an
   assert.equal(
     til03.status,
     "partial-v3.0-continued-v3.1",
-    "TIL-03 must not be shipped-v3.0 while S1 worker runs no guest",
+    "TIL-03 stays partial while Home runs Components in-process",
   );
-  assert.match(til03.shipped, /admitted bytes only/i, "TIL-03 must state S1 worker holds admitted bytes only");
-  assert.match(til03.shipped, /in-process/i, "TIL-03 must state Components execute in-process in Runtime");
+  assert.match(til03.shipped, /separate worker runs Bus v1 and v2 guests/i);
+  assert.match(til03.shipped, /Home launches Components in-process/i);
+  assert.doesNotMatch(til03.shipped, /admitted bytes only|no guest start yet/i);
+  assert.match(til03.shipped, /Home does not launch that worker/i);
   assert.match(til03.follows, /#173\b/, "TIL-03 follow-up must cite #173");
   assert.match(til03.follows, /#285\b/, "TIL-03 follow-up must cite #285");
   assert.match(til03.proof, /`SECURITY\.md`/, "TIL-03 proofs must cite SECURITY.md");
@@ -162,6 +165,92 @@ test("truth-in-labeling matrix aligns security-boundary rows with SECURITY.md an
   assert.match(til09.follows, /#48\b/, "TIL-09 follow-up must cite external cryptographic review (#48)");
   assert.match(til09.proof, /`SECURITY\.md`/, "TIL-09 proofs must cite SECURITY.md");
   assert.match(til09.proof, /`ROADMAP\.md`/, "TIL-09 proofs must cite ROADMAP.md");
+});
+
+test("the capsule model distinguishes confined and ordinary provider starts", () => {
+  const model = readFileSync(resolve(repoRoot, "docs/CAPSULE_MODEL.md"), "utf8");
+  assert.match(model, /Wallet and DID use confined starts/);
+  assert.match(model, /localhost, object and chain providers use path allow-lists/);
+  assert.match(model, /still use ordinary host processes/);
+  assert.doesNotMatch(model, /only the model provider is partly confined/i);
+});
+
+const wiringPath = resolve(repoRoot, "docs/V3_WIRING_STATUS.md");
+
+function checkCaller(cell, sources, root = repoRoot) {
+  const ref = /^wired `([A-Za-z_]\w*)` at `(elastos\/crates\/elastos-[a-z-]+\/src\/(?:[a-z_]+\/)*[a-z0-9_]+\.rs):([1-9]\d*)`$/.exec(cell);
+  assert.ok(ref, `Expected a call and its source line in ${cell}`);
+  const [, name, file, number] = ref;
+  const path = resolve(root, file);
+  assert.ok(existsSync(path) && realpathSync.native(path) === path, `Missing source for ${cell}`);
+  if (!sources.has(file)) sources.set(file, readFileSync(path, "utf8").split(/\r?\n/));
+  const line = sources.get(file)[number - 1] ?? "";
+  const code = line.split(/\/\/|\/\*|"/, 1)[0];
+  assert.ok(!/\bfn\s/.test(code) && new RegExp(`\\b${name}(?:::<[\\w, ]+>)?\\s*\\(`).test(code),
+    `Missing call for ${cell}`);
+}
+
+test("each wired v3 row names a call on the cited source line", () => {
+  assert.ok(existsSync(wiringPath), "Missing docs/V3_WIRING_STATUS.md");
+  const source = readFileSync(wiringPath, "utf8");
+  const rows = source.split(/\r?\n/).filter(line => line.includes("|"));
+  assert.equal(rows[0], "| What it does | Production caller | In `elastos` |");
+  assert.match(rows[1], /^\| --- \| --- \| --- \|$/);
+  const sources = new Map();
+  for (const row of rows.slice(2)) {
+    const cells = row.split("|").map(cell => cell.trim());
+    assert.equal(cells.length, 5, row);
+    const [left, purpose, caller, build, right] = cells;
+    assert.ok(!left && purpose && build && !right, row);
+    if (caller.startsWith("not yet wired — ")) {
+      assert.match(caller, /^not yet wired — .+ \(U\d\d\)$/, row);
+    } else {
+      checkCaller(caller, sources);
+      // Falsify every symbol, including repeated calls in the same file.
+      const missing = caller.replace("wired `", "wired `missing_");
+      assert.throws(() => checkCaller(missing, sources), { message: `Missing call for ${missing}` });
+    }
+  }
+  assert.ok(sources.size, "Expected at least one production caller");
+});
+
+test("a declaration, comment or unrelated line cannot stand in for a call", () => {
+  const file = "elastos/crates/elastos-server/src/main.rs";
+  const lines = ["fn start() {", "// start()", "restart()", 'log("start()")', "start::<A, B>(arg)"];
+  const sources = new Map([[file, lines]]);
+  const reference = (name, n) => `wired \`${name}\` at \`${file}:${n}\``;
+  checkCaller(reference("start", 5), sources);
+  for (const [name, n] of [
+    ["start", 1], ["start", 2], ["start", 3], ["start", 4], ["start", 6],
+    ["START", 5], ["Start", 5], ["starts", 5], ["startGuest", 5],
+  ]) {
+    const cell = reference(name, n);
+    assert.throws(() => checkCaller(cell, sources), { message: `Missing call for ${cell}` });
+  }
+});
+
+test("a wired citation requires an existing Rust file and a positive line number", () => {
+  const cite = path => `wired \`start\` at \`elastos/crates/elastos-server/src/${path}\``;
+  const missing = cite("missing_caller.rs:1");
+  assert.throws(() => checkCaller(missing, new Map()), { message: `Missing source for ${missing}` });
+  for (const path of [
+    "", "main.rs:0", "main.rs", "main.rs:1?", "main.rs#1", "/main.rs:1",
+    "./main.rs:1", "../main.rs:1", "api//main.rs:1", "[::1]/main.rs:1", "MAIN.rs:1",
+  ]) {
+    const cell = cite(path);
+    assert.throws(() => checkCaller(cell, new Map()), { message: `Expected a call and its source line in ${cell}` });
+  }
+});
+
+test("a source alias cannot replace the cited Rust file", t => {
+  const root = mkdtempSync(resolve(tmpdir(), "wiring-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = "elastos/crates/elastos-server/src/agent_admission.rs";
+  const alias = resolve(root, file);
+  mkdirSync(dirname(alias), { recursive: true });
+  symlinkSync(resolve(repoRoot, file), alias);
+  const cell = `wired \`require_build\` at \`${file}:265\``;
+  assert.throws(() => checkCaller(cell, new Map(), root), { message: `Missing source for ${cell}` });
 });
 
 test("truth-in-labeling matrix excludes internal build-plan unit references", () => {
