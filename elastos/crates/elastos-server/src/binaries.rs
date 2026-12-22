@@ -77,7 +77,7 @@ pub fn checked_running_runtime(data_dir: &Path) -> anyhow::Result<AdmittedRuntim
 
 /// What became of each early check that a Home began.
 #[cfg(all(test, unix))]
-pub(crate) mod early_steps {
+pub(crate) mod early_admission_test_steps {
     use std::path::{Path, PathBuf};
 
     static STEPS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(Vec::new());
@@ -111,7 +111,7 @@ impl EarlyAdmission {
         check: impl FnOnce(&Path) -> anyhow::Result<AdmittedRuntime> + Send + 'static,
     ) -> EarlyAdmission {
         #[cfg(all(test, unix))]
-        early_steps::note(data_dir, "begun");
+        early_admission_test_steps::note(data_dir, "begun");
         let home = data_dir.to_path_buf();
         EarlyAdmission {
             data_dir: data_dir.to_path_buf(),
@@ -125,7 +125,7 @@ impl EarlyAdmission {
             "the running program was checked for another Home"
         );
         #[cfg(all(test, unix))]
-        early_steps::note(data_dir, "used");
+        early_admission_test_steps::note(data_dir, "used");
         self.check.await.context("check the running program")?
     }
 }
