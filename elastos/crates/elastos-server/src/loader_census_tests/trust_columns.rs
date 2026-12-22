@@ -1749,13 +1749,6 @@ fn caller_paths() -> Vec<CallerPath> {
             check: Some("self.decrypt_selection(home)).await??".into()),
         },
         CallerPath {
-            row_file: runtime,
-            row_function: "register_protected_content_decrypt_provider",
-            caller_file: "elastos-server/src/server_infra/managed/issuer.rs",
-            caller_function: "register_decrypt_provider",
-            check: Some("self.decrypt_selection(home)).await??".into()),
-        },
-        CallerPath {
             row_file: infra,
             row_function: "register_availability_provider_plane",
             caller_file: infra,
@@ -2482,7 +2475,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Retiring the helper removes one command and two signed starts.
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
-    assert_eq!(columns.len(), 143);
+    // Runtime's start of managed Home adds one command and one spawn row. It
+    // checks the installed path, not the bytes, so other, none, never and
+    // to_gate each gain two on both operating systems.
+    assert_eq!(columns.len(), 145);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&3)
@@ -2492,7 +2488,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&73));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&37));
+    assert_eq!(classes.get("other"), Some(&39));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -2504,12 +2500,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&26));
+        assert_eq!(roots.get("none"), Some(&28));
         assert_eq!(roots.get("release-signature"), Some(&51));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&36));
+        assert_eq!(roots.get("none"), Some(&38));
         assert_eq!(roots.get("release-signature"), Some(&41));
     }
     assert_eq!(
@@ -2535,11 +2531,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&26));
+    assert_eq!(times.get("never"), Some(&28));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 15);
+    assert_eq!(to_gate, 17);
     #[cfg(windows)]
-    assert_eq!(to_gate, 20);
+    assert_eq!(to_gate, 22);
 }
 
 #[test]
