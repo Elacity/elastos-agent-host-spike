@@ -217,8 +217,9 @@ with Case("SEC-AUD") as case:
         refused(home, "An older copy was put back", "an older copy of the record")
         junk = home.folder / "review.json"
         junk.write_text("{}")
-        code, _, _ = home.command("security", "verify-audit", junk, "--repo", ROOT, "--custodian", "nobody")
+        code, out, err = home.command("security", "verify-audit", junk, "--repo", ROOT, "--custodian", "nobody")
         assert code != 0, "a review record that nobody signed is accepted"
+        assert "Invalid signed envelope" in said(err), f"the unsigned review is refused for another reason: {said(err)}"
         if not REVIEW.is_file():
             raise NotConnected("everything about the Home's own record works. The signed security review does not "
                                "exist yet: four review reports and one person's signature are missing")

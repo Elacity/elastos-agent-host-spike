@@ -1657,7 +1657,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
 
         Commands::Emergency(cmd) => {
-            security_cmd::run_emergency(cmd, &default_data_dir())?;
+            security_cmd::run_emergency(cmd, &default_data_dir()).await?;
         }
         Commands::Security(cmd) => {
             security_cmd::run_security(cmd).await?;

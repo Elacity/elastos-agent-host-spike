@@ -555,7 +555,7 @@ jobs:
       # `elastos-common` has no C build and is checked directly against the
       # non-Unix Windows target (`cfg(unix)` off) under `-D warnings`, including
       # its test targets. `elastos-runtime` and `elastos-server` are compiled
-      # and tested on native Windows in the `windows-check` job below, and their
+      # on native Windows in the `windows-check` job below, and their
       # unsupported-OS arm is also checked on the host with
       # `elastos_unsupported_os_check` (keeping `-D warnings`), which also runs
       # the Runtime and server refusal tests under the same cfg with a separate
@@ -624,7 +624,10 @@ jobs:
       # proof for the framing crates under `-D warnings`. `elastos-server`
       # disables default features because `product-bundle` pulls in the
       # Unix-only `custody-provider` (`nix`); `passphrase-unlock` stays
-      # checked without Unix dependencies.
+      # checked without Unix dependencies. The server library is compiled, not
+      # tested: many of its test modules use Unix calls. On Windows nothing in
+      # that library can make the carrier service, and `lint` runs its refusal
+      # test with `elastos_unsupported_os_check`.
       - name: check framing crates on Windows
         shell: bash
         working-directory: elastos
@@ -638,8 +641,6 @@ jobs:
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' windows-bounded-line.log
           cargo test --locked -p elastos-runtime --lib handler::io_bridge::tests::io_bridge_policy_matches_security_claims -- --exact 2>&1 | tee windows-io-bridge.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' windows-io-bridge.log
-          cargo test --locked -p elastos-server --no-default-features --lib carrier_service::unsupported_os_tests::carrier_service_unsupported_platform_refuses_request -- --exact 2>&1 | tee windows-carrier-service.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed;' windows-carrier-service.log
 
   lab-gates:
     name: lab-gates

@@ -593,7 +593,7 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     Ok(line)
 }
 
-pub fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
+pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
         EmergencyCommand::Rotate { reason } => {
             use anyhow::Context;
@@ -615,7 +615,9 @@ pub fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<(
                 .context("Home could not open its data directory.")?;
             const FAILED: &str = "Key rotation failed. Check the Home data directory and capability store before retrying.";
             // The Runtimes that run this Home's apps have keys of their own.
-            let mut keys = vec![("Home", data_dir.clone())];
+            // Home comes last: its first key may still have to be made, and only
+            // after everything else is known to be in order.
+            let mut keys = Vec::new();
             for (name, dir) in elastos_server::runtime_control::managed_runtime_data_dirs(data_dir)
             {
                 match dir.join("signing_key").symlink_metadata() {
@@ -626,12 +628,19 @@ pub fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<(
                     }
                 }
             }
-            // Check every key before the first one changes.
+            keys.push(("Home", data_dir.clone()));
+            // Open every store as the next start does, then check every key, before
+            // the first one changes.
+            let mut stores = Vec::new();
+            for (_, dir) in &keys {
+                let store = elastos_server::api::handlers::settle::open_capability_store(dir);
+                stores.push(Arc::new(store.await.context(FAILED)?));
+            }
             let mut ready = Vec::new();
-            for (name, dir) in keys {
+            for ((name, dir), store) in keys.into_iter().zip(stores) {
                 let mgr = capability::CapabilityManager::load_or_generate(
                     &dir,
-                    Arc::new(capability::CapabilityStore::new()),
+                    store,
                     Arc::new(primitives::audit::AuditLog::new()),
                     Arc::new(primitives::metrics::MetricsManager::new()),
                 )
@@ -703,8 +712,8 @@ pub fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<(
     Ok(())
 }
 
-#[test]
-fn emergency_refuses_before_creating_a_key() {
+#[tokio::test]
+async fn emergency_refuses_before_creating_a_key() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("Home");
     let expected = if cfg!(all(unix, not(elastos_unsupported_os_check))) {
@@ -719,6 +728,7 @@ fn emergency_refuses_before_creating_a_key() {
         },
         &data,
     )
+    .await
     .unwrap_err();
     assert_eq!(error.to_string(), expected);
     if cfg!(all(unix, not(elastos_unsupported_os_check))) {

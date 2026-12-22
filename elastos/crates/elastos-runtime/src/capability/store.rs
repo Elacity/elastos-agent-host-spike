@@ -562,7 +562,7 @@ mod tests {
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
-    async fn state_links_pipes_and_folders_are_refused_and_left_alone() {
+    async fn state_links_and_folders_are_refused_and_left_alone() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -580,12 +580,6 @@ mod tests {
             assert!(store.persist().await.is_err(), "{name}");
             assert_eq!(fs::read(&target).unwrap(), b"7");
             fs::remove_file(&state).unwrap();
-            // Opening a pipe must refuse at once, with no writer on the other end.
-            let pipe = std::ffi::CString::new(state.as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: the path is a live, NUL-terminated string.
-            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-            assert!(refusal(path).await.contains("regular"));
-            fs::remove_file(&state).unwrap();
             fs::create_dir(&state).unwrap();
             assert!(refusal(path).await.contains("regular"));
             fs::remove_dir(&state).unwrap();
@@ -597,6 +591,44 @@ mod tests {
             .to_string()
             .contains("revoked_tokens.tmp: is a symlink"));
         assert_eq!(fs::read(&target).unwrap(), b"7");
+    }
+
+    /// Opening a pipe must refuse at once, with no writer on the other end. It runs
+    /// in a process of its own, so that an open which waits ends this test in time.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn a_state_pipe_is_refused_at_once() {
+        const CHILD: &str = "ELASTOS_STORE_PIPE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "capability::store::tests::a_state_pipe_is_refused_at_once";
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .spawn()
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(15);
+            let ended = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if Instant::now() >= end {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    break None;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            return assert!(ended.is_some_and(|status| status.success()), "{ended:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["epoch", "revoked_tokens"] {
+            let state = dir.path().join(name);
+            let pipe = std::ffi::CString::new(state.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the path is a live, NUL-terminated string.
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+            assert!(refusal(dir.path()).await.contains("regular"));
+            fs::remove_file(&state).unwrap();
+        }
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]

@@ -322,6 +322,24 @@ fn a_rotation_that_cannot_reach_every_key_changes_none() {
     assert!(error.contains("Invalid capability epoch"), "{error}");
     assert!(keys() == before);
     assert!(home.accepted().contains("Records:      1 to 2"));
+    // So is a revocation list that the next start could not read, of either Runtime.
+    fs::write(app.join("capability_store/epoch"), "1").unwrap();
+    let before = keys();
+    for dir in [&app, &home.data] {
+        let list = dir.join("capability_store/revoked_tokens");
+        fs::write(&list, "damaged\n").unwrap();
+        let (done, out, error) = home.rotate();
+        assert!(!done && out.is_empty());
+        assert!(error.contains("malformed token id"), "{error}");
+        assert!(keys() == before);
+        fs::remove_file(&list).unwrap();
+    }
+    // A Home without a key gets none before the rest is in order.
+    let key = home.data.join("signing_key");
+    fs::rename(&key, home.data.join("kept")).unwrap();
+    fs::write(app.join("capability_store/epoch"), "damaged").unwrap();
+    assert!(!home.rotate().0 && !key.exists());
+    fs::rename(home.data.join("kept"), &key).unwrap();
     // A key that cannot be looked at is not taken for a missing one.
     let runtimes = home.data.join("managed-runtimes");
     fs::rename(&runtimes, home.data.join("moved")).unwrap();
