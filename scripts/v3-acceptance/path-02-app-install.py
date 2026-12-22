@@ -17,6 +17,13 @@ def copy(bundle, name):
     return folder
 
 
+def add(home, bundle, cid):
+    """Add an app to Home. Each one needs a yes of its own: exactly one more signature of the owner's passkey."""
+    before = home.passkey.count
+    home.add_app(bundle, cid)
+    assert home.passkey.count == before + 1, "an app was added to Home without the owner's passkey"
+
+
 def app_that_needs(home, bundle, name, part):
     """The app again under another name, signed, with one part it needs: (folder, signature file, its cid)."""
     folder = copy(bundle, name)
@@ -27,12 +34,12 @@ def app_that_needs(home, bundle, name, part):
 
 def works(home, app, title):
     """The app that was opened really is this one, and it runs: only its screen has this heading, and it counts."""
-    screen = home.frame(app, "Presses: 0")
+    screen = home.frame(app, "Presses: 0.")
     headings = ["".join(span["text"] for span in node["spans"])
                 for node in screen["nodes"] if node["kind"] == "heading"]
     assert headings == [title], f"the app {title} shows another heading: {headings}"
     home.press(app, "increment", screen["revision"])
-    home.frame(app, "Presses: 1")
+    home.frame(app, "Presses: 1.")
 
 
 def starts(home, cid, title):
@@ -62,8 +69,9 @@ def declined(home, name, cid):
     home.record(program, "command capsule install")
     assert waiting.returncode > 0 and "panicked at" not in err, \
         f"after the owner's no the command says: {said(err or out)}"
-    shown = [entry["target"] for entry in home.ok("/api/apps/home/summary")["targets"]]
-    assert name not in shown, "Home shows an app that its owner declined"
+    shown = [entry for entry in home.ok("/api/apps/home/summary")["targets"]
+             if entry["target"] == name or cid in json.dumps(entry)]
+    assert not shown, "Home shows an app that its owner declined"
     opened = home.post("/api/apps/home/launch", {"target": name, "query": {"home_origin": home.origin}})
     assert opened.status != 200 or not opened.json.get("capsule_id"), \
         f"Home opens an app that its owner declined: {opened}"
@@ -110,8 +118,8 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         # The owner declines the first request, so that the yes afterwards means something.
         if home.has_command("capsule", "install"):
             declined(home, "notes-demo", cid)
-        home.add_app(bundle, cid)
-        home.add_app(folder, whole)
+        add(home, bundle, cid)
+        add(home, folder, whole)
         for name, content, title in (("notes-demo", cid, "The first app"), ("needs-part", whole, "The second app")):
             works(home, home.open_from_launcher(name, content), title)
         proven("only a signed, unchanged app of an approved publisher installs, a person can add it to Home only "

@@ -378,7 +378,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         paths = []
         for number, (platform, states, changes, *row) in enumerate(results):
             rows = [dict({"check": check, "path": numbers[check], "state": states.get(check) or "NOT CONNECTED",
-                          "ran": states.get(check) is not None, "test": "branch", "test_file": "path",
+                          "ran": states.get(check) is not None, "test": "branch",
+                          "test_file": f"scripts/v3-acceptance/path-{numbers[check]:02d}-x.py",
                           "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
@@ -418,6 +419,10 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 "passed without a run": ("Linux-x86_64", one, {}, {"ran": False}),
                 "a word nobody knows": ("Linux-x86_64", one, {}, {"state": "FINE"}),
                 "in another path": ("Linux-x86_64", one, {}, {"path": 5}),
+                "another path's test": ("Linux-x86_64", one, {}, {
+                    "test_file": "scripts/v3-acceptance/path-02-app-install.py"}),
+                "no test": ("Linux-x86_64", one, {}, {"test_file": None}),
+                "a word for true": ("Linux-x86_64", one, {}, {"ran": "false"}),
                 "rows missing": ("Linux-x86_64", one, {"rows": [row]}),
                 "another system": ("Windows-x86_64", one, {})}.items():
             with self.subTest(name):
@@ -446,17 +451,26 @@ esac
   declined(home, "app", "bafy")
   proven("no means no")
 """, seconds=30)[0], state)
-        for title, counts, state in (("The app", True, "PASS"), ("Could not start The app", True, "FAIL"),
-                                     ("The app", False, "NO RESULT")):
-            with self.subTest(f"{title} {counts}"):
-                self.assertEqual(self.one(helpers + RAN + f"""home, pressed = c.homes[0], []
+        for title, after, state in (("The app", 1, "PASS"), ("Could not start The app", 1, "FAIL"),
+                                    ("The app", 0, "NO RESULT"), ("The app", 10, "NO RESULT")):
+            with self.subTest(f"{title} {after}"):
+                self.assertEqual(self.one(helpers + RAN + f"""home, count = c.homes[0], [0]
   def frame(app, want):
-      if want == "Presses: 1" and not (pressed and {counts}): raise NoResult("it never counted")
+      text = f"Presses: {{count[0]}}. Note: The app"
+      if want not in text: raise NoResult("it never showed " + want)
       return dict(revision=1, nodes=[dict(kind="heading", spans=[dict(text="{title}")]),
-                                     dict(kind="paragraph", spans=[dict(text="The app Presses: 0")])])
-  home.frame, home.press = frame, lambda *_: pressed.append(1)
+                                     dict(kind="paragraph", spans=[dict(text=text)])])
+  home.frame, home.press = frame, lambda *_: count.__setitem__(0, {after})
   works(home, "app-1", "The app")
   proven("it works")
+""")[0], state)
+        for signs, state in ((1, "PASS"), (0, "FAIL"), (2, "FAIL")):
+            with self.subTest(f"signs {signs}"):
+                self.assertEqual(self.one(helpers + RAN + f"""home = c.homes[0]
+  home.passkey = type("Key", (), dict(count=3))()
+  home.add_app = lambda *_: setattr(home.passkey, "count", 3 + {signs})
+  add(home, home.folder, "bafy")
+  proven("one yes for one app")
 """)[0], state)
 
     def test_results_that_prove_nothing_together_are_refused(self):
@@ -514,24 +528,19 @@ esac
         self.assertRegex(both().stdout, r"CC-4 +passes on both")
         self.git("checkout", "-q", "main", tree=tree)
         self.assertRegex(both().stdout, r"CC-4 +closed")
-        # Main asks more today, or has another runner: this result, made before that, closes nothing any more.
+        # Main has moved on, whatever changed: this result closes nothing any more, a new one does.
         (tree / "later").write_text("")
         self.save(tree)
-        self.assertRegex(both(again=False).stdout, r"CC-4 +closed")
-        test.write_text(RAN + 'proven("best")\n')
-        self.save(tree)
-        self.assertRegex(both(again=False).stdout, r"CC-4 +passes on both")
+        self.assertIn("this is not main's newest commit", both(again=False).stdout)
         self.assertRegex(both().stdout, r"CC-4 +closed")
+        # A runner that main does not have can show something, but closes nothing.
+        other = self.root / "another-checkout"
+        subprocess.run(["git", "clone", "-q", str(tree), str(other)], check=True)
+        self.run_py = other / "scripts/v3-acceptance/run.py"
         with (self.run_py.parent / "v3home.py").open("a") as file:
-            file.write("# a runner that main does not have\n")
-        self.git("commit", "-qam", "another runner", tree=tree)
-        self.git("branch", "-q", "old-main", "HEAD~1", tree=tree)
-        self.assertRegex(both().stdout, r"CC-4 +closed")
-        self.git("update-ref", "refs/heads/old-main", "HEAD", tree=tree)
-        self.git("checkout", "-q", "HEAD~1", "--", "scripts/v3-acceptance/v3home.py", tree=tree)
-        self.git("commit", "-qm", "the runner of before", tree=tree)
-        self.git("checkout", "-q", "old-main", tree=tree)
-        self.assertIn("this runner is not the one on main", both().stdout)
+            file.write("# another runner\n")
+        self.save(other)
+        self.assertIn("this runner is not the one on main", both("origin/main").stdout)
 
     def test_perf_1_needs_its_measurement_on_three_systems(self):
         tree, mib = self.root / "harness", 1024 * 1024
@@ -569,6 +578,7 @@ esac
         for name, change, wanted in (
                 ("too slow", lambda r: r["results"]["open"].update(values=[9, 9, 501, 501, 501]), "FAIL"),
                 ("too large once", lambda r: r["results"]["idle"].update(values=[9, 9, 9, 9, 251 * mib]), "FAIL"),
+                ("a reading of nothing", lambda r: r["results"]["open"].update(values=[0, 0, 9, 9, 9]), "FAIL"),
                 ("no reading", lambda r: r["results"]["helper"].update(values=[]), "FAIL"),
                 ("another tree", lambda r: r["source"].update(tree="d" * 40), "NO RESULT"),
                 ("no program", lambda r: r.update(runtime_sha256=None), "NO RESULT"),
