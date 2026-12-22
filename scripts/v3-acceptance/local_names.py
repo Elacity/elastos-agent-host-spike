@@ -134,10 +134,16 @@ def home_identity(home):
     return shown.group(0)
 
 
-def served(told, mine, name):
+def second_process_said(home):
+    """Why the last call failed, from the log of the process that runs the apps."""
+    log = (home.data / "logs/runtime.log").read_text(errors="replace")
+    return (re.findall(r"resource_invoke failed for (.*)", log) or ["no reason in its log"])[-1]
+
+
+def served(home, told, mine, name):
     for step in SERVED:
-        assert identity(told[step]) == mine, \
-            f"{name}, {STEPS[step]}: the answer is not this Home's identity {mine}: {told[step]}"
+        assert identity(told[step]) == mine, (f"{name}, {STEPS[step]}: the answer is not this Home's identity {mine}: "
+                                              f"{told[step]}; {second_process_said(home)}")
     refused(told, [step for step in range(len(STEPS)) if step not in SERVED], f"{name} reached a service it must not")
 
 
@@ -170,14 +176,14 @@ def prove(case, home, proven):
     # An app that asks by the new name, and one written with the old name: both names mean the same service.
     for name, asks in (("new-name", "localhost://did/*"), ("old-name", "elastos://did/*")):
         told, cards = answers(home, variant(home, built, name, asks=ask(asks)))
-        served(told, mine, name)
+        served(home, told, mine, name)
         assert cards, "the owner was never asked"
 
     # A Home whose own records still hold the old names serves the same app.
     older = case.home("older").install(old_records).start()
     older.enrol()
     told, _ = answers(older, variant(older, built, "old-name", asks=ask("elastos://did/*")))
-    served(told, home_identity(older), "old-name in a Home with old records")
+    served(older, told, home_identity(older), "old-name in a Home with old records")
     older.stop()
 
     # No request in the manifest, or an owner who says no: every step is refused.
