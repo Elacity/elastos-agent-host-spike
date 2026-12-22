@@ -11,9 +11,9 @@ Then Home stops: nothing of the engine may stay.
 Not tried here: getting a model from Marketplace (the installed-Home journey in CI does that), the refusal on an
 Ubuntu that forbids private namespaces, and the static release (scripts/ci-engine-box.sh does both).
 
-It downloads nothing. The engine archive and a small model must be on the machine already:
-V3_ENGINE_ARCHIVE and V3_ENGINE_MODEL, or llama-server.tar.gz and model.gguf in
-~/.cache/elastos-v3-acceptance/inputs. In the lab the model is a stand-in, SmolLM2-135M-Instruct-Q8_0.gguf.
+It downloads nothing. Two files must be on the machine already: V3_ENGINE_ARCHIVE and V3_ENGINE_MODEL, or
+llama-server.tar.gz and model.gguf in ~/.cache/elastos-v3-acceptance/inputs. They are known by their SHA-256, so
+that nobody tests with another model or engine by accident; any other file is NO RESULT.
 """
 import json
 import os
@@ -21,17 +21,30 @@ import shutil
 import sys
 from pathlib import Path
 
-from v3home import LIMIT, ROOT, Case, NoResult, script
+from v3home import LIMIT, ROOT, Case, Home, NoResult, script
 
 box = script("installed-engine-box")
 box.PATIENCE = LIMIT  # a busy machine is slow, not wrong
 SECRET = "secret-canary"
+# SmolLM2-135M-Instruct-Q8_0.gguf: small and quick, a stand-in. It is not a model for people.
+MODEL = "c4a3dd037301b6ecea31d6da37f5cd793ead920dd5ddfe6d589294628d6ce66a"
+# The engine is the archive that scripts/release-upstream-recipes.json pins for this system. The lab's ARM64 Linux
+# machines have this one instead: llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz, the same version built elsewhere.
+LAB_ENGINE = "a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8"
 
 
-def given(variable, name):
+def pinned_engine():
+    recipes = json.loads((ROOT / "scripts/release-upstream-recipes.json").read_text())["recipes"]
+    return next(row["source"]["checksum"] for row in recipes if row["component"] == "llama-server"
+                and row["platform"] == Home.platform_key()).removeprefix("sha256:")
+
+
+def given(variable, name, *known):
     path = Path(os.environ.get(variable) or Path(os.environ["V3_SAFE"]) / "inputs" / name)
     if not path.is_file():
         raise NoResult(f"{name} is not on this machine; set {variable}")
+    if box.sha256(path) not in known:
+        raise NoResult(f"{name} is not the file this test was written for; its SHA-256 is {box.sha256(path)}")
     return path
 
 
@@ -60,7 +73,8 @@ class Owner(box.Home):
 
 
 def add_engine(home, installed):
-    archive, model = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz"), given("V3_ENGINE_MODEL", "model.gguf")
+    archive = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", pinned_engine(), LAB_ENGINE)
+    model = given("V3_ENGINE_MODEL", "model.gguf", MODEL)
     entry, facts = box.add_engine(home.data, archive, model, unpinned=True)
     installed.update(facts)
     components = json.loads((home.data / "components.json").read_text())
