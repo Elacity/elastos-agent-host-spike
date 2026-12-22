@@ -997,8 +997,9 @@ pub async fn read_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     if names_no_runtime(&coords) {
         #[cfg(test)]
         pause_before_coords_remove(path).await;
-        // Only while the file still holds the bytes this call judged.
-        if std::fs::read(path).ok() == Some(data) {
+        // Only while the file still holds the bytes this call judged, and never
+        // Home's own file, however the caller came by its path.
+        if !coords.is_gateway_runtime() && std::fs::read(path).ok() == Some(data) {
             let _ = std::fs::remove_file(path);
         }
         return None;
@@ -3609,6 +3610,8 @@ mod tests {
                     .await
                     .is_none()
             );
+            // As when ELASTOS_RUNTIME_COORDS_FILE names Home's file.
+            assert!(read_runtime_coords(&dead_path).await.is_none());
             assert_eq!(std::fs::read(&dead_path).unwrap(), left);
         }
         let restarted = crate::api::gateway_local_control::start_gateway_local_control(
