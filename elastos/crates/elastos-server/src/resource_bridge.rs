@@ -280,15 +280,52 @@ fn launch_response(
 /// a `String` to `BridgeContext::principal_id` (supervisor.rs and runtime.rs),
 /// and inside the witness modules' single pinned construction literals.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgePrincipal(String);
+pub struct BridgePrincipal(String, Option<(String, String)>);
 
 impl BridgePrincipal {
-    pub(crate) fn from_grant(grant: &crate::api::gateway::VerifiedLaunchGrant) -> Self {
-        Self(grant.principal_id().to_string())
+    pub(crate) fn from_grant(
+        grant: &crate::api::gateway::VerifiedLaunchGrant,
+        session: &str,
+        grant_id: &str,
+    ) -> Self {
+        Self(
+            grant.principal_id().to_string(),
+            Some((session.into(), grant_id.into())),
+        )
+    }
+
+    // Only the verified launch supplies this binding. A new grant for the same person
+    // cannot keep the previous guest's files alive.
+    pub(crate) fn guest_session_active(&self, auth: &Path) -> bool {
+        let now = crate::auth::now_ts();
+        now != 0
+            && self.1.as_ref().is_some_and(|(session, id)| {
+                crate::auth::load_active_session_grant(auth, session, now)
+                    .is_ok_and(|g| g.grant_id == *id && self.same_id(&g.principal_id))
+            })
     }
 
     pub(crate) fn from_admission(admission: &crate::agent_admission::AdmissionContext) -> Self {
-        Self(admission.actor().to_string())
+        Self(admission.actor().to_string(), None)
+    }
+
+    /// A guest on a Home that its operator runs for visitors. On an ordinary
+    /// Home a guest is somebody the owner let in, and keeps what they save.
+    pub(crate) fn visitor(&self, home: &Path) -> anyhow::Result<bool> {
+        Self::visitor_id(home, &self.0)
+    }
+    pub(crate) fn visitor_id(home: &Path, id: &str) -> anyhow::Result<bool> {
+        let dir = crate::api::gateway::home_launch_auth_data_dir(home);
+        Ok(crate::host_trust::hosts_visitors(&dir) && Self::foreign_id(home, id)?)
+    }
+    pub(crate) fn foreign_id(home: &Path, id: &str) -> anyhow::Result<bool> {
+        let dir = crate::api::gateway::home_launch_auth_data_dir(home);
+        match crate::auth::stored_principal_record(&dir, id)? {
+            Some(p) => Ok(p.kind == crate::auth::PrincipalKind::Human
+                && p.role == crate::auth::RuntimePrincipalRole::Guest),
+            None if id.starts_with("device:") => Ok(false),
+            None => anyhow::bail!("Guest identity is unavailable."),
+        }
     }
 
     pub(crate) fn principal_str(&self) -> &str {
@@ -315,15 +352,16 @@ impl BridgePrincipal {
 
     #[cfg(test)]
     pub(crate) fn for_test(id: &str) -> Self {
-        Self(id.to_string())
+        Self(id.to_string(), None)
     }
 }
 
 /// One activation's stop request, shared by its end and the bridge's wait
 /// loop (M1-R A10-R). `requested` is set after that caller's provider stop
 /// succeeds. `cancelled` is set when the wait leaves because of that flag.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ActivationStopFlag {
+    pub(crate) guest: Option<Arc<crate::enclave::bridge::Guest>>,
     pub requested: std::sync::atomic::AtomicBool,
     pub cancelled: std::sync::atomic::AtomicBool,
 }
@@ -3791,6 +3829,16 @@ fn manifest_denied_response(
     resource_error_response("manifest_capability_denied", &message)
 }
 
+/// The resource as audit records and logs may name it. They outlive a guest's
+/// files, and a file name can say as much as the file.
+fn recorded_resource<'a>(bridge_ctx: &BridgeContext, resource: &'a str) -> &'a str {
+    let guest = bridge_ctx.stop.as_ref().is_some_and(|s| s.guest.is_some());
+    if guest && resource.starts_with("localhost://") {
+        return "localhost://Local";
+    }
+    resource
+}
+
 fn emit_component_invoke_audit(
     bridge_ctx: &BridgeContext,
     audit_id: &str,
@@ -3804,7 +3852,7 @@ fn emit_component_invoke_audit(
             details: serde_json::json!({
                 "audit_id": audit_id,
                 "capsule_id": bridge_ctx.capsule_id,
-                "resource": dispatch.resource,
+                "resource": recorded_resource(bridge_ctx, &dispatch.resource),
                 "operation": dispatch.operation,
                 "outcome": outcome,
             }),
@@ -3818,7 +3866,7 @@ fn emit_component_invoke_audit(
                 principal_id: bridge_ctx.principal_id.as_deref(),
                 audit_id,
                 phase,
-                resource: &dispatch.resource,
+                resource: recorded_resource(bridge_ctx, &dispatch.resource),
                 operation: &dispatch.operation,
                 outcome: outcome.unwrap_or("pending"),
             },
@@ -4056,6 +4104,15 @@ async fn dispatch_admitted_effect(
     }
 
     if dispatch.scheme == "assistant" {
+        if bridge_ctx.stop.as_ref().is_some_and(|s| s.guest.is_some()) {
+            let message = if dispatch.operation == "put" {
+                "Guests cannot save the Assistant workspace."
+            } else {
+                "Guests cannot read the saved Assistant workspace."
+            };
+            let refusal = resource_error_response("denied", message);
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
+        }
         let put = (dispatch.operation == "put").then(|| dispatch.request.take());
         let (outcome, response) = match crate::api::gateway::GatewayState::bus_assistant_workspace(
             bridge_ctx.data_dir.as_deref(),
@@ -4075,6 +4132,16 @@ async fn dispatch_admitted_effect(
             }
         };
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
+    // Only the slot is wiped with the guest's session. Any other provider can
+    // keep what it is given, so a guest's app may only read from it.
+    if bridge_ctx.stop.as_ref().is_some_and(|s| s.guest.is_some())
+        && dispatch.scheme != "localhost"
+        && dispatch.required_action != Action::Read
+    {
+        let refusal = resource_error_response("denied", "Guests can use only local scratch files.");
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
     }
 
     // A model run is bound to this bridge's caller, never to the body.
@@ -4120,6 +4187,26 @@ async fn dispatch_admitted_effect(
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
+    if dispatch.scheme == "localhost"
+        || principal_root_read_write_uri(&dispatch.operation, &dispatch.request).is_some()
+    {
+        if let Some(guest) = bridge_ctx.stop.as_ref().and_then(|s| s.guest.clone()) {
+            // Verify revocation at the operation, even between watcher ticks.
+            // Move the existing bounded request to the blocking file worker.
+            let operation = dispatch.operation.clone();
+            let body = dispatch.request.take();
+            let response = tokio::task::spawn_blocking(move || {
+                guest.dispatch_foreign_enclave_io(&operation, &body)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                resource_error_response("unavailable", "Guest file access failed.")
+            });
+            let failed = response["type"] == "error";
+            let outcome = if failed { "denied" } else { "ok" };
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+        }
+    }
     if let Some(response) = protected_principal_root_resource_response(
         bridge_ctx,
         &dispatch.operation,
@@ -4900,7 +4987,7 @@ pub(crate) fn protected_principal_root_resource_response_for_test(
     protected_principal_root_resource_response(bridge_ctx, operation, request)
 }
 
-fn request_content_bytes(request: &serde_json::Value) -> Result<Vec<u8>, String> {
+pub(crate) fn request_content_bytes(request: &serde_json::Value) -> Result<Vec<u8>, String> {
     let Some(value) = request.get("content") else {
         return Err("write request missing content".to_string());
     };
@@ -4946,7 +5033,7 @@ fn set_read_revision_gap(hook: Option<ReadGap>) {
 }
 
 /// v2 sends bytes as base64. v1 keeps a JSON array of numbers.
-fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
+pub(crate) fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
     if binary {
         serde_json::json!({
             "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
@@ -4960,7 +5047,11 @@ const WHOLE_OBJECT_RANGED_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const WHOLE_OBJECT_RANGED_LIMIT_MSG: &str =
     "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists";
 
-fn apply_read_window(mut bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -> Vec<u8> {
+pub(crate) fn apply_read_window(
+    mut bytes: Vec<u8>,
+    offset: Option<u64>,
+    length: Option<u64>,
+) -> Vec<u8> {
     let start = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
     if start >= bytes.len() {
         return Vec::new();
@@ -4979,7 +5070,7 @@ fn apply_read_window(mut bytes: Vec<u8>, offset: Option<u64>, length: Option<u64
     bytes
 }
 
-fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
+pub(crate) fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "type": "resource_result",
         "result": {
@@ -5193,7 +5284,7 @@ fn record_refusal_response(name: &'static str) -> serde_json::Value {
     resource_error_response("agent_record_unavailable", name)
 }
 
-fn resource_error_response(code: &str, message: &str) -> serde_json::Value {
+pub(crate) fn resource_error_response(code: &str, message: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "error",
         "code": code,
@@ -5644,7 +5735,7 @@ async fn handle_request_with_launch(
                     tracing::info!(
                         "bridge: denied {} {} for capsule '{}' (capacity)",
                         action,
-                        resource,
+                        recorded_resource(ctx, resource),
                         ctx.capsule_id,
                     );
                     serde_json::json!({
@@ -5670,7 +5761,7 @@ async fn handle_request_with_launch(
                             tracing::info!(
                                 "bridge: cancelled {} {} for capsule '{}'",
                                 action,
-                                resource,
+                                recorded_resource(ctx, resource),
                                 ctx.capsule_id,
                             );
                             return Ok(serde_json::json!({
@@ -5702,7 +5793,7 @@ async fn handle_request_with_launch(
                                     tracing::info!(
                                         "bridge: denied {} {} for capsule '{}': {}",
                                         action,
-                                        resource,
+                                        recorded_resource(ctx, resource),
                                         ctx.capsule_id,
                                         reason,
                                     );
@@ -5735,7 +5826,7 @@ async fn handle_request_with_launch(
                         tracing::info!(
                             "bridge: shell granted {} {} to capsule '{}'",
                             action,
-                            resource,
+                            recorded_resource(ctx, resource),
                             ctx.capsule_id,
                         );
                         capability_token_response(&token_b64)
@@ -5743,7 +5834,7 @@ async fn handle_request_with_launch(
                         tracing::warn!(
                             "bridge: capability request timed out {} {} for capsule '{}'",
                             action,
-                            resource,
+                            recorded_resource(ctx, resource),
                             ctx.capsule_id,
                         );
                         serde_json::json!({

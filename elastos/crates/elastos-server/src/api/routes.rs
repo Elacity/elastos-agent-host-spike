@@ -47,11 +47,20 @@ pub(crate) fn community_status_router(
         .route(
             "/api/auth/detach",
             axum::routing::post(
-                move |Extension(session): Extension<elastos_runtime::session::Session>| {
+                move |Extension(session): Extension<elastos_runtime::session::Session>,
+                      runtime: Option<Extension<Arc<Runtime>>>| {
                     let sessions = detach_sessions.clone();
                     async move {
                         // The authenticated caller can release only its own token.
                         sessions.invalidate_session(&session.token).await;
+                        if let Some(Extension(runtime)) = runtime {
+                            let wiped = tokio::task::spawn_blocking(move || {
+                                runtime.detach_guest(&session.id)
+                            });
+                            if !wiped.await.unwrap_or(false) {
+                                return StatusCode::SERVICE_UNAVAILABLE;
+                            }
+                        }
                         StatusCode::NO_CONTENT
                     }
                 },
@@ -622,6 +631,39 @@ const AGENT_LAUNCH_UNCHECKED: &str =
 #[derive(Clone, Copy)]
 pub struct AgentsOnly(pub bool);
 
+/// The managed shell carries the child's device id until the grant identifies
+/// the person. Standalone shells can also belong to a guest or a frame.
+pub(crate) fn check_unbound_launch(
+    home: Option<&std::path::Path>,
+    guest_message: &str,
+) -> Result<(), (StatusCode, String)> {
+    let Ok(owner) = crate::enclave::bridge::CALLER.try_with(|(_, shell, _)| shell.owner.clone())
+    else {
+        return Ok(());
+    };
+    if let Some(home) = home {
+        let auth = super::gateway::home_launch_auth_data_dir(home);
+        if !crate::host_trust::hosts_visitors(&auth) {
+            return Ok(());
+        }
+        if auth != home {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Managed launches require a signed Home grant.".into(),
+            ));
+        }
+        if let Some(owner) = owner {
+            if elastos_identity::store::load_optional_existing_did(home)
+                .is_ok_and(|did| did.as_deref() == Some(owner.as_str()))
+                || matches!(BridgePrincipal::foreign_id(home, &owner), Ok(false))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err((StatusCode::FORBIDDEN, guest_message.into()))
+}
+
 pub async fn launch_capsule(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(audit_log): Extension<Arc<AuditLog>>,
@@ -659,6 +701,16 @@ pub async fn launch_capsule(
             return Err((
                 StatusCode::FORBIDDEN,
                 "Select an active app in Home.".into(),
+            ));
+        }
+        // A visitor's files end with the visit. This start has no such storage.
+        if !principal
+            .as_ref()
+            .is_some_and(|person| person.visitor(dir).is_ok_and(|visitor| !visitor))
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Guests cannot open installed apps.".into(),
             ));
         }
         let (handle, signer) = runtime
@@ -778,8 +830,23 @@ pub async fn launch_capsule(
     {
         return Err((StatusCode::BAD_REQUEST, "invalid launch selector".into()));
     }
+    if launcher.is_none() {
+        check_unbound_launch(
+            data_dir.as_deref(),
+            "Guest launches require a signed Home grant.",
+        )?;
+    }
+    if let (Some(p), Some(home)) = (&launcher, &data_dir) {
+        let denied = |e: anyhow::Error| (StatusCode::FORBIDDEN, e.to_string());
+        if p.visitor(home).map_err(denied)? {
+            crate::enclave::bridge::Guest::start(runtime.enclaves.get(), home, p)
+                .await
+                .map_err(denied)?;
+        }
+    }
     if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
-        let Some(launcher) = launcher.as_ref() else {
+        let guest = crate::enclave::bridge::current();
+        let Some(launcher) = launcher.as_ref().filter(|_| guest.is_none()) else {
             return Err((
                 StatusCode::BAD_REQUEST,
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
@@ -1155,6 +1222,7 @@ pub async fn stop_capsule(
                 info.session_id,
                 info.cause,
                 info.bundle_cid,
+                info.wipe_failed,
                 runtime.plan_stop_decision(&id, info.ended_at.is_some()),
             )
         }
@@ -1178,6 +1246,7 @@ pub async fn stop_capsule(
                     id,
                     None,
                     None,
+                    false,
                     decision,
                 )
             }
@@ -1243,10 +1312,13 @@ fn capsule_stop_response(
     session_id: String,
     cause: Option<String>,
     bundle_cid: Option<String>,
+    wipe_failed: bool,
     decision: crate::runtime::PlanStopDecision,
 ) -> axum::response::Response {
     let status = if decision.stopping {
         StatusCode::ACCEPTED
+    } else if wipe_failed {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     };
@@ -1647,6 +1719,11 @@ pub async fn open_launch(
     ))?;
     let person = super::gateway::require_internal_shell_content_open_context(&data_dir, &headers)
         .map_err(|err| (StatusCode::UNAUTHORIZED, err.to_string()))?;
+    let guest = BridgePrincipal::visitor_id(&data_dir, person.principal_id())
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    if guest {
+        return Err((StatusCode::FORBIDDEN, "Guests cannot open pages.".into()));
+    }
     match runtime
         .open_for_page(&data_dir, &req.cid, person.principal_id())
         .await
@@ -1844,6 +1921,7 @@ pub(crate) mod tests {
             principal: Some(principal.into()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         };
         for row in [
@@ -1901,6 +1979,7 @@ pub(crate) mod tests {
             principal: Some(principal.into()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         };
         runtime
@@ -9865,6 +9944,7 @@ pub(crate) mod tests {
                 principal: Some(agent.clone()),
                 cause: None,
                 authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -12447,6 +12527,7 @@ pub(crate) mod tests {
                 principal: Some(agent.clone()),
                 cause: None,
                 authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -12667,6 +12748,7 @@ pub(crate) mod tests {
             "session".to_string(),
             Some("failed: boom".to_string()),
             None,
+            false,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -12685,6 +12767,7 @@ pub(crate) mod tests {
             "session".to_string(),
             None,
             None,
+            false,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -12701,6 +12784,7 @@ pub(crate) mod tests {
             "session".to_string(),
             Some("failed: boom".to_string()),
             None,
+            false,
             crate::runtime::PlanStopDecision {
                 stopping: true,
                 unknown_steps: vec!["step-9".to_string()],

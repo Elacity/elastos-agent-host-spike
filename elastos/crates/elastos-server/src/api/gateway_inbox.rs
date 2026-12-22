@@ -26,7 +26,7 @@ pub(super) async fn inbox_summary(
     if let Err(err) = super::gateway_home_system::apply_contact_request_notification_projection(
         &state.data_dir,
         contact_authority.as_ref(),
-        state.collaboration_chat_product_port.as_ref(),
+        state.community_reads(&context),
         &mut notifications,
     ) {
         return inbox_error_response(err);

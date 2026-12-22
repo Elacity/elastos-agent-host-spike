@@ -404,6 +404,7 @@ fn plain_host_row(principal: &str) -> crate::runtime::RunningCapsuleInfo {
         principal: Some(principal.to_string()),
         cause: None,
         authority_settled: false,
+        wipe_failed: false,
         ended_at: None,
     }
 }
@@ -980,6 +981,7 @@ fn named_row(id: &str, principal: &str) -> crate::runtime::RunningCapsuleInfo {
         principal: Some(principal.to_string()),
         cause: None,
         authority_settled: false,
+        wipe_failed: false,
         ended_at: None,
     }
 }

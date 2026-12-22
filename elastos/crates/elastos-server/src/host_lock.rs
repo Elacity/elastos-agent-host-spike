@@ -197,18 +197,48 @@ pub fn acquire_host_process_lock(
     role: &str,
     addr: &str,
 ) -> anyhow::Result<FileLock> {
-    if !matches!(role, "update" | "update-recovery") {
+    // Managed serve shares the gateway executable. The gateway alone owns
+    // the installation journal and provider copies. Take the child host lock
+    // before any slot lock. Both attempts are nonblocking.
+    let child = role == "serve" && crate::runtime_control::is_managed_child_root(data_dir);
+    if !child && !matches!(role, "update" | "update-recovery") {
         authorize_host_process_start(data_dir)?;
     }
     let lock = acquire_host_process_lock_inner(data_dir, role, addr)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Err(reason) = elastos_runtime::provider::recover_verified_copies(data_dir) {
-        tracing::warn!("provider copy recovery skipped: {reason}");
+    if !child {
+        if let Err(reason) = elastos_runtime::provider::recover_verified_copies(data_dir) {
+            tracing::warn!("provider copy recovery skipped: {reason}");
+        }
     }
     if let Err(reason) = crate::enclave::recover_abandoned_enclaves(data_dir) {
         tracing::warn!("enclave recovery skipped: {reason}");
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !child {
+        recover_managed_child_enclaves(data_dir, role, addr);
+    }
     Ok(lock)
+}
+
+/// Guests of an installed Home run in its managed Runtime, which starts again
+/// only when someone opens an app. Wipe what its last run left as Home starts.
+/// The child's host lock comes before any slot lock and is nonblocking, so a
+/// child that is still closing keeps its slots and wipes them itself.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn recover_managed_child_enclaves(data_dir: &Path, role: &str, addr: &str) {
+    for dir in crate::runtime_control::managed_child_data_dirs(data_dir) {
+        if dir.join("enclaves").symlink_metadata().is_err() {
+            continue;
+        }
+        let swept = acquire_host_process_lock_inner(&dir, role, addr).and_then(|_lock| {
+            crate::enclave::recover_abandoned_enclaves(&dir)?;
+            Ok(())
+        });
+        if let Err(reason) = swept {
+            tracing::warn!("managed enclave recovery skipped: {reason}");
+        }
+    }
 }
 
 pub(crate) fn acquire_principal_root_update_lock(

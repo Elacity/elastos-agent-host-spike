@@ -127,6 +127,11 @@ virtual machine. A virtual machine supplies an execution boundary; stored data
 still needs encryption and separate key custody. The [current boundaries](../SECURITY.md#current-isolation-and-target-boundary) and
 [stored-key limits](../SECURITY.md#stored-keys-and-recovery) are recorded in Security.
 
+Scratch storage for a guest's Component app is the exception to durable saves.
+Its files are encrypted with a key that exists only in memory, and Runtime wipes
+them when the guest's session or app ends. [Security](../SECURITY.md#current-isolation-and-target-boundary)
+states what this protects.
+
 ## The everyday object journey
 
 | Action | Required behavior |

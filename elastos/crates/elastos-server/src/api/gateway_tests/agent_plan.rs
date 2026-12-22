@@ -2201,6 +2201,7 @@ async fn plan_inflight_row(
             principal: Some(agent.clone()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -2553,6 +2554,7 @@ async fn plant_approved(
             principal: Some(agent.clone()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -2845,6 +2847,7 @@ async fn stop_capsule_says_stopping_while_an_effect_is_in_flight() {
             principal: Some(agent.to_string()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -3410,6 +3413,7 @@ async fn a_hundred_timeouts_leave_no_flight_and_no_instance() {
                 principal: Some(plant.agent.clone()),
                 cause: None,
                 authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -3688,6 +3692,7 @@ async fn a_failed_stop_without_a_ticket_marks_stopping_and_refuses_dispatch() {
             principal: Some(plant.agent.clone()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -3782,6 +3787,7 @@ async fn a_stop_names_an_inflight_session_that_already_ended() {
             principal: Some(plant.agent.clone()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -4175,6 +4181,7 @@ async fn a_failed_provider_stop_leaves_the_detached_run_able_to_dispatch() {
             principal: Some(plant.agent.clone()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -4826,6 +4833,7 @@ async fn register_component_handle(runtime: &crate::runtime::Runtime, agent: &st
             principal: Some(agent.to_string()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -5505,6 +5513,7 @@ async fn register_open_row(runtime: &crate::runtime::Runtime, agent: &str, sessi
             principal: Some(agent.to_string()),
             cause: None,
             authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;

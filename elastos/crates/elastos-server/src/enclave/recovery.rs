@@ -1,6 +1,12 @@
 //! Sweep abandoned slots under the Home host lock. Each live owner holds its own flock.
 use super::EnclaveError as E;
 pub use imp::recover_abandoned_enclaves;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) use imp::recover_slot;
 use std::path::Path;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -84,9 +90,26 @@ mod imp {
         }
     }
 
-    fn recover(root: &OwnedFd, name: &CStr, summary: &mut RecoverySummary) -> Res<()> {
+    fn recover(
+        root: &OwnedFd,
+        name: &CStr,
+        expected: Option<FileIdentity>,
+        summary: &mut RecoverySummary,
+    ) -> Res<()> {
         let entry = fstatat(root, name, NOFOLLOW)?;
-        if entry.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        #[cfg(target_os = "macos")]
+        let device = entry.st_dev as u64;
+        #[cfg(target_os = "linux")]
+        let device = entry.st_dev;
+        let id = FileIdentity {
+            device,
+            inode: entry.st_ino,
+        };
+        let folder = entry.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        if expected.is_some_and(|slot| slot != id || !folder) {
+            return Err(E::UnsafeSlot("entry changed"));
+        }
+        if !folder {
             verify(&entry, fstatat(root, name, NOFOLLOW)?)?;
             crate::enclave::wipe::unlink_name(root, name, NoRemoveDir)?;
             fsync(root)?;
@@ -102,14 +125,6 @@ mod imp {
         let wipe = || {
             verify(&entry, fstatat(root, name, NOFOLLOW)?)?;
             verify(&fstat(&lock)?, fstatat(&slot, LIVE, NOFOLLOW)?)?;
-            #[cfg(target_os = "macos")]
-            let device = entry.st_dev as u64;
-            #[cfg(target_os = "linux")]
-            let device = entry.st_dev;
-            let id = FileIdentity {
-                device,
-                inode: entry.st_ino,
-            };
             wipe_enclave_slot_contents(&slot, id, LOCK)
         };
         wipe().inspect_err(|_| {
@@ -118,6 +133,22 @@ mod imp {
         finalize_and_verify_slot_removal(root, slot, name, LIVE, lock)?;
         summary.recovered_slots += 1;
         Ok(())
+    }
+
+    /// Wipe one slot of this Home that nobody holds any more, if the folder of
+    /// that name still is this very slot.
+    pub(in crate::enclave) fn recover_slot(
+        root: &OwnedFd,
+        id: &crate::enclave::EnclaveId,
+        slot: FileIdentity,
+    ) -> Res<()> {
+        let name = CString::new(id.as_str()).map_err(|_| E::InvalidEnclaveId)?;
+        let mut summary = RecoverySummary::default();
+        recover(root, &name, Some(slot), &mut summary)?;
+        match summary.recovered_slots {
+            1 => Ok(()),
+            _ => Err(E::WipeVerificationFailed),
+        }
     }
 
     /// One closed root read. The wipe cap stays on slot directories. The root
@@ -156,7 +187,7 @@ mod imp {
             }
             for name in names {
                 let key = name.as_bytes().to_vec();
-                let keep = match recover(&root, &name, &mut summary) {
+                let keep = match recover(&root, &name, None, &mut summary) {
                     Ok(()) => !matches!(
                         fstatat(&root, name.as_c_str(), NOFOLLOW),
                         Err(Errno::ENOENT)

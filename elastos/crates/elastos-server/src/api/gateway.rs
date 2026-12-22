@@ -77,6 +77,8 @@ mod gateway_custody;
 mod gateway_esp;
 #[path = "gateway_frontdoor.rs"]
 mod gateway_frontdoor;
+#[path = "gateway_guest_saves.rs"]
+mod gateway_guest_saves;
 #[path = "gateway_home_agent.rs"]
 mod gateway_home_agent;
 #[path = "gateway_home_cli_mint.rs"]
@@ -2240,6 +2242,11 @@ fn gateway_routes(
             get(super::browser_capsules::serve_browser_app_asset),
         )
         .with_state(state.clone())
+        // Innermost, so each request already has the route it matched.
+        .layer(axum::middleware::from_fn_with_state(
+            state.data_dir.clone(),
+            gateway_guest_saves::refuse_guest_saves,
+        ))
         .layer(Extension(TrustedGatewayApiUrl(Arc::from(gateway_api_url))))
         .layer(Extension(ReleaseReadGate::new()))
         .layer(axum::middleware::from_fn(refuse_content_api_resources))

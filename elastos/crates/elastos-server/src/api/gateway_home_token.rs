@@ -1248,7 +1248,11 @@ fn internal_shell_launch_grant_principal<T>(
     )?;
     let selection = check(&required)?;
     Ok((
-        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        crate::resource_bridge::BridgePrincipal::from_grant(
+            &required.grant,
+            required.context.session_id(),
+            required.context.grant_id(),
+        ),
         selection,
     ))
 }
@@ -1273,7 +1277,11 @@ pub(crate) fn require_internal_shell_agent_launch_grant(
         anyhow::bail!("agent launch grant binding mismatch");
     }
     Ok((
-        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        crate::resource_bridge::BridgePrincipal::from_grant(
+            &required.grant,
+            required.context.session_id(),
+            required.context.grant_id(),
+        ),
         required.launch_id,
         required.expires_at,
     ))
@@ -2327,6 +2335,37 @@ fn require_internal_shell_origin(headers: &HeaderMap) -> anyhow::Result<()> {
         anyhow::bail!("internal launch transfer must not carry browser provenance");
     }
     Ok(())
+}
+
+/// The people named by the signed Home tokens a request carries. The route
+/// still decides whether a token is good for it. A token signed by anyone else
+/// names nobody here, and no route takes it.
+pub(super) fn signed_principals(data_dir: &std::path::Path, headers: &HeaderMap) -> Vec<String> {
+    let Some(did) = load_existing_gateway_runtime_did(data_dir) else {
+        return Vec::new();
+    };
+    let cookie = home_session_cookie_name(headers)
+        .and_then(|name| single_cookie_value(headers, &name))
+        .ok()
+        .flatten();
+    let header = headers
+        .get_all("x-elastos-home-token")
+        .iter()
+        .filter_map(|value| Some(value.to_str().ok()?.trim().to_owned()));
+    header
+        .chain(cookie)
+        .filter_map(|token| {
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token)
+                .ok()?;
+            let (_, token) = crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(
+                &bytes,
+                std::slice::from_ref(&did),
+            )
+            .ok()?;
+            Some(token["payload"]["principal_id"].as_str()?.to_owned())
+        })
+        .collect()
 }
 
 fn single_home_launch_token_header(headers: &HeaderMap) -> anyhow::Result<Option<String>> {

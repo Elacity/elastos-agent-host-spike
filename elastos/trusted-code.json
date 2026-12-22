@@ -182,7 +182,9 @@
     "elastos/crates/elastos-server/src/enclave/recovery.rs",
     "elastos/crates/elastos-server/src/enclave/store.rs",
     "elastos/crates/elastos-server/src/enclave/wipe.rs",
-    "elastos/crates/elastos-server/src/enclave/key.rs"
+    "elastos/crates/elastos-server/src/enclave/key.rs",
+    "elastos/crates/elastos-server/src/enclave/bridge.rs",
+    "elastos/crates/elastos-server/src/api/gateway_guest_saves.rs"
   ],
   "absent_candidates": [],
   "libraries": [

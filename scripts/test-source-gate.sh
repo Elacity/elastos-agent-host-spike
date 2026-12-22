@@ -78,6 +78,7 @@ product_ui() {
   node scripts/home-clipboard-source-gate.mjs
   node scripts/run-node-tests.mjs scripts/home-clipboard-source-gate.test.mjs
   node scripts/run-node-tests.mjs scripts/chat-summary-smoke-client.test.mjs
+  node scripts/run-node-tests.mjs scripts/guest-save-notice.test.mjs
   node scripts/public-copy-entropy-check.mjs
   node scripts/run-node-tests.mjs scripts/lib/community-recovery-copy.test.mjs
   node scripts/library-product-behavior-smoke.mjs

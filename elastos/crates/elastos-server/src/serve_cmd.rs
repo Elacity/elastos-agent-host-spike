@@ -24,6 +24,10 @@ pub async fn run_serve(
     cid: Option<String>,
 ) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
+    let subordinate_host = crate::runtime_control::is_managed_child_root(&data_dir);
+    if !subordinate_host {
+        elastos_server::host_lock::authorize_host_process_start(&data_dir)?;
+    }
     #[cfg(unix)]
     elastos_server::update_controller::refuse_standalone_on_managed_install(&data_dir)?;
     let expected_cid = cid
@@ -34,20 +38,17 @@ pub async fn run_serve(
     // return without unlinking the image this process is running.
     let _private_exec = elastos_server::host_lock::hold_running_exec_copy()?;
     crate::runtime_control::watch_gateway_owner()?;
-    let subordinate_host = std::env::var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
-        .ok()
-        .as_deref()
-        == Some("1");
-    // The managed runtime does not take this lock and does not heal.
+    // The child owns only its own data root. Recover abandoned slots under
+    // that root's host lock. The gateway still owns agent healing.
     let _host_guard = if subordinate_host {
-        None
+        elastos_server::host_lock::acquire_host_process_lock(&data_dir, "serve", &addr)?
     } else {
-        Some(elastos_server::host_lock::start_host_for_agents(
+        elastos_server::host_lock::start_host_for_agents(
             &data_dir,
             "serve",
             &addr,
             crate::localhost_file_migration::prepare_localhost_files,
-        )?)
+        )?
     };
     if !subordinate_host {
         // This watch follows the signed install, even when the Runtime starts from a copy.
@@ -56,11 +57,8 @@ pub async fn run_serve(
         elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
     }
     // Drop the enclave guard before the host lock on every serve exit.
-    let enclaves = if subordinate_host {
-        None
-    } else {
-        enclave::start_host_enclaves(&data_dir)
-    };
+    enclave::capture_launch_host_trust(&data_dir);
+    let enclaves = enclave::start_host_enclaves(&data_dir);
     #[cfg(all(
         test,
         not(elastos_unsupported_os_check),
@@ -100,6 +98,9 @@ pub async fn run_serve(
             crate::create_runtime(&storage_path).await?
         };
 
+        if let Some(host) = &enclaves {
+            let _ = runtime.enclaves.set(host.manager.clone());
+        }
         let capsule_dir = if let Some(ref cid_str) = cid {
             tracing::info!("Loading capsule from CID: {}", cid_str);
             let content_registry = crate::get_content_registry().await?;
@@ -251,6 +252,7 @@ pub async fn run_serve(
                             principal: None,
                             cause: None,
                             authority_settled: false,
+                            wipe_failed: false,
                             ended_at: None,
                         };
                         runtime_arc.register_capsule(capsule_info).await;
