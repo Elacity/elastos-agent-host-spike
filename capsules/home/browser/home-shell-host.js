@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-picker-2";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -337,6 +337,8 @@ function acceptDesktopEscape(context, data) {
 function onHomeV2FrameEscape(event) {
   if (!shownV2App || !homeV2Frame || homeV2Frame.hidden) return;
   if (!event || event.key !== "Escape") return;
+  // Let the open picker or confirmation receive its native cancel event.
+  if (homeV2Frame.querySelector?.("dialog[open]")) return;
   if (typeof event.preventDefault === "function") event.preventDefault();
   dismissHomeV2Frame();
 }
@@ -3336,6 +3338,7 @@ if (homeV2Frame) {
     press: pressHomeV2Frame,
     submit: (body) => sendFrameInput("submit", body),
     change: (body) => sendFrameInput("change", body),
+    picker: (body) => sendFrameInput("picker", body),
     status: homeV2FrameStatus,
     onRefresh: (repoll) => {
       refreshV2Frame = repoll;

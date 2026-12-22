@@ -71,6 +71,7 @@ pub enum InputKind {
     Press,
     Submit,
     Change,
+    Picker,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +95,7 @@ pub enum ControlKind<'a> {
     Tab,
     Confirm,
     Change(&'a Choice),
+    Picker,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +139,12 @@ pub enum Block {
         grant: Option<String>,
         disabled: bool,
         state: Choice,
+    },
+    FilePickerIntent {
+        action: String,
+        spans: Vec<Span>,
+        grant: Option<String>,
+        disabled: bool,
     },
     Tabs {
         tabs: Vec<Tab>,
@@ -202,6 +210,7 @@ struct HeldGrant {
     /// until a read finishes. Only a finished read decides the type, so a
     /// picture needs a read of image bytes first.
     image: Option<bool>,
+    picked: bool,
     uses_left: Option<u32>,
     expires_at_ms: Option<u64>,
 }
@@ -263,10 +272,32 @@ impl GrantBook {
             resource: resource.to_string(),
             actions: vec![action.to_string()],
             image: None,
+            picked: false,
             uses_left,
             expires_at_ms,
         });
         true
+    }
+
+    pub(super) fn hold_picked(&mut self, id: &str, resource: &str) {
+        if self.hold_limited(id, resource, "read", None, None) {
+            if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == id) {
+                grant.picked = true;
+            }
+        }
+    }
+
+    /// Picker reads name the handle, not a caller-selected path.
+    pub(super) fn read_resource<'a>(&'a self, id: &str, resource: &'a str) -> Option<&'a str> {
+        const SELECTION: &str = "elastos://picker/selection";
+        match self
+            .grants
+            .iter()
+            .find(|grant| grant.id == id && grant.picked)
+        {
+            Some(grant) => (resource == SELECTION).then_some(grant.resource.as_str()),
+            None => (resource != SELECTION).then_some(resource),
+        }
     }
 
     /// The bytes of a read this guest finished. An image is PNG, JPEG, or WebP.
@@ -652,6 +683,20 @@ fn check_block(
                 disabled: false,
             })
         }
+        Block::FilePickerIntent {
+            action,
+            spans,
+            grant,
+            ..
+        } => {
+            check_action(&action, grant.as_deref(), book, now_ms, counts)?;
+            Ok(Block::FilePickerIntent {
+                action,
+                spans: check_spans(spans, counts)?,
+                grant,
+                disabled: false,
+            })
+        }
         Block::Tabs { mut tabs } => {
             if tabs.is_empty() || tabs.len() > MAX_ITEMS - counts.items {
                 return Err(PresentError::Invalid(
@@ -798,7 +843,7 @@ pub fn control<'a>(
             grant,
             disabled,
             ..
-        } if matches!(kind, InputKind::Press) && named == action => {
+        } if matches!(kind, InputKind::Press | InputKind::Picker) && named == action => {
             Some((grant.as_deref(), *disabled, ControlKind::Press))
         }
         Block::Composer {
@@ -818,13 +863,21 @@ pub fn control<'a>(
         } if matches!(kind, InputKind::Change) && named == action => {
             Some((grant.as_deref(), *disabled, ControlKind::Change(state)))
         }
-        Block::Tabs { tabs } if matches!(kind, InputKind::Press) => tabs
+        Block::FilePickerIntent {
+            action: named,
+            grant,
+            disabled,
+            ..
+        } if matches!(kind, InputKind::Press | InputKind::Picker) && named == action => {
+            Some((grant.as_deref(), *disabled, ControlKind::Picker))
+        }
+        Block::Tabs { tabs } if matches!(kind, InputKind::Press | InputKind::Picker) => tabs
             .iter()
             .filter_map(|tab| tab.selection.as_ref())
             .find(|control| control.action == action)
             .map(|control| (control.grant.as_deref(), control.disabled, ControlKind::Tab)),
         Block::ModalConfirm { control, .. }
-            if matches!(kind, InputKind::Press) && control.action == action =>
+            if matches!(kind, InputKind::Press | InputKind::Picker) && control.action == action =>
         {
             Some((
                 control.grant.as_deref(),
@@ -846,6 +899,9 @@ pub fn button_grants(nodes: &[Block]) -> Vec<String> {
     for node in nodes {
         match node {
             Block::Button {
+                grant: Some(id), ..
+            }
+            | Block::FilePickerIntent {
                 grant: Some(id), ..
             }
             | Block::Composer {
@@ -896,6 +952,11 @@ fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
             }
             Block::Image { grant, empty, .. } => hit(grant, empty),
             Block::Button {
+                grant: Some(grant),
+                disabled,
+                ..
+            }
+            | Block::FilePickerIntent {
                 grant: Some(grant),
                 disabled,
                 ..
@@ -1064,6 +1125,15 @@ fn encode_block(block: &Block) -> Value {
             };
             json!({ "kind": kind, "action": action, "spans": encode_spans(spans), "disabled": disabled })
         }
+        Block::FilePickerIntent {
+            action,
+            spans,
+            disabled,
+            ..
+        } => json!({
+            "kind": "file-picker-intent", "action": action, "spans": encode_spans(spans),
+            "disabled": disabled,
+        }),
         Block::Tabs { tabs } => json!({
             "kind": "tabs",
             "tabs": tabs.iter().map(|tab| {
@@ -1236,7 +1306,7 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                 "items": clean,
             }))
         }
-        "button" | "composer" | "modal-confirm" | "toggle" | "select" => {
+        "button" | "composer" | "modal-confirm" | "toggle" | "select" | "file-picker-intent" => {
             let (action, disabled) = clean_action(value, caps)?;
             let mut clean = json!({ "kind": kind, "action": action, "disabled": disabled,
                 "spans": clean_spans(object.get("spans")?, caps)? });
@@ -1266,7 +1336,7 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                     clean["options"] = json!(ids);
                     clean["selected"] = json!(selected);
                 }
-                "button" | "composer" if object.len() == 4 => {}
+                "button" | "composer" | "file-picker-intent" if object.len() == 4 => {}
                 _ => return None,
             }
             Some(clean)
@@ -1510,6 +1580,27 @@ mod tests {
             grant: grant.map(str::to_string),
             disabled: false,
         }
+    }
+
+    #[test]
+    fn bus2_ui_picker_grant_resolves_only_the_selection_in_its_own_book() {
+        let mut book = GrantBook::default();
+        let mut other = GrantBook::default();
+        let resource = "localhost://Users/owner/Documents/selected.txt";
+        let alias = "elastos://picker/selection";
+        assert!(book.blocks_read("picked"));
+        book.hold_picked("picked", resource);
+        assert_eq!(book.read_resource("picked", alias), Some(resource));
+        assert_eq!(
+            book.read_resource("picked", "localhost://Users/owner/Documents/other.txt"),
+            None
+        );
+        assert!(other.hold_limited("regular", resource, "read", None, None));
+        assert_eq!(other.read_resource("regular", alias), None);
+        assert!(other.blocks_read("picked"));
+        book.revoke("picked");
+        assert!(book.blocks_read("picked"));
+        assert_eq!(book.read_resource("picked", alias), None);
     }
 
     #[test]

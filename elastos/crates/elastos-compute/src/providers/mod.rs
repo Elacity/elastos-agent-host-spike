@@ -18,7 +18,7 @@ pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
+    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead, PickerInput,
     ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };

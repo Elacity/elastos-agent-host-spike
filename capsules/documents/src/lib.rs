@@ -8,7 +8,7 @@ use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Button, Image, Item, Nested, Span as UiSpan};
 use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::StreamResult;
-use UiBlock::{Card, ModalConfirm, StatusBadge, Table, Tabs};
+use UiBlock::{Card, FilePickerIntent, ModalConfirm, StatusBadge, Table, Tabs};
 
 pub use elastos_frame_rules::{
     control_refusal, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH,
@@ -350,7 +350,8 @@ impl Room {
             | Card(_)
             | StatusBadge(_)
             | UiBlock::Tabs(_)
-            | UiBlock::ModalConfirm(_) => {
+            | UiBlock::ModalConfirm(_)
+            | FilePickerIntent(_) => {
                 self.cut = true;
                 return None;
             }
@@ -416,7 +417,12 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
-        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
+        Table(_)
+        | Card(_)
+        | StatusBadge(_)
+        | Tabs(_)
+        | ModalConfirm(_)
+        | FilePickerIntent(_) => {
             unreachable!("Documents uses static nested blocks")
         }
         UiBlock::Rule => Nested::Rule,
@@ -686,7 +692,12 @@ mod tests {
             UiBlock::Choice(choice) => {
                 choice.control.action.len() + span_len(&choice.control.label)
             }
-            Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
+            Table(_)
+            | Card(_)
+            | StatusBadge(_)
+            | Tabs(_)
+            | ModalConfirm(_)
+            | FilePickerIntent(_) => {
                 unreachable!("Documents only adds Outline and Document buttons")
             }
         }

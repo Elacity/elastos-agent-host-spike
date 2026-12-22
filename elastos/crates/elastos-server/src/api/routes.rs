@@ -435,6 +435,116 @@ pub(crate) async fn resident_frame_press(
     }
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidentFramePicker {
+    app: String,
+    revision: u64,
+    action: String,
+    choice: FrameFileChoice,
+}
+
+impl ResidentFramePicker {
+    // Defer Axum's bounded JSON extractor until the caller has a frame principal.
+    pub(crate) async fn parse(
+        request: axum::extract::Request,
+    ) -> Result<Self, axum::extract::rejection::JsonRejection> {
+        use axum::extract::FromRequest;
+        let Json(pick) = Json::<Self>::from_request(request, &()).await?;
+        Ok(pick)
+    }
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FrameFileChoice {
+    Browse {
+        #[serde(default)]
+        directory: String,
+        #[serde(default)]
+        start: u16,
+    },
+    Cancelled,
+    Selected {
+        uri: String,
+    },
+}
+
+pub(crate) async fn resident_frame_picker(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use elastos_compute::providers::PickerInput;
+    let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let pick = match ResidentFramePicker::parse(request).await {
+        Ok(pick) => pick,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if !valid_frame_action(&pick.app, &pick.action) {
+        return (StatusCode::BAD_REQUEST, "invalid app or action").into_response();
+    }
+    let Some(guests) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    // Retirement checks guest books, so finish it before taking the delivery
+    // locks (instances, book, frames, then the two non-blocking store writes).
+    if matches!(pick.choice, FrameFileChoice::Selected { .. }) {
+        if let Some((store, manager, _)) = runtime.instance_authority_plane() {
+            if let Some(rows) = store.picker_retirement_candidates() {
+                crate::api::handlers::capability::retire_dead_grants(
+                    &store,
+                    &manager,
+                    Some(&runtime.host_state()),
+                    rows,
+                )
+                .await;
+            }
+        }
+    }
+    // Resolve after retirement so a stop opened during cleanup still wins.
+    let app = match resolve_app(&runtime, &pick.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
+    let issued = std::sync::OnceLock::new();
+    let issue =
+        |uri: &str| match issued.get_or_init(|| runtime.grant_frame_file(&app, &principal, uri)) {
+            Ok(grant) => grant.encode(),
+            Err(reason) => Err(*reason),
+        };
+    let input = match &pick.choice {
+        FrameFileChoice::Browse { .. } => PickerInput::Browse,
+        FrameFileChoice::Cancelled => PickerInput::Cancel,
+        FrameFileChoice::Selected { uri } => PickerInput::Select {
+            resource: uri,
+            issue: &issue,
+        },
+    };
+    if let Err(reason) = guests
+        .pick_v2_frame(&principal, &app, pick.revision, &pick.action, input)
+        .await
+    {
+        // The guest never received this token. All delivery locks are now free.
+        if let Some(Ok(grant)) = issued.into_inner() {
+            grant.revoke(reason).await;
+        }
+        return (StatusCode::CONFLICT, reason).into_response();
+    }
+    if let FrameFileChoice::Browse { directory, start } = pick.choice {
+        return match runtime.browse_frame_files(&principal, &directory, start) {
+            Ok(entries) => Json(entries).into_response(),
+            Err(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
+        };
+    }
+    Json(serde_json::json!({ "answered": true })).into_response()
+}
+
 fn frame_bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)?
@@ -1703,6 +1813,79 @@ pub(crate) mod tests {
             r#"{"app":"people","revision":1,"action":"change","value":true}"#,
         ),
     ];
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn picker_resolves_public_names_and_refuses_an_open_stop_ticket() {
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::bus2_ui::Block;
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let person = crate::resource_bridge::BridgePrincipal::for_test("guest");
+        let (handle, _) = runtime
+            .start_local_with_signer(
+                &dir.path().join("people"),
+                vec![],
+                Some(person),
+                Some("people"),
+                None,
+            )
+            .await
+            .unwrap();
+        let id = handle.id.as_str();
+        assert_eq!(wait_v2_status(&runtime, id, true).await.status, "running");
+        let provider = runtime.component_guests().unwrap();
+        provider.testing_store_v2_frame(
+            id,
+            Some("guest"),
+            vec![Block::FilePickerIntent {
+                action: "choose".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            }],
+        );
+        let revision = provider
+            .read_v2_frame(Some("guest"), id)
+            .await
+            .unwrap()
+            .revision;
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        shells.note_frame(&shell.token, "guest");
+        let app = crate::api::server::resident_frame_routes(runtime.clone(), sessions, shells);
+        let pick = |target: &str, kind: &str| {
+            let body = serde_json::json!({"app":target,"revision":revision,"action":"choose","choice":{"kind":kind}});
+            let request = Request::post("/api/residents/frame/picker")
+                .header("authorization", format!("Bearer {}", shell.token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let router = app.clone();
+            async move { answer_of(router.oneshot(request).await.unwrap()).await }
+        };
+        let named = pick("people", "cancelled").await;
+        let hold = runtime.arm_provider_stop_hold(id);
+        let stopping = runtime.clone();
+        let target = id.to_owned();
+        let stop = tokio::spawn(async move { stopping.stop_capsule_by_id(&target).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .unwrap();
+        let during_stop = pick(id, "browse").await;
+        hold.release_one();
+        assert_eq!(stop.await.unwrap().unwrap().unwrap().status, "stopped");
+        assert_eq!(
+            during_stop,
+            (StatusCode::CONFLICT, "the app is not running".into())
+        );
+        assert_eq!(named, (StatusCode::OK, r#"{"answered":true}"#.into()));
+    }
 
     #[tokio::test]
     async fn people_guest_resolves_only_owned_live_activations() {

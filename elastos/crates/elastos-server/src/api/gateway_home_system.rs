@@ -1444,7 +1444,27 @@ pub(super) async fn home_v2_frame_press(
     headers: HeaderMap,
     Json(press): Json<crate::api::routes::ResidentFramePress>,
 ) -> Response {
-    forward_frame_input(&state, &headers, || Ok(press), "press").await
+    forward_frame_input(
+        &state,
+        &headers,
+        async { Ok::<_, StatusCode>(press) },
+        "press",
+    )
+    .await
+}
+
+pub(super) async fn home_v2_frame_picker(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        crate::api::routes::ResidentFramePicker::parse(request),
+        "picker",
+    )
+    .await
 }
 
 pub(super) async fn home_v2_frame_submit(
@@ -1455,7 +1475,7 @@ pub(super) async fn home_v2_frame_submit(
     forward_frame_input(
         &state,
         &headers,
-        || crate::api::routes::ResidentFrameSubmit::parse(&body),
+        async { crate::api::routes::ResidentFrameSubmit::parse(&body) },
         "submit",
     )
     .await
@@ -1469,16 +1489,16 @@ pub(super) async fn home_v2_frame_change(
     forward_frame_input(
         &state,
         &headers,
-        || crate::api::routes::ResidentFrameChange::parse(&body),
+        async { crate::api::routes::ResidentFrameChange::parse(&body) },
         "change",
     )
     .await
 }
 
-async fn forward_frame_input<T: serde::Serialize>(
+async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
     state: &GatewayState,
     headers: &HeaderMap,
-    input: impl FnOnce() -> Result<T, (StatusCode, &'static str)>,
+    input: impl Future<Output = Result<T, E>>,
     kind: &str,
 ) -> Response {
     let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, headers)
@@ -1489,7 +1509,8 @@ async fn forward_frame_input<T: serde::Serialize>(
     if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    let input = match input() {
+    // Poll the body only after verifying the Home token and its proof binding.
+    let input = match input.await {
         Ok(input) => input,
         Err(refusal) => return refusal.into_response(),
     };
@@ -1523,6 +1544,13 @@ async fn forward_frame_input<T: serde::Serialize>(
     };
     let status = response.status();
     if status == StatusCode::OK {
+        if kind == "picker" {
+            let bytes = frame_bytes(response).await;
+            return match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(value) => Json(value).into_response(),
+                Err(_) => unavailable(),
+            };
+        }
         let key = match kind {
             "submit" => "submitted",
             "change" => "changed",

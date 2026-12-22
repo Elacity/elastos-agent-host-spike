@@ -30,6 +30,8 @@ interface types {
     confirmed(string), // declared confirmation action
     toggle-changed(tuple<string, bool>),
     select-changed(tuple<string, string>),
+    cancelled(string), // file-picker action
+    file-picked(tuple<string, grant-id>), // action, grant; read via elastos://picker/selection
   }
   record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }
 }
@@ -88,6 +90,7 @@ interface ui {
     table(table),
     card(card),
     status-badge(status-badge),
+    file-picker-intent(button),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }
