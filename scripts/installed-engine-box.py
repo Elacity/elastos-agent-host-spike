@@ -142,9 +142,20 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
     require(limit[4:6] == ["0", "0"], f"{role} may write a core dump")
     require(b"HOME=" in (proc / str(runtime) / "environ").read_bytes(), "a live process environment is not readable here")
     check_environment((directory / "environ").read_bytes().decode(errors="replace").split("\0"), role, data)
-    # A socket inode listed in the process's own unix table is a Unix socket.
-    unix = {row.split()[6] for row in (directory / "net/unix").read_text().splitlines()[1:]}
-    names = [os.readlink(entry) for entry in (directory / "fd").iterdir()]
+    # A Unix socket is in the table of the network namespace that made it. The
+    # listener's is the engine's own; a connection the Runtime opened to it is in
+    # the Runtime's. Reading both sides of the descriptors covers a new one.
+    def unix_sockets():
+        return {row.split()[6] for owner in (pid, runtime)
+                for row in (proc / str(owner) / "net/unix").read_text().splitlines()[1:]}
+    unix = unix_sockets()
+    names = []
+    for entry in (directory / "fd").iterdir():
+        try:
+            names.append(os.readlink(entry))
+        except FileNotFoundError:
+            continue  # closed since the folder was listed
+    unix |= unix_sockets()
     check_files(names, role, data, weight, lambda name: name[8:-1] in unix)
     require(linux_stat(pid, proc) == birth, f"{role} changed while it was read")
     return {"no_new_privileges": True, "system_call_filter": True, "capabilities": 0,

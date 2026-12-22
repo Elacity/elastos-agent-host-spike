@@ -105,6 +105,13 @@ class LinuxFacts(unittest.TestCase):
                 (engine / name).symlink_to(kept)
         self.facts()
 
+    def test_a_connection_from_the_runtime_is_a_unix_socket(self):
+        # Its inode is only in the Runtime's table; one in neither is refused above.
+        (self.proc / "20/fd/9").symlink_to("socket:[777]")
+        self.refuses("not a Unix socket")
+        (self.proc / "10/net/unix").write_text("header\n0: 3 0 0 1 3 777 /s\n")
+        self.facts()
+
     def test_lineage_and_binary(self):
         self.process(30, 20, "child", net="net:[2]", user="user:[2]")
         self.refuses("owns a child process")
