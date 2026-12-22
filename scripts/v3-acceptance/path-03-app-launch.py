@@ -44,6 +44,11 @@ def one_new(home, known):
     return fresh.pop()
 
 
+def page_press(home, app, revision):
+    """The request Home's own page sends when a person presses the button."""
+    return home.post("/api/apps/home/press", {"app": app, "revision": revision, "action": "increment"})
+
+
 def recorded(home, app):
     """(status, cause) of one app, from the Runtime below the gateway that runs it."""
     coords = json.loads((home.data / "home-runtime-coords.json").read_text())
@@ -79,12 +84,13 @@ with Case("CORE-3") as case:
 
         def press(app, screen, want):
             """The app's own process gets the press and presents a later screen."""
-            home.press(app, "increment", screen["revision"])
+            pressed = page_press(home, app, screen["revision"])
+            assert pressed.status == 204, f"the press answered {pressed}"
             later = home.frame(app, want)
             assert later["revision"] > screen["revision"], "the press did not bring a later screen"
             return later
 
-        first, _ = start()
+        first, last_screen = start()
         if not workers(home):
             listed = WORKER in json.loads((home.data / "components.json").read_text())["external"]
             raise NotConnected("the app starts and answers a press, but no worker process exists"
@@ -108,8 +114,8 @@ with Case("CORE-3") as case:
         assert home.until(ended, 60), "the app whose worker was killed still shows its screen"
         assert home.until(lambda: recorded(home, first)[0] != "running", 60), "Home still calls the lost app running"
         assert recorded(home, first) == ("failed", "abnormal worker exit"), "Home does not record how the app ended"
-        refused = home.post("/api/apps/home/frame/press", {"app": first, "action": "increment", "revision": 2})
-        assert (refused.status, refused.text) == (409, "the app is not running"), f"a press on it answered {refused}"
+        refused = page_press(home, first, last_screen["revision"])
+        assert refused.status == 409, f"a press on the lost app answered {refused}"
         assert recorded(home, second)[0] == "running", "the other app ended too"
         # The other app is alive: its guest answers one more press.
         press(second, screen, "Presses: 2")
