@@ -5632,7 +5632,9 @@ mod tests {
                 std::fs::write(&key, b"{}").unwrap();
             } else if unreadable {
                 // Undo cannot tell, so it names the reason that costs more.
-                std::os::unix::fs::symlink(fixture.path(), &key).unwrap();
+                let elsewhere = key.with_file_name("elsewhere");
+                std::fs::write(&elsewhere, b"{}").unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &key).unwrap();
             }
             let before = installer::files(fixture.path(), false);
             let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
