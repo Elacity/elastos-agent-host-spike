@@ -954,6 +954,8 @@ def main():
                         "default keeps it, so a shared machine loses nothing to a wrong path")
     parser.add_argument("--out", type=Path, required=True)
     arguments = parser.parse_args()
+    # Home refuses installed files that a group may write, as it should.
+    os.umask(0o022)
     home = arguments.home.absolute()
     home.mkdir(mode=0o700)
     home = home.resolve()
