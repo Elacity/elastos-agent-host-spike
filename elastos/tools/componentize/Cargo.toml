@@ -12,7 +12,14 @@ wasm-encoder = "0.247.0"
 wit-component = "0.247.0"
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+memchr = "2"
+
 [dev-dependencies]
 serde_json = "1.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_check)"] }
 
 [workspace]

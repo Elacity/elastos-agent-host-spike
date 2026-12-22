@@ -25,6 +25,7 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:bus/modules@2.0.0",
     "elastos:messaging/types@0.1.0",
     "elastos:messaging/inbox@0.1.0",
 ];
@@ -186,13 +187,9 @@ pub(crate) fn validate_component_imports_for_manifest(
     bytes: &[u8],
     manifest: &CapsuleManifest,
 ) -> std::result::Result<(), String> {
-    // Unit 3 replaces this refusal with the modular import check.
-    // Test: modular_manifest_is_refused_before_bus_v1_import_fallback
     if manifest.is_modular_bus() {
-        return Err(
-            "modular component capsules cannot start: this Runtime does not yet check wit_interfaces imports"
-                .to_string(),
-        );
+        manifest.validate()?;
+        return validate_modular_component_imports(bytes, &manifest.wit_interfaces);
     }
     let contract = manifest
         .bus_contract
@@ -202,6 +199,25 @@ pub(crate) fn validate_component_imports_for_manifest(
         enforce_bus_v1_sunset_for_today()?;
     }
     validate_component_imports_for_contract(bytes, contract)
+}
+
+fn validate_modular_component_imports(
+    bytes: &[u8],
+    pins: &std::collections::BTreeMap<String, String>,
+) -> std::result::Result<(), String> {
+    // Manifest validation bounds this list to the compiled registry (eight imports).
+    let mut names = Vec::new();
+    for pin in pins
+        .keys()
+        .filter_map(|id| elastos_common::pinned_wit_package(id))
+    {
+        let (package, version) = pin.package_name.split_once('@').expect("versioned pin");
+        for interface in pin.imports {
+            names.push(format!("{package}/{interface}@{version}"));
+        }
+    }
+    let allowed: Vec<_> = names.iter().map(String::as_str).collect();
+    check_imports(bytes, &allowed, true, true)
 }
 
 pub(crate) fn validate_component_imports_for_contract(
@@ -229,6 +245,17 @@ pub(crate) fn validate_component_imports_for_contract(
         return Err("component mixes Bus v1 and Bus v2 imports".to_string());
     }
 
+    check_imports(bytes, allowed, contract == ELASTOS_BUS_V2_CONTRACT, false)
+}
+
+fn check_imports(
+    bytes: &[u8],
+    allowed: &[&str],
+    v2: bool,
+    modular: bool,
+) -> std::result::Result<(), String> {
+    let mut depth = 0usize;
+    let mut lifecycle = false;
     let mut saw_root_header = false;
     let mut functions: u32 = 0;
     let mut canonical_functions: u32 = 0;
@@ -242,14 +269,22 @@ pub(crate) fn validate_component_imports_for_contract(
                     return Err("component entrypoint must be a WebAssembly component".to_string());
                 }
             }
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+            Payload::End(_) if depth > 0 => depth -= 1,
+            Payload::ComponentExportSection(exports) if modular && depth == 0 => {
+                for export in exports {
+                    let export = export.map_err(|e| e.to_string())?;
+                    lifecycle |= export.name.name == "elastos:core/lifecycle@0.1.0"
+                        && export.kind == wasmparser::ComponentExternalKind::Instance;
+                }
+            }
             Payload::ComponentImportSection(section) => {
                 for import in section {
                     let import = import.map_err(|err| {
                         format!("failed to parse component import section: {err}")
                     })?;
                     let name = import.name.name;
-                    let generated =
-                        contract == ELASTOS_BUS_V1_CONTRACT || contract == ELASTOS_BUS_V2_CONTRACT;
+                    let generated = !modular || depth > 0;
                     if generated && name.starts_with("import-type-") {
                         if !matches!(import.ty, ComponentTypeRef::Type(_)) {
                             return Err(format!(
@@ -326,12 +361,8 @@ pub(crate) fn validate_component_imports_for_contract(
                     let import = import.map_err(|err| {
                         format!("failed to parse component core import section: {err}")
                     })?;
-                    let builtins: &[(&str, &str)] = if contract == ELASTOS_BUS_V2_CONTRACT {
-                        ALLOWED_V2_CORE_BUILTINS
-                    } else {
-                        &[]
-                    };
-                    validate_core_import(import.module, import.name, allowed, builtins)?;
+                    let builtins = if v2 { ALLOWED_V2_CORE_BUILTINS } else { &[] };
+                    validate_core_import(import.module, import.name, allowed, builtins, modular)?;
                 }
             }
             Payload::CustomSection(section) if section.name() == MODULE_RECORD_SECTION => {
@@ -346,6 +377,9 @@ pub(crate) fn validate_component_imports_for_contract(
         }
     }
 
+    if modular && !lifecycle {
+        return Err("component must export elastos:core/lifecycle@0.1.0".into());
+    }
     if !saw_root_header {
         return Err("component entrypoint is empty".to_string());
     }
@@ -358,6 +392,7 @@ fn validate_core_import(
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
+    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -369,10 +404,13 @@ fn validate_core_import(
         ));
     }
 
-    if builtins
-        .iter()
-        .any(|(builtin_module, builtin_name)| *builtin_module == module && *builtin_name == name)
-    {
+    if builtins.iter().any(|&(builtin, function)| {
+        let expected = match (modular, builtin) {
+            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
+            _ => builtin,
+        };
+        expected == module && function == name
+    }) {
         return Ok(());
     }
     if allowed.contains(&module) {
@@ -1241,6 +1279,19 @@ mod tests {
         wat::parse_str(format!("(component {imports})")).unwrap()
     }
 
+    /// KIT-2 unit 1: Bus v2 admits the `modules` host interface instance.
+    /// Fails by assertion until `ALLOWED_BUS_V2_IMPORTS` lists
+    /// `elastos:bus/modules@2.0.0`.
+    #[test]
+    fn v2_admits_the_modules_host_interface() {
+        let bytes = component_with_imports(&[(
+            "elastos:bus/modules@2.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT)
+            .expect("Bus v2 must admit elastos:bus/modules@2.0.0");
+    }
+
     #[test]
     fn v2_admits_messaging_inbox_import() {
         let bytes = wat_imports(&[
@@ -1294,6 +1345,7 @@ mod tests {
             "elastos:bus/clock@2.0.0",
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
+            "elastos:bus/modules@2.0.0",
             "elastos:messaging/types@0.1.0",
             "elastos:messaging/inbox@0.1.0",
         ];
@@ -2024,6 +2076,62 @@ mod tests {
         assert!(err.contains("must be an interface instance import"));
     }
 
+    #[test]
+    fn modular_manifest_limits_imports_to_its_pins() {
+        let mut manifest = bus_manifest(None);
+        let core = "elastos:core@0.1";
+        let digest = elastos_common::wit_interface_sha256(core).unwrap();
+        manifest.wit_interfaces.insert(core.into(), digest);
+        manifest.validate().unwrap();
+        let check = |body: &str| {
+            let bytes = wat::parse_str(format!("(component {body})")).unwrap();
+            validate_component_imports_for_manifest(&bytes, &manifest)
+        };
+        let export = r#"(instance $life) (export "elastos:core/lifecycle@0.1.0" (instance $life))"#;
+        let import = |name: &str| check(&format!(r#"(import "{name}" (instance)) {export}"#));
+        assert_eq!(import("elastos:core/runtime@0.1.0"), Ok(()));
+        for name in [
+            "elastos:ui/ui@0.2.0",
+            "elastos:core/runtime@0.1.1",
+            "elastos:core/lifecycle@0.1.0",
+            "elastos:bus/runtime@2.0.0",
+            "elastos:CORE/runtime@0.1.0",
+            "elastos:core/runTime@0.1.0",
+            "elastos:core/runtimes@0.1.0",
+            "import-func-run",
+            "elastos:core/runtime@0.1.0?",
+            "elastos:core/runtime@0.1.0#",
+            "",
+            ".",
+            "..",
+            "[::1]",
+        ] {
+            let prefix = format!("component import \"{name}\" is not allowed");
+            assert!(import(name).unwrap_err().starts_with(&prefix), "{name}");
+        }
+        let builtin = |module: &str| {
+            check(&format!(
+                r#"(core module (import "{module}" "[task-return]run" (func))) {export}"#
+            ))
+        };
+        assert_eq!(builtin("[export]elastos:core/lifecycle@0.1.0"), Ok(()));
+        let legacy = "[export]elastos:bus/lifecycle@2.0.0";
+        assert!(builtin(legacy).unwrap_err().contains(legacy));
+        let generated = r#"(import "import-func-run" (func))"#;
+        assert!(check(&format!("{generated} {export}")).is_err());
+        assert_eq!(check(&format!("(component {generated}) {export}")), Ok(()));
+        let missing = "component must export elastos:core/lifecycle@0.1.0";
+        assert_eq!(check("").unwrap_err(), missing);
+        assert_eq!(
+            check(&format!("(component {export})")).unwrap_err(),
+            missing
+        );
+        manifest.wit_interfaces.insert(core.into(), "0".repeat(64));
+        let bytes = wat::parse_str(format!("(component {export})")).unwrap();
+        let result = validate_component_imports_for_manifest(&bytes, &manifest);
+        assert_eq!(result, manifest.validate());
+    }
+
     /// A validated modular manifest must not fall through to the Bus v1
     /// import table. Deleting the `is_modular_bus` guard lets this v1
     /// fixture pass.
@@ -2051,8 +2159,8 @@ mod tests {
         );
         let err = validate_component_imports_for_manifest(bytes, &manifest).unwrap_err();
         assert_eq!(
-            err,
-            "modular component capsules cannot start: this Runtime does not yet check wit_interfaces imports"
+            err.split(';').next().unwrap(),
+            r#"component import "elastos:bus/types@1.0.0" is not allowed"#
         );
 
         let v1_path = Path::new(env!("CARGO_MANIFEST_DIR"))

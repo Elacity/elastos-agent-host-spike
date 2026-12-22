@@ -35,6 +35,8 @@ use crate::providers::bus2_ui::{Block, Choice, Frame, InputKind};
 use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 
 type HostAnswer = std::result::Result<String, String>;
+use super::module_instantiate::{PartRun, PART_FUEL, PART_MEMORY};
+use super::ModuleBundle;
 use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
 
 bindgen!({
@@ -52,7 +54,7 @@ mod v2 {
     });
 }
 
-type V2BusError = v2::elastos::bus::types::BusError;
+pub(super) type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
 const COMPONENT_FUEL: u64 = 100_000_000;
@@ -64,7 +66,7 @@ const COMPONENT_MEMORY_SIZE: usize = 128 * 1024 * 1024;
 /// component in this repository is under 1 MiB.
 pub const COMPONENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How long a load waits for the one compile slot before it gives up.
-const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// One deadline tick. Wasmtime calls this the engine "epoch"; this code says
 /// "tick", because "epoch" already names the capability revocation epoch.
 const DEADLINE_TICK: Duration = Duration::from_millis(10);
@@ -208,6 +210,8 @@ struct LaunchContext {
 }
 
 struct ComponentActivation {
+    root_hash: [u8; 32],
+    bundle: Option<Arc<ModuleBundle>>,
     launch: LaunchContext,
     #[cfg(test)]
     observed_context: Option<(Option<String>, String, Option<String>)>,
@@ -470,6 +474,7 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    modules: Option<(Arc<ModuleBundle>, Arc<Semaphore>)>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -1172,6 +1177,22 @@ impl ComponentProvider {
             .insert(capsule_id.clone(), principal_id);
     }
 
+    pub async fn set_module_bundle(&self, id: &CapsuleId, bundle: ModuleBundle) -> Result<()> {
+        let hash = elastos_module_record::content_sha256(&bundle.root);
+        let mut entries = self.instances.write().await;
+        let Some(entry) = entries.get_mut(id) else {
+            return Err(ElastosError::CapsuleNotFound(id.0.clone()));
+        };
+        if entry.status != CapsuleStatus::Loading || entry.starting {
+            return Err(ElastosError::Compute("module bundle is in use".into()));
+        }
+        if entry.root_hash != hash {
+            return Err(ElastosError::Compute("module bundle root mismatch".into()));
+        }
+        entry.bundle = Some(Arc::new(bundle));
+        Ok(())
+    }
+
     /// Runtime binds the admitted launch before the activation can start.
     pub async fn set_launch_context(
         &self,
@@ -1411,7 +1432,7 @@ impl ComponentProvider {
     /// The shared engine for in-process v1 components.
     /// The v1 ABI uses none of these proposals, so they are off here as well as
     /// compiled out of the build (`threads`, `gc`, `stack-switching` in Cargo.toml).
-    fn engine() -> Result<Engine> {
+    pub(super) fn engine() -> Result<Engine> {
         Self::engine_for(EngineProfile::Standard)
     }
 
@@ -1429,7 +1450,7 @@ impl ComponentProvider {
                 // The Cargo feature makes async the Wasmtime default; v1 opts out.
                 config.wasm_component_model_async(false);
                 config.concurrency_support(false);
-                config.consume_fuel(true);
+                config.consume_fuel(true).max_wasm_stack(512 * 1024);
                 config.epoch_interruption(true);
                 config.wasm_features(
                     WasmFeatures::THREADS
@@ -1600,14 +1621,16 @@ impl ComponentProvider {
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
         let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
-        let (engine, component) =
-            tokio::task::spawn_blocking(move || -> Result<(Engine, Component)> {
+        let (engine, component, root_hash) =
+            tokio::task::spawn_blocking(move || -> Result<(Engine, Component, [u8; 32])> {
                 let _compile_permit = compile_permit;
                 #[cfg(test)]
                 if let Some(gate) = worker_gate {
                     gate.hold();
                 }
-                Self::compile_component(&bytes, is_v2)
+                let root_hash = elastos_module_record::content_sha256(&bytes);
+                let (engine, component) = Self::compile_component(&bytes, is_v2)?;
+                Ok((engine, component, root_hash))
             })
             .await
             .map_err(|err| {
@@ -1623,6 +1646,8 @@ impl ComponentProvider {
         instances.insert(
             id.clone(),
             ComponentActivation {
+                root_hash,
+                bundle: None,
                 launch: LaunchContext {
                     session: id.0.clone(),
                     ..LaunchContext::default()
@@ -1745,7 +1770,9 @@ impl ComponentProvider {
         let publish_hold = instance.publish_hold.take();
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
+        let slot = self.compile_slot.clone();
         let state = ComponentState {
+            modules: instance.bundle.clone().map(|b| (b, slot)),
             launch: instance.launch.clone(),
             sealed: instance.sealed,
             grants: instance.grants.clone(),
@@ -2361,6 +2388,13 @@ impl ComponentProvider {
         let stopped = control.stop_requested.load(Ordering::Acquire);
         match guest {
             Err(V2BusError::Denied(_)) if stopped => Ok(V2End::Stopped),
+            Err(V2BusError::Denied(message)) => {
+                // A person reads this one: the app's own words, on one line.
+                let words = message.replace(char::is_control, " ");
+                Err(ElastosError::Compute(format!(
+                    "the app ended: denied: {words}"
+                )))
+            }
             Err(err) => Err(ElastosError::Compute(format!(
                 "V2 lifecycle denied: {err:?}"
             ))),
@@ -3609,6 +3643,7 @@ impl ComponentState {
         principal_id: Option<String>,
     ) -> Self {
         Self {
+            modules: None,
             sealed: false,
             hostcall,
             launch: LaunchContext {
@@ -5129,6 +5164,116 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
     }
 }
 
+impl v2::elastos::bus::modules::Host for ComponentState {
+    fn inputs(
+        &mut self,
+    ) -> std::result::Result<
+        v2::elastos::bus::modules::BundleInputs,
+        v2::elastos::bus::types::BusError,
+    > {
+        use v2::elastos::bus::modules::{BundleInputs, ModuleInput};
+        let Some((b, _)) = &self.modules else {
+            return Err(V2BusError::NotFound("module bundle is missing".into()));
+        };
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        // Copied bytes cost the app one fuel each, as `random.fill` does.
+        if let Some(bucket) = &self.fuel_bucket {
+            bucket.lock().expect("fuel").charge_host(b.input_bytes());
+        }
+        let mut dependencies = Vec::with_capacity(b.dependencies.len());
+        for (name, bytes) in &b.dependencies {
+            dependencies.push(ModuleInput {
+                name: name.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(BundleInputs {
+            root: b.root.clone(),
+            dependencies,
+            trusted_creators: b.trusted_creators.clone(),
+        })
+    }
+}
+
+/// Take one part call's share of this app's fuel and memory. `copied` bytes
+/// came in with the call and cost one fuel each.
+fn begin_part(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    copied: usize,
+) -> V2Result<(Arc<ModuleBundle>, Arc<Semaphore>, PartRun)> {
+    let mut context = store.as_context_mut();
+    let state = context.data_mut();
+    let Some((bundle, slot)) = state.modules.clone() else {
+        return Err(V2BusError::Denied(
+            "a verified module bundle is required".into(),
+        ));
+    };
+    if state.book_closed() {
+        return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+    }
+    let Some(memory) = state.guest_memory.reserve_part(PART_MEMORY) else {
+        return Err(V2BusError::Denied(
+            "the app has no memory left to run another part".into(),
+        ));
+    };
+    let (stop, cancel) = (state.stop_requested.clone(), state.cancel_requested.clone());
+    let bucket = state.fuel_bucket.clone();
+    let mut fuel = PART_FUEL;
+    if let Some(bucket) = &bucket {
+        settle_guest_burn(bucket, &mut context);
+        let mut slot = bucket.lock().expect("fuel");
+        slot.charge_host(copied as u64);
+        fuel = slot.lend_part(PART_FUEL);
+        if let Err(name) = write_fuel(&mut context, slot.lent) {
+            slot.fault = Some(name);
+        }
+    }
+    let run = PartRun {
+        bucket,
+        fuel,
+        _memory: memory,
+        stop,
+        cancel,
+    };
+    Ok((bundle, slot, run))
+}
+
+impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn instantiate(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        name: String,
+        module: Vec<u8>,
+        input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, v2::elastos::bus::types::BusError> {
+        let (begun, opened, bucket, wake) = accessor.with(|mut access| {
+            let begun = begin_part(&mut access, module.len().saturating_add(input.len()));
+            let opened = charge_access(&mut access);
+            let state = access.get();
+            (begun, opened, state.fuel_bucket.clone(), state.wake.clone())
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let result = match begun {
+            Ok((bundle, slot, run)) => {
+                let (stop, cancel) = (run.stop.clone(), run.cancel.clone());
+                tokio::select! {
+                    biased;
+                    () = wait_for_flag(&stop, &cancel, &wake) => {
+                        Err(V2BusError::Denied(BOOK_CLOSED.into()))
+                    }
+                    result = super::module_instantiate::verify_and_run(
+                        bundle, slot, run, name, module, input,
+                    ) => result,
+                }
+            }
+            Err(err) => Err(err),
+        };
+        accessor.with(|mut access| release_access(&mut access));
+        result
+    }
+}
+
 fn present_error(err: crate::providers::bus2_ui::PresentError) -> V2BusError {
     match err {
         crate::providers::bus2_ui::PresentError::Invalid(message) => V2BusError::Invalid(message),
@@ -5545,6 +5690,109 @@ mod tests {
         for bad in [vec![], vec![0; 64], vec![1; 63]] {
             assert!(std::panic::catch_unwind(|| assert_random_fill(&bad, 64)).is_err());
         }
+    }
+
+    fn module_guest(child: &[u8]) -> Vec<u8> {
+        let source = include_str!("../../../../tests/fixtures/components/v2-part-call.wat");
+        let bytes: String = child.iter().map(|b| format!("\\{b:02x}")).collect();
+        let source = source
+            .replace("PART-LENGTH", &child.len().to_string())
+            .replace("PART-BYTES", &bytes);
+        wat::parse_str(source).unwrap()
+    }
+
+    #[tokio::test]
+    async fn modules_guest_runs_only_pinned_helper() {
+        let wat = r#"(module (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 16)
+            (func (export "run") (param i32 i32) (result i64)
+              local.get 0 local.get 0 i32.load8_u i32.const 1 i32.add i32.store8
+              i64.const 0x1000000001) (@custom "marker" "x"))"#;
+        let helper = wat::parse_str(wat).unwrap();
+        use super::super::module_instantiate::signed;
+        let certified = signed(helper.clone(), None).root;
+        for (pin, tamper) in [(&certified, false), (&helper, false), (&helper, true)] {
+            let mut child = pin.clone();
+            if tamper {
+                *child.last_mut().unwrap() ^= 1;
+            }
+            let provider = ComponentProvider::new();
+            let bundle = signed(module_guest(&child), Some(pin));
+            let handle = load_v2_fixture(&provider, bundle.root.clone()).await;
+            let id = &handle.id;
+            provider.set_module_bundle(id, bundle).await.unwrap();
+            let _resident = provider.start_resident(&handle).await.unwrap();
+            let ending = v2_ending(&provider, &handle).await;
+            if tamper {
+                let expected = "the app ended: denied: dependency hash mismatch: helper";
+                assert!(ending.ends_with(expected), "{ending}");
+            } else {
+                assert_eq!(ending, "returned");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn modules_attach_before_start() {
+        use super::super::module_instantiate::signed;
+        use v2::elastos::bus::modules::Host;
+        let bundle = || signed(v2_variant(&[]), Some(b"abc"));
+        let b = Arc::new(bundle());
+        let p = ComponentProvider::new();
+        let id = load_v2_fixture(&p, b.root.clone()).await.id;
+        let mut state = ComponentState::new(None, id.0.clone(), None);
+        state.modules = Some((b.clone(), p.compile_slot.clone()));
+        let inputs = state.inputs().unwrap();
+        assert_eq!(inputs.root, b.root);
+        assert_eq!(inputs.trusted_creators, b.trusted_creators);
+        assert_eq!(inputs.dependencies[0].name, "helper");
+        assert_eq!(inputs.dependencies[0].bytes, b"abc");
+        let other = signed(v2_variant(&[]), None);
+        let err = p.set_module_bundle(&id, other).await.unwrap_err();
+        assert!(err.to_string().ends_with("module bundle root mismatch"));
+        let loading = (true, CapsuleStatus::Loading);
+        for (starting, status) in [loading, (false, CapsuleStatus::Running)] {
+            let mut entries = p.instances.write().await;
+            let e = entries.get_mut(&id).unwrap();
+            assert!(e.bundle.is_none());
+            e.starting = starting;
+            e.status = status;
+            drop(entries);
+            let err = p.set_module_bundle(&id, bundle()).await.unwrap_err();
+            assert!(err.to_string().ends_with("module bundle is in use"));
+        }
+    }
+
+    #[tokio::test]
+    async fn modules_require_a_bundle() {
+        use v2::elastos::bus::modules::{Host, HostWithStore};
+
+        let mut state = ComponentState::new(None, "modules-stub".into(), None);
+        assert!(
+            matches!(state.inputs(), Err(V2BusError::NotFound(s)) if s == "module bundle is missing")
+        );
+
+        let mut store = Store::new(
+            &quiet_v2_engine(),
+            ComponentState::new(None, "modules-stub".into(), None),
+        );
+        store.set_fuel(1_000_000).expect("fuel");
+        let instantiate = store
+            .run_concurrent(async |accessor| {
+                <HasSelf<ComponentState> as HostWithStore<ComponentState>>::instantiate(
+                    accessor,
+                    "helper".into(),
+                    b"module-bytes".to_vec(),
+                    b"kit2-probe".to_vec(),
+                )
+                .await
+            })
+            .await
+            .expect("the hostcall returns a bus result")
+            .expect_err("missing bundle");
+        assert!(
+            matches!(instantiate, V2BusError::Denied(s) if s == "a verified module bundle is required")
+        );
     }
 
     /// Linux counts the tasks in this directory. A missing directory is the
@@ -6029,7 +6277,7 @@ mod tests {
         let ending = v2_ending(&provider, &handle).await;
         let expected = format!("M{uri}|");
         assert!(
-            ending.contains(&format!("Denied({expected:?})")),
+            ending.ends_with(&format!("denied: {expected}")),
             "the guest did not report the launch document: {ending}"
         );
         assert_eq!(
@@ -6193,7 +6441,7 @@ mod tests {
             let expected =
                 document.map_or_else(|| "Mlater|".to_string(), |uri| format!("M{uri}|Mlater|"));
             assert!(
-                ending.ends_with(&format!("Denied({expected:?})")),
+                ending.ends_with(&format!("denied: {expected}")),
                 "guest report: {ending}"
             );
             if let Some(uri) = document {
@@ -8979,10 +9227,11 @@ mod tests {
                 .await;
             provider.start(&guest).await.unwrap();
             let ending = invoke_ending(&provider, &guest).await;
-            assert!(
-                ending.ends_with(&format!(r#"{variant}("{code}: detail")"#)),
-                "{code}: {ending}"
-            );
+            let expected = match variant {
+                "Denied" => format!("denied: {code}: detail"),
+                _ => format!(r#"{variant}("{code}: detail")"#),
+            };
+            assert!(ending.ends_with(&expected), "{code}: {ending}");
         }
     }
 

@@ -404,6 +404,27 @@ SHA-256(domain bytes, one zero byte, CID text bytes). If the slot is missing,
 `run` gives the staging command. The staged slot supplies the bytes that run.
 Empty folders are not part of a bundle's name or its stored bytes. The stage
 receipt names each empty folder the walk dropped.
+
+### An app built from several parts
+
+A Bus v2 app can bring parts: core WebAssembly modules without imports, one
+file `modules/<name>.wasm` each, up to 2 MiB a part, 8 MiB together and 32
+parts. Build with the publisher key that will also sign the bundle:
+
+```bash
+elastos keys publisher
+elastos capsule build . --sign-key-file <the path it printed>
+elastos sign-bundle dist/bundle
+```
+
+The build writes a signed record into the app's program. It names each part
+and its SHA-256. Home checks it at install and at every start, and names the
+part it refuses: one that changed, is missing, is not in the record, or
+carries another publisher's record. The app reads its parts with
+`modules.inputs`, checks them, and runs one with `modules.instantiate`. A part
+runs on its app's fuel and memory, and ends when the app stops.
+[examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.
+
 Data capsules use an in-process preview; microVM `run` still uses the operator
 runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
 

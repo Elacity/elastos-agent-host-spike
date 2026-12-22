@@ -288,7 +288,7 @@ fn bundle_named(home: &Path, dir: &str, manifest: &str) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-fn stage_signed(home: &Path, folder: &Path, key: &SigningKey) -> serde_json::Value {
+fn try_stage_signed(home: &Path, folder: &Path, key: &SigningKey) -> (String, Output) {
     let named = command(home, &["stage-bundle", folder.to_str().unwrap()]);
     assert!(named.status.success(), "{}", text(&named));
     let named: serde_json::Value = serde_json::from_slice(&named.stdout).unwrap();
@@ -319,6 +319,12 @@ fn stage_signed(home: &Path, folder: &Path, key: &SigningKey) -> serde_json::Val
             signature_file.to_str().unwrap(),
         ],
     );
+    (cid, staged)
+}
+
+#[cfg(unix)]
+fn stage_signed(home: &Path, folder: &Path, key: &SigningKey) -> serde_json::Value {
+    let (cid, staged) = try_stage_signed(home, folder, key);
     assert!(staged.status.success(), "{}", text(&staged));
     let receipt: serde_json::Value = serde_json::from_slice(&staged.stdout)
         .unwrap_or_else(|error| panic!("{error}: {}", text(&staged)));
@@ -441,4 +447,152 @@ fn installed_start_refuses_a_pinned_member_changed_between_stage_and_launch() {
     let refusal = text(&refused);
     assert!(refusal.contains("bundle_cid_mismatch"), "{refusal}");
     assert!(refusal.contains("requirement needed"), "{refusal}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bundle_rechecks_an_older_stdio_provider_record() {
+    let key = SigningKey::from_bytes(&[94; 32]);
+    let (home, data) = trusted_home(&key);
+    let source = home.path().join("provider");
+    let manifest = serde_json::json!({
+        "schema":"elastos.capsule/v1", "name":"example-provider", "version":"0.1.0",
+        "role":"provider", "type":"native-provider", "execution":"native-provider",
+        "runtime_abi":"elastos.provider-stdio/v1", "entrypoint":"probe",
+        "provides":"elastos://example/*",
+        "authority":{"reason":"Serve the fixture", "audit_events":["example.read"],
+            "capabilities":[{"resource":"elastos://example/*","actions":["read"],"operations":["get"]}]}
+    });
+    let binary = b"refuse before spawn";
+    let did = [vec![0xed, 1], key.verifying_key().to_bytes().to_vec()].concat();
+    let mut record = serde_json::json!({
+        "schema":"elastos.module.v1", "name":"example-provider", "dependencies":[],
+        "creator_did":format!("did:key:z{}", bs58::encode(did).into_string()),
+        "module_sha256":hex::encode(Sha256::digest(binary))
+    });
+    let digest = Sha256::new()
+        .chain_update(b"elastos.module.v1\0")
+        .chain_update(record.to_string());
+    let write_source = |record: &serde_json::Value| {
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("capsule.json"), manifest.to_string()).unwrap();
+        fs::write(source.join("probe"), binary).unwrap();
+        fs::write(source.join("record.json"), record.to_string()).unwrap();
+    };
+    record["signature"] = "00".into();
+    write_source(&record);
+    let (cid, staged) = try_stage_signed(home.path(), &source, &key);
+    let reason = "bundle_record_unparsed: noncanonical hex in record.json";
+    assert!(
+        !staged.status.success() && text(&staged).contains(reason),
+        "{}",
+        text(&staged)
+    );
+    // Restore the exact slot and detached signature an earlier build could store.
+    let store = data.join("capsules/by-cid");
+    fs::create_dir_all(&store).unwrap();
+    let sig = format!("{cid}.sig.json");
+    assert!(!store.join(&cid).exists() && !store.join(&sig).exists());
+    fs::rename(&source, store.join(&cid)).unwrap();
+    fs::rename(home.path().join(&sig), store.join(sig)).unwrap();
+    let ran = command(home.path(), &["run", "--bundle", &cid]);
+    assert!(
+        !ran.status.success() && text(&ran).contains(reason),
+        "{}",
+        text(&ran)
+    );
+    assert!(!data.join(format!("provider-{cid}")).exists());
+    println!("{}", text(&ran));
+
+    // A valid record passes both checks. The owner still has to approve the grant.
+    record["signature"] = hex::encode(key.sign(&digest.finalize()).to_bytes()).into();
+    write_source(&record);
+    let receipt = stage_signed(home.path(), &source, &key);
+    let valid = receipt["cid"].as_str().unwrap();
+    let pending = command(home.path(), &["run", "--bundle", valid]);
+    assert!(
+        !pending.status.success() && text(&pending).contains("provider_install_grant_missing"),
+        "{}",
+        text(&pending)
+    );
+    assert!(!data.join(format!("provider-{valid}")).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn modular_stage_checks_each_record_before_writing() {
+    use wasm_encoder::Encode;
+    let key = SigningKey::from_bytes(&[93; 32]);
+    let (home, data) = trusted_home(&key);
+    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    let keys = manifest.as_object_mut().unwrap();
+    keys.remove("bus_contract");
+    keys.remove("wit_world_sha256");
+    manifest["wit_interfaces"] = serde_json::json!({
+        "elastos:core@0.1": elastos_common::wit_interface_sha256("elastos:core@0.1").unwrap(),
+        "elastos:ui@0.2": elastos_common::wit_interface_sha256("elastos:ui@0.2").unwrap()
+    });
+    manifest["asks"] = serde_json::json!([{"resource":"localhost://did/*","actions":["execute"]}]);
+    let folder = folder(home.path(), &manifest.to_string());
+    let wasm = wat::parse_str(
+        r#"(component
+        (import "elastos:core/runtime@0.1.0" (instance))
+        (import "elastos:ui/ui@0.2.0" (instance))
+        (instance $life) (export "elastos:core/lifecycle@0.1.0" (instance $life)))"#,
+    )
+    .unwrap();
+    let did = [vec![0xed, 1], key.verifying_key().to_bytes().to_vec()].concat();
+    let mut record = serde_json::json!({
+        "creator_did": format!("did:key:z{}", bs58::encode(did).into_string()),
+        "dependencies": [], "module_sha256": hex::encode(Sha256::digest(&wasm)),
+        "name": "cli-component", "schema": "elastos.module.v1"
+    });
+    let sign = |mut payload: serde_json::Value| {
+        let digest = Sha256::new()
+            .chain_update(b"elastos.module.v1\0")
+            .chain_update(payload.to_string());
+        payload["signature"] = hex::encode(key.sign(&digest.finalize()).to_bytes()).into();
+        payload.to_string()
+    };
+    let good = sign(record.clone());
+    let mut dependent = record.clone();
+    dependent["dependencies"] = serde_json::json!([{"name":"other","sha256":"0".repeat(64)}]);
+    record["signature"] = "00".repeat(64).into();
+    let bad = record.to_string();
+    let store = data.join("capsules/by-cid");
+    let refused = |why: &str| {
+        let (cid, result) = try_stage_signed(home.path(), &folder, &key);
+        let output = text(&result);
+        assert!(!result.status.success(), "{output}");
+        assert!(output.contains(why), "{output}");
+        assert!(!store.join(&cid).exists() && !store.join(format!("{cid}.sig.json")).exists());
+    };
+    let embed = |section: &str| {
+        let mut bytes = wasm.clone();
+        bytes.push(0);
+        wasm_encoder::CustomSection {
+            name: "elastos.module.v1".into(),
+            data: section.as_bytes().into(),
+        }
+        .encode(&mut bytes);
+        fs::write(folder.join("my-app.component.wasm"), bytes).unwrap();
+    };
+    embed(&bad);
+    refused("bundle_record_unparsed: bad signature in elastos.module.v1");
+    embed(&"x".repeat(8193));
+    refused("bundle_record_unparsed: oversize record in elastos.module.v1");
+    embed(&sign(dependent));
+    refused(r#"bundle_part_missing: the app's part "other" is missing"#);
+    embed(&good);
+    let sidecar = folder.join("record.json");
+    fs::write(&sidecar, bad).unwrap();
+    refused("bundle_record_unparsed: bad signature in record.json");
+    fs::write(sidecar, good).unwrap();
+    let receipt = stage_signed(home.path(), &folder, &key);
+    let pins = manifest["wit_interfaces"].as_object_mut().unwrap();
+    pins.remove("elastos:ui@0.2");
+    fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+    refused(r#"bundle_not_a_component: component import "elastos:ui/ui@0.2.0" is not allowed"#);
+    assert!(store.join(receipt["cid"].as_str().unwrap()).is_dir());
+    println!("{receipt}");
 }

@@ -1587,14 +1587,18 @@ name = "elastos-compute"
 version = "2.0.2"
 dependencies = [
  "async-trait",
+ "ed25519-dalek",
  "elastos-common",
  "elastos-frame-rules",
  "elastos-guest",
+ "elastos-module-record",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
+ "wasm-encoder 0.254.2",
+ "wasmparser 0.254.2",
  "wasmtime",
  "wat",
 ]
@@ -1879,6 +1883,7 @@ dependencies = [
  "elastos-crosvm",
  "elastos-identity",
  "elastos-model-contract",
+ "elastos-module-record",
  "elastos-namespace",
  "elastos-protected-content-contracts",
  "elastos-protected-content-custody",
