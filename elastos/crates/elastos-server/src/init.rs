@@ -101,7 +101,27 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     println!("Created capsule '{}'", name);
     println!();
     if bus2 {
-        let missing = missing_tools();
+        let sysroot = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok());
+        let rustup_present = std::process::Command::new("rustup")
+            .arg("--version")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success());
+        // On a Mac the Rust installer asks for the C compiler itself.
+        let missing = missing_tools_text(
+            is_on_path("cargo"),
+            sysroot.as_deref(),
+            rustup_present,
+            !cfg!(target_os = "linux") || is_on_path("cc"),
+        );
         if !missing.is_empty() {
             println!("{missing}\n");
         }
@@ -147,28 +167,13 @@ The first build downloads a few Rust packages. The app format is still a draft:
 if a later ElastOS refuses this project, make a new one and copy src/lib.rs
 into it.";
 
-/// What to install on this computer before `capsule build`, or nothing.
-fn missing_tools() -> String {
-    let run = |program: &str, args: &[&str]| {
-        std::process::Command::new(program)
-            .args(args)
-            .env("RUSTUP_AUTO_INSTALL", "0")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-    };
-    missing_tools_text(
-        run("cargo", &["--version"]).is_some(),
-        run("rustc", &["--print", "sysroot"]).as_deref(),
-        run("rustup", &["--version"]).is_some(),
-        // On a Mac the Rust installer asks for the compiler itself, and calling
-        // a missing `cc` there opens a dialog.
-        !cfg!(target_os = "linux") || run("cc", &["--version"]).is_some(),
-    )
+fn is_on_path(program: &str) -> bool {
+    let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).is_file()))
 }
 
+/// What to install on this computer before `capsule build`, or nothing.
 fn missing_tools_text(
     cargo: bool,
     sysroot: Option<&str>,
