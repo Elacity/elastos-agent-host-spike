@@ -345,17 +345,21 @@ def person_half(case, home, done, bundle, look):
     _, before, after, _ = open_probe(other, bundle, "asks", "approve")
     look("an app there learns the same person", (before["identity"], after["identity"]), ("none", person))
     look("and the other computer's identity", after["device"], theirs)
+    none_yet = other.app(f"{AGENTS}/apps")
     other.stop()
-    return computer, person
+    return computer, person, none_yet
 
 
-def agent_half(home, computer, person, look):
+def agent_half(home, computer, person, none_yet, look):
     """The agent's identity, from the owner's choice to a signed plan, and what Home refuses."""
     records = home.data / RECORDS
     answer = home.app(AGENTS)
     if "not built" in answer.text:
         raise NotConnected("a person has an identity of their own; agents are not built into the shipped program yet")
     assert answer.status == 409 and answer.text == OFF, f"agents are not off in a new Home: {answer}"
+    assert none_yet.status == 200 and none_yet.json == {"apps": []}, f"a new Home has an agent app: {none_yet}"
+    installed = home.app(f"{AGENTS}/apps")
+    assert installed.json == {"apps": ["agent-probe"]}, f"Home does not name the agent app it has: {installed}"
     answer = home.app(f"{AGENTS}/enable", {})
     assert answer.status == 200, f"the owner cannot turn agents on: {answer}"
     made = home.app(f"{AGENTS}/create", {"display_name": "Scout", "agent_host": "agent-probe", "request_id": "path-6"})
@@ -380,6 +384,28 @@ def agent_half(home, computer, person, look):
     look("an agent's program learns which agent it is", told["principal"], agent)
     look("an agent's program learns the agent's identity", told["identity"], did)
     look("an agent's program learns this computer's identity", told["device"], computer)
+
+    # Someone with the disk changes the signature. The owner cannot approve the plan until the right one is back.
+    def approve():
+        inbox = home.open_app("inbox")
+        cards = home.app("/api/apps/inbox/summary", token=inbox).json["notifications"]["entries"]
+        action = f"agent-plan-approve-request:{record['request_id']}"
+        card = next(card for card in cards if (card.get("action_ref") or {}).get("action_id") == action)
+        proof = home.step_up("agent_plan.approve", {"request_id": record["request_id"]}, app_token=inbox)
+        return home.app("/api/apps/inbox/actions", {"action_id": action, "request_binding": card["request_binding"],
+                                                    "step_up_token": proof}, token=inbox)
+    plan, forged = kept.read_bytes(), json.loads(kept.read_text())
+    first = forged["agent_envelope"]["signatures"][0]
+    first["sig"] = ("1" if first["sig"][0] == "0" else "0") + first["sig"][1:]
+    kept.write_text(json.dumps(forged))
+    answer = approve()
+    assert answer.status == 403 and "not signed by its agent" in answer.text, f"a forged plan is approved: {answer}"
+    assert json.loads(kept.read_text())["status"] == "pending", "a forged plan is no longer pending"
+    kept.write_bytes(plan)
+    answer = approve()
+    assert answer.status == 200, f"the owner cannot approve the plan that the agent signed: {answer}"
+    ended = json.loads(kept.read_text())
+    look("the plan that the agent signed runs once the owner approves it", ended["status"], "completed")
 
     # Someone puts an older list of agents back, or takes it away: Home refuses until the right one returns.
     newest = records.read_bytes()
@@ -417,13 +443,14 @@ with Case("ID-1") as case:
                 wrong.append((what, seen))
         install(home).start()
         done = home.enrol()
-        computer, person = person_half(case, home, done, build(home, "person-probe", False), look)
+        computer, person, none_yet = person_half(case, home, done, build(home, "person-probe", False), look)
         assert not wrong, f"a person's identity: {'; '.join(what for what, _ in wrong)}"
-        agent_half(home, computer, person, look)
+        agent_half(home, computer, person, none_yet, look)
         swapped = [what for what, seen in wrong if re.fullmatch(DID, str(seen))]
         assert not swapped, f"Home gives another identity in its place: {'; '.join(swapped)}"
         if wrong:
             raise NotConnected("; ".join(what for what, _ in wrong) + ": not yet")
         proven("a person and an agent each have an identity of their own, apart from the computer's: an app learns the "
                "person's only while they allow it, it is the same on another Home, the agent signs its plan with its "
-               "own, and an older or missing agent record and a retired agent are refused")
+               "own, a plan with another signature is not approved, and an older or missing agent record and a "
+               "retired agent are refused")

@@ -204,8 +204,11 @@ pub enum LaunchRead {
 
 #[derive(Clone, Default)]
 struct LaunchContext {
-    /// Whose public identity this app may ask for.
+    /// The public identity of whoever this app runs for.
     principal_did: Option<String>,
+    /// It runs for an agent. Its program is the agent itself, so it knows its
+    /// own identity. An app that runs for a person has to ask that person.
+    is_the_agent: bool,
     cid: Option<String>,
     session: String,
     device: Option<String>,
@@ -1372,6 +1375,7 @@ impl ComponentProvider {
         cid: Option<String>,
         device: Option<String>,
         principal_did: Option<String>,
+        is_the_agent: bool,
     ) -> Result<()> {
         if let Some(did) = &principal_did {
             if Some(did) == device.as_ref() {
@@ -1393,6 +1397,7 @@ impl ComponentProvider {
         }
         instance.launch = LaunchContext {
             principal_did,
+            is_the_agent,
             cid,
             session: id.0.clone(),
             device,
@@ -4712,11 +4717,12 @@ impl v2::elastos::bus::runtime::Host for ComponentState {
 
 impl v2::elastos::bus::identity::Host for ComponentState {
     fn context(&mut self) -> v2::elastos::bus::identity::IdentityContext {
-        let allowed = self
-            .grants
-            .lock()
-            .expect("grant book")
-            .holds_read_of(elastos_common::localhost::PERSON_IDENTITY_URI);
+        let allowed = self.launch.is_the_agent
+            || self
+                .grants
+                .lock()
+                .expect("grant book")
+                .holds_read_of(elastos_common::localhost::PERSON_IDENTITY_URI);
         v2::elastos::bus::identity::IdentityContext {
             principal: self.principal_id.clone(),
             principal_did: self.launch.principal_did.clone().filter(|_| allowed),
@@ -6310,6 +6316,30 @@ mod tests {
         }
     }
 
+    /// An agent's program knows its own identity. A person's app has asked for
+    /// nothing here, so it does not know the person's.
+    #[tokio::test]
+    async fn an_agents_program_knows_its_own_identity_and_a_persons_app_asks() {
+        for (is_the_agent, knows) in [(true, Some("did:key:own")), (false, None)] {
+            let provider = ComponentProvider::new();
+            let app = load_v2_fixture(&provider, v2_variant(&[])).await;
+            provider
+                .set_launch_context(
+                    &app.id,
+                    None,
+                    None,
+                    Some("did:key:own".into()),
+                    is_the_agent,
+                )
+                .await
+                .unwrap();
+            provider.start(&app).await.unwrap();
+            let entries = provider.instances.read().await;
+            let seen = entries[&app.id].observed_context.clone().unwrap().3;
+            assert_eq!(seen.as_deref(), knows);
+        }
+    }
+
     #[tokio::test]
     async fn v2_launch_context_is_isolated_and_detects_a_copied_identity() {
         for copy_identity in [false, true] {
@@ -6326,7 +6356,7 @@ mod tests {
                 ("did:key:", "the DID has no id after its method"),
             ] {
                 let result = provider
-                    .set_launch_context(&first.id, None, device.clone(), Some(bad.into()))
+                    .set_launch_context(&first.id, None, device.clone(), Some(bad.into()), false)
                     .await;
                 assert!(matches!(result, Err(ElastosError::Compute(reason)) if reason == message));
             }
@@ -6336,7 +6366,13 @@ mod tests {
                     .set_bridge_principal(&handle.id, Some("same-owner".into()))
                     .await;
                 provider
-                    .set_launch_context(&handle.id, Some(cid.into()), device.clone(), did(cid))
+                    .set_launch_context(
+                        &handle.id,
+                        Some(cid.into()),
+                        device.clone(),
+                        did(cid),
+                        false,
+                    )
                     .await
                     .unwrap();
                 let id = handle.id.0.clone();
@@ -6361,7 +6397,7 @@ mod tests {
             assert_eq!(isolation.is_err(), copy_identity);
             assert_eq!(observed[0], expected[0]);
             assert!(provider
-                .set_launch_context(&first.id, None, None, None)
+                .set_launch_context(&first.id, None, None, None, false)
                 .await
                 .is_err());
             provider.stop(&first).await.unwrap();
@@ -6377,7 +6413,13 @@ mod tests {
             let second = load_v2_fixture(&provider, bytes).await;
             for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
                 provider
-                    .set_launch_context(&handle.id, Some(cid.into()), device.clone(), did(cid))
+                    .set_launch_context(
+                        &handle.id,
+                        Some(cid.into()),
+                        device.clone(),
+                        did(cid),
+                        false,
+                    )
                     .await
                     .unwrap();
             }

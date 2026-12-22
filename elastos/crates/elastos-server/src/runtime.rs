@@ -6331,9 +6331,15 @@ impl Runtime {
         };
         if let Some(component) = &self.component_provider {
             let did = principal.and_then(BridgePrincipal::public_did);
+            let agent = principal
+                .is_some_and(|who| crate::auth::validate_agent_id(who.principal_str()).is_ok());
             let id = &handle.id;
             if let Err(err) = match device {
-                Ok(device) => component.set_launch_context(id, cid, device, did).await,
+                Ok(device) => {
+                    component
+                        .set_launch_context(id, cid, device, did, agent)
+                        .await
+                }
                 Err(err) => Err(err),
             } {
                 component.stop(handle).await?;
