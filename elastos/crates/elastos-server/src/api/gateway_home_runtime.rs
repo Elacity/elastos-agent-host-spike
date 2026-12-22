@@ -769,6 +769,13 @@ async fn launch_runtime_home_target<'a>(
         });
     }
 
+    // A paid app starts after its rights check, which may take longer than an
+    // ordinary start. Home waits as long as on the other launch routes, so it
+    // does not report a failure for an app that then runs.
+    let wait = match manifest.access {
+        Some(_) => crate::api::viewer_gateway::CAPSULE_LAUNCH_TIMEOUT,
+        None => Duration::from_secs(5),
+    };
     Some(
         match launch_runtime_capsule(
             data_dir,
@@ -776,7 +783,7 @@ async fn launch_runtime_home_target<'a>(
             &manifest.name,
             context,
             input,
-            |request| send_runtime_capsule_launch(data_dir, request),
+            |request| send_runtime_capsule_launch(data_dir, request, wait),
         )
         .await
         {
@@ -859,6 +866,7 @@ where
 async fn send_runtime_capsule_launch(
     data_dir: &FsPath,
     request: serde_json::Value,
+    wait: Duration,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let coords = load_live_runtime_coords(data_dir)
         .await
@@ -872,6 +880,7 @@ async fn send_runtime_capsule_launch(
     let response = client
         .post(format!("{}/api/capsules", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {home_token}"))
+        .timeout(wait)
         .json(&request)
         .send()
         .await?;

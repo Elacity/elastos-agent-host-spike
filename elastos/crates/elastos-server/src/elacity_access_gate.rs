@@ -676,18 +676,20 @@ mod tests {
         let home = dir.path().into();
         rt.set_provider_registry(reg, manager.into(), pending.into(), home)
             .await;
-        let mut policy = paid_query().policy;
-        let result = rt.check_capsule_access(PERSON, &policy, None).await;
+        let mut query = paid_query();
+        let result = rt.access_gate.check(&query).await;
         if matches!(result, Err(UnsupportedChain(_))) {
             assert_eq!(p.lists.load(Ordering::SeqCst), 0);
         }
         if let Ok(grant) = &result {
             assert_eq!(grant.holder_did, did);
-            let missing = rt.check_capsule_access("unknown", &policy, None).await;
+            query.principal_id = "unknown".into();
+            let missing = rt.access_gate.check(&query).await;
             let profile = Unavailable("the signed profile could not be read".into());
             assert_eq!(missing, Err(profile));
-            policy.item_id = "42?".into();
-            let bad = rt.check_capsule_access(PERSON, &policy, None).await;
+            query.principal_id = PERSON.into();
+            query.policy.item_id = "42?".into();
+            let bad = rt.access_gate.check(&query).await;
             assert_eq!(bad, Err(Unavailable("the item number is invalid".into())));
         } else if !matches!(result, Err(OwnershipDenied)) && result != Err(outage()) {
             assert_eq!(p.calls.load(Ordering::SeqCst), 0);

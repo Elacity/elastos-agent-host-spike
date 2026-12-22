@@ -27,15 +27,17 @@ fn app_folder(home: &Home, name: &str, manifest: &Value) -> PathBuf {
     folder
 }
 
-/// A rights check of no product: it says yes while `0` is true.
-struct Book(std::sync::atomic::AtomicBool);
+/// A rights check of no product: it says yes while `0` is true. With `1` set
+/// it says yes to a launch and no to the running app, which has a session.
+struct Book(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool);
 
 #[async_trait::async_trait]
 impl AccessGate for Book {
     async fn check_access(&self, query: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
         assert_eq!(query.principal_id, PERSON);
         assert_eq!(query.policy.chain, "local-test");
-        if !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+        let sold = query.session.is_some() && self.1.load(std::sync::atomic::Ordering::SeqCst);
+        if sold || !self.0.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(AccessDenial::OwnershipDenied);
         }
         Ok(AccessGrant {
@@ -184,7 +186,7 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
     home.runtime
         .set_provider_registry(registry, caps.into(), pending, data.clone())
         .await;
-    let book = Arc::new(Book(false.into()));
+    let book = Arc::new(Book(false.into(), false.into()));
     home.runtime.set_access_gate(book.clone()).await;
 
     let paid = app_manifest();
@@ -217,6 +219,22 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
         shown.text
     );
     book.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    shown.press("again").await;
+    assert!(shown.open(), "{}", shown.text);
+    shown.stop().await;
+
+    // The item is sold after the launch passed and before the app's first own
+    // check. The app runs, but it never shows what it sells.
+    book.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut shown = Shown::start(&home, &cid).await;
+    assert!(
+        shown
+            .text
+            .contains("Locked: refused: this person does not hold the paid item"),
+        "{}",
+        shown.text
+    );
+    book.1.store(false, std::sync::atomic::Ordering::SeqCst);
     shown.press("again").await;
     assert!(shown.open(), "{}", shown.text);
     shown.stop().await;
@@ -267,7 +285,7 @@ async fn a_real_paid_app_starts_from_its_installed_folder() {
     home.runtime
         .set_provider_registry(Arc::default(), caps.into(), pending, data.clone())
         .await;
-    let book = Arc::new(Book(false.into()));
+    let book = Arc::new(Book(false.into(), false.into()));
     home.runtime.set_access_gate(book.clone()).await;
 
     let mut manifest: elastos_common::CapsuleManifest =
@@ -339,7 +357,7 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
     let (home_key, home_did) = elastos_identity::load_or_create_did(&data).unwrap();
     let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(&data);
     home.runtime
-        .set_access_gate(Arc::new(Book(true.into())))
+        .set_access_gate(Arc::new(Book(true.into(), false.into())))
         .await;
     let cid = home
         .stage(&app_folder(&home, "paid", &app_manifest()), &publisher)

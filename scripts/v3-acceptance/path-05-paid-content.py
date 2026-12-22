@@ -20,21 +20,29 @@ from v3home import LIMIT, ROOT, Case, NoResult
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2-paid"
 CONTRACT = "0x" + "ab" * 20
 GATEWAY = "0x" + "01" * 20
+BLOCK = "0x" + "aa" * 32
+DENIED = "this person does not hold the paid item"
+INSTALLED = "paid-installed"
 WASM = "bus-v2-paid.component.wasm"
 OPEN = "paid-content-unlocked"
 WORKER = "elastos-component-worker"
 
 
 class LocalChain:
-    """Answers `hasAccess(wallet, contract, item)` for the wallets in `holders`."""
+    """Answers `hasAccess(wallet, contract, item)` for the wallets in `holders`, at its newest block.
+
+    It knows the exact calls Home should make for the wallets in `wallets`. Any other question is kept in
+    `wrong` and gets no answer. After `sell_after` more answers of yes, the item is sold."""
 
     def __init__(self):
-        self.holders, self.down, self.asked, self.servers = set(), False, 0, []
+        self.holders, self.wallets, self.down, self.delay, self.sell_after = set(), [], False, 0, None
+        self.asked, self.wrong, self.servers, self.lock = 0, [], [], threading.Lock()
         chain = self
 
         class Node(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 query = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                time.sleep(chain.delay)
                 many = isinstance(query, list)
                 answers = [chain.answer(one) for one in (query if many else [query])]
                 body = json.dumps(answers if many else answers[0]).encode()
@@ -53,18 +61,28 @@ class LocalChain:
             self.servers.append(server)
         self.urls = [f"http://127.0.0.1:{server.server_port}" for server in self.servers]
 
+    @staticmethod
+    def call(wallet, item):
+        """The one call that asks this chain's gateway contract whether `wallet` has access to `item`."""
+        return "0xcf56b4eb" + wallet[2:].rjust(64, "0") + CONTRACT[2:].rjust(64, "0") + f"{item:064x}"
+
     def answer(self, query):
-        block = "0x" + "aa" * 32
-        if query["method"] == "eth_chainId":
+        method, params = query["method"], query.get("params")
+        known = {self.call(wallet, item): (wallet, item) for wallet in self.wallets for item in (7, 8)}
+        if method == "eth_chainId":
             result = hex(31337)
-        elif query["method"] == "eth_getBlockByNumber":
-            result = {"number": "0x2c", "timestamp": hex(int(time.time())), "hash": block}
-        elif query["method"] == "eth_call" and query["params"][0]["to"] == GATEWAY:
-            data = query["params"][0]["data"]
-            wallet, contract, item = "0x" + data[34:74], "0x" + data[98:138], int(data[138:202], 16)
-            self.asked += 1
-            result = "0x" + f"{int((wallet, item) in self.holders and contract == CONTRACT):064x}"
+        elif method == "eth_getBlockByNumber" and params == ["latest", False]:
+            result = {"number": "0x2c", "timestamp": hex(int(time.time())), "hash": BLOCK}
+        elif (method == "eth_call" and len(params) == 2 and params[0]["to"] == GATEWAY
+              and params[0]["data"] in known and params[1].get("blockHash") == BLOCK):
+            with self.lock:
+                self.asked += 1
+                yes = known[params[0]["data"]] in self.holders and self.sell_after != 0
+                if yes and self.sell_after:
+                    self.sell_after -= 1
+            result = f"0x{int(yes):064x}"
         else:
+            self.wrong.append(query)
             return {"jsonrpc": "2.0", "id": query["id"], "error": {"code": -32601, "message": "not here"}}
         return {"jsonrpc": "2.0", "id": query["id"], "result": result}
 
@@ -141,6 +159,26 @@ def allow_chain(home):
     assert saved.status == 200, f"the owner cannot allow the test's chain: {saved}"
 
 
+def add_app(home, program):
+    """Put the paid app among the apps this Home's own release brings, before that release is signed."""
+    folder = home.data / "capsules" / INSTALLED
+    write_app(folder, INSTALLED, program)
+    path = home.data / "components.json"
+    release = json.loads(path.read_text())
+    place = f"capsules/{INSTALLED}"
+    release["external"][INSTALLED] = {
+        "install_path": place, "description": "A paid test app", "platforms": {"*": {
+            "cid": "", "checksum": "", "size": 0, "release_path": f"{INSTALLED}.tar.gz",
+            "extract_path": INSTALLED, "install_path": place}}}
+    path.write_text(json.dumps(release, sort_keys=True) + "\n")
+
+
+def open_installed(home):
+    """What the app's icon does. Home answers how its launch from the installed folder went."""
+    opened = home.ok("/api/apps/home/launch", {"target": INSTALLED})
+    return opened.get("launch_status"), opened.get("launch_detail") or "", opened.get("capsule_id")
+
+
 def build_app(home):
     """The app compiled now from its Rust source, not the copy the unit tests use."""
     out = home.folder / "built"
@@ -153,14 +191,18 @@ def build_app(home):
     return (out / WASM).read_bytes()
 
 
-def app_bundle(home, name, wasm, item="7"):
-    """The paid app as its publisher ships it: staged and signed."""
-    folder = home.folder / name
+def write_app(folder, name, wasm, item="7"):
     folder.mkdir()
     manifest = json.loads((APP / "capsule.json").read_text())
     manifest["name"], manifest["access"]["item_id"] = name, item
     (folder / "capsule.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (folder / WASM).write_bytes(wasm)
+
+
+def app_bundle(home, name, wasm, item="7"):
+    """The paid app as its publisher ships it: staged and signed."""
+    folder = home.folder / name
+    write_app(folder, name, wasm, item)
     signature = home.folder / f"{name}.sig.json"
     signed = json.loads(home.run("sign-bundle", folder, "--out", signature).splitlines()[-1])
     return folder, signature, signed
@@ -176,20 +218,28 @@ def refused(home, cid, status, words, what):
 
 
 def paid_path(home, chain):
+    built = {}
+
+    def with_app(home):
+        built["program"] = build_app(home)
+        add_app(home, built["program"])
+
+    home.install(with_app)
+    program = built["program"]
     chain_arguments = [part for url in chain.urls for part in ("--evidence-rpc-url", url)]
     home.run("protected-content-config", "generate-chain-config", "--data-dir", home.data,
              "--id", "local-test", "--display-name", "Local test", "--chain-id", "31337",
              "--rpc-url", chain.urls[0], *chain_arguments, "--rights-contract", GATEWAY,
              "--authority-gateway-contract", GATEWAY, "--mint-ledger", CONTRACT,
              "--mint-pay-token", "0x" + "02" * 20, "--mint-asset-created-emitter", "0x" + "03" * 20)
-    program = build_app(home)
-    home.start()
+    home.start()  # `elastos gateway`, which starts Home's app Runtime itself
     holder = Person(home, "Holder")
     with holder:
         home.allow_guests()
         allow_chain(home)
     visitor = Person(home, "Visitor")
     assert holder.wallet != visitor.wallet, "both people have one wallet"
+    chain.wallets = [holder.wallet, visitor.wallet]
 
     with holder:
         # Home lets only its admins start such an app, so the second person is one too. The item decides.
@@ -206,9 +256,15 @@ def paid_path(home, chain):
         assert accepted, f"the second paid app cannot be installed: {other}"
 
         # 1. Nobody holds the item yet, and a chain that does not answer is not a yes.
-        denied = "this person does not hold the paid item"
+        denied = DENIED
         refused(home, cid, 403, denied, "a person without the item")
+        count = chain.asked
         refused(home, broken, 403, denied, "a refusal before the program is read")
+        one_check = chain.asked - count  # the questions of one rights check
+        assert one_check == 2, f"one rights check asked {one_check} questions, not one to each server"
+        status, why, app = open_installed(home)
+        assert status == "failed" and "403" in why and denied in why and not app, \
+            f"the installed app for a person without the item: {status} {why} {app}"
         chain.holders = {(holder.wallet, 7), (holder.wallet, 8)}
         chain.down = True
         refused(home, cid, 503, "the rights check is unavailable", "a chain that does not answer")
@@ -224,14 +280,22 @@ def paid_path(home, chain):
         old = first.proof
         assert first.press("again").open and first.proof != old, "a second check gave no new proof"
         first.paste(old).locked("does not match the expected challenge nonce", "an earlier proof")
+        assert first.press("again").open, "a good proof no longer opens the app"
 
     # 3. Another person on this Home is refused, though the item's holder uses the app now.
     with visitor:
         refused(home, cid, 403, denied, "another person on this Home")
         seen = home.get(f"/api/apps/home/frame?app={first.app}")
-        assert OPEN not in seen.text and first.proof not in seen.text, f"another person sees the paid screen: {seen}"
+        assert seen.status == 200 and seen.json == {"revision": 0, "nodes": []}, f"another person's screen: {seen}"
+        press = {"app": first.app, "action": "again", "revision": first.revision}
+        pressed = home.post("/api/apps/home/frame/press", press)
+        assert pressed.status == 409 and "belongs to another principal" in pressed.text, f"another's press: {pressed}"
 
     with holder:
+        still = home.get(f"/api/apps/home/frame?app={first.app}")
+        assert still.status == 200 and OPEN in still.text and still.json["revision"] == first.revision, \
+            f"the holder's screen was not open all that time: {still}"
+
         # 4. A proof made for another session or for another app opens nothing.
         reply = home.launch(other)
         assert reply.status == 200, f"the second paid app does not start: {reply}"
@@ -272,11 +336,32 @@ def paid_path(home, chain):
         refused(home, cid, 403, denied, "a start after the item was lost")
         chain.holders = {(holder.wallet, 7)}
         assert first.press("again").open, "the item came back and the app stays locked"
-    assert chain.asked, "the local chain was never asked"
+
+        # 7. The item is sold after Home let the app start and before the app's own first check.
+        chain.sell_after = one_check
+        reply = home.launch(cid)
+        assert reply.status == 200, f"the holder's start before the sale: {reply}"
+        sold = Screen(home, reply.json["id"])
+        sold.locked(denied, "an item sold between the start and the first check")
+        assert chain.sell_after == 0 and not sold.proof, "Home signed a proof for a sold item"
+        chain.sell_after = None
+        assert sold.press("again").open, "the item came back and the app stays locked"
+
+        # 8. The other way to start an app: its icon, from the folder this Home's release installed. The chain is
+        # slow now, and Home must not report a failure while the rights check still runs.
+        chain.delay = 2
+        status, why, app = open_installed(home)
+        assert status == "launched" and app, f"the installed paid app does not start: {status} {why}"
+        chain.delay = 0
+        icon = Screen(home, app)
+        assert icon.open, f"the installed app did not accept its proof: {icon.why!r}"
+        chain.holders = set()
+        icon.press("again").locked(denied, "an item lost while the installed app runs")
+    assert not chain.wrong, f"Home asked the chain something else: {chain.wrong[:2]}"
 
 
 with Case("PAID-1") as case:
     with case.check("PAID-1") as proven:
-        paid_path(case.home().install(), LocalChain())
+        paid_path(case.home(), LocalChain())
         proven("a holder opens the paid app and the app verifies the proof; others are refused before any app code "
-               "is read; old, foreign and expired proofs and a lost item lock it")
+               "is read, by CID and by icon; old, foreign and expired proofs and a sold item lock it")

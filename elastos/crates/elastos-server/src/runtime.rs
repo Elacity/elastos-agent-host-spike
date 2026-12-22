@@ -788,7 +788,7 @@ pub struct Runtime {
     pub(crate) page_launches: crate::page_launch::PageLaunches,
     /// The rights check for a capsule whose manifest declares `access`.
     /// A Runtime with no rights adapter installed refuses every check.
-    access_gate: InstalledGate,
+    pub(crate) access_gate: InstalledGate,
     /// Test only: which stop-wait bound applies. The key is this token, not
     /// the heap address of `activation_stops`. Zero is the 40s default.
     #[cfg(test)]
@@ -2709,23 +2709,6 @@ impl Runtime {
     /// Replace the rights check. The next paid-capsule check uses `gate`.
     pub async fn set_access_gate(&self, gate: Arc<dyn AccessGate>) {
         self.access_gate.set(gate).await;
-    }
-
-    /// Test only: ask the installed rights check whether `principal_id` holds
-    /// `policy`. The default check refuses with [`AccessDenial::NotConfigured`].
-    #[cfg(test)]
-    pub(crate) async fn check_capsule_access(
-        &self,
-        principal_id: &str,
-        policy: &elastos_common::AccessPolicy,
-        session: Option<&str>,
-    ) -> std::result::Result<crate::access_gate::AccessGrant, AccessDenial> {
-        let query = AccessQuery {
-            principal_id: principal_id.to_string(),
-            policy: policy.clone(),
-            session: session.map(str::to_string),
-        };
-        self.access_gate.check(&query).await
     }
 
     /// The one rights check of every launch route. It runs before a component

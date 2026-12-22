@@ -279,9 +279,7 @@ mod tests {
     async fn a_non_product_gate_attaches_to_the_runtime() {
         let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
         let policy = sample_policy();
-        let denied = runtime
-            .check_capsule_access("person:local:one", &policy, Some("session-1"))
-            .await;
+        let denied = runtime.access_gate.check(&sample_query()).await;
         assert_eq!(denied, Err(AccessDenial::NotConfigured));
 
         let gate = Arc::new(EchoGate {
@@ -290,7 +288,8 @@ mod tests {
         });
         runtime.set_access_gate(gate.clone()).await;
         let grant = runtime
-            .check_capsule_access("person:local:one", &policy, Some("session-1"))
+            .access_gate
+            .check(&sample_query())
             .await
             .expect("the attached gate allows the check");
         assert_eq!(grant.block, 9_001);
