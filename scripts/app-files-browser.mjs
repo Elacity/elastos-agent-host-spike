@@ -113,12 +113,16 @@ async function shareFiles({ page, name }, size, running) {
   await page.keyboard.press("Escape");
   await screen.getByText("You chose no file.").waitFor({ state: "visible", ...wait });
   await choose("note.txt", "The file says: seen in a browser");
-  await choose("small.png", "The file is a picture.");
   const place = screen.locator('iframe[title="The picture you chose"]');
-  await place.waitFor({ state: "visible", ...wait });
-  assert.equal(await place.getAttribute("sandbox"), "", "the picture's own page has no rights");
-  const inside = await (await place.elementHandle()).contentFrame();
-  await inside.waitForFunction(() => document.images[0]?.complete && document.images[0].naturalWidth === 24, null, wait);
+  for (const [file, kind] of [["small.png", "png"], ["small.jpg", "jpeg"], ["small.webp", "webp"]]) {
+    await choose(file, "The file is a picture.");
+    await place.and(page.locator(`iframe[srcdoc*="data:image/${kind};"]`)).waitFor({ state: "visible", ...wait });
+    assert.equal(await place.getAttribute("sandbox"), "", "the picture's own page has no rights");
+    const drawn = page.frames().find((frame) => frame.parentFrame() === page.mainFrame() && frame.url() === "about:srcdoc");
+    assert(drawn, "the picture has a page of its own");
+    await drawn.locator("img").waitFor({ state: "visible", ...wait });
+    assert.equal(await drawn.locator("img").evaluate((image) => image.decode().then(() => image.naturalWidth)), 24, file);
+  }
   await choose("large.png", /Home refused: .*12288 bytes/);
   assert.equal(await screen.locator("iframe").count(), 0, "a picture over the limit is not shown");
   const wide = await page.evaluate(() => {

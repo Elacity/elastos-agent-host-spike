@@ -513,7 +513,7 @@ app stops, and when the person who shared the file signs out.
 
 With the `media-surface` block an app shows one PNG, JPEG or WebP picture per
 screen, from a file it has read. The limit is 12 KiB, so a normal photo does not
-fit. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
+fit. It is also 2048 by 2048 pixels, and the picture may not move. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
 
 ## Publish with the right gate
 

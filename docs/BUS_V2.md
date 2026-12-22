@@ -38,8 +38,10 @@ the app stops, and when the person who shared the file signs out.
 
 `media-surface` shows one PNG, JPEG or WebP picture of at most 12 KiB per
 screen, from a file the app may read and has read. Home refuses a larger one,
-so a normal photo does not fit. The picture disappears when the right to read
-the file ends.
+so a normal photo does not fit. The picture may measure at most 2048 by 2048
+pixels. Home reads that from the file's framing and unpacks nothing. A file
+that cannot be read so, that names two sizes, or that moves is refused. The
+picture disappears when the right to read the file ends.
 
 ## Addressing decision (8 December 2026)
 

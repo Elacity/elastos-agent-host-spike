@@ -8468,12 +8468,26 @@ mod tests {
             resource: String::new(),
             media: None,
         };
-        let png = b"\x89PNG\r\n\x1a\n";
+        macro_rules! picture {
+            ($name:literal) => {
+                &include_bytes!(concat!(
+                    "../../../elastos-frame-rules/tests/pictures/",
+                    $name
+                ))[..]
+            };
+        }
+        let png = picture!("small.png");
+        let mut huge = png.to_vec();
+        huge[16..24].fill(0xFF);
         {
             let mut book = state.grants.lock().unwrap();
             for (id, bytes) in [
                 ("oversize", &[0u8; 12 * 1024 + 1][..]),
                 ("svg", b"<svg/>"),
+                ("huge", &huge),
+                ("cut", &png[..30]),
+                ("jpeg", picture!("small.jpg")),
+                ("webp", picture!("small.webp")),
                 ("revoke", png),
                 ("stop", png),
             ] {
@@ -8487,6 +8501,11 @@ mod tests {
             ("unread", "has no completed media read"),
             ("oversize", "media exceeds 12288 bytes"),
             ("svg", "media type is not allowed"),
+            ("huge", "media measures too many pixels"),
+            (
+                "cut",
+                "media measures too many pixels, or does not say how many",
+            ),
         ] {
             let error = state.present_document(vec![media(id)]).unwrap_err();
             assert!(
@@ -8495,12 +8514,18 @@ mod tests {
             );
             assert!(host.read_v2_frame(Some("owner"), app).is_none());
         }
+        for (id, mime) in [("jpeg", "image/jpeg"), ("webp", "image/webp")] {
+            state.present_document(vec![media(id)]).unwrap();
+            let frame = host.read_v2_frame(Some("owner"), app).unwrap();
+            let answer = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+            assert_eq!(answer.nodes[0]["mime"], mime);
+        }
         for id in ["revoke", "stop"] {
             state.present_document(vec![media(id)]).unwrap();
             let frame = host.read_v2_frame(Some("owner"), app).unwrap();
             let answer = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
             assert_eq!(answer.nodes[0]["mime"], "image/png");
-            assert_eq!(answer.nodes[0]["bytes"], "iVBORw0KGgo=");
+            assert_eq!(answer.nodes[0]["bytes"], encode_b64(png));
             assert!(answer.nodes[0].get("grant").is_none());
             assert!(host.read_v2_frame(Some("other"), app).is_none());
             let watch = host.watch_v2_media("owner", app, frame.revision);

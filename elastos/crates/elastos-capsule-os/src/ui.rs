@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 
 use elastos_frame_rules::{
-    action_refusal, control_refusal, is_image, MAX_BLOCKS, MAX_BUTTONS, MAX_COLUMNS, MAX_DEPTH,
-    MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_OPTIONS, MAX_PICTURE_BYTES, MAX_QUOTE_PARAGRAPHS, MAX_ROWS,
-    MAX_SPANS, MAX_TEXT_BYTES,
+    action_refusal, control_refusal, picture_measures_ok, MAX_BLOCKS, MAX_BUTTONS, MAX_COLUMNS,
+    MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_OPTIONS, MAX_PICTURE_BYTES, MAX_QUOTE_PARAGRAPHS,
+    MAX_ROWS, MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,9 +111,10 @@ pub enum Block {
 }
 
 /// Whether Home shows these bytes as a [`Block::Picture`]: a PNG, JPEG or WebP
-/// file of at most 12 KiB.
+/// file of at most 12 KiB that measures at most 2048 by
+/// 2048 pixels and does not move.
 pub fn fits_as_picture(bytes: &[u8]) -> bool {
-    is_image(bytes) && bytes.len() <= MAX_PICTURE_BYTES
+    bytes.len() <= MAX_PICTURE_BYTES && picture_measures_ok(bytes)
 }
 
 #[derive(Default)]
@@ -555,7 +556,9 @@ mod tests {
 
     #[test]
     fn a_screen_has_one_picture_from_a_small_picture_file() {
-        let png = |size| [&b"\x89PNG\r\n\x1a\n"[..], &vec![0; size - 8]].concat();
+        let small = include_bytes!("../../elastos-frame-rules/tests/pictures/small.png");
+        // Bytes after the picture's end change its length and nothing else.
+        let png = |size| [&small[..], &vec![0; size - small.len()]].concat();
         assert!(fits_as_picture(&png(MAX_PICTURE_BYTES)));
         assert!(!fits_as_picture(&png(MAX_PICTURE_BYTES + 1)));
         assert!(!fits_as_picture(b"<svg/>"));

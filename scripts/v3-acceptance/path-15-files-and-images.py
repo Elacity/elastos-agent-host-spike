@@ -15,8 +15,10 @@ import subprocess
 import zlib
 from pathlib import Path
 
+import v3home
 from v3home import ROOT, Case, NoResult, edit_manifest, one_line
 
+v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
 APP = "files-demo"
 ASKS = [{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}]
 LIMIT_BYTES = 12 * 1024
@@ -32,7 +34,11 @@ def png(side, noise=False):
             + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
 
 
-FILES = {"small.png": png(24), "large.png": png(80, noise=True), "page.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>"}
+# "huge.png" is a small file that says it measures 65535 by 65535.
+PICTURES = ROOT / "elastos/crates/elastos-frame-rules/tests/pictures"
+FILES = {"small.png": png(24), "small.jpg": (PICTURES / "small.jpg").read_bytes(),
+         "small.webp": (PICTURES / "small.webp").read_bytes(), "large.png": png(80, noise=True), "page.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+         "huge.png": png(24).replace(struct.pack(">II", 24, 24), struct.pack(">II", 65535, 65535))}
 
 
 def make_app(home):
@@ -145,8 +151,13 @@ def journey(person, words, others):
 
     screen = person.choose("Documents/small.png", "The file is a picture.", screen)
     assert picture(screen) == ("image/png", FILES["small.png"]), "Home shows another picture than the chosen one"
+    for name, kind in (("small.jpg", "image/jpeg"), ("small.webp", "image/webp")):
+        screen = person.choose(f"Documents/{name}", f'"mime":"{kind}"', screen)
+        assert picture(screen) == (kind, FILES[name]), f"Home does not show {name}"
     screen = person.choose("Documents/large.png", "Home refused", screen)
     assert "media-surface" not in json.dumps(screen), "Home shows a picture over its limit"
+    screen = person.choose("Documents/huge.png", "too many pixels", screen)
+    assert "media-surface" not in json.dumps(screen), "Home shows a picture that claims to be enormous"
     screen = person.choose("Documents/page.svg", "The file says: <svg", screen)
     return person.choose("Documents/small.png", "The file is a picture.", screen)
 

@@ -204,6 +204,7 @@ pub struct Media {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MediaRead {
     TooLarge,
+    TooWide,
     Unsupported,
     Ready(Media),
 }
@@ -374,6 +375,8 @@ impl GrantBook {
             if grant.actions.iter().any(|action| action == "read") {
                 grant.media = Some(if bytes.len() > MAX_MEDIA_BYTES {
                     MediaRead::TooLarge
+                } else if is_image(bytes) && !elastos_frame_rules::picture_measures_ok(bytes) {
+                    MediaRead::TooWide
                 } else if let Some(mime) = media_type(bytes) {
                     MediaRead::Ready(Media {
                         mime,
@@ -835,6 +838,11 @@ fn check_block(
                 Some(MediaRead::TooLarge) => {
                     return Err(PresentError::Invalid(format!(
                         "{grant} media exceeds {MAX_MEDIA_BYTES} bytes"
+                    )))
+                }
+                Some(MediaRead::TooWide) => {
+                    return Err(PresentError::Invalid(format!(
+                        "{grant} media measures too many pixels, or does not say how many"
                     )))
                 }
                 Some(MediaRead::Unsupported) => {
@@ -1566,7 +1574,9 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                         return None;
                     }
                     let bytes = decode_b64(encoded)?;
-                    if media_type(&bytes)? != mime {
+                    if media_type(&bytes)? != mime
+                        || !elastos_frame_rules::picture_measures_ok(&bytes)
+                    {
                         return None;
                     }
                 }
