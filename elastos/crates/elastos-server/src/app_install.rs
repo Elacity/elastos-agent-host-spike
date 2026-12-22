@@ -325,9 +325,10 @@ pub(crate) fn refuse_paid(
     }
 }
 
-/// Whether all of these bundles are here, and neither they nor what they need
-/// is a helper program.
-pub(crate) fn only_apps(dir: &Path, pins: &[String]) -> Result<bool> {
+/// Whether neither these bundles nor what they need is a helper program. With
+/// `all_here`, each of them has to be on this Home too. Without it, one that is
+/// missing is left to admission, which names it.
+pub(crate) fn only_apps(dir: &Path, pins: &[String], all_here: bool) -> Result<bool> {
     let mut left = pins.to_vec();
     let mut seen = BTreeSet::new();
     while let Some(pin) = left.pop() {
@@ -337,7 +338,10 @@ pub(crate) fn only_apps(dir: &Path, pins: &[String]) -> Result<bool> {
         }
         let slot = crate::bundle_admission::bundle_slot(dir, &pin.parse()?);
         if !slot.try_exists()? {
-            return Ok(false);
+            if all_here {
+                return Ok(false);
+            }
+            continue;
         }
         let bundle = crate::stage_cmd::staged_bundle(&slot)?;
         if bundle.manifest_role() == "provider" {
@@ -353,10 +357,8 @@ pub(crate) fn only_apps(dir: &Path, pins: &[String]) -> Result<bool> {
 /// In v3.0 an app of another publisher may need other apps, and no helper
 /// program of its own. Storing names a bundle that is missing.
 fn needs_no_helper(dir: &Path, pins: Vec<(String, String)>) -> Result<()> {
-    for (_, pin) in pins {
-        let slot = crate::bundle_admission::bundle_slot(dir, &pin.parse()?);
-        ensure!(!slot.try_exists()? || only_apps(dir, &[pin])?, NEEDS_HELPER);
-    }
+    let pins: Vec<_> = pins.into_iter().map(|(_, cid)| cid).collect();
+    ensure!(only_apps(dir, &pins, false)?, NEEDS_HELPER);
     Ok(())
 }
 

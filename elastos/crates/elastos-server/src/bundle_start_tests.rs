@@ -2176,7 +2176,7 @@ async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
     assert_eq!(refusal_code(&result), Err("bundle_record_unparsed"));
     let cid = home.plant_slot("two-records", &manifest("two-records"), two, &publisher);
     let refusal = home.run(&cid, None).await.unwrap_err();
-    assert_eq!(refusal.code(), "bundle_not_a_component");
+    assert_eq!(refusal.code(), "bundle_record_unparsed");
     assert!(
         refusal.to_string().contains("elastos.module.v1"),
         "{refusal}"
@@ -2717,7 +2717,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         "async fn admit_capsule(",
     );
     assert!(admission.contains("budget_after(budget, &walked.report),"));
-    assert!(admission.contains("(manifest, budget_after(budget, &report))"));
+    assert!(admission.contains("(manifest, budget_after(budget, &report), parts)"));
     assert!(admission.contains("archive.remaining_closure_budget"));
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
@@ -15766,6 +15766,30 @@ async fn an_app_with_a_helper_of_its_own_is_not_installed() -> anyhow::Result<()
     let refused = install_or_update_staged_app(&home.runtime, &data, &cid).await;
     let refused = refused.unwrap_err();
     assert_eq!(told_to_owner(&refused).as_deref(), Some(NEEDS_HELPER));
+    // An app further down that is gone from this Home is no helper. The check
+    // of its pins says what is missing.
+    let needs = |name: &str, needed: &str, cid: &str| {
+        let folder = app(name, "0.1.0", Some(cid));
+        let file = folder.join("capsule.json");
+        let mut app: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        app["requires"][0]["name"] = json!(needed);
+        std::fs::write(&file, app.to_string()).unwrap();
+        folder
+    };
+    let base = home
+        .stage(&app("base-app", "0.1.0", None), key.signing_key())
+        .await;
+    let folder = needs("upper-app", "base-app", &base);
+    let upper = home.stage(&folder, key.signing_key()).await;
+    let folder = needs("top-app", "upper-app", &upper);
+    let top = home.stage(&folder, key.signing_key()).await;
+    std::fs::remove_dir_all(home.slot_file(&base, "capsule.json").parent().unwrap())?;
+    check_folder(&data, &folder)?;
+    describe_staged_app(&data, &top)?;
+    let refused = install_or_update_staged_app(&home.runtime, &data, &top).await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains(&base), "{refused}");
     assert_eq!(list_installed_apps(&data)?.len(), 2);
     Ok(())
 }

@@ -299,7 +299,7 @@ pub async fn refresh_publisher_catalog(
             continue;
         }
         // Nothing of such an update is fetched. The publisher's other apps go on.
-        if !app_install::only_apps(&dir, &pins_elsewhere(&catalog, entry))? {
+        if !app_install::only_apps(&dir, &pins_elsewhere(&catalog, entry), true)? {
             held_back = Err(anyhow::anyhow!(app_install::NEEDS_HELPER));
             continue;
         }

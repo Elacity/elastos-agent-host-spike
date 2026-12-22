@@ -1167,6 +1167,13 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "device DID", "Home", "Home binds the wrapped recovery archive key to this device's DID"),
     ),
     row(
+        "elastos-server/src/capsule_publish_cmd.rs",
+        "signed",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home owner", "The owner's publish command names this device as the holder of the published app. The publisher's own key signs it"),
+    ),
+    row(
         "elastos-server/src/carrier_exit.rs",
         "sign_service_message",
         "load_existing_device_signing_key",
