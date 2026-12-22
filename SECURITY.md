@@ -92,11 +92,13 @@ a guest opens any app, and at its next start. Until then the files stay
 encrypted, without a key. If Home itself is killed, the key is lost with the
 process, and the next Home start removes the encrypted files that were left. The
 names of files and folders stay in memory: on the disk a file has a number, and
-Runtime's audit records and logs do not name it. When an app asks for the right
-to use one file, the Home admin who answers sees its address. If the admin
-answers in the same moment in which the guest signs out, the record of that
-answer can still name the file. Such records stay in Runtime's memory, at most
-until Home restarts. How many files there are, how large they are and when they
+Runtime's audit records and logs do not name it, with one exception. When an app
+asks for the right to use one exact file, Runtime keeps that request, with the
+file's address, in its memory until later requests push it out or Home restarts,
+also after the visit. The Home admin who answers sees the address, and an admin
+can read it there later. If the app ends in the same moment in which the admin
+answers, the record of that answer names the file too. None of this reaches the
+disk. How many files there are, how large they are and when they
 changed can be seen in that folder until the wipe. On a solid-state disk or a
 copy-on-write filesystem, old encrypted blocks can outlast the overwrite;
 without the key they stay unreadable.
@@ -120,8 +122,8 @@ Home keeps, in its data folder:
 - `Users/<person>/.AppData/ElastOS/Profile/profile-authority.json`: the Profile.
 - `capability_store`: random numbers of ended permissions. They name nobody.
 
-Audit records say when an app used guest storage. They do not name files or hold
-their contents. Opening a file in a shared space can also make Home keep its own
+Audit records say when an app used guest storage. They do not hold
+their contents, and name a file only in the exception above. Opening a file in a shared space can also make Home keep its own
 copy of that file; the copy does not name the reader.
 
 Home runs a second, public IPFS node only on a Home that offers metadata
