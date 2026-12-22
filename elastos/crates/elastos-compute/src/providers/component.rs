@@ -9227,10 +9227,11 @@ mod tests {
                 .await;
             provider.start(&guest).await.unwrap();
             let ending = invoke_ending(&provider, &guest).await;
-            assert!(
-                ending.ends_with(&format!(r#"{variant}("{code}: detail")"#)),
-                "{code}: {ending}"
-            );
+            let expected = match variant {
+                "Denied" => format!("denied: {code}: detail"),
+                _ => format!(r#"{variant}("{code}: detail")"#),
+            };
+            assert!(ending.ends_with(&expected), "{code}: {ending}");
         }
     }
 

@@ -120,6 +120,23 @@ def prove(home, proven):
     assert not accepted, "an app with a part signed by someone else was installed"
     named(why, "was signed by someone else")
 
+    # A false signature in the record inside the app's own program. The bundle around it is signed again
+    # and correctly, so only the record can stop it. Nothing of it may stay in the store.
+    forged = copy(home, bundle, "forged")
+    program = forged / "parts-demo.component.wasm"
+    data = program.read_bytes()
+    begin = data.rindex(b'"signature":"') + len(b'"signature":"')
+    program.chmod(0o644)
+    program.write_bytes(data[:begin] + b"0" * 128 + data[begin + 128:])
+    signed_again, proof = home.sign(forged)
+    assert signed_again["cid"] != signed["cid"], "the forged app kept its name"
+    accepted, why = home.stage(forged, proof)
+    assert not accepted, "an app with a false signature in its own record was installed"
+    assert "bundle_record_unparsed: bad signature in elastos.module.v1" in why, why
+    store = home.data / "capsules/by-cid"
+    left = [path.name for path in store.glob(signed_again["cid"] + "*")]
+    assert not left, f"a refused app left files behind: {left}"
+
     # The signed app installs, opens, and shows what its part answered.
     accepted, cid = home.stage(bundle, signature)
     assert accepted and cid == signed["cid"], f"the signed app was refused: {cid}"
@@ -148,7 +165,8 @@ def prove(home, proven):
     assert again.status == 200, f"the repaired app does not start: {again}"
     home.frame(again.json["id"], "The part read:")
     assert home.get("/healthz").status == 200, "Home stopped answering"
-    proven("an app ran its signed part; a changed, a missing and a stranger's part were refused by name")
+    proven("an app ran its signed part; a changed, a missing and a stranger's part were "
+           "refused by name; a false signature in the app's own record was refused and left nothing behind")
 
 
 def main():
