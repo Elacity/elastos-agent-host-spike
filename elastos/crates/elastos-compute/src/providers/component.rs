@@ -153,6 +153,16 @@ mod modular {
     }
 }
 
+/// The one place each bus is linked, for this process and for a worker.
+fn link_v1(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
+    ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+}
+
+fn link_v2(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
+    v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(linker, |state| state)?;
+    v2_messaging::MessagingHost::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+}
+
 pub(super) type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
@@ -843,9 +853,22 @@ pub struct HostState {
     frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
     /// Moves on every revoke-all, so each worker ends its open streams too.
     revoked_all: watch::Sender<u64>,
+    /// What the workers of each person's apps may hold here, all together.
+    shares: Mutex<HashMap<Option<String>, std::sync::Weak<app_bus::Share>>>,
 }
 
 impl HostState {
+    fn share(&self, person: Option<String>) -> Arc<app_bus::Share> {
+        let mut shares = self.shares.lock().expect("shares");
+        shares.retain(|_, share| share.strong_count() > 0);
+        if let Some(share) = shares.get(&person).and_then(std::sync::Weak::upgrade) {
+            return share;
+        }
+        let share = Arc::default();
+        shares.insert(person, Arc::downgrade(&share));
+        share
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -2693,9 +2716,9 @@ impl ComponentProvider {
         started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> std::result::Result<(), ActivationOutcome> {
         let mut linker = Linker::new(engine);
-        ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
-            |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
-        )?;
+        link_v1(&mut linker).map_err(|err| {
+            ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}"))
+        })?;
         Self::run_linked(engine, component, state, linker, || {
             if let Some(started) = started {
                 let _ = started.send(());
@@ -2761,10 +2784,7 @@ impl ComponentProvider {
     ) -> Result<&'static str> {
         let mut linker = Linker::new(&engine);
         if state.modular.is_none() {
-            v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-                .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
-            v2_messaging::MessagingHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-                .map_err(|err| run_error("Failed to link v2 messaging imports", err))?;
+            link_v2(&mut linker).map_err(|err| run_error("Failed to link v2 bus imports", err))?;
         }
         let end = Self::run_v2_linked(
             engine,
@@ -3774,10 +3794,11 @@ impl ResidentLifecycle for ComponentProvider {
             entry.starting = true;
             let (sender, receiver) = mpsc::unbounded_channel();
             Self::queue_launch(entry, &sender);
+            let share = self.host_state.share(principal_id.clone());
             let state = self.activation_state(entry, &handle.id, principal_id, &sender);
             entry.events = Some(sender);
             let revoked_all = self.host_state.revoked_all.subscribe();
-            let bus = app_bus::WorkerBus::new(state, &entry.manifest, receiver, revoked_all);
+            let bus = app_bus::WorkerBus::new(state, &entry.manifest, share, receiver, revoked_all);
             drop(entries);
             let _ = send.send((order, reply, bus));
             let ready = started.await.is_ok();

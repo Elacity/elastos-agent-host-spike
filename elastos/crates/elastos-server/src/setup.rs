@@ -1240,6 +1240,18 @@ fn installed_component_entry(
 
 /// Verify an installed program whose bytes carry the signed checksum. A program
 /// extracted from a signed archive is refused: its checksum names the archive.
+/// Whether the file at `candidate` is what `data_dir`'s own manifest names for
+/// its installed `bin/<name>`, so it may be put there.
+pub(crate) fn verify_replacement_binary(
+    data_dir: &Path,
+    name: &str,
+    candidate: &Path,
+) -> anyhow::Result<()> {
+    let installed = data_dir.join("bin").join(name);
+    let entry = installed_component_entry(data_dir, name, &installed, None)?;
+    verify_installed_component_bytes(name, candidate, &entry)
+}
+
 pub fn verify_installed_component_binary(
     data_dir: &Path,
     name: &str,

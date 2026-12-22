@@ -1,7 +1,7 @@
 //! Single-use engine entry for the confined worker.
 use super::app_bus::{AppPort, EventPipe};
 use super::{
-    ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, HasSelf, Linker, V2End,
+    ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
     V2RunControl, V2_FUEL_SLICE,
 };
 use elastos_common::worker_load::Outcome;
@@ -221,7 +221,7 @@ fn run_with_state(
     }
     let mut linker = Linker::new(&engine);
     let linked = match &state.port {
-        Some(_) => super::ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s),
+        Some(_) => super::link_v1(&mut linker),
         None => linker.instance("elastos:bus/types@1.0.0").map(drop),
     };
     if linked.is_err() {
@@ -305,7 +305,7 @@ fn run_v2(
                 super::modular::prepare(&component, |id| pins.iter().any(|pin| pin == id))
                     .map(|pinned| state.modular = Some(pinned))
             }
-            None => super::v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s),
+            None => super::link_v2(&mut linker),
         },
         None => linker.instance("elastos:bus/types@2.0.0").map(drop),
     };
@@ -518,17 +518,18 @@ mod tests {
     /// refuses a second definition, so one real function tells for each.
     #[test]
     fn the_listed_interfaces_are_the_linked_ones() {
-        use super::super::{v2::ProductCapsuleV2, ProductCapsuleV1};
-        use super::{HasSelf, Linker};
+        use super::Linker;
+        use wasmtime::component::ResourceType;
         let linked = |v2: bool, name: &str, function: &str| {
             let mut linker = Linker::new(&super::resolve_engine(v2).unwrap());
             if v2 {
-                ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).unwrap();
+                super::super::link_v2(&mut linker).unwrap();
             } else {
-                ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).unwrap();
+                super::super::link_v1(&mut linker).unwrap();
             }
             let mut interface = linker.instance(name).unwrap();
-            interface.func_new(function, |_, _, _, _| Ok(())).is_err()
+            let any = ResourceType::host::<()>();
+            interface.resource(function, any, |_, _| Ok(())).is_err()
         };
         let mut probed = vec![];
         for (interface, function, v1, v2) in [
@@ -576,7 +577,6 @@ mod tests {
         probed.sort_unstable();
         assert_eq!(probed, listed);
         let inbox = "elastos:messaging/inbox@0.1.0";
-        assert!(!linked(true, inbox, "send"), "list {inbox} as linked");
         // These two are bound, but Home does not answer them for a worker yet.
         // Until it does, an app that needs one is refused by its name.
         for name in ["elastos:bus/modules@2.0.0", inbox] {

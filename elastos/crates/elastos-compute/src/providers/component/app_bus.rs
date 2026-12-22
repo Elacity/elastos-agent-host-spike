@@ -12,6 +12,7 @@ use elastos_common::worker_load::app::{
 };
 use elastos_common::worker_load::WireError;
 use std::io;
+use tokio::sync::OwnedSemaphorePermit;
 
 type Refused = (Refusal, String);
 type Answered = std::result::Result<(Answer, Vec<u8>), Refused>;
@@ -416,6 +417,31 @@ pub struct HomeReply {
     pub message: Vec<u8>,
     _hold: Option<ReadHold>,
     _line: Option<Arc<()>>,
+    _unread: Option<OwnedSemaphorePermit>,
+}
+
+/// Unread answers of one person's apps, in KiB: one app's largest answer, one
+/// more, and all that the read budget lets through.
+const UNREAD_KIB: usize = 64 * 1024;
+/// Bus v1 calls of one person's apps that are still at work in Home.
+const OPEN_LINES: usize = 32;
+/// An answer this short is a refusal or a fact about a call. It needs no room.
+const SHORT: usize = 1024;
+
+/// What the workers of one person's apps may hold in Home, all together. One
+/// person's apps cannot use up the room of another's.
+pub(super) struct Share {
+    unread: Arc<Semaphore>,
+    lines: Arc<Semaphore>,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            unread: Arc::new(Semaphore::new(UNREAD_KIB)),
+            lines: Arc::new(Semaphore::new(OPEN_LINES)),
+        }
+    }
 }
 
 pub type HomeJob = Pin<Box<dyn Future<Output = HomeReply> + Send>>;
@@ -426,6 +452,8 @@ pub struct WorkerBus {
     pins: Option<Vec<String>>,
     events: mpsc::UnboundedReceiver<Event>,
     revoked_all: watch::Receiver<u64>,
+    v2: bool,
+    share: Arc<Share>,
     last: u64,
     /// Held by each Bus v1 line until its answer is written.
     line: Arc<()>,
@@ -437,6 +465,7 @@ impl WorkerBus {
     pub(super) fn new(
         state: ComponentState,
         manifest: &CapsuleManifest,
+        share: Arc<Share>,
         events: mpsc::UnboundedReceiver<Event>,
         revoked_all: watch::Receiver<u64>,
     ) -> Self {
@@ -446,6 +475,8 @@ impl WorkerBus {
             pins: manifest.is_modular_bus().then_some(pins),
             events,
             revoked_all,
+            share,
+            v2: manifest.uses_bounded_bus(),
             last: 0,
             line: Arc::default(),
         }
@@ -483,6 +514,11 @@ impl WorkerBus {
         if id <= self.last {
             return Err(WireError::Field("call"));
         }
+        // A v1 line goes to the bridge without the grant book, so only a v1
+        // app has it, and a v1 app has nothing else.
+        if matches!(ask, Ask::Line {}) == self.v2 {
+            return Err(WireError::Field("ask"));
+        }
         self.last = id;
         // A v1 answer has no read hold, and a v1 guest waits for each one. The
         // second may arrive before the first is marked written; a third never.
@@ -491,6 +527,7 @@ impl WorkerBus {
             return Err(WireError::Field("call"));
         }
         let state = self.state.clone();
+        let share = self.share.clone();
         // The bytes are here already. They count before any work starts.
         let input = {
             let state = state.lock().expect("app state");
@@ -498,21 +535,34 @@ impl WorkerBus {
         };
         Ok(Some(Box::pin(async move {
             let (answer, bytes, hold) = match input {
-                Some(input) => answer(&state, ask, bytes, input).await,
+                Some(input) => answer(&state, &share, ask, bytes, input).await,
                 None => {
                     let why = "the host read cap is already in use".into();
                     (refused(V2BusError::Unavailable(why)), Vec::new(), None)
                 }
             };
-            let message = pack(&FromHome::Answer { id, answer }, &bytes).unwrap_or_else(|_| {
-                let why = "the result is over its size limit".into();
-                let answer = refused(V2BusError::Invalid(why));
+            let instead = |why: V2BusError| {
+                let answer = refused(why);
                 pack(&FromHome::Answer { id, answer }, &[]).expect("a short refusal")
+            };
+            let mut message = pack(&FromHome::Answer { id, answer }, &bytes).unwrap_or_else(|_| {
+                let why = "the result is over its size limit".into();
+                instead(V2BusError::Invalid(why))
             });
+            let mut unread = None;
+            if message.len() > SHORT {
+                let room = message.len().div_ceil(1024) as u32;
+                unread = share.unread.clone().try_acquire_many_owned(room).ok();
+                if unread.is_none() {
+                    let why = "too many answers wait to be read by this person's apps".into();
+                    message = instead(V2BusError::Unavailable(why));
+                }
+            }
             HomeReply {
                 message,
                 _hold: hold,
                 _line: line,
+                _unread: unread,
             }
         })))
     }
@@ -553,12 +603,13 @@ impl WorkerBus {
 /// Every check and every bridge call of the in-process guest, in Home.
 async fn answer(
     state: &Arc<Mutex<ComponentState>>,
+    share: &Share,
     ask: Ask<Block>,
     bytes: Vec<u8>,
     input: ReadHold,
 ) -> Finished {
     let result = match ask {
-        Ask::Line {} => line(state, bytes).await,
+        Ask::Line {} => line(state, share, bytes).await,
         Ask::Request {
             resource,
             actions,
@@ -579,7 +630,7 @@ async fn answer(
             if uses_provider_invoke(&request) {
                 invoke(state, request, bytes, input).await
             } else {
-                read(state, request, bytes, streamed).await
+                read(state, request, bytes, input, streamed).await
             }
         }
         Ask::Present { blocks } => present(state, blocks).await,
@@ -591,7 +642,7 @@ fn locked(state: &Mutex<ComponentState>) -> std::sync::MutexGuard<'_, ComponentS
     state.lock().expect("app state")
 }
 
-async fn line(state: &Mutex<ComponentState>, line: Vec<u8>) -> V2Result<Finished> {
+async fn line(state: &Mutex<ComponentState>, share: &Share, line: Vec<u8>) -> V2Result<Finished> {
     let (hostcall, id, principal) = {
         let state = locked(state);
         if state.sealed {
@@ -607,13 +658,21 @@ async fn line(state: &Mutex<ComponentState>, line: Vec<u8>) -> V2Result<Finished
         .ok_or_else(|| V2BusError::Unavailable("component bridge is not configured".into()))?;
     let line = String::from_utf8(line)
         .map_err(|_| V2BusError::Invalid("the request is not text".into()))?;
-    let answer = tokio::task::spawn_blocking(move || {
+    // The bridge call has a thread that nothing can stop. It keeps its place
+    // until it returns, also when the app or this wait has ended.
+    let place = share.lines.clone().try_acquire_owned().map_err(|_| {
+        V2BusError::Unavailable("too many calls of this person's apps are open".into())
+    })?;
+    let call = tokio::task::spawn_blocking(move || {
+        let _place = place;
         let _leg = BridgeLegGuard::enter(ComponentBridgeLeg::Caller);
         hostcall(&line, &id, principal.as_deref())
-    })
-    .await
-    .map_err(|_| V2BusError::Internal("the bridge call ended".into()))?
-    .map_err(V2BusError::Internal)?;
+    });
+    let answer = tokio::time::timeout(COMPONENT_RUN_DEADLINE, call)
+        .await
+        .map_err(|_| V2BusError::Timeout("the bridge did not answer in time".into()))?
+        .map_err(|_| V2BusError::Internal("the bridge call ended".into()))?
+        .map_err(V2BusError::Internal)?;
     Ok((Answer::Line {}, answer.into_bytes(), None))
 }
 
@@ -643,10 +702,15 @@ async fn read(
     state: &Mutex<ComponentState>,
     mut request: InvokeRequest,
     params: Vec<u8>,
+    input: ReadHold,
     streamed: bool,
 ) -> V2Result<Finished> {
+    // A full read needs the whole budget. Its few bytes of input are let go
+    // here, in the same step that reserves the result.
     request.params = params;
+    drop(input);
     let pending = locked(state).begin_read(&request, streamed)?;
+    drop(request);
     let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
     let read = locked(state).finish_read(pending, raw)?;
     let answer = Answer::Invoked {

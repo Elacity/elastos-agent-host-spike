@@ -2009,9 +2009,8 @@ pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
 #[cfg(unix)]
 fn repair_child_app_worker(data_dir: &Path, child_home: &Path) -> anyhow::Result<()> {
     let child = managed_runtime_child_data_dir(child_home);
-    let named_by_child = |path: &Path| {
-        crate::binaries::verify_component_binary_with_data_dir(&child, APP_WORKER, path).is_ok()
-    };
+    let named_by_child =
+        |path: &Path| crate::setup::verify_replacement_binary(&child, APP_WORKER, path).is_ok();
     let (from, to) = (
         data_dir.join("bin").join(APP_WORKER),
         child.join("bin").join(APP_WORKER),
@@ -2738,6 +2737,24 @@ mod tests {
         repair();
         assert_eq!(std::fs::read(&child).unwrap(), b"worker");
         std::fs::write(&child, b"spoiled").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // Setup installed another worker. The child would refuse it at every
+        // launch, so its own copy stays as it is until the child starts anew.
+        let update = |bytes: &[u8]| {
+            std::fs::write(&parent, bytes).unwrap();
+            let mut updated = manifest.clone();
+            let rows = &mut updated["external"][APP_WORKER]["platforms"];
+            for info in rows.as_object_mut().unwrap().values_mut() {
+                info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(bytes)));
+            }
+            std::fs::write(tmp.path().join("components.json"), updated.to_string()).unwrap();
+        };
+        update(b"next worker");
+        std::fs::remove_file(&child).unwrap();
+        repair();
+        assert!(!child.exists());
+        update(b"worker");
         repair();
         assert_eq!(std::fs::read(&child).unwrap(), b"worker");
         // A good copy stays, whatever becomes of the parent's.

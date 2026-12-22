@@ -12,8 +12,9 @@ pub use serde;
 
 const MORE: u8 = 0;
 const LAST: u8 = 1;
-/// The largest body is one 16 MiB read. The rest is room for its JSON part.
-pub const MAX_MESSAGE: usize = 17 * 1024 * 1024;
+/// The largest body is one 16 MiB read, which is 22 MiB in the base64 of a Bus
+/// v1 answer. The rest is room for its JSON part.
+pub const MAX_MESSAGE: usize = 24 * 1024 * 1024;
 /// The JSON part of a message. Bytes travel beside it, not inside it.
 pub const MAX_JSON: usize = 1024 * 1024;
 /// Calls one app may have open. A guest holds at most 32 grants.

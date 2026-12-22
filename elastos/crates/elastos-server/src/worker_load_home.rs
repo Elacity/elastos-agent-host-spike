@@ -225,12 +225,12 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let receipt = tokio::select! {
                 biased;
                 _ = &mut request.stop => return Err(request.stopped_before_run()),
-                receipt = transfer(&mut channel, bytes, end) => receipt?,
+                receipt = send_app(&mut channel, bytes, end) => receipt?,
             };
             let outcome = drive(&mut channel, signal_kill, &mut exit, receipt, request).await?;
             Ok(Either::Right(outcome))
         } else {
-            let receipt = transfer(&mut channel, bytes, end).await?;
+            let receipt = send_app(&mut channel, bytes, end).await?;
             close_worker(&mut channel, &mut exit, end).await?;
             Ok(Either::Left(receipt))
         }
@@ -259,7 +259,7 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let _ = cleanup.await;
 }
 
-async fn transfer(
+async fn send_app(
     channel: &mut (impl AsyncRead + AsyncWrite + Unpin),
     bytes: Vec<u8>,
     end: Instant,
