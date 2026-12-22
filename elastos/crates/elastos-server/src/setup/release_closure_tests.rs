@@ -4535,8 +4535,7 @@ pub(crate) fn install_supervisor_capsules_with_externals(
         .unwrap();
         if let Some(binary) = carrier_binary {
             let path = dir.join(name);
-            fs::write(&path, binary).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_from_child(&path, binary, 0o755);
         } else if !dir.join("rootfs.ext4").exists() {
             fs::write(dir.join("rootfs.ext4"), b"fixture rootfs").unwrap();
         }
@@ -4596,6 +4595,35 @@ pub(crate) fn install_supervisor_capsules_with_externals(
     let records = crate::capsule_record::records_matching_components(&components, &key);
     crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
     serde_json::from_slice(&components).unwrap()
+}
+
+// A successful exec alone cannot tell whether a sibling fork could have
+// inherited the writer. Check the shared carrier builder, not the swap decoy.
+#[test]
+fn supervisor_carrier_fixture_leaves_the_executable_writer_to_a_child() {
+    let source = include_str!("release_closure_tests.rs");
+    let signature = "pub(crate) fn install_supervisor_capsules_with_externals(";
+    let (_, rest) = source.split_once(signature).expect("carrier fixture");
+    let (body, _) = rest.split_once("\n}").expect("end of carrier fixture");
+    let child = "crate::test_support::write_from_child(&path, binary, 0o755);";
+    let direct = "fs::write(&path, binary)";
+    let safe = |body: &str| body.contains(child) && !body.contains(direct);
+    assert!(
+        safe(body),
+        "install_supervisor_capsules_with_externals must let a child write the carrier"
+    );
+    assert!(
+        !safe(&body.replace(child, direct)),
+        "direct write must fail the guard"
+    );
+    assert!(
+        !safe(&body.replace(child, "")),
+        "missing writer must fail the guard"
+    );
+    assert!(
+        !safe(&format!("{body}{direct}")),
+        "second writer must fail the guard"
+    );
 }
 
 pub(crate) fn supervisor_manifest(name: &str, role: &str) -> serde_json::Value {
