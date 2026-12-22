@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # CC-2: the same locked source gives the same bundle CID on macOS and on Linux.
-# CI builds the Linux half live. The macOS half is tools/capsule-builder/macos-receipt.json,
-# a receipt made on a Mac Studio with this script. It is not a live CI build.
+# CI builds both halves live and compares them directly: Linux x86_64 and an Intel Mac.
+# Apple chips are covered by a record, tools/capsule-builder/macos-receipt.json, made on a
+# Mac Studio with this script. That record is not a live CI build.
 # Python's standard library handles JSON, hashing and file metadata on both hosts.
 set -eu
 exec python3 -I - "$0" "$@" <<'PY'
@@ -26,6 +27,8 @@ def require(condition, message):
 REPO = Path(sys.argv[1]).resolve().parents[1]
 PIN = REPO / "tools/capsule-builder/builder-pin.json"
 SOURCE_LIST = REPO / "elastos/crates/elastos-server/src/build_cmd/source_digest.rs"
+APPLE_CHIP = ("darwin", "arm64")
+HOSTS = {APPLE_CHIP, ("darwin", "x86_64"), ("linux", "x86_64")}
 MADE_ON_MAC = "Made on a Mac Studio with elastos capsule build --hermetic. Not a live CI build."
 REMAKE = """To make it again, on an Apple Silicon Mac with Docker or Podman and this commit checked out:
   scripts/cc2-remake-macos-receipt.sh
@@ -52,32 +55,44 @@ def equal(first, second, *fields):
         require(first[key] == second[key], f"{key} differs: {first[key]} != {second[key]}")
 
 
-def refuse_stale(inputs, receipt):
-    require(isinstance(receipt, dict), "the committed file is not a receipt")
+def refuse_changed(inputs, receipt, reason, remedy):
+    require(isinstance(receipt, dict), "the other half is not a receipt")
     changed = [f"{key}: receipt {receipt.get(key)}, now {value}"
                for key, value in inputs.items() if receipt.get(key) != value]
-    require(not changed, "the macOS receipt is stale because its inputs changed.\n  "
-            + "\n  ".join(changed) + "\n" + REMAKE)
+    require(not changed, reason + "\n  " + "\n  ".join(changed) + "\n" + remedy)
+
+
+def refuse_stale(inputs, receipt):
+    refuse_changed(inputs, receipt, "the macOS receipt is stale because its inputs changed.", REMAKE)
 
 
 def load_other_half(path, inputs, host):
-    """Read the committed receipt of the other system. Refuse it before any build if it cannot count.
+    """Read the other system's receipt. Refuse it before any build if it cannot count.
 
-    Newer build code alone is a warning here: this run still proves the fingerprints equal on
-    Linux, and require-current-receipt stops a release. Every other input must match."""
+    A receipt from an Intel Mac or from Linux must be the other live half of this same CI
+    run, built from exactly the same inputs. The Apple chip receipt is a record from a Mac
+    Studio: for it alone, newer build code is a warning here and stops a release."""
     receipt = json.loads(path.read_bytes())
+    require(isinstance(receipt, dict), "the other half is not a receipt")
+    other = receipt.get("host_os"), receipt.get("host_arch")
+    require({host[0], other[0]} == {"darwin", "linux"} and {host, other} <= HOSTS,
+            f"expected one half from macOS and one from Linux x86_64, got {host} and {other}")
+    if other != APPLE_CHIP:
+        run = os.environ.get("GITHUB_RUN_ID")
+        require(run and receipt.get("github_run") == run,
+                f"the other live half must come from this CI run ({run}), not {receipt.get('github_run')!r}")
+        refuse_changed(inputs, receipt, "the two live halves were built from different inputs.", "")
+        validate(receipt)
+        return receipt
     refuse_stale({key: value for key, value in inputs.items() if key != "builder_source_sha256"}, receipt)
     validate(receipt)
-    hosts = {host, (receipt.get("host_os"), receipt.get("host_arch"))}
-    require(hosts == {("darwin", "arm64"), ("linux", "x86_64")},
-            f"expected one half from darwin/arm64 and one from linux/x86_64, got {hosts}")
     if receipt["builder_source_sha256"] != inputs["builder_source_sha256"]:
         print(f"::warning title=CC-2::{OLDER}")
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a", encoding="utf-8") as file:
-                file.write(f"**CC-2 warning:** {OLDER}. For this code only the Linux half is proven.\n\n"
-                           f"```text\n{REMAKE}\n```\n")
+                file.write(f"**CC-2 warning:** {OLDER}. This is the record for Apple chips. For the newest "
+                           f"build code, macOS is proven live on Intel only.\n\n```text\n{REMAKE}\n```\n")
     return receipt
 
 
@@ -97,7 +112,7 @@ def require_current_receipt():
     receipt = json.loads((REPO / "tools/capsule-builder/macos-receipt.json").read_bytes())
     refuse_stale(pinned_inputs()[1], receipt)
     validate(receipt)
-    require((receipt.get("host_os"), receipt.get("host_arch")) == ("darwin", "arm64"),
+    require((receipt.get("host_os"), receipt.get("host_arch")) == APPLE_CHIP,
             "the macOS receipt was not made on an Apple Silicon Mac")
     print("CC-2: the macOS receipt was made with this build code and pin")
 
@@ -105,7 +120,9 @@ def require_current_receipt():
 def compare(live, committed):
     """One half is always the build this run just made, so two old receipts can never be compared."""
     for receipt in sorted((live, committed), key=lambda r: r["host_os"]):
-        how = "built in this run" if receipt is live else "receipt from a Mac Studio, not a live build"
+        how = ("built by this job" if receipt is live else "built live by the other job of this CI run"
+               if (receipt["host_os"], receipt["host_arch"]) != APPLE_CHIP
+               else "receipt from a Mac Studio, not a live build")
         print(f"CC-2: {receipt['host_os']} {receipt['host_arch']} ({how})\n"
               f"  bundle    {receipt['bundle_cid']}\n  component {receipt['component_sha256']}")
     equal(committed, live, "bundle_cid", "component_sha256")
@@ -235,7 +252,7 @@ def build(args, temp):
         # What the program says it used, not what this checkout says it should use.
         for key in ("builder_image", "wasm_std_tree_sha256", "builder_source_sha256"):
             require(result.get(key) == inputs[key], f"elastos used {key} {result.get(key)}, not {inputs[key]}")
-        receipt = dict(host_os=host[0], host_arch=host[1], **inputs,
+        receipt = dict(host_os=host[0], host_arch=host[1], github_run=os.environ.get("GITHUB_RUN_ID", ""), **inputs,
                        bundle_cid=result["bundle_cid"], component_sha256=result["component_sha256"])
         validate(receipt)
         manifest = json.loads((out / "capsule.json").read_bytes())
@@ -267,7 +284,7 @@ def build(args, temp):
     require(changed["bundle_cid"] != baseline["bundle_cid"], "one-byte mutation kept the same bundle_cid")
     lib.write_bytes(original)
     refusals(args, temp, first, builder)
-    if baseline["host_os"] == "darwin":
+    if host == APPLE_CHIP:
         baseline = dict(note=MADE_ON_MAC, **baseline)
     print(f"CC-2: built on {baseline['host_os']} {baseline['host_arch']}\n"
           f"  bundle    {baseline['bundle_cid']}\n  component {baseline['component_sha256']}")
@@ -282,7 +299,7 @@ build_parser = commands.add_parser("build")
 build_parser.add_argument("--elastos", required=True)
 for option in ("--scaffold", "--out-receipt"):
     build_parser.add_argument(option, type=Path, required=True)
-build_parser.add_argument("--against", type=Path, help="committed receipt from the other system")
+build_parser.add_argument("--against", type=Path, help="receipt of the other system: live from this CI run, or the committed record")
 commands.add_parser("require-current-receipt")
 args = parser.parse_args(sys.argv[2:])
 try:

@@ -115,6 +115,7 @@ release() {
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
+  python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
   python3 scripts/ci-download-cache-test.py
   python3 scripts/components-release-integrity-check.py --self-test

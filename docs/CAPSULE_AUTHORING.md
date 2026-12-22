@@ -295,16 +295,20 @@ which must bring its own library. The builder uses `--vendor DIR`, then
 archives are checked. The container compiles with network access disabled.
 
 The bundle CID and Component SHA-256 should match for the same source on
-macOS arm64 and Linux x86_64. CI builds the Linux half and compares it with
-`tools/capsule-builder/macos-receipt.json`. That receipt was made on a Mac
-Studio; it is not a live CI build. It records its inputs. CI fails when the
-starter source, lockfile, image, library, pin or `elastos` version differs, or
-when a fingerprint differs.
+macOS and Linux x86_64. CI builds both halves live from the same commit and
+compares them directly: Linux on every change, macOS on an Intel Mac when the
+build code, the pins, the starter app or the check changes, and every night.
 
-When only the build code is newer than the receipt, a pull request and the
-merge queue pass with a warning. Until someone makes the receipt again, only
-the Linux half is proven for the newest build code. A release needs a receipt
-made with its own build code; the release workflow refuses an older one.
+macOS is proven live on Intel and recorded on Apple chips. GitHub's Apple chip
+runners cannot start a Linux virtual machine, so that half is a record,
+`tools/capsule-builder/macos-receipt.json`, made on a Mac Studio. It is not a
+live CI build. CI fails when the record's starter source, lockfile, image,
+library, pin or `elastos` version differs, or when a fingerprint differs.
+
+When only the build code is newer than the record, a pull request and the
+merge queue pass with a warning. Until someone makes the record again, the
+newest build code is proven on Linux and Intel Macs only. A release needs a
+record made with its own build code; the release workflow refuses an older one.
 
 To make the receipt again, start Docker or Podman on an Apple Silicon Mac with
 the pinned image, then run this in the checkout and commit the result:

@@ -35,6 +35,18 @@ class CrossOS(unittest.TestCase):
         self.pin = self.root / "tools/capsule-builder/builder-pin.json"
         self.pin.parent.mkdir(parents=True)
         self.pin.write_text(PIN)
+        # The check asks Python which system it runs on. This python3 answers for any of them.
+        shim = self.root / "host/python3"
+        shim.parent.mkdir()
+        shim.write_text(f"""#!/bin/sh
+[ "$1 $2" = "-I -" ] || exit 9
+shift 2
+exec {sys.executable} -I -c 'import os, platform, sys
+platform.system, platform.machine = (lambda value: lambda: value)(os.environ["FAKE_OS"]), \\
+    (lambda value: lambda: value)(os.environ["FAKE_ARCH"])
+exec(compile(sys.stdin.read(), "check", "exec"))' "$@"
+""")
+        shim.chmod(0o755)
 
     def test_build_controls(self):
         script, pin, library = self.script, self.pin, LIBRARY
@@ -148,7 +160,8 @@ else:
         engine.write_text("")
         engine.chmod(0o755)
         env = {**os.environ, "CARGO_HOME": str(cargo_home), "RUSTUP_HOME": str(rustup),
-               "PATH": f"{engine.parent}:{os.environ['PATH']}"}
+               "PATH": f"{self.root}/host:{engine.parent}:{os.environ['PATH']}", "FAKE_OS": "Linux", "FAKE_ARCH": "x86_64"}
+        env.pop("GITHUB_RUN_ID", None)
         faults = [f"{fault}-{name}" for fault in ("accept", "leave", "blame")
                   for name in ("no-lockfile", "symlink", "unpinned-image", "no-engine", "tampered-crate",
                                "no-library", "changed-library")]
@@ -176,28 +189,59 @@ else:
         self.assertEqual(first[4], lib.read_text())
         self.assertEqual(changed[4], '"Ttarter"')
 
-        # Compare this live build with a receipt from the other system.
-        halves = {("darwin", "arm64"): ("linux", "x86_64"), ("linux", "x86_64"): ("darwin", "arm64")}
-        live = receipt["host_os"], receipt["host_arch"]
-        if live not in halves:
-            self.skipTest(f"CC-2 has no half for {live}")
-        other = dict(receipt, host_os=halves[live][0], host_arch=halves[live][1])
+        # Linux against the Apple chip record, and each live half against the other.
+        linux, intel, apple = ("linux", "x86_64"), ("darwin", "x86_64"), ("darwin", "arm64")
+        self.assertEqual((receipt["host_os"], receipt["host_arch"]), linux)
+        self.assertNotIn("note", receipt)
         committed = self.root / "other-system.json"
 
-        def against(record):
+        def against(record, host=linux, run=None):
             calls.write_text("")
             output.write_text("receipt of an older run")
             committed.write_text(json.dumps(record))
+            on = {**env, "FAKE_OS": host[0].capitalize(), "FAKE_ARCH": host[1], **({"GITHUB_RUN_ID": run} if run else {})}
             result = subprocess.run([script, "build", "--elastos", cli, "--scaffold", scaffold, "--out-receipt", output,
-                                     "--against", committed], text=True, capture_output=True, env=env)
+                                     "--against", committed], text=True, capture_output=True, env=on)
             self.assertEqual(output.exists(), result.returncode == 0, "only a passing run may leave a receipt")
             return result
 
+        other = dict(receipt, host_os=apple[0], host_arch=apple[1])
         result = against(other)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("the bundle and component fingerprints match", result.stdout)
         self.assertIn("(receipt from a Mac Studio, not a live build)", result.stdout)
-        self.assertIn("(built in this run)", result.stdout)
+        self.assertIn("(built by this job)", result.stdout)
+
+        live = dict(receipt, github_run="77")
+        for host in (intel, apple):
+            result = against(live, host, "77")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("(built live by the other job of this CI run)", result.stdout)
+            made = json.loads(output.read_text())
+            self.assertEqual((made["host_os"], made["host_arch"], made["github_run"]), (*host, "77"))
+            self.assertEqual("note" in made, host == apple)
+        self.assertEqual(against(dict(live, host_os="darwin"), linux, "77").returncode, 0)
+        # A live half from another run, or from no run, is refused before anything is built.
+        for made_in, run in (("78", "77"), ("", "77"), (None, "77"), ("77", None), ("", None)):
+            with self.subTest(made_in=made_in, run=run):
+                result = against(dict(live, github_run=made_in), intel, run)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must come from this CI run", result.stderr)
+                self.assertEqual(calls.read_text(), "")
+        # Between two live halves every different input fails, newer build code included.
+        for field in ("starter_source_sha256", "cargo_lock_sha256", "builder_pin_sha256", "wasm_std_tree_sha256",
+                      "builder_source_sha256", "builder_image", "elastos_version"):
+            with self.subTest(live_input=field):
+                result = against(dict(live, **{field: "0" * 64}), intel, "77")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("the two live halves were built from different inputs", result.stderr)
+                self.assertIn(f"  {field}: receipt ", result.stderr)
+                self.assertNotIn("::warning", result.stdout)
+                self.assertEqual(calls.read_text(), "")
+        for field, value in (("bundle_cid", OTHER), ("component_sha256", "55" * 32)):
+            result = against(dict(live, **{field: value}), intel, "77")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"{field} differs: {value} != {receipt[field]}", result.stderr)
 
         # A receipt that disagrees with the live build fails, and both values are shown.
         for field, value in (("bundle_cid", OTHER), ("component_sha256", "55" * 32)):
@@ -208,9 +252,9 @@ else:
 
         # A receipt that cannot count is refused before anything is built.
         without = [({k: v for k, v in other.items() if k != field}, f"without {field}")
-                   for field in other if field != "note"]
+                   for field in other if field != "github_run"]
         relabelled = [(dict(other, host_os=system, host_arch=arch), f"from {system} {arch}")
-                      for system, arch in (live, ("linux", "arm64"), ("darwin", "x86_64"))]
+                      for system, arch in (linux, ("linux", "arm64"), intel, ("windows", "x86_64"))]
         bad_cids = [(dict(other, bundle_cid=cid), f"cid {cid}")
                     for cid in (OTHER[:-1], OTHER.upper(), OTHER[:-1] + "b", OTHER[:-1] + "0", "z" + OTHER[1:])]
         for record, name in [({}, "empty"), (None, "null"), ([], "list"), *without, *relabelled, *bad_cids]:
