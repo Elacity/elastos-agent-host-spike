@@ -1412,6 +1412,7 @@ fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
 #[derive(Deserialize)]
 pub(super) struct HomeFrameQuery {
     app: Option<String>,
+    after: Option<u64>,
 }
 
 pub(super) async fn home_v2_frame(
@@ -1434,9 +1435,19 @@ pub(super) async fn home_v2_frame(
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &token, &app).await
+        managed_frame_nodes(&state.data_dir, &context, &token, &app, query.after).await
     };
-    Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
+    if query.after.is_some() {
+        // The sign-in can end while this read waits, so ask the same gate again.
+        if let Err(err) = gateway_home_token::require_frame_launch(&state.data_dir, &headers) {
+            return home_error_response(err);
+        }
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "revision": revision, "nodes": nodes })),
+    )
+        .into_response()
 }
 
 pub(super) async fn home_v2_frame_press(
@@ -1444,7 +1455,27 @@ pub(super) async fn home_v2_frame_press(
     headers: HeaderMap,
     Json(press): Json<crate::api::routes::ResidentFramePress>,
 ) -> Response {
-    forward_frame_input(&state, &headers, || Ok(press), "press").await
+    forward_frame_input(
+        &state,
+        &headers,
+        async { Ok::<_, StatusCode>(press) },
+        "press",
+    )
+    .await
+}
+
+pub(super) async fn home_v2_frame_picker(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        crate::api::routes::ResidentFramePicker::parse(request),
+        "picker",
+    )
+    .await
 }
 
 pub(super) async fn home_v2_frame_submit(
@@ -1455,7 +1486,7 @@ pub(super) async fn home_v2_frame_submit(
     forward_frame_input(
         &state,
         &headers,
-        || crate::api::routes::ResidentFrameSubmit::parse(&body),
+        async { crate::api::routes::ResidentFrameSubmit::parse(&body) },
         "submit",
     )
     .await
@@ -1469,16 +1500,16 @@ pub(super) async fn home_v2_frame_change(
     forward_frame_input(
         &state,
         &headers,
-        || crate::api::routes::ResidentFrameChange::parse(&body),
+        async { crate::api::routes::ResidentFrameChange::parse(&body) },
         "change",
     )
     .await
 }
 
-async fn forward_frame_input<T: serde::Serialize>(
+async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
     state: &GatewayState,
     headers: &HeaderMap,
-    input: impl FnOnce() -> Result<T, (StatusCode, &'static str)>,
+    input: impl Future<Output = Result<T, E>>,
     kind: &str,
 ) -> Response {
     let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, headers)
@@ -1489,7 +1520,8 @@ async fn forward_frame_input<T: serde::Serialize>(
     if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    let input = match input() {
+    // Poll the body only after verifying the Home token and its proof binding.
+    let input = match input.await {
         Ok(input) => input,
         Err(refusal) => return refusal.into_response(),
     };
@@ -1515,6 +1547,10 @@ async fn forward_frame_input<T: serde::Serialize>(
             coords.api_url.trim_end_matches('/')
         ))
         .bearer_auth(shell)
+        .header(
+            crate::api::routes::PICKER_SESSION_HEADER,
+            context.session_id(),
+        )
         .json(&input)
         .send()
         .await
@@ -1523,6 +1559,13 @@ async fn forward_frame_input<T: serde::Serialize>(
     };
     let status = response.status();
     if status == StatusCode::OK {
+        if kind == "picker" {
+            let bytes = frame_bytes(response).await;
+            return match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(value) => Json(value).into_response(),
+                Err(_) => unavailable(),
+            };
+        }
         let key = match kind {
             "submit" => "submitted",
             "change" => "changed",
@@ -2023,17 +2066,21 @@ async fn ask_resident_frame(
     shell: &str,
     principal: &str,
     app: &str,
+    after: Option<u64>,
 ) -> FrameAnswer {
-    let Ok(response) = client
+    let request = client
         .get(format!(
             "{}/api/residents/frame",
             api_url.trim_end_matches('/')
         ))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .query(&[("app", app), ("principal", principal)])
-        .send()
-        .await
-    else {
+        .query(&[("app", app), ("principal", principal)]);
+    let request = if let Some(after) = after {
+        request.query(&[("after", after)])
+    } else {
+        request
+    };
+    let Ok(response) = request.send().await else {
         return FrameAnswer::Other;
     };
     if response.status() == StatusCode::UNAUTHORIZED {
@@ -2056,6 +2103,7 @@ async fn managed_frame_nodes(
     context: &HomeLaunchTokenContext,
     home_token: &str,
     app: &str,
+    after: Option<u64>,
 ) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
         return (0, Vec::new());
@@ -2066,7 +2114,7 @@ async fn managed_frame_nodes(
     else {
         return (0, Vec::new());
     };
-    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await {
         FrameAnswer::Frame(revision, nodes) => (revision, nodes),
         FrameAnswer::Other => (0, Vec::new()),
         FrameAnswer::Unauthorized => {
@@ -2076,7 +2124,8 @@ async fn managed_frame_nodes(
             else {
                 return (0, Vec::new());
             };
-            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+            // The first try may have used up the wait, so this one answers at once.
+            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, None).await {
                 FrameAnswer::Frame(revision, nodes) => (revision, nodes),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;

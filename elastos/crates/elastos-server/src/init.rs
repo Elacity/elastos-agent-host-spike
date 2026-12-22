@@ -221,6 +221,9 @@ Your app is src/lib.rs. After you change it, run:
   elastos capsule sign
   elastos capsule dev
 
+An app can show one picture of at most 12 KiB per screen with the media-surface
+block. A normal photo is larger, and Home refuses it.
+
 The first build downloads a few Rust packages. The app format is still a draft:
 if a later ElastOS refuses this project, run elastos capsule renew in it.";
 

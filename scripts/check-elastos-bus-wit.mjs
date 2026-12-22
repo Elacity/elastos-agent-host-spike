@@ -299,6 +299,22 @@ export function checkBusWit() {
     for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
   }
 
+  // Until the 3.0 release each package says the same as the one source, so a
+  // change reaches every app once.
+  const lines = (body) => body.split("\n").map((line) => line.replace(/\/\/.*/, "").trim())
+    .filter((line) => line && !line.startsWith("use elastos:core/types@") && line !== "use types.{bus-error, grant-id};");
+  const packages = { "core-0.1": Object.keys(v2RequiredInterfaces).filter((name) => !["ui", "modules"].includes(name)), "ui-0.2": ["ui"] };
+  for (const [folder, names] of Object.entries(packages)) {
+    const text = readFileSync(resolve(repoRoot, `elastos/wit/packages/${folder}/package.wit`), "utf8");
+    for (const name of names) {
+      assert.deepEqual(
+        lines(section(text, "interface", name)),
+        lines(section(v2Wit, "interface", name)),
+        `${folder} must say the same as the Bus v2 WIT about ${name}`,
+      );
+    }
+  }
+
   const messagingWitPath = resolve(
     repoRoot,
     "elastos/wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit",

@@ -27,7 +27,7 @@ use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Image, Item, Nested, Span as UiSpan};
 use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::{StreamReader, StreamResult};
-use UiBlock::{Card, ModalConfirm, StatusBadge, Table, Tabs};
+use UiBlock::{Card, FilePickerIntent, MediaSurface, ModalConfirm, StatusBadge, Table, Tabs};
 
 pub use elastos_frame_rules::{
     control_refusal, is_image, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH,
@@ -353,7 +353,9 @@ impl Room {
             | Card(_)
             | StatusBadge(_)
             | UiBlock::Tabs(_)
-            | UiBlock::ModalConfirm(_) => {
+            | UiBlock::ModalConfirm(_)
+            | FilePickerIntent(_)
+            | MediaSurface(_) => {
                 self.cut = true;
                 return None;
             }
@@ -419,7 +421,13 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
-        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
+        Table(_)
+        | Card(_)
+        | StatusBadge(_)
+        | Tabs(_)
+        | ModalConfirm(_)
+        | FilePickerIntent(_)
+        | MediaSurface(_) => {
             unreachable!("Docs uses static nested blocks")
         }
         UiBlock::Rule => Nested::Rule,
@@ -702,7 +710,13 @@ mod tests {
                 let control = &choice.control;
                 control.action.len() + control.label.iter().map(span_len).sum::<usize>()
             }
-            Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
+            Table(_)
+            | Card(_)
+            | StatusBadge(_)
+            | Tabs(_)
+            | ModalConfirm(_)
+            | FilePickerIntent(_)
+            | MediaSurface(_) => {
                 unreachable!("Docs uses static blocks")
             }
             Rule => 0,
@@ -802,7 +816,13 @@ mod tests {
                         UiBlock::Choice(choice) => {
                             text(&Paragraph(choice.control.label.clone()), out)
                         }
-                        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
+                        Table(_)
+                        | Card(_)
+                        | StatusBadge(_)
+                        | Tabs(_)
+                        | ModalConfirm(_)
+                        | FilePickerIntent(_)
+                        | MediaSurface(_) => {
                             unreachable!("Docs uses static blocks")
                         }
                         Rule => {}

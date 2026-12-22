@@ -22,6 +22,8 @@ pub struct RuntimeInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdentityContext {
     pub principal: Option<String>,
+    /// The person's public identity, when Home has one to give.
+    pub principal_did: Option<String>,
     pub capsule: String,
     pub session: String,
     pub device: Option<String>,
@@ -140,6 +142,9 @@ pub fn check_utf8_text(bytes: &[u8]) -> Result<&str, String> {
     }
     Ok(text)
 }
+
+/// What a file the person handed over is read by. Its real name stays in Home.
+pub const SHARED_FILE: &str = "elastos://picker/selection";
 
 pub trait Bus {
     fn request_grant<'a>(

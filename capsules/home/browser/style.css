@@ -1180,6 +1180,13 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   border-inline-start: 3px solid var(--line-strong);
 }
 
+/* A picture of an app lies in a page of its own, without any rights. */
+#home-v2-frame iframe {
+  display: block;
+  margin: 12px 0;
+  border: 0;
+  background: #fff;
+}
 #home-v2-frame img {
   display: block;
   max-width: 100%;

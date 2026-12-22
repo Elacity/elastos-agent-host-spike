@@ -18,7 +18,7 @@ pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
+    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead, PickerInput,
     ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };
@@ -28,6 +28,9 @@ pub type BridgeHostcall =
     Arc<dyn Fn(&str, &str, Option<&str>) -> std::result::Result<String, String> + Send + Sync>;
 
 /// v2 awaits this on the guest runtime. Dropping the future is the timeout.
+/// Ends, in the Runtime, the rights to shared files that an app's book let go.
+pub type EndLetGo = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 pub type BridgeHostcallAsync = Arc<
     dyn for<'line> Fn(
             &'line str,

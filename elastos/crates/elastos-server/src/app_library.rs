@@ -18,7 +18,7 @@ const MANIFEST: &str = "capsule.json";
 const FOLDERS: [&str; 2] = ["lib/elastos-capsule-os", "lib/elastos-frame-rules"];
 
 /// Path in the project, and text.
-const FILES: [(&str, &str); 9] = [
+const FILES: [(&str, &str); 10] = [
     (
         "lib/elastos-capsule-os/Cargo.toml",
         "[package]\nname = \"elastos-capsule-os\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n\
@@ -56,6 +56,10 @@ const FILES: [(&str, &str); 9] = [
     (
         "lib/elastos-frame-rules/src/lib.rs",
         include_str!("../../elastos-frame-rules/src/lib.rs"),
+    ),
+    (
+        "lib/elastos-frame-rules/src/picture.rs",
+        include_str!("../../elastos-frame-rules/src/picture.rs"),
     ),
 ];
 
