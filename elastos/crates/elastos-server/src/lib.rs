@@ -158,6 +158,7 @@ pub mod runtime_control;
 #[path = "server_infra/home_startup.rs"]
 mod server_infra;
 pub mod setup;
+pub(crate) mod shared_files;
 pub mod shares;
 pub mod signature_envelope;
 pub mod sources;

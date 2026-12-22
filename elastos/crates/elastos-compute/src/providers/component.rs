@@ -603,15 +603,27 @@ impl HostState {
     }
 
     pub fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
-        self.book(id)
-            .is_some_and(|book| book.lock().expect("grant book").holds_unexpired(grant))
+        self.book(id).is_some_and(|book| {
+            let book = book.lock().expect("grant book");
+            book.holds_unexpired(book.name_of(grant))
+        })
+    }
+
+    /// What the guest calls this grant. See [`GrantBook::name_of`].
+    pub fn guest_grant_name(&self, id: &CapsuleId, grant: &str) -> String {
+        self.book(id).map_or_else(
+            || grant.to_owned(),
+            |book| book.lock().expect("grant book").name_of(grant).to_owned(),
+        )
     }
 
     pub fn revoke_grant(&self, id: &CapsuleId, grant: &str) {
         let book = self.book(id);
         let _held = book.as_ref().map(|book| {
             let mut held = book.lock().expect("grant book");
-            held.revoke(grant);
+            let name = held.name_of(grant).to_owned();
+            held.revoke(&name);
+            blank_named(&self.frames, &id.0, &name);
             held
         });
         blank_named(&self.frames, &id.0, grant);
@@ -1136,8 +1148,9 @@ impl ComponentProvider {
                 Some(ControlKind::Picker),
             ) if !instance.sealed => {
                 let (grant, exact) = issue(resource)?;
-                picked = Some((grant.clone(), exact));
-                Event::FilePicked((action.clone(), grant))
+                let name = format!("shared-file:{}", uuid::Uuid::new_v4());
+                picked = Some((name.clone(), grant, exact));
+                Event::FilePicked((action.clone(), name))
             }
             (FrameInput::Picker(_), _) => return Err("this app cannot use the file picker"),
             (FrameInput::Press, Some(ControlKind::Tab)) => Event::TabSelected(action.clone()),
@@ -1167,8 +1180,8 @@ impl ComponentProvider {
             .send(event)
             .map_err(|_| "the guest event pipe is closed")?;
         // A guest read takes this same book lock, so it sees the issued grant.
-        if let Some((grant, resource)) = picked {
-            book.hold_picked(&grant, &resource);
+        if let Some((name, grant, resource)) = picked {
+            book.hold_picked(&name, &grant, &resource);
         }
         stored.pressed.insert(action);
         Ok(())
@@ -1236,7 +1249,7 @@ impl ComponentProvider {
         let request = v2::elastos::bus::types::InvokeRequest {
             operation: "read".into(),
             resource: resource.into(),
-            grant: Some(grant.into()),
+            grant: Some(self.host_state.guest_grant_name(id, grant)),
             params: br#"{"max_bytes":64}"#.to_vec(),
         };
         let describe = |error| match error {
@@ -1295,9 +1308,8 @@ impl ComponentProvider {
             tracing::warn!(capsule_id = %id, "grant revoke delivery had no event stream");
             return Ok(());
         };
-        if let Err(error) = sender.send(v2::elastos::bus::types::Event::GrantRevoked(
-            grant.to_string(),
-        )) {
+        let name = self.host_state.guest_grant_name(id, grant);
+        if let Err(error) = sender.send(v2::elastos::bus::types::Event::GrantRevoked(name)) {
             tracing::warn!(%error, capsule_id = %id, "grant revoke delivery");
             return Err(ElastosError::Compute(
                 "the guest is not reading events".into(),
@@ -3608,6 +3620,21 @@ fn v2_error(err: elastos::bus::types::BusError) -> V2BusError {
     }
 }
 
+/// The Runtime's refusal can spell out which file it was. A guest that was
+/// handed one shared file may not know.
+fn without_details(error: V2BusError) -> V2BusError {
+    let why = "Home could not read the shared file".to_owned();
+    match error {
+        V2BusError::Denied(_) => V2BusError::Denied(why),
+        V2BusError::NotFound(_) => V2BusError::NotFound(why),
+        V2BusError::Invalid(_) => V2BusError::Invalid(why),
+        V2BusError::Unavailable(_) => V2BusError::Unavailable(why),
+        V2BusError::Timeout(_) => V2BusError::Timeout(why),
+        V2BusError::Conflict(_) => V2BusError::Conflict(why),
+        V2BusError::Internal(_) => V2BusError::Internal(why),
+    }
+}
+
 fn window_bytes(data: &serde_json::Value) -> V2Result<Vec<u8>> {
     let Some(content) = data.get("content") else {
         return Err(V2BusError::Invalid("read result has no content".into()));
@@ -3917,7 +3944,7 @@ impl ComponentState {
             .ok_or_else(|| {
                 V2BusError::Denied("resource invoke requires a capability grant".into())
             })?;
-        let resource = {
+        let (token, resource) = {
             let book = self.grants.lock().expect("grant book");
             if book.blocks_read(&grant) {
                 // Spent is the one refusal that still holds the grant. A
@@ -3929,9 +3956,12 @@ impl ComponentState {
                 };
                 return Err(V2BusError::Denied(format!("the grant is {why}")));
             }
-            book.read_resource(&grant, &request.resource)
-                .ok_or_else(|| V2BusError::Denied("the grant does not read that resource".into()))?
-                .to_owned()
+            let resource = book
+                .read_resource(&grant, &request.resource)
+                .ok_or_else(|| {
+                    V2BusError::Denied("the grant does not read that resource".into())
+                })?;
+            (book.token_of(&grant).to_owned(), resource.to_owned())
         };
         let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
@@ -3953,7 +3983,7 @@ impl ComponentState {
                 resource,
                 operation: "read".into(),
                 body,
-                grant: Some(grant.clone()),
+                grant: Some(token),
             }),
         )
         .map_err(|err| V2BusError::Internal(err.to_string()))?;
@@ -3978,11 +4008,20 @@ impl ComponentState {
         let book = Arc::clone(&self.grants);
         let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
         let grant = pending.grant.clone();
+        let (shares, name) = (Arc::clone(&self.grants), pending.grant.clone());
+        let said = move |error| {
+            let book = shares.lock().expect("grant book");
+            match book.is_picked(&name) {
+                true if book.blocks_read(&name) => V2BusError::Denied("the grant is closed".into()),
+                true => without_details(error),
+                false => error,
+            }
+        };
         let finished = (move || {
-            let response = decode_bridge(raw).map_err(v2_error)?;
+            let response = decode_bridge(raw).map_err(|error| said(v2_error(error)))?;
             let (result, audit) = match response {
                 RuntimeResponse::ResourceResult { result, audit } => (result, audit),
-                other => return Err(v2_error(response_error(&other))),
+                other => return Err(said(v2_error(response_error(&other)))),
             };
             if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
                 let code = result
@@ -3995,9 +4034,9 @@ impl ComponentState {
                     .unwrap_or("read failed");
                 // A ranged read's revision mismatch is a conflict, as on the proof host; legacy reads keep Invalid.
                 if code == "stale_revision" || (pending.ranged && code == "revision_conflict") {
-                    return Err(V2BusError::Conflict(format!("{code}: {message}")));
+                    return Err(said(V2BusError::Conflict(format!("{code}: {message}"))));
                 }
-                return Err(v2_error(bus_error(code, message)));
+                return Err(said(v2_error(bus_error(code, message))));
             }
             let data = result.get("data").unwrap_or(&result);
             if book.lock().expect("grant book").blocks_read(&pending.grant) {
@@ -4081,7 +4120,8 @@ impl ComponentState {
         let mut bridges = Vec::new();
         for spend in [false, true] {
             for (grant, resource) in &grants {
-                bridges.push(self.open_bridge(grant_line(grant, resource, spend)));
+                let token = book.token_of(grant);
+                bridges.push(self.open_bridge(grant_line(token, resource, spend)));
             }
         }
         Ok((frame, bridges))
@@ -8437,7 +8477,7 @@ mod tests {
                 ("revoke", png),
                 ("stop", png),
             ] {
-                book.hold_picked(id, "localhost://Users/self/Documents/photo");
+                book.hold_picked(id, id, "localhost://Users/self/Documents/photo");
                 book.note_bytes(id, bytes);
             }
             book.hold("unread", "localhost://Users/self/Documents/photo", "read");
@@ -9022,19 +9062,35 @@ mod tests {
             Err("the file picker request was already answered")
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(
-            matches!(rx.try_recv(), Ok(Event::FilePicked((action, grant))) if action == "attach" && grant == "picked-grant")
-        );
+        let Ok(Event::FilePicked((action, name))) = rx.try_recv() else {
+            panic!("the app hears of the choice");
+        };
+        assert_eq!(action, "attach");
+        // The app gets a name for the grant, never the grant.
+        assert!(name.starts_with("shared-file:"), "{name}");
         assert!(rx.try_recv().is_err());
         let mut request = v2::elastos::bus::types::InvokeRequest {
             resource: "localhost://Users/a/Documents/other.txt".into(),
             operation: "read".into(),
-            grant: Some("picked-grant".into()),
+            grant: Some(name.clone()),
             params: br#"{"max_bytes":8}"#.to_vec(),
         };
         assert!(
             matches!(state.begin_read(&request, false), Err(V2BusError::Denied(why))
             if why == "the grant does not read that resource")
+        );
+        // A refusal of the Runtime does not spell out which file it was.
+        state.hostcall = Some(Arc::new(move |line, _, _| {
+            assert!(!line.contains("shared-file:"));
+            Ok(format!(
+                r#"{{"id":1,"response":{{"type":"resource_result","result":{{"status":"error","code":"not_found","message":"no {chosen}"}}}}}}"#
+            ))
+        }));
+        let mut gone = request.clone();
+        gone.resource = "elastos://picker/selection".into();
+        assert!(
+            matches!(state.windowed_read(&gone, false), Err(V2BusError::NotFound(why))
+            if why == "Home could not read the shared file")
         );
         request.resource = "elastos://picker/selection".into();
         state.hostcall = Some(Arc::new(move |line, _, principal| {
@@ -9050,6 +9106,7 @@ mod tests {
             .deliver_grant_revoked(&CapsuleId::new(&app), "picked-grant")
             .await
             .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::GrantRevoked(ended)) if ended == name));
         assert!(
             matches!(state.begin_read(&request, false), Err(V2BusError::Denied(why))
             if why == "the grant is closed")

@@ -1547,6 +1547,10 @@ async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
             coords.api_url.trim_end_matches('/')
         ))
         .bearer_auth(shell)
+        .header(
+            crate::api::routes::PICKER_SESSION_HEADER,
+            context.session_id(),
+        )
         .json(&input)
         .send()
         .await

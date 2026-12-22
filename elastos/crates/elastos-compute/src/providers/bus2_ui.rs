@@ -243,6 +243,10 @@ pub struct GrantBook {
     /// Bumped when every held grant is revoked together. An in-flight request
     /// captured the previous value and will not record its token.
     epoch: u64,
+    /// The name the guest knows a shared file's grant by, and the grant. The
+    /// grant itself spells out the person's folder and the file's name, so
+    /// the guest never gets it. Kept after a revoke, which names it once more.
+    picked: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,12 +329,30 @@ impl GrantBook {
         true
     }
 
-    pub(super) fn hold_picked(&mut self, id: &str, resource: &str) {
-        if self.hold_limited(id, resource, "read", None, None) {
-            if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == id) {
+    /// Holds `token` for one shared file. The guest knows it as `name`.
+    pub(super) fn hold_picked(&mut self, name: &str, token: &str, resource: &str) {
+        if self.hold_limited(name, resource, "read", None, None) {
+            if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == name) {
                 grant.picked = true;
             }
+            self.picked.push((name.to_string(), token.to_string()));
         }
+    }
+
+    /// The Runtime's token for a grant the guest named.
+    pub(super) fn token_of<'a>(&'a self, name: &'a str) -> &'a str {
+        let known = self.picked.iter().find(|(known, _)| known == name);
+        known.map_or(name, |(_, token)| token)
+    }
+
+    /// The guest's name for a grant. Only a shared file has one of its own.
+    pub(super) fn name_of<'a>(&'a self, token: &'a str) -> &'a str {
+        let known = self.picked.iter().find(|(_, known)| known == token);
+        known.map_or(token, |(name, _)| name)
+    }
+
+    pub(super) fn is_picked(&self, name: &str) -> bool {
+        self.picked.iter().any(|(known, _)| known == name)
     }
 
     /// Picker reads name the handle, not a caller-selected path.
@@ -425,6 +447,7 @@ impl GrantBook {
         self.grants.clear();
         self.revoked.clear();
         self.dropped.clear();
+        self.picked.clear();
         self.closed = true;
     }
 
@@ -1753,7 +1776,13 @@ mod tests {
         let resource = "localhost://Users/owner/Documents/selected.txt";
         let alias = "elastos://picker/selection";
         assert!(book.blocks_read("picked"));
-        book.hold_picked("picked", resource);
+        book.hold_picked("picked", "token with the folder", resource);
+        assert_eq!(book.token_of("picked"), "token with the folder");
+        assert_eq!(book.name_of("token with the folder"), "picked");
+        assert_eq!(
+            other.name_of("token with the folder"),
+            "token with the folder"
+        );
         assert_eq!(book.read_resource("picked", alias), Some(resource));
         assert_eq!(
             book.read_resource("picked", "localhost://Users/owner/Documents/other.txt"),

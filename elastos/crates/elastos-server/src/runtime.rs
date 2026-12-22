@@ -724,6 +724,7 @@ pub struct Runtime {
     /// through, set with the provider registry. `None` is a Runtime with no
     /// capability plane (the CLI): an ending there has nothing to settle.
     instance_authority: StdRwLock<Option<InstanceAuthority>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
     /// A detached activation's stop request, by its capsule id: the flag the
     /// bridge's wait loop reads and the cause its end records. It goes when
     /// the activation ends.
@@ -1293,6 +1294,10 @@ impl FrameFileGrant {
             .to_base64()
             .map_err(|_| "Home could not issue the grant")?;
         Ok((grant, self.token.resource().to_string()))
+    }
+
+    pub(crate) fn token(&self) -> &elastos_runtime::capability::CapabilityToken {
+        &self.token
     }
 
     pub(crate) async fn revoke(self, reason: &str) {
@@ -2599,6 +2604,7 @@ struct ComponentBridgeTables {
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
     host_state: Option<Arc<elastos_compute::providers::HostState>>,
     plan_book: Arc<StdMutex<PlanBook>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
 }
 
 fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
@@ -2631,15 +2637,18 @@ impl Runtime {
     pub(crate) fn grant_frame_file(
         &self,
         app: &str,
-        principal: &str,
+        sharer: &crate::shared_files::Sharer,
         relative: &str,
     ) -> std::result::Result<FrameFileGrant, &'static str> {
         use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
 
         let authority = self.instance_authority.read().expect("instance authority");
         let authority = authority.as_ref().ok_or("the file store is unavailable")?;
-        let auth_dir = crate::api::gateway::home_launch_auth_data_dir(&authority.data_dir);
-        let (uri, path) = crate::library::file_picker_target(&auth_dir, principal, relative)
+        if !sharer.is_signed_in() {
+            return Err("sign in again to share a file");
+        }
+        let (principal, auth_dir) = (sharer.person.as_str(), &sharer.auth_dir);
+        let (uri, path) = crate::library::file_picker_target(auth_dir, principal, relative)
             .map_err(|_| "the selected file is not available")?;
         if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
             return Err("the selected file is not available");
@@ -2654,7 +2663,7 @@ impl Runtime {
                 &uri,
                 "read",
                 Some(principal),
-                Some(&auth_dir),
+                Some(auth_dir),
             )
         }) {
             return Err("the app cannot read this file");
@@ -2680,6 +2689,25 @@ impl Runtime {
             request,
             token,
         })
+    }
+
+    /// The sign-in that answers a picker in Home's window.
+    pub(crate) fn picker_sharer(
+        &self,
+        person: &str,
+        session: &str,
+    ) -> Option<crate::shared_files::Sharer> {
+        let authority = self.instance_authority.read().expect("instance authority");
+        let data_dir = &authority.as_ref()?.data_dir;
+        Some(crate::shared_files::Sharer {
+            auth_dir: crate::api::gateway::home_launch_auth_data_dir(data_dir),
+            person: person.to_owned(),
+            session: session.to_owned(),
+        })
+    }
+
+    pub(crate) fn shared_files(&self) -> &crate::shared_files::SharedFiles {
+        &self.shared_files
     }
 
     /// Create a new runtime with a single compute provider (backward compatible)
@@ -2708,6 +2736,7 @@ impl Runtime {
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
+            shared_files: Arc::default(),
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
@@ -2751,6 +2780,7 @@ impl Runtime {
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
+            shared_files: Arc::default(),
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
@@ -2965,6 +2995,7 @@ impl Runtime {
                 launch_contents: self.launch_contents.clone(),
                 host_state: Some(self.host_state()),
                 plan_book: Arc::clone(&self.plan_book),
+                shared_files: Arc::clone(&self.shared_files),
             };
             // The provider owns the hostcall. A weak reference lets it release the closure.
             let launch_provider = Arc::downgrade(component);
@@ -2973,8 +3004,14 @@ impl Runtime {
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
                     let launch_provider = launch_provider.clone();
+                    let shared_files = Arc::clone(&tables.shared_files);
+                    let host_state = tables.host_state.clone();
+                    let app = capsule_id.to_owned();
                     Box::pin(async move {
                         let component = launch_provider.upgrade();
+                        shared_files
+                            .end_signed_out(&app, host_state.as_deref(), component.as_deref())
+                            .await;
                         let response =
                             crate::resource_bridge::handle_component_resource_request_with_launch(
                                 line,

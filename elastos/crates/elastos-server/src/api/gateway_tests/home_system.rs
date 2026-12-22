@@ -1876,6 +1876,25 @@ enum PickerCase {
     Resident,
     ClosedPipe,
     Spent,
+    SignedOut(crate::auth::RuntimePrincipalRole),
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_the_owner_shared_ends_when_the_owner_signs_out() {
+    managed_picker_journey(PickerCase::SignedOut(
+        crate::auth::RuntimePrincipalRole::Admin,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_a_guest_shared_ends_when_the_guest_signs_out() {
+    managed_picker_journey(PickerCase::SignedOut(
+        crate::auth::RuntimePrincipalRole::Guest,
+    ))
+    .await;
 }
 
 #[cfg(unix)]
@@ -1912,7 +1931,11 @@ async fn managed_picker_journey(case: PickerCase) {
 
     let home = tempfile::tempdir().unwrap();
     let parent = home.path();
-    let owner = passkey_authority(parent);
+    let role = match &case {
+        PickerCase::SignedOut(role) => *role,
+        _ => crate::auth::RuntimePrincipalRole::Admin,
+    };
+    let owner = passkey_authority_with_name_role(parent, None, role);
     let principal = owner.principal_id.as_str();
     let root = crate::auth::store_test_principal_root_protection(parent, principal).localhost_root;
     let child = crate::runtime_control::managed_home_child_data_dir(parent);
@@ -2054,7 +2077,9 @@ async fn managed_picker_journey(case: PickerCase) {
                 .uri("/api/apps/home/frame/picker")
                 .header("x-elastos-home-token", &owner.home_token)
         } else {
-            Request::post("/api/residents/frame/picker").header(AUTHORIZATION, &bearer)
+            Request::post("/api/residents/frame/picker")
+                .header(AUTHORIZATION, &bearer)
+                .header(crate::api::routes::PICKER_SESSION_HEADER, &owner.session_id)
         };
         let request = request
             .header(CONTENT_TYPE, "application/json")
@@ -2087,6 +2112,27 @@ async fn managed_picker_journey(case: PickerCase) {
         (StatusCode::CONFLICT, "the app cannot read this file".into())
     );
     assert!(pending.list_requests().await.is_empty());
+    if matches!(case, PickerCase::Resident) {
+        // A choice that names no live sign-in of this person shares nothing.
+        for session in [None, Some("auth:someone-else")] {
+            let mut request =
+                Request::post("/api/residents/frame/picker").header(AUTHORIZATION, &bearer);
+            if let Some(session) = session {
+                request = request.header(crate::api::routes::PICKER_SESSION_HEADER, session);
+            }
+            let body =
+                json!({"app":name,"revision":revision,"action":"attach","choice":select(chosen)});
+            let request = request
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let reply = server.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::CONFLICT);
+            let body = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+            assert_eq!(body, "sign in again to share a file");
+        }
+        assert!(pending.list_requests().await.is_empty());
+    }
     if matches!(case, PickerCase::Spent) {
         use elastos_runtime::capability::{
             pending::{MAX_PENDING_PER_SESSION, MAX_PENDING_REQUESTS},
@@ -2236,6 +2282,76 @@ async fn managed_picker_journey(case: PickerCase) {
             answer(name, json!({"kind":"cancelled"}), next).await,
             (StatusCode::OK, r#"{"answered":true}"#.into())
         );
+    }
+
+    if matches!(case, PickerCase::SignedOut(_)) {
+        use elastos_runtime::capability::{RequestStatus, Settler};
+        provider.testing_store_v2_frame(
+            id,
+            Some(principal),
+            vec![Block::image(
+                runtime.host_state().guest_grant_name(&handle.id, &grant),
+                row.resource.as_str(),
+            )],
+        );
+        let screen = || {
+            let request = Request::get(format!(
+                "/api/residents/frame?app={name}&principal={principal}"
+            ))
+            .header(AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+            let router = server.clone();
+            async move {
+                let reply = router.oneshot(request).await.unwrap();
+                let body = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()["nodes"][0]["empty"].clone()
+            }
+        };
+        assert_eq!(screen().await, json!(false));
+        let reply = gateway_router(test_state(parent))
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/auth/sessions/sign-out")
+                    .header("x-elastos-home-token", &owner.home_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        // The app still runs. Whichever comes first, its next read or the
+        // next screen, finds the right gone.
+        if matches!(
+            case,
+            PickerCase::SignedOut(crate::auth::RuntimePrincipalRole::Guest)
+        ) {
+            assert_eq!(screen().await, json!(true));
+        }
+        assert_eq!(read().await, Err("denied: the grant is closed".into()));
+        assert_eq!(screen().await, json!(true));
+        assert!(!manager.can_still_validate(token).await);
+        let settled = pending.get_request(row.id.as_str()).await.unwrap();
+        assert!(
+            matches!(&settled.status, RequestStatus::Denied { reason, settled_by: Settler::Runtime }
+                if reason == "the person who shared this file signed out"),
+            "{:?}",
+            settled.status
+        );
+        present();
+        let next = provider
+            .read_v2_frame(Some(principal), id)
+            .await
+            .unwrap()
+            .revision;
+        assert_eq!(
+            answer(name, select(chosen), next).await,
+            (StatusCode::CONFLICT, "sign in again to share a file".into())
+        );
+        assert_eq!(pending.list_requests().await.len(), 1);
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        return;
     }
 
     let answer = server

@@ -28,6 +28,19 @@ The packages under `elastos/wit/packages/` carry their own digests and say the
 same as the source. The file may change until ElastOS 3.0 is released. After
 that release it is frozen: a change gets a new version beside it.
 
+## Files and pictures
+
+An app asks for a file with `file-picker-intent`. Home shows the person's own
+files and the person chooses one or cancels. The app gets `file-picked` with a
+grant for that one file, read through `elastos://picker/selection`. It never
+gets a name, a folder or a path. The right to read ends when it is revoked, when
+the app stops, and when the person who shared the file signs out.
+
+`media-surface` shows one PNG, JPEG or WebP picture of at most 12 KiB per
+screen, from a file the app may read and has read. Home refuses a larger one,
+so a normal photo does not fit. The picture disappears when the right to read
+the file ends.
+
 ## Addressing decision (8 December 2026)
 
 Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.

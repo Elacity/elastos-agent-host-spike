@@ -451,6 +451,10 @@ pub(crate) async fn resident_frame_press(
     }
 }
 
+/// Home names the sign-in that answers a picker. The app's right to read the
+/// file ends with it. Only Home's own process holds the shell this route needs.
+pub(crate) const PICKER_SESSION_HEADER: &str = "x-elastos-home-session";
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResidentFramePicker {
@@ -498,6 +502,10 @@ pub(crate) async fn resident_frame_picker(
         Ok(principal) => principal,
         Err(refusal) => return refusal.into_response(),
     };
+    let session = headers
+        .get(PICKER_SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let pick = match ResidentFramePicker::parse(request).await {
         Ok(pick) => pick,
         Err(refusal) => return refusal.into_response(),
@@ -528,12 +536,15 @@ pub(crate) async fn resident_frame_picker(
         Ok(id) => id,
         Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
+    let sharer = session.and_then(|session| runtime.picker_sharer(&principal, &session));
     let issued = std::sync::OnceLock::new();
-    let issue =
-        |uri: &str| match issued.get_or_init(|| runtime.grant_frame_file(&app, &principal, uri)) {
+    let issue = |uri: &str| {
+        let sharer = sharer.as_ref().ok_or("sign in again to share a file")?;
+        match issued.get_or_init(|| runtime.grant_frame_file(&app, sharer, uri)) {
             Ok(grant) => grant.encode(),
             Err(reason) => Err(*reason),
-        };
+        }
+    };
     let input = match &pick.choice {
         FrameFileChoice::Browse { .. } => PickerInput::Browse,
         FrameFileChoice::Cancelled => PickerInput::Cancel,
@@ -551,6 +562,11 @@ pub(crate) async fn resident_frame_picker(
             grant.revoke(reason).await;
         }
         return (StatusCode::CONFLICT, reason).into_response();
+    }
+    if let (Some(Ok(grant)), Some(sharer)) = (issued.into_inner(), sharer) {
+        runtime
+            .shared_files()
+            .keep(&runtime.host_state(), &app, sharer, grant);
     }
     if let FrameFileChoice::Browse { directory, start } = pick.choice {
         return match runtime.browse_frame_files(&principal, &directory, start) {
@@ -655,6 +671,12 @@ async fn resident_frame_body(
     let Some(app) = resident_app_id(runtime, app, principal).await else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
+    // A picture of a shared file is gone from the first screen after sign-out.
+    let (host, guests) = (runtime.host_state(), runtime.component_guests());
+    runtime
+        .shared_files()
+        .end_signed_out(&app, Some(host.as_ref()), guests.as_deref())
+        .await;
     match crate::component::v2_frame_answer(runtime.host_state().as_ref(), principal, &app).await {
         Ok(bytes) => (
             StatusCode::OK,

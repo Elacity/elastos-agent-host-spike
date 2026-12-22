@@ -17,6 +17,7 @@
     "elastos/crates/elastos-server/src/resource_bridge.rs",
     "elastos/crates/elastos-server/src/provider_resource.rs",
     "elastos/crates/elastos-server/src/page_launch.rs",
+    "elastos/crates/elastos-server/src/shared_files.rs",
     "elastos/crates/elastos-compute/src/providers/component.rs",
     "elastos/crates/elastos-compute/src/providers/component/worker.rs",
     "elastos/crates/elastos-compute/src/providers/module_instantiate.rs",
