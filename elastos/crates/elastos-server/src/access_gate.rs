@@ -308,8 +308,10 @@ mod tests {
     }
 
     /// Answers whatever the test last wrote.
+    #[cfg(unix)]
     struct ScriptedGate(Mutex<Result<AccessGrant, AccessDenial>>);
 
+    #[cfg(unix)]
     #[async_trait]
     impl AccessGate for ScriptedGate {
         async fn check_access(&self, query: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
@@ -320,6 +322,8 @@ mod tests {
         }
     }
 
+    // Only Unix builds keep a Home identity on disk to sign with.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_running_app_is_judged_by_the_check_now() {
         let home = tempfile::tempdir().unwrap();
