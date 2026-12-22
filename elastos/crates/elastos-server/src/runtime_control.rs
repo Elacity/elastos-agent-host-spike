@@ -1794,12 +1794,18 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             }
             (false, true) => {
                 let error = found.expect_err("an outdated Runtime was reused");
-                assert!(error.to_string().contains("left running"), "{error:#}");
+                assert!(
+                    error.to_string().contains(&format!("`kill {pid}`")),
+                    "{error:#}"
+                );
                 // Asked again, Home finds the same coordinates at once.
                 assert!(coords_path.exists());
                 let again = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home");
                 let error = again.await.expect_err("an outdated Runtime was reused");
-                assert!(error.to_string().contains("left running"), "{error:#}");
+                assert!(
+                    error.to_string().contains(&format!("`kill {pid}`")),
+                    "{error:#}"
+                );
             }
         }
         server.abort();

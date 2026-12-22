@@ -358,7 +358,8 @@ struct Pending {
 
 /// The processes that this gateway's records name for `coords_path`, which says
 /// their kind, and that still have the start time they had then, so that their
-/// number was not given to another process.
+/// number was not given to another process. A record that a copied Home brought
+/// along names a path in the original's folder and does not count here.
 fn recorded(owner: &Owner, coords_path: &Path) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir(owner.directory()) else {
         return Vec::new();
@@ -369,6 +370,7 @@ fn recorded(owner: &Owner, coords_path: &Path) -> Vec<u32> {
         .filter_map(|entry| read_record(&entry.path()).ok())
         .filter(|record| {
             record.coords_path == coords_path
+                && record.coords_path.starts_with(&owner.data_dir)
                 && process_start(record.pid).as_ref() == Some(&record.process_start)
         })
         .map(|record| record.pid)
@@ -940,6 +942,8 @@ mod tests {
         let theirs = managed_runtime_coord_path(copy.path(), RUNTIME_KIND_MANAGED_HOME);
         assert!(Owner::read(copy.path()).is_ok());
         assert!(!may_end(copy.path(), &theirs, leftover.child.id()));
+        // Also not when the environment points the copy at the original.
+        assert!(!may_end(copy.path(), &home, leftover.child.id()));
         // A gateway file that cannot be read allows nothing.
         let gateway = gateway_runtime_coord_path(data);
         let bytes = std::fs::read(&gateway).unwrap();
