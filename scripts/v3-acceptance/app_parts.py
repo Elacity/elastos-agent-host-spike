@@ -262,7 +262,9 @@ def prove(home, proven):
     (slot / PART).write_bytes(saved)
     again = home.launch(cid)
     assert again.status == 200, f"the repaired app does not start: {again}"
-    home.frame(again.json["id"], "The part read:")
+    assert again.json["id"] != app, "Home showed the app that was already open instead of starting it again"
+    home.frame(again.json["id"], "The part read: hello")
+    ask(home, again.json["id"], "after the repair")
     assert home.get("/healthz").status == 200, "Home stopped answering"
     proven("an app ran its signed part and showed long and foreign text; the check inside the app refused wrong files "
            "by itself; a changed, a missing and a stranger's part were refused by name; a false signature in the app's "
