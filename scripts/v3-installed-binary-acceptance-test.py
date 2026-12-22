@@ -110,7 +110,7 @@ class TableTest(unittest.TestCase):
                          {"CC-4": "PASS", "PAID-1": "NOT CONNECTED", "ID-1": "FAIL"}, self.private.read_text())
         self.assertEqual((result["passed"], result["commit"]), (["CC-4"], self.commit))
         self.assertIn("1 of the 3 checks tried", done.stdout)
-        self.assertRegex(done.stdout, r"CC-4 .* PASS on (Mac|Linux) ")  # one system never shows a plain PASS
+        self.assertRegex(done.stdout, r"CC-4 .* PASS on (Mac|Linux) (ARM64|x86-64) ")  # one system never shows a plain PASS
         # The repository is public: what a test saw stays out of everything but the private file.
         public = done.stdout + done.stderr + "".join(path.read_text() for path in (self.root / "out").iterdir())
         for seen in ("it stopped", "no gate", "wrong name"):
@@ -495,6 +495,149 @@ esac
   add(home, home.folder, "bafy")
   proven("one yes for one app")
 """)[0], state)
+
+    def test_path_2_takes_only_homes_own_refusal_of_a_changed_file(self):
+        """A program that crashes, ends early, cannot read a file or cannot start has not refused anything."""
+        helpers = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
+        differs = "installed folder differs from the signed capsule record bundle CID for"
+        kubo = {"bin/kubo": "Error: kubo was refused: provider executable differs from verified release checksum",
+                "capsules/kubo/ipfs": f"Error: kubo was refused: bundle_cid_mismatch: {differs} kubo: record a",
+                "bin/ipfs-provider": "installed component 'ipfs-provider' at /h failed checksum verification against /c"}
+        # What the command answers for a changed file: (how it ended, what it said). None is Home's own refusal.
+        for name, answer, state in (
+                ("refused", None, "PASS"), ("crash", (-11, ""), "FAIL"), ("early exit", (0, ""), "FAIL"),
+                ("parse error", (1, "Error: expected value at line 1"), "FAIL"),
+                ("spawn error", (1, "Error: Failed to spawn ipfs-provider: killed"), "FAIL"),
+                ("panic with the right words", (1, "panicked at {words}"), "FAIL"),
+                ("right words, but no refusal", (0, "{words}"), "FAIL")):
+            for broken in kubo:  # one file at a time; the others are refused as they should be
+                with self.subTest(f"kubo: {name}, {broken}"):
+                    self.assertEqual(self.one(helpers + RAN + f"""home, kubo = c.homes[0], {kubo!r}
+  for file in kubo:
+      (home.data / file).parent.mkdir(parents=True, exist_ok=True); (home.data / file).write_text("the file")
+  def kubo_that_ran(home):
+      for file, words in kubo.items():
+          if (home.data / file).read_text() != "the file":
+              ended, said = {answer!r} if file == {broken!r} and {answer!r} else (1, words)
+              return "", ended, said.replace("{{words}}", words)
+      return "signed kubo daemon", None, ""
+  programs_of_providers(home)
+  proven("refused")
+""")[0], state)
+        checksum = "installed component '{name}' at /h failed checksum verification against /c"
+        record = "bundle_cid_mismatch: " + differs + " {name}: record a"
+        for name, says, state in (
+                ("refused", None, "PASS"), ("crash", "Skipping {name}: Failed to spawn {name}: signal 9", "FAIL"),
+                ("ends early", "Skipping {name}: exited before it was ready", "FAIL"),
+                ("parse error", "Skipping {name}: cannot admit '{name}': capsule.json: expected value", "FAIL"),
+                ("panic", "Skipping {name}: {words}\npanicked at x", "FAIL"),
+                ("started all the same", "{start} /h\nSkipping {name}: {words}", "FAIL"),
+                ("another file's refusal", "Skipping {name}: {other}", "FAIL")):
+            # One file at a time; the others are refused as they should be.
+            for broken, opens in ((file, opens) for opens in (True, False) for file in (
+                    "bin/did-provider", "capsules/did-provider/capsule.json", "bin/wallet-provider",
+                    "capsules/wallet-provider/capsule.json")):
+                with self.subTest(f"provider: {name}, {broken}, app opens: {opens}"):
+                    self.assertEqual(self.one(helpers + RAN + f"""home, says = c.homes[0], {says!r}
+  for name in SECOND:
+      for file, text in ((f"bin/{{name}}", "the file"), (f"capsules/{{name}}/capsule.json", '{{"description": "it"}}')):
+          (home.data / file).parent.mkdir(parents=True, exist_ok=True); (home.data / file).write_text(text)
+  home.log = home.folder / "home.log"; home.log.write_text("could not start the installed app: an older start")
+  (home.data / "logs").mkdir()
+  def start():
+      runtime = own = ""
+      home.opens = True
+      for name, line in SECOND.items():
+          files = {{f"bin/{{name}}": {checksum!r}, f"capsules/{{name}}/capsule.json": {record!r}}}
+          changed = [file for file in files if (home.data / file).read_text() not in ("the file", '{{"description": "it"}}')]
+          if not changed: runtime += line + " /h\\n"; continue
+          words, other = files.pop(changed[0]), files.popitem()[1]
+          here = changed[0] == {broken!r}
+          told = here and says or "Skipping {{name}}: {{words}}"
+          for mark, text in (("words", words), ("other", other), ("start", line), ("name", name)):
+              told = told.replace("{{" + mark + "}}", text)
+          home.opens = {opens} if here else changed[0] != "bin/did-provider"
+          if home.opens: runtime += told + "\\n"
+          else:
+              runtime = line + " /h\\n" if line in told else ""
+              own = "Runtime could not start the installed app error=" + told.split(": ", 1)[1] + "\\n"
+              break
+      (home.data / "logs/runtime.log").write_text(runtime)
+      home.log.open("a").write(own)
+  home.stop, home.start = (lambda: None), start
+  home.post = lambda *_: type("Reply", (), dict(status=200, json=dict(capsule_id="a" if home.opens else None)))
+  providers_of_the_second_process(home, "app")
+  proven("refused")
+""", seconds=20)[0], state)
+
+    def test_the_refusals_of_path_2_are_the_words_of_the_product(self):
+        """When somebody rewords one, this fails at once, and not only the next installed run."""
+        text = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
+        words = subprocess.run([sys.executable, "-c", text + "\nprint(json.dumps(SAID_IN))"], check=True, text=True,
+                               capture_output=True, env=dict(os.environ, PYTHONPATH=str(SOURCE))).stdout
+        for sentence, file in json.loads(words).items():
+            with self.subTest(sentence):
+                self.assertIn(sentence, (HERE.parent / file).read_text(), f"{file} no longer says this")
+
+    def test_path_11_tells_the_machine_from_the_program(self):
+        """A stand-in for the container engine. A machine that cannot run the builder is NO RESULT. It is asked once;
+        whatever goes wrong afterwards is the program's fault."""
+        helpers = (SOURCE / "path-11-developer-tools.py").read_text().split("\nwith Case(")[0]
+        tools = self.root / "tools"
+        (tools / "rust/toolchains/1.2.3-here/lib/rustlib/wasm32-unknown-unknown").mkdir(parents=True)
+        engine = tools / "docker"
+        engine.write_text("""#!/bin/sh
+echo "$*" >> "$0.calls"
+case "$1 $V3_KIND" in
+  "image missing") exit 1 ;;
+  "run crashes") echo "qemu: uncaught target signal 11" >&2; exit 139 ;;
+  "run silent") exit 0 ;;
+  "run other") echo "host: aarch64-unknown-linux-gnu" ;;
+  "run denied") echo "Error: Mounts denied" >&2; exit 125 ;;
+  "run "*) echo "host: x86_64-unknown-linux-gnu"
+           for word in "$@"; do case "$word" in *:/target:rw) shared=${word%:/target:rw} ;; esac; done
+           [ "$V3_KIND" = apart ] || cat "$shared/question" > "$shared/answer" ;;
+esac
+""")
+        engine.chmod(0o700)
+        calls = tools / "docker.calls"
+
+        def state(code, kind="works", channel="1.2.3", room=0):
+            calls.write_text("")
+            return self.one(helpers + RAN + f"""ROOM = {room}
+  os.environ.update(PATH="{tools}" + os.pathsep + os.environ["PATH"], RUSTUP_HOME="{tools}/rust", V3_KIND="{kind}")
+  pin = dict(builder_image="the-image", rust_channel="{channel}")
+  builder(pin, c.homes[0].folder)
+  {code}
+  proven("it works")
+""")[0]
+        for kind, wanted in (("works", "PASS"), ("missing", "NO RESULT"), ("crashes", "NO RESULT"),
+                             ("silent", "NO RESULT"), ("other", "NO RESULT"),
+                             ("denied", "NO RESULT"), ("apart", "NO RESULT")):  # no folder of this machine in it
+            with self.subTest(kind):
+                self.assertEqual(state("", kind), wanted, self.private.read_text())
+                lines = calls.read_text().splitlines()
+                run = [line.split() for line in lines if line.startswith("run ")]
+                self.assertEqual(len(run), kind != "missing")
+                for words in run:  # nothing is fetched, and the container is removed by its own name
+                    self.assertIn("--pull=never", words)
+                    self.assertIn(f"rm --force {words[words.index('--name') + 1]}", lines)
+        self.assertEqual(state("", channel="9.9.9"), "NO RESULT")  # no wasm32 library of that Rust here
+        self.assertEqual(state("", room=1 << 80), "NO RESULT")  # no room on the disk
+        for code, wanted in (
+                ("pass", "PASS"),
+                ("subprocess.run(['/bin/sh', '-c', 'echo CC-2: a command failed >&2; exit 1'], check=True, "
+                 "capture_output=True, text=True)", "CC-2: a command failed"),
+                ("subprocess.run(['sleep', '9'], timeout=0.1)", "timed out"),
+                ("[].get('bundle_cid')", "has no attribute 'get'"),
+                ("assert 1 == 2, 'bundle_cid differs'", "bundle_cid differs"),
+                ("raise NoResult('the engine has gone')", "the engine has gone")):
+            with self.subTest(code):
+                got, private = state(f"with ours(): {code}"), self.private.read_text()
+                self.assertEqual(got, "PASS" if wanted == "PASS" else "FAIL", private)
+                if wanted != "PASS":
+                    self.assertIn(wanted, private)
+                    self.assertIn("if this computer lost its builder in the middle, repeat the run", private)
 
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}

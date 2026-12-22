@@ -252,6 +252,7 @@ fn rows() -> Vec<AuthorityRow> {
     const WALLET_ACCOUNTS: &str = "elastos-server/src/api/gateway_wallet_accounts.rs";
     const WALLET_SIGNIN: &str = "elastos-server/src/api/gateway_wallet_signin.rs";
     const WALLETCONNECT: &str = "elastos-server/src/api/gateway_walletconnect.rs";
+    const WEB_ACCESS: &str = "elastos-server/src/api/gateway_web_access.rs";
     let row = |file, function, gate, count, authority| AuthorityRow {
         file,
         function,
@@ -353,7 +354,7 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_RUNTIME,
-            "home_launch",
+            "launch_home_app",
             "require_home_page_or_cli_launch_context",
             1,
             "home-own:Home page or home-cli grant; conditional model+peer via Inbox services sync",
@@ -577,7 +578,7 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_RUNTIME,
-            "home_launch",
+            "launch_home_app",
             "require_carried_home_launch_token",
             1,
             "app-grant:list not resolved: counted; target grant verified; conditional model+peer via Inbox services sync",
@@ -695,6 +696,10 @@ fn rows() -> Vec<AuthorityRow> {
             "delegates:wallet via runtime_wallet_authority ListAccounts; the launch's own session lists its sign-in methods"),
         row(WALLET_SIGNIN, "actor", "require_home_launch_token_binding", 1,
             "home-own:the launch's own live session grant for this person's wallet sign-in methods"),
+        row(WEB_ACCESS, "allow", "require_home_launch_token_binding", 1,
+            "runtime-admin:is_owner needs a human and ensure_admin_context, before and inside the save; allow_hosts_if consumes a passkey step-up for exactly these hosts; chain names the addresses it would ask, no request leaves"),
+        row(WEB_ACCESS, "read", "require_home_launch_token_binding", 1,
+            "app-own:Wallet or Marketplace reads which addresses its own requests still need, never the owner's list; chain names the addresses it would ask, no request leaves"),
         row(WALLETCONNECT, "internet", "require_runtime_wallet_authority", 1,
             "runtime-admin:WalletConnect internet consent; a new request needs ensure_admin_context"),
         row(AUTH, "recovery_kit_import_inner", "require_auth_home_or_system_context", 1,

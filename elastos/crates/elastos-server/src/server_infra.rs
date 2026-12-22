@@ -1579,6 +1579,26 @@ async fn start_did_provider_for_server(
     Ok(())
 }
 
+/// Home's chain helper answers apps, so it stays inside the owner's web access
+/// list. No system but macOS and Linux starts this helper.
+fn owner_allowed_chain(
+    bridge: Arc<provider::ProviderBridge>,
+    data_dir: &Path,
+    protected_network: Option<&serde_json::Value>,
+) -> Arc<dyn provider::Provider> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return Arc::new(elastos_server::chain_web_access::OwnerAllowedChain::new(
+        bridge,
+        data_dir,
+        protected_network,
+    ));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (data_dir, protected_network);
+        Arc::new(provider::CapsuleProvider::with_scheme(bridge, "chain"))
+    }
+}
+
 async fn setup_server_infrastructure_impl(
     spawn_host_providers: bool,
     ipfs_role: elastos_server::ipfs::IpfsHostRole,
@@ -1614,7 +1634,7 @@ async fn setup_server_infrastructure_impl(
         capability_store.clone(),
         audit_log.clone(),
         metrics.clone(),
-    ));
+    )?);
     let pending_store = Arc::new(capability::pending::PendingRequestStore::new(
         audit_log.clone(),
     ));
@@ -1833,9 +1853,8 @@ async fn setup_server_infrastructure_impl(
                     );
                     match object_bridge.await {
                         Ok(bridge) => {
-                            let object_provider: Arc<dyn provider::Provider> = Arc::new(
-                                provider::CapsuleProvider::with_scheme(bridge.clone(), "object"),
-                            );
+                            let object_provider =
+                                elastos_server::library::installed_object_provider(bridge);
                             if let Err(e) = provider_registry
                                 .register_sub_provider("object", object_provider)
                                 .await
@@ -2163,6 +2182,9 @@ async fn setup_server_infrastructure_impl(
             {
                 Ok(bridge) => {
                     let mut transport_ready = true;
+                    let protected_network = protected_chain_config
+                        .as_ref()
+                        .map(|config| config.extra["protected_content_network"].clone());
                     if let Some(config) = protected_chain_config {
                         match apply_following_chain_init(&bridge, config).await {
                             Ok(provider::bridge::ProviderResponse::Ok { .. }) => {}
@@ -2185,8 +2207,8 @@ async fn setup_server_infrastructure_impl(
                         }
                     }
                     if transport_ready {
-                        let chain_provider: Arc<dyn provider::Provider> =
-                            Arc::new(provider::CapsuleProvider::with_scheme(bridge, "chain"));
+                        let chain_provider =
+                            owner_allowed_chain(bridge, &data_dir, protected_network.as_ref());
                         if let Err(e) = provider_registry
                             .register_sub_provider("chain", chain_provider)
                             .await
@@ -15936,7 +15958,8 @@ fn main() {
                 store,
                 Arc::new(primitives::audit::AuditLog::new()),
                 Arc::new(primitives::metrics::MetricsManager::new()),
-            );
+            )
+            .unwrap();
             let token = manager.grant(
                 "test-capsule",
                 resource.clone(),
@@ -15954,7 +15977,7 @@ fn main() {
                 )
                 .await
                 .expect("grant still validates before revoke");
-            manager.revoke_all("test restart revoke");
+            manager.revoke_all("test restart revoke").unwrap();
             token
         };
 
@@ -15966,7 +15989,8 @@ fn main() {
             store,
             Arc::new(primitives::audit::AuditLog::new()),
             Arc::new(primitives::metrics::MetricsManager::new()),
-        );
+        )
+        .unwrap();
         let result = manager
             .validate(
                 &token,
@@ -16000,6 +16024,7 @@ fn main() {
                 Arc::new(primitives::audit::AuditLog::new()),
                 Arc::new(primitives::metrics::MetricsManager::new()),
             )
+            .unwrap()
         };
         let store = serve_capability_store(data_dir.path()).await.unwrap();
         let manager = plane(store);
@@ -16024,7 +16049,7 @@ fn main() {
             .await
             .unwrap();
         let store_dir = settle::capability_store_dir(data_dir.path());
-        fs::create_dir(store_dir.join("revoked_tokens")).unwrap();
+        fs::create_dir(store_dir.join("revoked_tokens.tmp")).unwrap();
         let settled = settle::settle_and_revoke(
             &pending,
             &manager,

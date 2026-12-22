@@ -1176,7 +1176,7 @@ static VERIFY_GATES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
-struct ArmedVerifyGate(PathBuf);
+pub(super) struct ArmedVerifyGate(PathBuf);
 
 #[cfg(test)]
 impl Drop for ArmedVerifyGate {
@@ -1189,7 +1189,7 @@ impl Drop for ArmedVerifyGate {
 }
 
 #[cfg(test)]
-fn arm_verify_gate(
+pub(super) fn arm_verify_gate(
     path: &Path,
 ) -> (
     ArmedVerifyGate,

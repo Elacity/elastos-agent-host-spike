@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 const MAX_ALLOWLIST_ENTRIES: usize = 16;
@@ -17,26 +17,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTPS_RULE: &str = "web gateway allow-list origins must be https:// hostnames without credentials, path, query, fragment, or an IP address";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WebGatewaySection {
     #[serde(default)]
     allowlist: Vec<RawEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawEntry {
     origin: String,
     gateway_did: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     spki_sha256_pins: Option<String>,
     #[serde(default)]
     peer_dids: Vec<String>,
 }
 
 /// A validated gateway origin with its identity and optional certificate pins.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowlistEntry {
     pub(super) origin: Url,
     pub(super) host: String,
@@ -46,29 +46,198 @@ pub struct AllowlistEntry {
     pub(super) peer_dids: Vec<String>,
 }
 
-/// Empty or missing `[carrier.web_gateway]` disables egress. A malformed
-/// allow-list fails closed so startup cannot ignore it.
+impl AllowlistEntry {
+    /// Whether a source's gateway is this one. `https://host` and
+    /// `https://host:443/` are the same address.
+    pub(super) fn is_origin(&self, gateway: &str) -> bool {
+        Url::parse(gateway).is_ok_and(|url| url == self.origin)
+    }
+}
+
+const UNSIGNED_SECTION: &str = "Home does not use the unsigned [carrier.web_gateway] section in config.toml. Remove it, then allow each address in System > Models > Web access.";
+const DOMAIN: &str = "elastos.web-gateway-policy.v1";
+pub(crate) const FILE: &str = "web-gateway-policy.sig.json";
+
+/// Only a gateway list signed by this Home enables gateway dials. Home signs it
+/// when the owner allows a host (`with_trusted_gateways`).
 pub fn load_from_data_dir(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(super) fn load_from_data_dir_for_fixture(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, true)
 }
 
-fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<AllowlistEntry>> {
-    let table = crate::config_file::read(data_dir)?;
-    let Some(web) = table
-        .get("carrier")
-        .and_then(|carrier| carrier.get("web_gateway"))
-    else {
-        return Ok(Vec::new());
+fn load_section(data_dir: &Path) -> Result<Option<WebGatewaySection>> {
+    use crate::signature_envelope::{verify_envelope, SignaturePolicy};
+    let dir = data_dir.join("carrier");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let bytes = crate::carrier_www::read_policy_bytes(&dir, FILE)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let bytes: Option<Vec<u8>> = {
+        anyhow::ensure!(
+            !dir.join(FILE).try_exists()?,
+            "Web gateways are unavailable on this system."
+        );
+        None
     };
-    let section: WebGatewaySection = web
-        .clone()
-        .try_into()
-        .map_err(|error| anyhow::anyhow!("web gateway allow-list is invalid: {error}"))?;
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let policy = SignaturePolicy {
+        required: &["ed25519"],
+        optional: &[],
+    };
+    let (payload, signer) = verify_envelope(&bytes, DOMAIN, &policy)
+        .context("The web gateway signature is invalid.")?;
+    anyhow::ensure!(
+        signer == elastos_identity::load_existing_did(data_dir)?.1,
+        "Another Home signed the web gateway policy."
+    );
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|error| anyhow::anyhow!("web gateway allow-list is invalid: {error}"))
+}
+
+/// An older `[carrier.web_gateway]` section allows nothing. It must not stop a
+/// Home that was updated either, so its operator reads this in the log.
+pub(super) fn warn_of_unsigned_section(data_dir: &Path) {
+    let section = |config: toml::Table| Some(config.get("carrier")?.get("web_gateway")?.clone());
+    if crate::config_file::read(data_dir).is_ok_and(|config| section(config).is_some()) {
+        tracing::warn!("{UNSIGNED_SECTION}");
+    }
+}
+
+/// The owner would allow more publishers' addresses than Home can sign.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct TooManyGateways;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl std::error::Error for TooManyGateways {}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl std::fmt::Display for TooManyGateways {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Home can use {MAX_ALLOWLIST_ENTRIES} publisher addresses."
+        )
+    }
+}
+
+/// A gateway's address as its source names it, and what Home can sign for it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type TrustedGateway = (String, Option<(RawEntry, AllowlistEntry)>);
+
+/// The gateways of Home's trusted sources, and for each what Home can sign.
+/// That is nothing when its source does not say which publisher answers there.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn trusted_gateways(data_dir: &Path) -> Result<Vec<TrustedGateway>> {
+    let mut trusted = Vec::new();
+    for source in crate::sources::load_trusted_sources(data_dir)?.sources {
+        let publisher = source.publisher_node_id.parse::<iroh::PublicKey>().ok();
+        let did = publisher
+            .as_ref()
+            .map(super::public_key_to_did)
+            .transpose()?;
+        for origin in crate::sources::normalize_gateways(&source.gateways) {
+            let entry = did.clone().and_then(|gateway_did| {
+                let raw = RawEntry {
+                    origin: origin.clone(),
+                    gateway_did,
+                    spki_sha256_pins: None,
+                    peer_dids: Vec::new(),
+                };
+                let entry = validate_entry(&raw, false).ok()?;
+                Some((raw, entry))
+            });
+            trusted.push((origin, entry));
+        }
+    }
+    Ok(trusted)
+}
+
+/// What the owner's yes to a host would give Home. Two publishers can share a
+/// host, so one gateway there can be usable while another is not.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Default)]
+pub(crate) struct HostGateways {
+    pub usable: bool,
+    pub incomplete: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn gateways_on(data_dir: &Path, host: &str) -> HostGateways {
+    let mut found = HostGateways::default();
+    for (origin, entry) in trusted_gateways(data_dir).unwrap_or_default() {
+        if Url::parse(&origin).is_ok_and(|url| url.host_str() == Some(host)) {
+            found.usable |= entry.is_some();
+            found.incomplete |= entry.is_none();
+        }
+    }
+    found
+}
+
+/// The list with the gateways of Home's trusted sources added, for each
+/// host the owner allows. `None` when it would not change. A gateway answers
+/// for its source's publisher, so an entry names that identity.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn with_trusted_gateways(
+    data_dir: &Path,
+    allows: impl Fn(&str) -> bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut section = load_section(data_dir)?.unwrap_or_default();
+    let before = serde_json::to_vec(&section)?;
+    let trusted = trusted_gateways(data_dir)?;
+    let trusted: Vec<_> = trusted.into_iter().filter_map(|(_, entry)| entry).collect();
+    // Home can sign a plain entry again later. One with pins or peers is kept.
+    let plain = |raw: &RawEntry| raw.spki_sha256_pins.is_none() && raw.peer_dids.is_empty();
+    for (raw, entry) in &trusted {
+        if !allows(&entry.host) {
+            continue;
+        }
+        let same = |old: &RawEntry| entry.is_origin(&old.origin);
+        if let Some(old) = section.allowlist.iter_mut().find(|old| same(old)) {
+            // The source has a new publisher, and none names the old one here.
+            let named = trusted
+                .iter()
+                .any(|(other, _)| same(other) && other.gateway_did == old.gateway_did);
+            if plain(old) && !named {
+                old.gateway_did.clone_from(&raw.gateway_did);
+            }
+            continue;
+        }
+        if section.allowlist.len() >= MAX_ALLOWLIST_ENTRIES {
+            // Make room by dropping a gateway that no source names any more,
+            // or whose host is no longer allowed.
+            let named = |old: &RawEntry| trusted.iter().any(|(_, new)| new.is_origin(&old.origin));
+            let refused =
+                |old: &RawEntry| validate_entry(old, true).is_ok_and(|old| !allows(&old.host));
+            let unused = |old: &RawEntry| plain(old) && (!named(old) || refused(old));
+            let unused = section.allowlist.iter().position(unused);
+            let unused = unused.ok_or(TooManyGateways)?;
+            section.allowlist.remove(unused);
+        }
+        section.allowlist.push(raw.clone());
+    }
+    let payload = serde_json::to_vec(&section)?;
+    if payload == before {
+        return Ok(None);
+    }
+    Ok(Some(payload))
+}
+
+/// Home's signature on the list from `with_trusted_gateways`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn signed_with_trusted_gateways(data_dir: &Path, list: &[u8]) -> Result<Vec<u8>> {
+    let (key, _) = elastos_identity::load_existing_did(data_dir)?;
+    crate::signature_envelope::sign_envelope(&key, list, DOMAIN)
+}
+
+fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<AllowlistEntry>> {
+    let section = load_section(data_dir)?.unwrap_or_default();
     anyhow::ensure!(
         section.allowlist.len() <= MAX_ALLOWLIST_ENTRIES,
         "web gateway allow-list holds at most {MAX_ALLOWLIST_ENTRIES} entries"
@@ -76,7 +245,7 @@ fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<A
     let mut entries = Vec::with_capacity(section.allowlist.len());
     let mut seen = std::collections::BTreeSet::new();
     for raw in section.allowlist {
-        let entry = validate_entry(raw, allow_loopback_fixture)?;
+        let entry = validate_entry(&raw, allow_loopback_fixture)?;
         anyhow::ensure!(
             seen.insert(entry.origin.as_str().to_owned()),
             "web gateway allow-list repeats an origin"
@@ -86,7 +255,7 @@ fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<A
     Ok(entries)
 }
 
-fn validate_entry(raw: RawEntry, allow_loopback_fixture: bool) -> Result<AllowlistEntry> {
+fn validate_entry(raw: &RawEntry, allow_loopback_fixture: bool) -> Result<AllowlistEntry> {
     // URL parsing normalizes away empty credentials, dot paths and extra slashes.
     // Check the original authority first, allowing just one optional root slash.
     let (scheme, authority) = raw
@@ -140,9 +309,9 @@ fn validate_entry(raw: RawEntry, allow_loopback_fixture: bool) -> Result<Allowli
         origin,
         host,
         port,
-        gateway_did: raw.gateway_did,
+        gateway_did: raw.gateway_did.clone(),
         pins,
-        peer_dids: raw.peer_dids,
+        peer_dids: raw.peer_dids.clone(),
     })
 }
 
@@ -317,25 +486,287 @@ impl ServerCertVerifier for PinnedGatewayCert {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn write_config(dir: &Path, body: &str) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(in crate::carrier) fn write_config(dir: &Path, body: &str) {
         std::fs::write(dir.join("config.toml"), body).unwrap();
+        let config: toml::Table = body.parse().unwrap();
+        let Some(section) = config.get("carrier").and_then(|c| c.get("web_gateway")) else {
+            return;
+        };
+        let (key, _) = elastos_identity::load_or_create_did(dir).unwrap();
+        let payload = serde_json::to_vec(section).unwrap();
+        let bytes = crate::signature_envelope::sign_envelope(&key, &payload, DOMAIN).unwrap();
+        let folder = dir.join("carrier");
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&folder).unwrap();
+        let file = tempfile::NamedTempFile::new_in(&folder).unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        file.persist(folder.join(FILE)).unwrap();
     }
 
     fn sample_did(seed: u8) -> String {
         crate::crypto::encode_signing_key_did(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
     }
 
+    /// An unsigned section never opens a gateway, and never stops Home.
+    #[test]
+    fn web1_ignores_unsigned_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            gateway("https://gateway.example"),
+        )
+        .unwrap();
+        assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
+        assert!(!dir.path().join("carrier").join(FILE).try_exists().unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn two_publishers_on_one_host_are_told_apart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let node = iroh::SecretKey::from_bytes(&[46; 32]).public().to_string();
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        for (name, gateway, node) in [
+            ("Whole", "https://shared.example", node.as_str()),
+            ("Part", "https://shared.example:8443", ""),
+            ("Alone", "https://alone.example", node.as_str()),
+        ] {
+            sources
+                .sources
+                .push(serde_json::from_value(serde_json::json!({
+                    "name":name, "gateways":[gateway], "publisher_node_id":node
+                }))?);
+        }
+        crate::sources::save_trusted_sources(dir.path(), &sources)?;
+        for (host, usable, incomplete) in [
+            ("shared.example", true, true),
+            ("alone.example", true, false),
+            ("other.example", false, false),
+        ] {
+            let found = gateways_on(dir.path(), host);
+            assert_eq!(
+                (found.usable, found.incomplete),
+                (usable, incomplete),
+                "{host}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn allowing_a_host_signs_its_trusted_gateway() -> Result<()> {
+        use crate::carrier_www::set_policy;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        elastos_identity::load_or_create_did(home)?;
+        let publisher = iroh::SecretKey::from_bytes(&[46; 32]).public();
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources
+            .sources
+            .push(serde_json::from_value(serde_json::json!({
+                "name":"Test", "publisher_node_id":publisher.to_string(),
+                "gateways":["https://one.example/", "https://two.example", "https://127.0.0.1"]
+            }))?);
+        crate::sources::save_trusted_sources(home, &sources)?;
+        let hosts = || -> Result<Vec<String>> {
+            let list = load_from_data_dir(home)?;
+            let did = super::super::public_key_to_did(&publisher)?;
+            assert!(list.iter().all(|entry| entry.gateway_did == did));
+            Ok(list.into_iter().map(|entry| entry.host).collect())
+        };
+        let file = home.join("carrier").join(FILE);
+        set_policy(home, false, None)?;
+        assert!(!file.exists(), "turning access off signs nothing");
+        set_policy(home, true, Some(vec!["other.example".into()]))?;
+        assert!(!file.exists(), "an unrelated host names no gateway");
+        set_policy(home, true, Some(vec!["one.example".into()]))?;
+        assert_eq!(hosts()?, ["one.example"]);
+        set_policy(home, true, None)?;
+        assert_eq!(hosts()?, ["one.example", "two.example"]);
+        let signed = std::fs::read(&file)?;
+        set_policy(home, true, None)?;
+        assert_eq!(std::fs::read(&file)?, signed, "nothing new to sign");
+        // An older version saved the owner's list and signed no gateway. The
+        // next start signs those the list already allows, and no other.
+        use crate::carrier_www::sign_allowed_gateways;
+        set_policy(home, true, Some(vec!["one.example".into()]))?;
+        std::fs::remove_file(&file)?;
+        sign_allowed_gateways(home)?;
+        assert_eq!(hosts()?, ["one.example"]);
+        set_policy(home, false, None)?;
+        std::fs::remove_file(&file)?;
+        sign_allowed_gateways(home)?;
+        assert!(!file.exists(), "access is off");
+        set_policy(home, true, None)?;
+        std::fs::write(&file, &signed)?;
+        // The same address with its default port written out is not another one.
+        let sources = |gateways: Vec<String>, publisher: &iroh::PublicKey| -> Result<()> {
+            let mut sources = crate::sources::TrustedSourcesConfig::empty();
+            sources
+                .sources
+                .push(serde_json::from_value(serde_json::json!({
+                    "name":"Test", "publisher_node_id":publisher.to_string(), "gateways":gateways
+                }))?);
+            crate::sources::save_trusted_sources(home, &sources)
+        };
+        sources(vec!["https://ONE.example:443".into()], &publisher)?;
+        set_policy(home, true, None)?;
+        assert_eq!(
+            std::fs::read(&file)?,
+            signed,
+            "one.example is already listed"
+        );
+        assert!(load_from_data_dir(home)?[0].is_origin("https://ONE.example:443"));
+        // Gateways the owner replaced make room for the ones allowed now.
+        let name = |n: usize| format!("g{n}.example");
+        for n in 0..MAX_ALLOWLIST_ENTRIES + 3 {
+            sources(vec![format!("https://{}", name(n))], &publisher)?;
+            set_policy(home, true, Some(vec![name(n)]))?;
+            assert!(hosts()?.contains(&name(n)), "{n}");
+        }
+        assert_eq!(hosts()?.len(), MAX_ALLOWLIST_ENTRIES);
+        // While all of them stay named and allowed there is no room for one
+        // more. Home says so before it asks for the passkey, and saves nothing.
+        let mut all = hosts()?;
+        let urls = |hosts: &[String]| -> Vec<String> {
+            hosts.iter().map(|host| format!("https://{host}")).collect()
+        };
+        set_policy(home, true, Some(all.clone()))?;
+        let saved = || -> Result<_> {
+            let policy = home.join("carrier/www-policy.json");
+            Ok((std::fs::read(&file)?, std::fs::read(policy)?))
+        };
+        let before = saved()?;
+        let extra = name(MAX_ALLOWLIST_ENTRIES + 9);
+        sources(
+            urls(&[all.clone(), vec![extra.clone()]].concat()),
+            &publisher,
+        )?;
+        let refused = crate::carrier_www::allow_hosts_if(home, vec![extra.clone()], || {
+            panic!("the passkey is not asked for")
+        });
+        assert!(refused.err().unwrap().is::<TooManyGateways>());
+        assert_eq!(saved()?, before);
+        all[0] = extra;
+        set_policy(home, true, Some(all.clone()))?;
+        assert!(hosts()?.contains(&all[0]), "removing one makes room");
+        // A publisher changes only the port. The new address takes the place
+        // of the old one, though the host stays allowed and the list is full.
+        let mut moved = urls(&all);
+        let old = std::mem::replace(&mut moved[1], format!("https://{}:8443", all[1]));
+        sources(moved.clone(), &publisher)?;
+        set_policy(home, true, Some(all.clone()))?;
+        let list = load_from_data_dir(home)?;
+        assert_eq!(list.len(), MAX_ALLOWLIST_ENTRIES);
+        assert!(!list.iter().any(|entry| entry.is_origin(&old)));
+        for url in &moved {
+            assert!(list.iter().any(|entry| entry.is_origin(url)), "{url}");
+        }
+        // A source with a new publisher keeps a working gateway.
+        let last = name(MAX_ALLOWLIST_ENTRIES + 2);
+        let next = iroh::SecretKey::from_bytes(&[47; 32]).public();
+        sources(vec![format!("https://{last}")], &next)?;
+        set_policy(home, true, Some(vec![last.clone()]))?;
+        let list = load_from_data_dir(home)?;
+        let entry = list.iter().find(|entry| entry.host == last).unwrap();
+        assert_eq!(entry.gateway_did, super::super::public_key_to_did(&next)?);
+        // A changed list is neither repaired nor signed again.
+        std::fs::write(&file, b"{}")?;
+        set_policy(home, true, None)?;
+        assert_eq!(std::fs::read(&file)?, b"{}");
+        assert!(load_from_data_dir(home).is_err());
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn web1_unsupported_system_refuses_gateway_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("carrier");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join(FILE), b"{}")?;
+        assert_eq!(
+            load_from_data_dir(dir.path()).unwrap_err().to_string(),
+            "Web gateways are unavailable on this system."
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn web1_explains_gateway_file_permissions_and_type() -> Result<()> {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let folder = home.join("carrier");
+        let file = folder.join(FILE);
+        let load = || load_from_data_dir(home).unwrap_err().to_string();
+        write_config(home, &gateway("https://gateway.example"));
+        fs::set_permissions(&folder, Permissions::from_mode(0o755))?;
+        assert_eq!(
+            load(),
+            "Only the Home user can own and access the web settings folder."
+        );
+        fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
+        fs::set_permissions(&file, Permissions::from_mode(0o644))?;
+        assert_eq!(
+            load(),
+            "Only the Home user can own and access the web settings file."
+        );
+        fs::set_permissions(&file, Permissions::from_mode(0o600))?;
+        assert_eq!(load_from_data_dir(home)?.len(), 1);
+        fs::rename(&file, home.join("original"))?;
+        fs::create_dir(&file)?;
+        fs::set_permissions(&file, Permissions::from_mode(0o700))?;
+        assert_eq!(load(), "Web settings require a regular file.");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn web1_requires_this_home_and_a_bounded_regular_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let path = home.join("carrier").join(FILE);
+        write_config(home, &gateway("https://gateway.example"));
+        let load = || load_from_data_dir(home).unwrap_err().to_string();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[22; 32]);
+        let sign =
+            |domain| crate::signature_envelope::sign_envelope(&key, br#"{"allowlist":[]}"#, domain);
+        std::fs::write(&path, sign(DOMAIN)?)?;
+        assert_eq!(load(), "Another Home signed the web gateway policy.");
+        std::fs::write(&path, sign("elastos.home.launch.v4")?)?;
+        assert_eq!(load(), "The web gateway signature is invalid.");
+        std::fs::write(
+            &path,
+            vec![0; crate::signature_envelope::MAX_ENVELOPE_BYTES + 1],
+        )?;
+        assert_eq!(load(), "Web access settings exceed 64 KiB.");
+        write_config(home, &gateway("https://gateway.example"));
+        let copy = home.join("other");
+        std::fs::rename(&path, &copy)?;
+        std::os::unix::fs::symlink(copy, path)?;
+        assert!(load_from_data_dir(home).is_err());
+        Ok(())
+    }
+
     #[test]
     fn missing_web_gateway_section_disables_egress() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
-        write_config(dir.path(), "dev_mode = true\n");
+        std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
         assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn http_and_ip_origins_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -365,6 +796,7 @@ mod tests {
         )
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn startup_admits_offline_gateways_without_resolution() {
         let dir = tempfile::tempdir().unwrap();
@@ -378,6 +810,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn only_bare_https_origins_are_admitted() {
         let dir = tempfile::tempdir().unwrap();
@@ -417,6 +850,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn allowlist_limits_and_canonical_duplicates() {
         let dir = tempfile::tempdir().unwrap();
@@ -443,6 +877,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn allowlist_rejects_unknown_keys_invalid_dids_and_pins() {
         let dir = tempfile::tempdir().unwrap();
@@ -493,6 +928,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn gateway_dial_rejects_localhost_without_fixture_ca() {
         let dir = tempfile::tempdir().unwrap();
@@ -514,7 +950,7 @@ mod tests {
             .resolve("localhost", "127.0.0.2:1".parse().unwrap())
     }
 
-    fn tls_fixture() -> (tokio_rustls::TlsAcceptor, String, String) {
+    pub(in crate::carrier) fn tls_fixture() -> (tokio_rustls::TlsAcceptor, String, String) {
         use rustls::pki_types::PrivatePkcs8KeyDer;
         use sha2::Digest as _;
 
@@ -583,6 +1019,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn gateway_tls_pins_addresses_bypasses_proxy_and_returns_redirect() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -643,6 +1080,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn ipv6_fixture_resolves_without_url_brackets() {
         let dir = tempfile::tempdir().unwrap();
@@ -655,6 +1093,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn fixture_loader_accepts_loopback_https() {
         let dir = tempfile::tempdir().unwrap();

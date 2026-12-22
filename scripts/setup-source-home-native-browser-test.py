@@ -3,7 +3,7 @@
 
 SETUP_SOURCE_HOME_TEST_TIMEOUT_SECONDS sets the per-setup hard wall-clock limit
 (default: 600 seconds; allowed range: 1..7200). The default stays inside the
-CI source-gate 15-minute job budget; raise the variable on loaded local runners.
+CI release-proofs 15-minute job budget; raise the variable on loaded local runners.
 This harness setting is read from the caller's environment, outside the isolated
 installer environment.
 """
@@ -180,7 +180,7 @@ class NativeSourceHomeTest(unittest.TestCase):
         write(self.repo / 'components.json', json.dumps(self.manifest))
 
     def run_setup(self, overrides=None):
-        # Keep the default inside the CI source-gate 15-minute job budget while
+        # Keep the default inside the CI release-proofs 15-minute job budget while
         # letting loaded local runners raise the bound via env override.
         try:
             timeout = int(os.environ.get(SETUP_TIMEOUT_ENV, str(DEFAULT_SETUP_TIMEOUT_SECONDS)))

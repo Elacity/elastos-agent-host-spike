@@ -204,6 +204,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
+    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -215,10 +216,13 @@ fn admission_inventory() -> Vec<Vec<String>> {
         ));
     }
 
-    if builtins
-        .iter()
-        .any(|(builtin_module, builtin_name)| *builtin_module == module && *builtin_name == name)
-    {
+    if builtins.iter().any(|&(builtin, function)| {
+        let expected = match (modular, builtin) {
+            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
+            _ => builtin,
+        };
+        expected == module && function == name
+    }) {
         return Ok(());
     }
     if allowed.contains(&module) {
@@ -237,6 +241,28 @@ fn admission_inventory() -> Vec<Vec<String>> {
         pinned_core_rules,
         "component core import allowance rules changed"
     );
+    // An app with pinned interfaces names its own start function under
+    // `elastos:core` instead of `elastos:bus`. No other name is translated.
+    assert_eq!(
+        core_rules
+            .lines()
+            .filter(|line| line.contains("=> \""))
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        [
+            r#"(true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0","#
+        ],
+        "elastos:core/lifecycle@0.1.0 is the only renamed core import"
+    );
+    // KIT-2 unit 1 adds the admission string `elastos:bus/modules@2.0.0`.
+    // Bus v2 admits 11 strings: eight world imports, `types` and two messaging interfaces.
+    // Bus v1 stays 5. Core builtins stay at 21 pairs (42 strings). Forbidden markers stay 15.
+    // With `modules` an app can load its own checked parts and nothing else:
+    // `child_admission`, `modules_require_a_bundle` and
+    // `modules_guest_runs_only_pinned_helper` in elastos-compute refuse any
+    // other name, any other bytes, and an app that brought no signed parts.
+    // `inputs` and `instantiate` are the operations of `modules`. The closed
+    // inventory names them. This list names the interface.
     let expected = [
         expected_bus_imports(
             "1.0.0",
@@ -254,6 +280,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
                     "clock",
                     "random",
                     "ui",
+                    "modules",
                 ],
             );
             v2.push("elastos:messaging/types@0.1.0".to_string());
@@ -269,7 +296,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 10, 42, 15];
+    let counts = [5, 11, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);
@@ -434,6 +461,10 @@ fn row_3_wit_world() {
         &["runtime", "identity", "capabilities", "providers"],
     )
     .unwrap();
+    // `product-capsule-v2` imports eight interfaces. Unit 1 adds `modules`
+    // after `ui`. `inputs` and `instantiate` are operations of that
+    // interface, named in the closed inventory. This list is the eight
+    // import names.
     let v2_count = check_wit(
         &v2,
         "world product-capsule-v2",
@@ -445,6 +476,7 @@ fn row_3_wit_world() {
             "clock",
             "random",
             "ui",
+            "modules",
         ],
     )
     .unwrap();
@@ -458,6 +490,9 @@ fn row_3_wit_world() {
 #[test]
 fn row_3_scratch_wit_when_supplied() {
     if let Ok(path) = std::env::var("M3_TRIPWIRE_SCRATCH_WIT") {
+        // Same eight world imports as `row_3_wit_world`, including `modules`.
+        // `inputs` and `instantiate` are the operations of that interface,
+        // named in the closed inventory.
         check_wit(
             &fs::read_to_string(path).unwrap(),
             "world product-capsule-v2",
@@ -469,6 +504,7 @@ fn row_3_scratch_wit_when_supplied() {
                 "clock",
                 "random",
                 "ui",
+                "modules",
             ],
         )
         .unwrap();
@@ -640,11 +676,28 @@ fn summary() {
     let v1 = read("elastos/wit/elastos-bus-v1.wit");
     let v2 = read("elastos/wit-bus-v2/elastos-bus-v2.wit");
     let lists = admission_inventory();
+    // Unit 1 adds `elastos:bus/modules@2.0.0` (Bus v2 admission count 11) and
+    // the world import `modules` (eight imports). `inputs` and `instantiate`
+    // stay named in the closed inventory.
     println!(
         "tripwire summary: manifests scanned={scanned}, naming net/exit={}, lists={}, Bus v1 imports={}, Bus v2 imports={}",
         naming.len(),
         lists.len(),
         check_wit(&v1, "world product-capsule-v1", &["runtime", "identity", "capabilities", "providers"]).unwrap(),
-        check_wit(&v2, "world product-capsule-v2", &["runtime", "identity", "capabilities", "providers", "clock", "random", "ui"]).unwrap()
+        check_wit(
+            &v2,
+            "world product-capsule-v2",
+            &[
+                "runtime",
+                "identity",
+                "capabilities",
+                "providers",
+                "clock",
+                "random",
+                "ui",
+                "modules",
+            ],
+        )
+        .unwrap()
     );
 }

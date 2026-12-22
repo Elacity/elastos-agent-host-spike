@@ -39,7 +39,7 @@ pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDi
     policy_file: MARKETPLACE_DIRECTORY_POLICY_FILE,
     audit_prefix: "marketplace.market_directory",
     request_title: "Marketplace requests the channel list",
-    request_body: "Marketplace wants approved HTTP access to an on-chain index, to show the channels publishing protected items. Buying, opening and listing all work without it.",
+    request_body: "Marketplace asks to fetch the list of channels that publish protected items. Buying, opening and listing all work without it.",
     user_agent: "ElastOS-Marketplace/0.1",
 };
 
@@ -467,6 +467,7 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     MARKET_DIRECTORY.validate_source(data_dir)?;
     let payload = MARKET_DIRECTORY
         .post_graphql_at(
+            data_dir,
             endpoint,
             MARKET_CATALOG_QUERY,
             serde_json::json!({
@@ -882,6 +883,7 @@ pub(in crate::api::gateway) async fn fetch_market_channels(
     MARKET_DIRECTORY.validate_source(data_dir)?;
     let payload = MARKET_DIRECTORY
         .post_graphql(
+            data_dir,
             MARKET_CHANNELS_QUERY,
             serde_json::json!({
                 "query": {},

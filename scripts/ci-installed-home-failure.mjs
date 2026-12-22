@@ -91,7 +91,7 @@ export function observeModelRequests(page, currentCheck, print = console.log) {
 
 // Public proof uses fixed failure codes. Detailed browser errors belong to Home.
 export function publicJourneyFailure(error, stage, subcheck) {
-  const failure_stage = ["sign_in", "model_package_admission", "engine_absent_refusal", "installed_runtime_reply", "memory_refusal", "finite_resource_lifecycle", "finite_home_recovery", "model_stop_get_different", "model_interrupted_get_retry"].includes(stage) ? stage : "journey";
+  const failure_stage = ["sign_in", "model_package_admission", "engine_absent_refusal", "installed_runtime_reply", "engine_box_observation", "memory_refusal", "finite_resource_lifecycle", "finite_home_recovery", "model_stop_get_different", "model_interrupted_get_retry"].includes(stage) ? stage : "journey";
   const failure = error instanceof ModelUnavailable ? "model_unavailable" :
     error?.message?.includes("ERR_BLOCKED_BY_RESPONSE") ? "frame_blocked" :
     error?.name === "TimeoutError" ? "timeout" :

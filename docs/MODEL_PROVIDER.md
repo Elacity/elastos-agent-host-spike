@@ -101,6 +101,37 @@ Runtime's host lock protects its Home data root. Distinct data roots use
 separate locks and providers, including under the same OS account. For
 supported Local AI operation, run one active Home per device.
 
+### What the engine's box holds
+
+`scripts/installed-engine-box.py` reads the running engine and model provider
+of an installed Home from outside, while an answer grows. It then
+asks the operating system what those two processes may do. On Linux it makes
+the system calls in the live process; on macOS it asks Seatbelt about the live
+process. The same question must be answered "allowed" for the file the engine
+needs, and for the harness itself. macOS gives no exact answer about another
+process's connections, signals and new processes, so there the harness takes on the live
+process's own rules and tries those calls itself. The result counts these
+tries apart from what was seen on the live processes. Something it could not read
+never counts: it looks again, and in the end the check fails with that reason.
+
+The table describes the engine. The script lists what it asks of each program.
+
+| | Linux x86_64 and aarch64 | macOS on Apple silicon |
+| --- | --- | --- |
+| Started by | Runtime, as its direct child | Runtime's pinned watcher |
+| Can open | Its model file, its own private library copies, system libraries | The same, and the graphics device |
+| Refused | Home keys, sign-in record, stored credentials, provider settings, the Home folder, the owner's files, any file beside the model | The same |
+| Sockets | Its own Unix socket, in its own network namespace; it cannot connect out | Its own Unix socket; it cannot connect out |
+| Processes | Cannot run, start, signal or trace another | Cannot run, start or signal another |
+| Environment | Empty, or the path of its private library copies | Empty |
+| Working folder, core dumps | `/`, none | `/`, none |
+
+macOS does not show another process's core-dump limit, so on macOS a test
+engine reports that limit from inside its box. If Runtime is killed, both
+processes end, and the next Home start removes their private socket folders.
+The Linux engine uses the CPU only. The box does not limit how much memory or
+processor time the engine uses once it has started.
+
 ### Linux user namespaces
 
 Runtime starts the engine in private user and network namespaces. The network

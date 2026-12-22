@@ -135,6 +135,8 @@ pub(crate) struct StartingChild {
     pub child: Child,
     record: Option<PathBuf>,
     ready: bool,
+    #[cfg(test)]
+    cleanup_clock: Option<tests::CleanupClock>,
 }
 
 impl StartingChild {
@@ -147,6 +149,8 @@ impl StartingChild {
             child,
             record: None,
             ready: false,
+            #[cfg(test)]
+            cleanup_clock: None,
         };
         if let Some(owner) = owner {
             anyhow::ensure!(owner.active(), "gateway owner stopped during runtime start");
@@ -182,6 +186,23 @@ impl StartingChild {
     pub(crate) fn observed_exit(&self) -> std::io::Result<Option<ExitStatus>> {
         process_ownership::observe_exit(self.child.id())
     }
+
+    fn cleanup_now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.cleanup_clock {
+            return clock.now;
+        }
+        std::time::Instant::now()
+    }
+
+    fn cleanup_wait(&mut self, step: Duration) {
+        #[cfg(test)]
+        if let Some(clock) = &mut self.cleanup_clock {
+            clock.advance(step);
+            return;
+        }
+        std::thread::sleep(step);
+    }
 }
 
 impl Drop for StartingChild {
@@ -191,8 +212,8 @@ impl Drop for StartingChild {
             if process_ownership::observe_exit(pid).is_ok() {
                 signal_group(pid, libc::SIGKILL);
             }
-            let deadline = std::time::Instant::now() + Duration::from_millis(200);
-            while std::time::Instant::now() < deadline {
+            let deadline = self.cleanup_now() + Duration::from_millis(200);
+            while self.cleanup_now() < deadline {
                 match process_ownership::group_descendants(pid) {
                     Ok(members) if members.is_empty() => {
                         if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -205,7 +226,7 @@ impl Drop for StartingChild {
                     Err(_) => break,
                     _ => {}
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                self.cleanup_wait(Duration::from_millis(5));
             }
         }
     }
@@ -779,7 +800,54 @@ pub(crate) async fn test_child(owner: &Owner, coords_path: &Path) -> (StartingCh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // EOF releases each fixture even if a group signal is missing.
+    fn held_child(group: libc::pid_t) -> Child {
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(group)
+            .spawn()
+            .unwrap()
+    }
+
+    // The caller has already signalled the child or closed its input. Leave
+    // the exit event for the real ownership checks and the final reap.
+    fn wait_for_exit(child: &StartingChild) -> ExitStatus {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        // SAFETY: waitid writes one siginfo_t to the supplied storage.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.child.id() as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(result, 0, "waitid: {}", std::io::Error::last_os_error());
+        child.observed_exit().unwrap().unwrap()
+    }
+
+    pub(super) struct CleanupClock {
+        pub(super) now: std::time::Instant,
+        ticks: Arc<AtomicUsize>,
+        first_wait: Option<Box<dyn FnOnce() + Send + Sync>>,
+    }
+
+    impl CleanupClock {
+        pub(super) fn advance(&mut self, step: Duration) {
+            assert_eq!(step, Duration::from_millis(5));
+            assert!(self.ticks.fetch_add(1, Ordering::Relaxed) < 40);
+            if let Some(release) = self.first_wait.take() {
+                release();
+            }
+            self.now += step;
+        }
+    }
 
     fn fixture_owner(data: &Path, generation: &str) -> (GatewayRuntimeCoordsGuard, Owner) {
         let coords = RuntimeCoords {
@@ -1388,14 +1456,7 @@ mod tests {
         let mut unrelated =
             StartingChild::new(unrelated, None, &temp.path().join("unrelated.json")).unwrap();
         checked_signal(&entry.record, libc::SIGTERM).unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while process_ownership::observe_exit(entry.record.pid)
-            .unwrap()
-            .is_none()
-        {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        assert_eq!(wait_for_exit(&child).signal(), Some(libc::SIGTERM));
         #[cfg(target_os = "macos")]
         {
             // A new cleanup scan still refuses the now hidden birth identity.
@@ -1496,17 +1557,13 @@ mod tests {
         unrelated.ready();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_identity_preserves_its_record_while_other_groups_are_drained() {
+        let started = tokio::time::Instant::now();
         let temp = tempfile::tempdir().unwrap();
         let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
-        let foreign = Command::new("sleep")
-            .arg("60")
-            .process_group(0)
-            .spawn()
-            .unwrap();
         let mut foreign = StartingChild::new(
-            foreign,
+            held_child(0),
             Some(&owner),
             &temp.path().join("foreign-coords.json"),
         )
@@ -1514,9 +1571,18 @@ mod tests {
         let foreign_path = foreign.record.clone().unwrap();
         let mut record = read_record(&foreign_path).unwrap();
         record.process_start = "another-generation".into();
-        std::fs::write(&foreign_path, serde_json::to_vec(&record).unwrap()).unwrap();
-        let valid = Command::new("sleep")
-            .arg("60")
+        let foreign_bytes = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&foreign_path, &foreign_bytes).unwrap();
+
+        // Announce readiness after installing the TERM handler. Both paths
+        // wait for EOF, but only TERM followed by release gives status 42.
+        let valid = Command::new("sh")
+            .args([
+                "-c",
+                "trap 'read -r release; exit 42' TERM; printf R; read -r release; exit 1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
@@ -1526,15 +1592,45 @@ mod tests {
         let valid_pid = valid.child.id();
         let valid_birth = process_start(valid_pid).unwrap();
         let valid_path = valid.record.clone().unwrap();
-        let shutdown_error = shutdown_with_limits(
+        let mut ready = [0];
+        valid
+            .child
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(ready, [b'R']);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "fixture ran the shutdown clock"
+        );
+        let grace = Duration::from_millis(20);
+        let mut drain = std::pin::pin!(shutdown_with_limits(
             Some(owner.clone()),
-            Duration::from_millis(20),
+            grace,
             Duration::from_millis(500),
-        )
-        .await
-        .unwrap_err();
+        ));
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        assert!(valid_path.exists());
+        assert!(valid.observed_exit().unwrap().is_none());
+        assert_eq!(std::fs::read(&foreign_path).unwrap(), foreign_bytes);
+        drop(valid.child.stdin.take());
+        assert_eq!(wait_for_exit(&valid).code(), Some(42));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        tokio::time::advance(grace).await;
+        let shutdown_error = drain.await.unwrap_err();
+        assert_eq!(started.elapsed(), grace);
+        assert_eq!(
+            shutdown_error.to_string(),
+            format!(
+                "gateway owned group cleanup incomplete: validate managed runtime birth before capture: managed runtime {} birth differs or is a live legacy record; preserving ownership record",
+                foreign.child.id()
+            )
+        );
         assert!(foreign.child.try_wait().unwrap().is_none());
-        assert!(foreign_path.exists());
+        assert_eq!(std::fs::read(&foreign_path).unwrap(), foreign_bytes);
         assert!(
             !valid_path.exists(),
             "valid ownership record remains after cleanup: {shutdown_error:#}"
@@ -1582,76 +1678,63 @@ mod tests {
         assert!(refuse_unreconciled_groups(temp.path()).is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn early_start_exit_keeps_cleanup_ownership_until_the_group_is_empty() {
         for retained in [true, false] {
+            let started = tokio::time::Instant::now();
             let temp = tempfile::tempdir().unwrap();
             let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
-            let leader = Command::new("sleep")
-                .arg("60")
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            let mut leader =
-                StartingChild::new(leader, Some(&owner), &temp.path().join("child-coords.json"))
-                    .unwrap();
+            let mut leader = StartingChild::new(
+                held_child(0),
+                Some(&owner),
+                &temp.path().join("child-coords.json"),
+            )
+            .unwrap();
             let pid = leader.child.id();
             let birth = process_start(pid).unwrap();
             let record = leader.record.clone().unwrap();
             let record_bytes = std::fs::read(&record).unwrap();
             let mut helper = crate::api::server::HostHelperProcess {
                 name: "failed-start group helper",
-                child: Command::new("sleep")
-                    .arg("60")
-                    .process_group(pid as i32)
-                    .spawn()
-                    .unwrap(),
+                child: held_child(pid as i32),
                 executable: None,
             };
             let helper_pid = helper.child.id();
             let mut unrelated = crate::api::server::HostHelperProcess {
                 name: "unrelated failed-start fixture",
-                child: Command::new("sleep")
-                    .arg("60")
-                    .process_group(0)
-                    .spawn()
-                    .unwrap(),
+                child: held_child(0),
                 executable: None,
             };
             leader.child.kill().unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            let status = loop {
-                if let Some(status) = leader.observed_exit().unwrap() {
-                    break status;
-                }
-                assert!(tokio::time::Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            };
+            let status = wait_for_exit(&leader);
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
             assert!(helper.child.try_wait().unwrap().is_none());
             assert_eq!(leader.observed_exit().unwrap(), Some(status));
             assert_eq!(leader.observed_exit().unwrap(), Some(status));
+            assert_eq!(
+                started.elapsed(),
+                Duration::ZERO,
+                "leader exit ran the shutdown clock"
+            );
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let mut clock = CleanupClock {
+                now: started.into_std(),
+                ticks: ticks.clone(),
+                first_wait: None,
+            };
             if retained {
-                // Reap our direct helper concurrently so cleanup can prove an
-                // empty group while its exited leader still reserves the PID.
-                let (started, running) = std::sync::mpsc::channel();
-                let reaper = std::thread::spawn(move || {
-                    started.send(()).unwrap();
-                    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-                    while std::time::Instant::now() < deadline {
-                        if let Some(status) = helper.child.try_wait().unwrap() {
-                            return Some(status);
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    // The helper's guard owns fixture cleanup if group drain fails.
-                    None
-                });
-                running.recv().unwrap();
+                // Leave the helper unreaped through the first group scan.
+                // Drop must still own the record and the leader at that wait.
+                let path = record.clone();
+                clock.first_wait = Some(Box::new(move || {
+                    assert_eq!(std::fs::read(path).unwrap(), record_bytes);
+                    assert_eq!(process_ownership::observe_exit(pid).unwrap(), Some(status));
+                    // wait closes stdin, so a missing KILL gives a normal exit.
+                    assert_eq!(helper.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+                }));
+                leader.cleanup_clock = Some(clock);
                 drop(leader);
-                assert_eq!(
-                    reaper.join().unwrap().unwrap().signal(),
-                    Some(libc::SIGKILL)
-                );
+                assert_eq!(ticks.load(Ordering::Relaxed), 1);
                 assert!(!record.exists());
                 assert!(process_ownership::generation_gone(pid, &birth).unwrap());
                 assert!(process_ownership::group_descendants(pid)
@@ -1664,7 +1747,10 @@ mod tests {
                     leader.observed_exit().unwrap_err().raw_os_error(),
                     Some(libc::ECHILD)
                 );
+                leader.cleanup_clock = Some(clock);
                 drop(leader);
+                // A live helper consumes the full 200 ms in 5 ms steps.
+                assert_eq!(ticks.load(Ordering::Relaxed), 40);
                 assert!(helper.child.try_wait().unwrap().is_none());
                 assert_eq!(std::fs::read(&record).unwrap(), record_bytes);
                 assert!(refuse_unreconciled_groups(temp.path()).is_err());

@@ -152,6 +152,15 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices(
     data_dir: &FsPath,
     now: u64,
 ) -> anyhow::Result<BTreeMap<String, WalletPriceQuote>> {
+    fetch_wallet_prices_at(data_dir, now, WALLET_PRICE_API_URL).await
+}
+
+/// `fetch_wallet_prices` from `endpoint`.
+pub(in crate::api::gateway) async fn fetch_wallet_prices_at(
+    data_dir: &FsPath,
+    now: u64,
+    endpoint: &str,
+) -> anyhow::Result<BTreeMap<String, WalletPriceQuote>> {
     validate_wallet_price_source(data_dir)?;
     let ids = WALLET_PRICE_IDS
         .iter()
@@ -160,9 +169,11 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices(
         .join(",");
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(4))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("ElastOS-Wallet/0.2")
         .build()?;
-    let mut request = client.get(WALLET_PRICE_API_URL).query(&[
+    let mut request = client.get(endpoint).query(&[
         ("ids", ids.as_str()),
         ("vs_currencies", "usd"),
         ("include_24hr_change", "true"),
@@ -173,14 +184,33 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices(
             request = request.header("x-cg-demo-api-key", api_key);
         }
     }
-    let response = request.send().await?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        anyhow::bail!("price source returned {}: {}", status, body.trim());
-    }
-    let payload = response.json::<serde_json::Value>().await?;
+    let answer = async {
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!("price source returned {}: {}", status, body.trim());
+        }
+        Ok(response.json::<serde_json::Value>().await?)
+    };
+    let payload = owner_web_access(data_dir, endpoint, answer).await?;
     wallet_prices_from_coingecko_payload(&payload, now)
+}
+
+/// A page's outside request runs only while the owner's web access list names
+/// its address.
+pub(in crate::api::gateway) async fn owner_web_access<T>(
+    data_dir: &FsPath,
+    url: &str,
+    request: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return crate::carrier_www::while_allowed(data_dir, url, request).await;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (data_dir, url, request);
+        anyhow::bail!("Web access is unavailable on this system.")
+    }
 }
 
 pub(in crate::api::gateway) fn validate_wallet_price_source(
@@ -296,7 +326,7 @@ pub(in crate::api::gateway) fn upsert_wallet_price_http_request(
         WALLET_PRICE_HTTP_REQUEST_ID,
         WALLET_CAPSULE_ID,
         "Wallet requests market prices",
-        "Wallet wants approved HTTP access to CoinGecko for BTC, ELA, ETH, USDC, and USDT prices.",
+        "Wallet asks to fetch prices for BTC, ELA, ETH, USDC and USDT from api.coingecko.com.",
         WALLET_PRICE_HTTP_APPROVE_ACTION_ID,
         created_at,
     )?;

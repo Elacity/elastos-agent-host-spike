@@ -356,6 +356,13 @@ host_test_result() {
   grep -q "musl helper fence: started" "$log"
 }
 
+# SECONDS counts whole seconds of the wall clock. A one-second budget that starts just before
+# the next tick is used up at once, and the check then reads "missed" for "did not finish".
+at_second_start() {
+  local tick=$SECONDS
+  while [[ "$SECONDS" -eq "$tick" ]]; do sleep 0.01; done
+}
+
 if [[ "${1:-}" == "--self-test" ]]; then
   # Bash 3.2 rejects a negative substring offset. The removal form is what
   # both that bash and a current bash accept.
@@ -409,6 +416,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   status=0
   FENCE_LIMIT=1s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=0
   run_with_budget 30s "self-test sleep" sleep 30 >"$log" 2>&1 || status=$?
   if [[ "$status" -ne 123 ]] ||
@@ -426,6 +434,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   status=0
   FENCE_LIMIT=2s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=1
   run_with_budget 30s "self-test remaining" sleep 30 >"$log" 2>&1 || status=$?
   if [[ "$status" -ne 123 ]] ||
@@ -443,6 +452,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   status=0
   FENCE_LIMIT=1s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=0
   run_with_budget 30s "self-test group" bash -c 'sleep 30 & wait' >"$log" 2>&1 || status=$?
   elapsed=$SECONDS
@@ -492,6 +502,7 @@ PY
   status=0
   FENCE_LIMIT=2s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=0
   export MUSL_FENCE_GRACE_SECS=1
   run_with_budget 30s "self-test survivors" \

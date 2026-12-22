@@ -43,6 +43,7 @@ use url::form_urlencoded;
 
 #[path = "gateway_agents.rs"]
 mod gateway_agents;
+#[cfg(unix)]
 pub(in crate::api) use gateway_agents::finish_task_ended;
 pub(in crate::api) use gateway_agents::stop_agents_after_admin_lost;
 #[path = "gateway_assistant.rs"]
@@ -105,6 +106,9 @@ mod gateway_home_update;
 mod gateway_home_wallet_connector;
 #[path = "gateway_inbox.rs"]
 mod gateway_inbox;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "gateway_web_access.rs"]
+mod gateway_web_access;
 pub(in crate::api) use gateway_inbox::grant_answer_gate;
 #[cfg(unix)]
 #[cfg(test)]
@@ -128,6 +132,7 @@ pub(crate) use gateway_inspect_actions::deny_agent_plan_request;
 #[cfg(all(test, unix))]
 pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
 pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
+#[cfg(unix)]
 pub(crate) use gateway_inspect_actions::reconcile_lost_plan_receipts;
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan;
 #[cfg(all(test, unix))]
@@ -954,6 +959,12 @@ fn gateway_routes(
         .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
     #[cfg(unix)]
     let routes = routes.merge(key_routes.layer(Extension(key_tasks)));
+    // The System app still reads and saves through its original URL.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let save_www = post(gateway_home_system_www::save)
+        .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let save_www = post(|| async { StatusCode::NOT_IMPLEMENTED });
     routes
         .route(
             "/api/auth/sessions/refresh",
@@ -1258,14 +1269,32 @@ fn gateway_routes(
             "/api/apps/system/community/presence",
             get(system_community_presence_get).post(system_community_presence_update),
         )
-        .route("/api/apps/system/www-policy", {
+        .route("/api/apps/wallet/web-access", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let route = get(gateway_home_system_www::read)
-                .post(gateway_home_system_www::save)
+            let route = get(gateway_web_access::wallet_read)
+                .post(gateway_web_access::wallet_allow)
                 .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
                 .post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
+        .route("/api/apps/marketplace/web-access", {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let route = get(gateway_web_access::marketplace_read)
+                .post(gateway_web_access::marketplace_allow)
+                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
+                .post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
+        .route("/api/home/system/carrier-www", save_www.clone())
+        .route("/api/apps/system/www-policy", {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let route = save_www.get(gateway_home_system_www::read);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let route = save_www.get(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
         .route(

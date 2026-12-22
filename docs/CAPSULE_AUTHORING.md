@@ -35,8 +35,12 @@ reach those apps' authority. The target limits Home to delegation and gives each
 app a separate, revocable capability. The WASM Component authoring path runs in
 Wasmtime with memory and fuel limits and Runtime Bus hostcalls.
 
-Providers run as native operating-system processes with the Runtime user's
-rights. Only the model provider is partly confined. The trusted shell helper
+Providers run as native operating-system processes under the Runtime user's
+account. On macOS, and on Linux x86_64 and aarch64, Runtime starts the
+localhost, object, chain, DID, wallet and model providers and the local AI
+engine inside an operating-system box. Each box holds only the rights compiled
+into the signed Runtime. The other native providers, such as IPFS and WebSpace,
+still have the Runtime user's rights. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
@@ -405,6 +409,29 @@ SHA-256(domain bytes, one zero byte, CID text bytes). If the slot is missing,
 `run` gives the staging command. The staged slot supplies the bytes that run.
 Empty folders are not part of a bundle's name or its stored bytes. The stage
 receipt names each empty folder the walk dropped.
+
+### An app built from several parts
+
+A Bus v2 app can bring parts: core WebAssembly modules without imports, one
+file `modules/<name>.wasm` each, up to 2 MiB a part, 8 MiB together and 32
+parts. Build with the publisher key that will also sign the bundle:
+
+```bash
+elastos keys publisher
+elastos capsule build . --sign-key-file <the path it printed>
+elastos sign-bundle dist/bundle
+```
+
+The build writes a signed record into the app's program. It names each part
+and its SHA-256. Home checks it when `elastos stage-bundle` installs the app and
+at every start, and names the part it refuses: one that changed, is missing, is
+not in the record, or carries a damaged record or another publisher's. An app
+that comes with a Home release is checked at its starts; until then the
+release's own signature covers its files. The app reads its parts with
+`modules.inputs`, checks them, and runs one with `modules.instantiate`. A part
+runs on its app's fuel and memory, and ends when the app stops.
+[examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.
+
 Data capsules use an in-process preview; microVM `run` still uses the operator
 runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
 

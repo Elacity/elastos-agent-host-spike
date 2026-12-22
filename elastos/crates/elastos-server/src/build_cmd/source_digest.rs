@@ -21,14 +21,17 @@ const SOURCES: &[(&str, &[u8])] = sources![
     "elastos/crates/elastos-bundle-identity/src/windows_walk.rs",
     "elastos/crates/elastos-common/src/capsule_manifest_file.rs",
     "elastos/crates/elastos-common/src/manifest.rs",
+    "elastos/crates/elastos-module-record/src/lib.rs",
     "elastos/crates/elastos-server/src/build_cmd.rs",
     "elastos/crates/elastos-server/src/build_cmd/encode.rs",
     "elastos/crates/elastos-server/src/build_cmd/hermetic.rs",
     "elastos/crates/elastos-server/src/build_cmd/hermetic_vendor.rs",
+    "elastos/crates/elastos-server/src/build_cmd/modules.rs",
     "elastos/crates/elastos-server/src/build_cmd/source_digest.rs",
     "elastos/crates/elastos-server/src/bundle_admission.rs",
     "elastos/crates/elastos-server/src/component.rs",
     "elastos/crates/elastos-server/src/stage_cmd.rs",
+    "elastos/tools/componentize/src/sign.rs",
 ];
 
 /// SHA-256 over each file in order: path, NUL, content digest.

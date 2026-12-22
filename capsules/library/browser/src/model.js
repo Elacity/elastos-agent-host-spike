@@ -185,6 +185,8 @@ const LIBRARY_ERROR_TEXT = {
   unsupported: "This file can't be shared from here.",
   unavailable: "Sharing isn't available right now. Try again.",
   changed_since_publish: "This file changed after you shared it. Stop sharing it first, then share it again.",
+  copy_record_failed: "Home could not save the previous stored copy record.",
+  copy_record_unreadable: "Home could not read the previous publication. Save a copy under a new name to share it.",
   published_withdraw_first: "Stop sharing this file before deleting it.",
 };
 

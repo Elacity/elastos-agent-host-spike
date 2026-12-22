@@ -12,8 +12,8 @@ A PASS also needs a trace that the installed program itself was used for that ch
 was installed must be the one that was built. A result names a commit only when git itself says so, the same
 before the build, before the tests and after them.
 
-One run speaks for one system only. A check is closed when it passes on macOS and on Linux, for the same
-commit: scripts/v3-acceptance/combine.py puts the two results together.
+One run speaks for one system only. A check is closed when it passes on Mac ARM64, Linux ARM64 and Linux x86-64,
+for the same commit: scripts/v3-acceptance/combine.py puts the three results together.
 
 This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
 test saw goes only to the file named by --private, which CI may not use.
@@ -310,10 +310,11 @@ def main():
                   row["check"] for row in rows if row["state"] == "PASS"
                   and not commit.startswith("unknown") and not commit.endswith("-dirty")), "rows": rows}
     (options.out / "v3-acceptance.json").write_text(json.dumps(result, indent=2) + "\n")
-    lines = [f"{'check':<10} {'path':<38} {'state':<14} reason"]
-    system = {"Darwin": "Mac"}.get(os.uname().sysname, os.uname().sysname)
+    lines = [f"{'check':<10} {'path':<38} {'state':<20} reason"]
+    system = " ".join({"Darwin": "Mac", "arm64": "ARM64", "aarch64": "ARM64", "x86_64": "x86-64"}.get(word, word)
+                      for word in (os.uname().sysname, os.uname().machine))
     shown = {row["check"]: f"PASS on {system}" if row["state"] == "PASS" else row["state"] for row in rows}
-    lines += [f"{row['check']:<10} {row['path'] or '-':>2} {row['title']:<35} {shown[row['check']]:<14} {row['reason']}"
+    lines += [f"{row['check']:<10} {row['path'] or '-':>2} {row['title']:<35} {shown[row['check']]:<20} {row['reason']}"
               for row in rows]
     lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program on {system}; {count['FAIL']} fail, "
                  f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "

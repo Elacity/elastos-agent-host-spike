@@ -450,6 +450,11 @@
       "slice": 2
     },
     {
+      "file": "elastos/crates/elastos-server/src/audit_record.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/auth.rs",
       "name": "elacitylabs",
       "slice": 2
@@ -466,6 +471,11 @@
     },
     {
       "file": "elastos/crates/elastos-server/src/carrier.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/chain_web_access.rs",
       "name": "protected-content",
       "slice": 3
     },
