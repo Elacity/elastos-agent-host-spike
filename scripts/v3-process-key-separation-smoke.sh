@@ -69,6 +69,12 @@ def process(args, **options):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(child.pid, signal.SIGKILL)
         child.wait(timeout=5)
+        # On Linux each program has a group of its own. Stop what this test's
+        # own folder started, or it keeps the page's port.
+        for pid, _, command in tree():
+            if command.startswith(f"{options['cwd']}/"):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
 
 
 class Witness:
