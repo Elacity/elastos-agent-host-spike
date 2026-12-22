@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Decide whether a change must run the live macOS half of CC-2 (about 35 minutes).
 
+It only saves machine time; the nightly run always builds both halves, and the
+release check refuses an older record.
+
 It is skipped only when the change touches none of the inputs of a hermetic
 capsule build: the builder source compiled into elastos (the list in
 build_cmd/source_digest.rs, read at the base and at the head), the pins, the
@@ -31,8 +34,9 @@ FILES = frozenset({
     # How the program that runs the build is itself compiled.
     "elastos/.cargo/config.toml",
     "elastos/crates/elastos-server/Cargo.toml",
+    ".cargo/config.toml", "elastos/Cargo.toml", "elastos/crates/elastos-server/build.rs",
     # elastos init writes the starter app from these.
-    "elastos/crates/elastos-server/src/init.rs",
+    "elastos/crates/elastos-server/src/init.rs", "elastos/crates/elastos-server/src/init_cmd.rs",
     "elastos/tests/fixtures/components/bus-v2/Cargo.lock",
     "rust-toolchain.toml",
     "scripts/cc2-cross-os-cid-check.sh",

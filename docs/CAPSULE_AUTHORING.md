@@ -366,6 +366,9 @@ The bundle CID and Component SHA-256 should match for the same source on
 macOS and Linux x86_64. CI builds both halves live from the same commit and
 compares them directly: Linux on every change, macOS on an Intel Mac when the
 build code, the pins, the starter app or the check changes, and every night.
+The rule that chooses when the macOS half runs may miss an input. It only saves
+machine time; the nightly run always builds both halves, and the release check
+refuses an older record.
 
 macOS is proven live on Intel and recorded on Apple chips. GitHub's Apple chip
 runners cannot start a Linux virtual machine, so that half is a record,
