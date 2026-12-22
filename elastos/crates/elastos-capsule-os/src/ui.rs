@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn a_screen_has_one_picture_from_a_small_picture_file() {
-        let small = include_bytes!("../../elastos-frame-rules/tests/pictures/small.png");
+        let small = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x18\0\0\0\x1e\x08\x02\0\0\0crc.\0\0\0\0IENDcrc.";
         // Bytes after the picture's end change its length and nothing else.
         let png = |size| [&small[..], &vec![0; size - small.len()]].concat();
         assert!(fits_as_picture(&png(MAX_PICTURE_BYTES)));
