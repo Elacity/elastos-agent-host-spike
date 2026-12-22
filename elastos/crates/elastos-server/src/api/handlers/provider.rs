@@ -1365,13 +1365,25 @@ mod tests {
             let reached = provider.requests.lock().await.len();
             (reached, answer)
         }
+        // The list of `did_resource`. A name that is not there fails below,
+        // where the operations are served.
+        const EVERY_OPERATION: [&str; 8] = [
+            "get_did",
+            "resolve",
+            "sign_chat_message",
+            "verify",
+            "verify_did_recovery",
+            "get_nickname",
+            "set_nickname",
+            "get_persona_did",
+        ];
         let env = crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV;
         for started_by_home in [false, true] {
             match started_by_home {
                 true => std::env::set_var(env, "did:key:home"),
                 false => std::env::remove_var(env),
             }
-            for op in crate::provider_resource::DID_OPERATIONS {
+            for op in EVERY_OPERATION {
                 for granted in ["localhost://did/*", "elastos://did/*"] {
                     for (kind, passed_on) in
                         [(SessionType::Capsule, false), (SessionType::Shell, true)]
