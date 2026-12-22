@@ -26,8 +26,7 @@ impl Developer {
         for folder in ["home", "tmp"] {
             fs::create_dir(root.path().join(folder)).unwrap();
         }
-        let wat = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
-            .replace("\"host\"", "\"elastos:bus/ui@2.0.0\"");
+        let wat = include_str!("../../../tests/fixtures/components/v2-preview-app.wat");
         fs::write(
             bundle.join("app.component.wasm"),
             wat::parse_str(wat).unwrap(),

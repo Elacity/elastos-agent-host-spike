@@ -330,38 +330,9 @@ mod tests {
     use std::fs;
     use tower::ServiceExt;
 
-    // Reuse the Bus v2 fixture's ABI. Present a button, composer and toggle in
-    // turn, advancing only on the corresponding stream event. The label and
-    // action point to "g" at 128, the plain span at 160 and block at 192.
     fn guest() -> Vec<u8> {
-        let wat = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
-            .replace("\"host\"", "\"elastos:bus/ui@2.0.0\"");
-        let prefix = wat.split_once("(func $step").unwrap().0;
-        let suffix = wat.split_once("(core instance $guest-i").unwrap().1;
-        wat::parse_str(format!(
-            r#"{prefix}
-        (data (i32.const 160) "\00\00\00\00\80\00\00\00\01")
-        (data (i32.const 204) "\a0\00\00\00\01")
-        (func $wait (result i32) global.get $set i32.const 4 i32.shl i32.const 2 i32.or)
-        (func $read-next
-          global.get $events i32.const 8 i32.const 1 call $read drop
-          global.get $events global.get $set call $join)
-        (func $show (param $kind i32) (result i32) (local $code i32)
-          call $read-next
-          i32.const 192 local.get $kind i32.store8
-          i32.const 192 i32.const 1 i32.const 256 call $present local.set $code
-          local.get $code i32.const 15 i32.and i32.const 2 i32.eq if call $wait return end
-          local.get $code i32.const 4 i32.shr_u call $park)
-        (func (export "run") (param i32) (result i32)
-          local.get 0 global.set $events call $new global.set $set i32.const 7 call $show)
-        (func (export "callback") (param i32 i32 i32) (result i32)
-          local.get 0 i32.const 2 i32.ne if call $wait return end
-          i32.const 8 i32.load8_u i32.const 4 i32.eq if call $read-next call $wait return end
-          i32.const 8 i32.load8_u i32.const 6 i32.eq if i32.const 8 call $show return end
-          i32.const 8 i32.load8_u i32.const 7 i32.eq if i32.const 11 call $show return end
-          i32.const 8 i32.load8_u i32.const 10 i32.eq if i32.const 7 call $show return end
-          call $finish))
-        (core instance $guest-i{suffix}"#
+        wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-preview-app.wat"
         ))
         .unwrap()
     }
