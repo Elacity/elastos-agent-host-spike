@@ -1514,6 +1514,10 @@ pub(crate) fn admit_entrypoint_records(
             }
             Err(_) => return Err(part(name, PartRefusal::BadFile)),
         }
+        // The rule of a run, so nobody installs an app whose part never could.
+        if elastos_compute::providers::check_part(bytes).is_err() {
+            return Err(part(name, PartRefusal::BadFile));
+        }
     }
     // The record inside is the app's record, so a second one is refused even
     // when its bytes are the same.

@@ -779,12 +779,8 @@ fn module_record(
     if is_app {
         // Home's own question about the app and every part in it, so nobody
         // signs what Home then refuses.
-        let app = crate::bundle_admission::admit_module_record(bundle, key.did())
+        crate::bundle_admission::admit_module_record(bundle, key.did())
             .map_err(|refusal| SignBundleError::Record(refusal.to_string()))?;
-        for (name, part) in app.iter().flat_map(|app| app.parts()) {
-            elastos_compute::providers::check_part(part)
-                .map_err(|why| SignBundleError::Record(format!("the part {name}: {why}")))?;
-        }
     }
     Ok(step)
 }
@@ -1696,7 +1692,7 @@ mod tests {
             (
                 &with_empty,
                 Some(empty.bytes),
-                "invalid memory, alloc or run export",
+                "is not a file an app can load",
             ),
             (&plain, Some(part.bytes), "\"part\""),
             (&bare, Some(part.bytes), "\"part\""),
