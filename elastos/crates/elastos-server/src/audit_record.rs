@@ -32,7 +32,7 @@ const SCOPE: &str = "docs/security-audit/SCOPE.json";
 const TRUSTED: &str = "elastos/trusted-code.json";
 /// The digest of the file lists in SCOPE.json, sorted, in the order of [`SURFACES`].
 /// Only a deliberate change here can take a file out of the review.
-const REVIEWED: &str = "658f7a58ef3b53585a29ffa7a403145106c4d26f0ff29c0ff982a3284eab61a1";
+const REVIEWED: &str = "2d59ad04e8a984cbf852e4136f31a34eaa217ba45fc4abe2b07e1041616545ae";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -653,14 +653,15 @@ fn coverage(
          server/src/release_closure server/src/installed_release server/src/provider_install
          server/src/bundle_revocation server/src/api/gateway_home_publisher_trust
          server/src/provider_claims server/src/stage_cmd
-         server/src/agent_admission server/src/runtime.rs server/src/loader_census",
+         server/src/agent_admission server/src/runtime.rs server/src/loader_census
+         server/src/app_catalog server/src/app_install",
         "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
          compute/src/providers/component/worker.rs server/src/server_infra
          server/src/confine_helper",
         "module-record/ elastos/tests/fixtures/module-record-guest/",
-        "server/src/enclave/ server/src/home_key_custody",
+        "server/src/enclave/ server/src/home_key_custody server/src/api/gateway_guest_saves",
         "protected-content- server/src/protected_content_ server/src/access_gate
-         server/src/runtime.rs",
+         server/src/runtime.rs compute/src/providers/component/access.rs",
         "identity/ auth/ runtime/src/capability/ runtime/src/session/ runtime/src/auth
          server/src/auth server/src/home_audit server/src/audit_record server/src/crypto server/src/signature_envelope
          server/src/update server/src/api/auth_ server/src/api/middleware
