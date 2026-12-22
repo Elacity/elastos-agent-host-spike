@@ -25,6 +25,7 @@ const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
 const TARGET: &str = "wasm32-unknown-unknown";
 
+#[derive(Default)]
 pub struct BuildOptions {
     pub dir: PathBuf,
     pub out: Option<PathBuf>,
@@ -45,6 +46,40 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
         out.display()
     );
     Ok(())
+}
+
+/// Build again over an earlier build of the same app. The old bundle moves
+/// aside first and comes back when the new build fails.
+pub fn run_replacing(options: BuildOptions) -> anyhow::Result<()> {
+    let dir = options.dir.canonicalize()?;
+    let out = match &options.out {
+        Some(out) => out.clone(),
+        None => dir.join("dist/bundle"),
+    };
+    if !out.try_exists()? {
+        return run_with_options(options);
+    }
+    let name = checked_entry(&dir)?.0.name;
+    let earlier = elastos_common::capsule_manifest_file::read(&out.join("capsule.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CapsuleManifest>(&bytes).ok());
+    anyhow::ensure!(
+        !is_symlink(&out)? && earlier.is_some_and(|earlier| earlier.name == name),
+        "{} is not an earlier build of '{name}', so --replace leaves it as it is",
+        out.display()
+    );
+    let out = out.canonicalize()?;
+    let parent = out
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing bundle parent"))?;
+    let aside = tempfile::tempdir_in(parent)?;
+    let kept = aside.path().join("bundle");
+    std::fs::rename(&out, &kept)?;
+    let built = run_with_options(options);
+    if built.is_err() {
+        std::fs::rename(&kept, &out)?;
+    }
+    built
 }
 
 pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
@@ -267,7 +302,10 @@ fn checked_bundle_path(dir: &Path, out: &Path) -> anyhow::Result<(PathBuf, PathB
         anyhow::bail!("choose a bundle directory outside the capsule or use dist/bundle");
     }
     if dest.try_exists()? {
-        anyhow::bail!("bundle directory {} already exists", out.display());
+        anyhow::bail!(
+            "bundle directory {} already exists; add --replace to build this app again",
+            out.display()
+        );
     }
     Ok((root, relative.to_owned()))
 }
@@ -1541,6 +1579,33 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             fs::remove_file(dir.join("Cargo.toml")).unwrap();
             assert!(build().unwrap_err().to_string().contains("already exists"));
         });
+    }
+
+    #[test]
+    fn replace_keeps_a_foreign_folder_and_restores_the_earlier_build_on_failure() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("hello");
+        elastos_server::init::init_bus2_capsule_in(temp.path(), "hello").unwrap();
+        // Without a Cargo.toml every build of this project fails.
+        fs::remove_file(dir.join("Cargo.toml")).unwrap();
+        let out = dir.join("dist/bundle");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("notes.txt"), "mine").unwrap();
+        let replace = || {
+            super::run_replacing(super::BuildOptions {
+                dir: dir.clone(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(replace().contains("not an earlier build of 'hello'"));
+        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
+        fs::copy(dir.join("capsule.json"), out.join("capsule.json")).unwrap();
+        assert!(!replace().contains("not an earlier build"));
+        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_dir(dir.join("dist")).unwrap().count(), 1);
     }
 
     #[cfg(target_os = "macos")]

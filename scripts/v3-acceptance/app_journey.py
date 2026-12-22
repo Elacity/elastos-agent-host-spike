@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """CC-1: a developer makes an app with the installed `elastos` only, and uses it in a preview.
 
-create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse.
-path-11 runs `preview` and `refusals` beside an installed Home. On its own, with nothing but one program:
+create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse, and a
+second round after a change. path-11 runs the same steps beside an installed Home. On its own, with nothing but one program:
 
   python3 scripts/v3-acceptance/app_journey.py path/to/elastos
 
@@ -48,9 +48,9 @@ class Program:
     def __init__(self, elastos, env, used=lambda what: None):
         self.elastos, self.env, self.used = str(elastos), env, used
 
-    def command(self, project, *args, env=None):
+    def command(self, project, *args, env=None, stdin=""):
         done = subprocess.run([self.elastos, *map(str, args)], cwd=project, env=dict(self.env, **(env or {})),
-                              capture_output=True, text=True, errors="replace", timeout=LIMIT)
+                              input=stdin, capture_output=True, text=True, errors="replace", timeout=LIMIT)
         self.used(" ".join(map(str, args[:2])))
         assert done.returncode >= 0 and "panicked at" not in done.stderr, f"{args[:2]} crashed: {one_line(done.stderr)}"
         return done.returncode, done.stdout, done.stderr
@@ -150,9 +150,8 @@ def preview(program, project, data, built, signed):
     try:
         with Preview(program, project) as shown:
             meta = json.loads(shown.ask("/api/dev/meta", sec_fetch_site="same-origin")[1])
-            component = project / "dist/bundle" / f"{meta['app_name']}.component.wasm"
-            for name, want in (("bundle_cid", built["bundle_cid"]), ("signer_did", signed["signer_did"]),
-                               ("component_sha256", sha(component.read_bytes()))):
+            for name, want in (("bundle_cid", signed["cid"]), ("signer_did", signed["signer_did"]),
+                               ("component_sha256", built["component_sha256"])):
                 assert meta[name] == want, f"the preview shows another {name}: {meta[name]}"
             for name in ("bundle_cid", "signer_did", "app_name", "loader_sha256", "loader_verified"):
                 assert shown.said[name] == meta[name], f"`capsule dev --json` and its page differ in {name}"
@@ -194,28 +193,61 @@ def refusals(program, project, other_home):
     refused(program, project, "bundle_signature_names_another_cid")
     component.write_bytes(bytes_)
     other_home.mkdir()
+    record = project / "dist/bundle/record.json"
+    mine = record.read_bytes()
+    record.unlink()  # another person does not have this record; `sign` would refuse to keep it for them
     program.run(project, "capsule", "sign", env={"HOME": str(other_home), "XDG_DATA_HOME": str(other_home / "data")})
     refused(program, project, "bundle_signature_not_accepted")
+    record.write_bytes(mine)
     signature.write_bytes(good)
 
 
-def record_refusal(program, project, data):
-    """An app whose built-in record names other bytes is refused, also when its signature is right.
-
-    False when this program cannot build an app with a record."""
-    if "--sign-key-file" not in program.run(project, "capsule", "build", "--help"):
-        return False
-    program.run(project, "capsule", "build", "--sign-key-file", data / "publisher/signing.key")
+def change(program, project):
+    """The developer's next round: change the source, build again, sign again, and see the new screen."""
+    source = project / "src/lib.rs"
+    source.write_text(source.read_text().replace('"Starter"', '"Second version"'))
+    code, _, err = program.command(project, "capsule", "build")
+    assert code != 0 and "--replace" in err, f"a second build did not name the option it needs: {one_line(err)}"
+    program.run(project, "capsule", "build", "--replace")
+    refused(program, project, "bundle_signature_names_another_cid")
     program.run(project, "capsule", "sign")
     with Preview(program, project) as shown:
-        shown.screen("Starter")
+        shown.screen("Second version", "Presses: 0")
         shown.stop()
-    component = next((project / "dist/bundle").glob("*.component.wasm"))
-    component.chmod(0o644)
-    with component.open("ab") as out:
-        out.write(b"\x00\x05\x04demo")  # one more valid section, after the record was made
+
+
+def record_refusal(program, project, data):
+    """A program that changed after its signed record was made is refused, also when the bundle's signature is right.
+
+    The record lies beside the program (`capsule sign`), or inside it (`capsule build --sign-key-file`). False when this
+    program cannot put one inside."""
+    key, bundle = data / "publisher/signing.key", project / "dist/bundle"
+
+    def change_after_record():
+        component = next(bundle.glob("*.component.wasm"))
+        component.chmod(0o644)
+        with component.open("ab") as out:
+            out.write(b"\x00\x05\x04demo")  # one more valid section
+        code, _, err = program.command(project, "capsule", "sign")
+        assert code != 0 and "does not verify" in err, f"`capsule sign` signed a changed program: {one_line(err)}"
+        cid = json.loads(program.run(project, "stage-bundle", bundle))["cid"]
+        made = json.loads(program.run(project, "sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", key,
+                                      stdin=cid))
+        (project / "dist/bundle.sig.json").write_text(
+            json.dumps(dict(made, schema="elastos.capsule.bundle-signature/v1", cid=cid)))
+        refused(program, project, "bundle_record_hash_mismatch")
+
+    assert (bundle / "record.json").is_file(), "`capsule sign` wrote no record of the program"
+    change_after_record()
+    if "--sign-key-file" not in program.run(project, "capsule", "build", "--help"):
+        return False
+    program.run(project, "capsule", "build", "--replace", "--sign-key-file", key)
     program.run(project, "capsule", "sign")
-    refused(program, project, "bundle_record_hash_mismatch")
+    assert not (bundle / "record.json").exists(), "a program with its record inside got a second one"
+    with Preview(program, project) as shown:
+        shown.screen("Presses: 0")
+        shown.stop()
+    change_after_record()
     return True
 
 
@@ -239,13 +271,14 @@ def main(source):
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
         preview(program, project, data, built, signed)
         refusals(program, project, folder / "someone-else")
+        change(program, project)
         record = record_refusal(program, project, data)
         took = time.monotonic() - began
         assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     print(f"app journey PASS in {took:.0f} s on {os.uname().sysname} {os.uname().machine}: create, build, sign, preview, "
-          f"use, stop, and the refusals{'' if record else ' (this program has no app records yet)'}; "
+          f"use, change, stop, and the refusals{'' if record else ' (this program puts no record inside an app yet)'}; "
           f"{'with the crates of this machine' if offline else 'from an empty crate cache'}")
 
 

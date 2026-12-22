@@ -183,6 +183,7 @@ fn preview_refuses_unsigned_changed_and_foreign_apps() {
     fs::remove_file(&extra).unwrap();
 
     // Somebody else's key signs the same app; this person's key stays trusted.
+    fs::remove_file(developer.path("app/dist/bundle/record.json")).unwrap();
     fs::rename(developer.path("home"), developer.path("mine")).unwrap();
     fs::create_dir(developer.path("home")).unwrap();
     developer.sign();

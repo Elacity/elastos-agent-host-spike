@@ -15,14 +15,16 @@ async function start() {
     banner.textContent = "Loader verification failed. Restart the preview.";
     return;
   }
-  const { bundle_cid, signer_did, capsule_id, csrf_token } = meta;
-  if (![bundle_cid, signer_did, capsule_id, csrf_token].every(
+  const { app_name, bundle_cid, signer_did, capsule_id, csrf_token } = meta;
+  if (![app_name, bundle_cid, signer_did, capsule_id, csrf_token].every(
     value => typeof value === "string" && value.length > 0,
   )) {
     banner.textContent = "The preview session is incomplete. Restart the preview.";
     return;
   }
+  document.title = app_name + " (preview)";
   banner.textContent = [
+    app_name + ", a preview on this computer only",
     "Loader verified",
     "Bundle " + bundle_cid,
     "Signer " + signer_did,

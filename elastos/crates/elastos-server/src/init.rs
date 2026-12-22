@@ -135,8 +135,13 @@ const BUS2_NEXT_STEPS: &str = "  elastos capsule build
   elastos capsule dev
 
 build makes the app, sign signs it with your own key, and dev opens it in your
-browser. Press Ctrl-C to stop the preview. Your app is src/lib.rs: change it,
-then run the three elastos commands again.
+browser. Press Ctrl-C there to stop the preview.
+
+Your app is src/lib.rs. After you change it, run:
+
+  elastos capsule build --replace
+  elastos capsule sign
+  elastos capsule dev
 
 The first build downloads a few Rust packages. The app format is still a draft:
 if a later ElastOS refuses this project, make a new one and copy src/lib.rs

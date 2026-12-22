@@ -15,7 +15,7 @@ with Case("CC-1", "CC-2", "KIT-1") as case:
         if not home.has_command("capsule", "dev"):
             raise NotConnected("a new app can be created and built, but the preview command that CC-1 also promises "
                                "does not exist")
-        built = json.loads(home.build_app(project, "--json"))
+        built = json.loads(home.build_app(project, "--replace", "--json"))
         program = app_journey.Program(home.elastos, home.env, home.used)
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
         # In the preview: no Home is needed, and the Home beside it stays as it is.
@@ -33,11 +33,12 @@ with Case("CC-1", "CC-2", "KIT-1") as case:
         screen = home.frame(launched.json["id"], "Starter")
         home.press(launched.json["id"], "increment", screen["revision"])
         home.frame(launched.json["id"], "Presses: 1")
+        app_journey.change(program, project)
         took = time.monotonic() - began
         assert took < 600, f"the journey took {took:.0f} s; the limit is 10 minutes"
         if not app_journey.record_refusal(program, project, home.data):
-            raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app with a changed "
-                               "built-in record cannot be tried, because this program builds none (KIT-2)")
+            raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app whose "
+                               "built-in record was changed cannot be tried, because this program builds none (KIT-2)")
         proven(f"with only the installed program, a new app was created, built, signed, previewed, installed and used "
                f"in {took:.0f} s; the preview refused an unsigned app, a changed app, another person's app and an app "
                "with a changed record")
