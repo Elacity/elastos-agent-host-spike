@@ -106,6 +106,8 @@ class Preview:
             frame, seen = json.loads(body), body.decode()
             if frame["revision"] > after and all(text in seen for text in wanted):
                 return frame
+            log = (self.tmp.parent / f"{self.tmp.name}.log").read_text(errors="replace")
+            assert "run ended" not in log, f"the app stopped by itself: {one_line(log[log.index('run ended'):])}"
             time.sleep(0.1)
         raise TimeoutError(f"the preview never showed {wanted}: {one_line(seen)}")
 

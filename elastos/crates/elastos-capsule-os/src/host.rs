@@ -168,6 +168,8 @@ pub trait Bus {
         input: &'a [u8],
     ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a;
 
+    /// The app's own clock. It starts at 0 and moves only while the app sleeps,
+    /// so it is neither the time of day nor a way to measure work.
     fn now_ms(&self) -> u64;
     fn random_fill(&mut self, len: u32) -> Vec<u8>;
     fn runtime_info(&self) -> RuntimeInfo;

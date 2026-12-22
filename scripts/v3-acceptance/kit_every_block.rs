@@ -84,7 +84,7 @@ impl App for EveryBlock {
             Event::Pressed(action) if action == "nested" => {
                 // The calls that need no permission all answer.
                 let known = home.runtime_info().abi.len() + home.identity_context().capsule.len();
-                assert!(known > 0 && home.now_ms() > 0 && home.random_fill(4).len() == 4);
+                assert!(known > 0 && home.now_ms() == 0 && home.random_fill(4).len() == 4);
                 // The preview has no items, so a permission is refused, not a crash.
                 let asked = home.request_grant("localhost://Users/self/x", &["read"], "test").await;
                 self.last = format!("asked, {}", if asked.is_err() { "refused" } else { "granted" });
