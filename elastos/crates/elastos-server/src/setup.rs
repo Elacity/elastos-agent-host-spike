@@ -6802,6 +6802,26 @@ fn note_browser_closure_judgment(path: &Path) {
     if let Ok(mut reads) = BROWSER_CLOSURE_JUDGMENTS.lock() {
         reads.push(path.to_path_buf());
     }
+    let action = DURING_BROWSER_CHECK.lock().unwrap().remove(path);
+    if let Some(action) = action {
+        action();
+    }
+}
+
+#[cfg(all(unix, test))]
+type DuringCheck = Box<dyn FnOnce() + Send>;
+
+#[cfg(all(unix, test))]
+static DURING_BROWSER_CHECK: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, DuringCheck>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Run `action` once inside the next full check of an app in this Home, after
+/// the check recorded its inputs and before it compares them.
+#[cfg(all(unix, test))]
+pub(crate) fn during_next_browser_check(data: &Path, action: impl FnOnce() + Send + 'static) {
+    let data = fs::canonicalize(data).unwrap();
+    let mut actions = DURING_BROWSER_CHECK.lock().unwrap();
+    actions.insert(data, Box::new(action));
 }
 
 /// Count full signed closure judgments under `root`, excluding digest comparisons.

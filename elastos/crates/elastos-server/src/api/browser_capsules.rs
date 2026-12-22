@@ -1494,12 +1494,12 @@ mod tests {
             .is_empty());
     }
 
-    /// The System app opens while Home saves sign-in state again and again, as
-    /// after a restart, when the person signs in and their windows reopen.
+    /// The System app opens while Home saves sign-in state, as after a restart,
+    /// when the person signs in and their windows reopen. The save happens
+    /// inside the check of the page, so no timing decides this test.
     #[cfg(unix)]
-    #[test]
-    fn installed_system_page_opens_while_home_saves_sign_in_state() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn installed_system_page_opens_while_home_saves_sign_in_state() {
         use tower::ServiceExt;
 
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/system");
@@ -1530,43 +1530,26 @@ mod tests {
             let page = router.clone().oneshot(request).await.unwrap();
             let status = page.status();
             let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
-            (status, body.unwrap_or_default())
+            (status, body.unwrap())
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        // Without a save the page opens, so a refusal below is about the saves.
-        let good = (StatusCode::OK, axum::body::Bytes::from(expected));
-        assert_eq!(runtime.block_on(page()), good);
-        let (stop, saves) = (AtomicBool::new(false), AtomicUsize::new(0));
-        let (asked, refused) = std::thread::scope(|scope| {
-            let saver = scope.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    fs::write(auth.join(".auth-state.tmp"), b"{}").unwrap();
-                    fs::rename(auth.join(".auth-state.tmp"), auth.join("auth-state.json")).unwrap();
-                    saves.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-            let requests = async {
-                let (mut asked, mut refused) = (0, 0);
-                // Keep asking until enough saves have happened, on any disk.
-                while (asked < 20 || saves.load(Ordering::Relaxed) < 20) && !saver.is_finished() {
-                    asked += 1;
-                    if page().await != good {
-                        refused += 1;
-                    }
-                }
-                (asked, refused)
-            };
-            let counts = runtime.block_on(requests);
-            stop.store(true, Ordering::Relaxed);
-            counts
+        let state = auth.join("auth-state.json");
+        let saved = state.clone();
+        crate::setup::during_next_browser_check(&home.data, move || {
+            // Home saves by writing a temporary file and renaming it.
+            fs::write(saved.with_extension("tmp"), b"{}").unwrap();
+            fs::rename(saved.with_extension("tmp"), saved).unwrap();
         });
+        let during = page().await;
+        assert!(state.exists(), "no save happened inside the check");
+        let good = (StatusCode::OK, axum::body::Bytes::from(expected));
+        // Without a save the page opens, so a refusal above is about the save.
+        assert_eq!(page().await, good);
         assert_eq!(
-            refused, 0,
-            "Home refused its System page {refused} of {asked} times"
+            during.0,
+            StatusCode::OK,
+            "a save during the check refused the page"
         );
+        assert_eq!(during, good);
     }
 
     /// Asset reads of an unchanged signed app reuse its signed closure judgment.
