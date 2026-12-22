@@ -263,7 +263,81 @@ fn current_process_child_pids() -> Vec<u32> {
     children
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Asks macOS itself. Every app launch runs this, and starting `ps` for the
+/// list and once more for each child cost tens of milliseconds.
+#[cfg(target_os = "macos")]
+fn current_process_child_pids() -> Vec<u32> {
+    let mut children: Vec<libc::pid_t> = vec![0; 32];
+    let found = loop {
+        let room = children.len();
+        // SAFETY: the buffer is writable for the size given with it, and any
+        // integer is a valid pid_t.
+        let found = unsafe {
+            libc::proc_listchildpids(
+                libc::getpid(),
+                children.as_mut_ptr().cast(),
+                std::mem::size_of_val(children.as_slice()) as libc::c_int,
+            )
+        };
+        match usize::try_from(found) {
+            // A full buffer may have left some out.
+            Ok(found) if found >= room => children.resize(room * 2, 0),
+            Ok(found) => break found,
+            Err(_) => return Vec::new(),
+        }
+    };
+    children.truncate(found);
+    let mut children: Vec<u32> = children
+        .into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .collect();
+    children.sort_unstable();
+    children.dedup();
+    children
+}
+
+/// The arguments `pid` was started with, joined as `ps` shows them. `None` for
+/// a process that has ended.
+#[cfg(target_os = "macos")]
+fn process_command_line(pid: u32) -> Option<String> {
+    let mut query = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        libc::pid_t::try_from(pid).ok()?,
+    ];
+    // The most a process can be started with, so nothing is cut off.
+    // SAFETY: sysconf takes and returns integers.
+    let mut size = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) }).ok()?;
+    let mut bytes = vec![0_u8; size];
+    // SAFETY: the query holds three integers, and the buffer is writable for
+    // the size given with it. No new value is set.
+    let answer = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            query.len() as libc::c_uint,
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if answer != 0 {
+        return None;
+    }
+    // The number of arguments, the program's path, zeros, then each argument.
+    let (count, rest) = bytes.get(..size)?.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|byte| *byte == 0)?..];
+    let rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
+    let arguments: Vec<_> = rest
+        .split(|byte| *byte == 0)
+        .take(count)
+        .map(String::from_utf8_lossy)
+        .collect();
+    Some(arguments.join(" "))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn current_process_child_pids() -> Vec<u32> {
     let parent_pid = std::process::id();
     let Ok(output) = std::process::Command::new("ps")
@@ -305,7 +379,15 @@ fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
         .any(|entry| entry == format!("ELASTOS_RUNTIME_KIND={runtime_kind}").as_bytes())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
+    let _ = runtime_kind;
+    process_command_line(pid).is_some_and(|command| {
+        command.contains("elastos") && command.contains(" serve ") && command.contains(" --addr ")
+    })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
     let _ = runtime_kind;
     let Ok(output) = std::process::Command::new("ps")
@@ -2012,6 +2094,143 @@ fn reserve_managed_chat_addr() -> std::io::Result<String> {
 mod tests {
     use super::*;
     use axum::{routing::get, Json, Router};
+
+    /// A child that waits on its input, with `arguments` on its command line.
+    #[cfg(target_os = "macos")]
+    fn waiting_child(arguments: &[&str]) -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .args(arguments)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    const LEFTOVER: &[&str] = &["elastos", "serve", "--addr", "127.0.0.1:0"];
+
+    /// The stop looks at every child of its process. Each proof therefore runs
+    /// alone in a process of its own, away from the children of other tests.
+    #[cfg(target_os = "macos")]
+    fn alone(name: &str, proof: impl FnOnce()) {
+        const ALONE: &str = "ELASTOS_TEST_SIBLINGS_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return proof();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("runtime_control::tests::{name}"),
+                "--nocapture",
+            ])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_leftover_runtime_is_stopped_and_other_children_are_left_alone() {
+        use std::os::unix::process::ExitStatusExt as _;
+        alone(
+            "a_leftover_runtime_is_stopped_and_other_children_are_left_alone",
+            || {
+                let mut leftover = waiting_child(LEFTOVER);
+                let mut kept = waiting_child(LEFTOVER);
+                let mut helper = waiting_child(&["elastos", "provider", "--addr", "x"]);
+                let mut other = waiting_child(&["something", "serve", "--addr", "x"]);
+                terminate_sibling_managed_runtime_children(RUNTIME_KIND_MANAGED_HOME, kept.id())
+                    .unwrap();
+                assert_eq!(leftover.wait().unwrap().signal(), Some(libc::SIGTERM));
+                for child in [&mut kept, &mut helper, &mut other] {
+                    assert!(child.try_wait().unwrap().is_none());
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                }
+            },
+        );
+    }
+
+    /// `ps` is what this replaced, so it says what the answer must be. More
+    /// children than the first buffer holds.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_names_the_same_children_and_command_lines_as_ps() {
+        alone(
+            "macos_names_the_same_children_and_command_lines_as_ps",
+            || {
+                let mut children: Vec<_> = (0..40)
+                    .map(|n| waiting_child(&["elastos", "two words", "", &n.to_string()]))
+                    .collect();
+                let mut pids: Vec<u32> = children.iter().map(|child| child.id()).collect();
+                pids.sort_unstable();
+                assert_eq!(current_process_child_pids(), pids);
+                for pid in &pids {
+                    let ps = std::process::Command::new("ps")
+                        .args(["-ww", "-p", &pid.to_string(), "-o", "ppid=,command="])
+                        .output()
+                        .unwrap();
+                    let ps = String::from_utf8(ps.stdout).unwrap();
+                    let (parent, command) = ps.trim().split_once(' ').unwrap();
+                    assert_eq!(parent, std::process::id().to_string());
+                    assert_eq!(process_command_line(*pid).as_deref(), Some(command));
+                }
+                for child in &mut children {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                }
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_that_ends_while_it_is_looked_at_is_no_match_and_no_error() {
+        alone(
+            "a_child_that_ends_while_it_is_looked_at_is_no_match_and_no_error",
+            || {
+                // Ended after the list was made: first not yet collected, so
+                // still listed, then gone.
+                let mut child = waiting_child(LEFTOVER);
+                let pid = child.id();
+                assert_eq!(current_process_child_pids(), [pid]);
+                assert!(process_env_contains_runtime_kind(
+                    pid,
+                    RUNTIME_KIND_MANAGED_HOME
+                ));
+                child.kill().unwrap();
+                while process_command_line(pid).is_some() {
+                    std::thread::yield_now();
+                }
+                assert_eq!(current_process_child_pids(), [pid]);
+                terminate_sibling_managed_runtime_children(RUNTIME_KIND_MANAGED_HOME, 0).unwrap();
+                child.wait().unwrap();
+                assert_eq!(process_command_line(pid), None);
+
+                // Ending in the very moment it is read: the whole line or
+                // nothing, never a part of it.
+                for _ in 0..50 {
+                    let mut child = waiting_child(LEFTOVER);
+                    let pid = child.id();
+                    let whole = process_command_line(pid).unwrap();
+                    let ending = std::thread::spawn(move || {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                    });
+                    while let Some(command) = process_command_line(pid) {
+                        assert_eq!(command, whole);
+                    }
+                    ending.join().unwrap();
+                }
+            },
+        );
+    }
 
     // A Runtime on a Jetson is ready after 49-79 s; every managed start waits
     // RUNTIME_READY_TIMEOUT for it, and stops waiting once that budget is spent.
