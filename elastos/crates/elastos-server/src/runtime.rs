@@ -423,7 +423,7 @@ enum FolderIdentity {
     // Keep the bounded walk until the signer is known. Its sidecar and
     // entrypoint must come from the same snapshot, even on a receipt hit.
     Walk(LabCid, CheckedBundle),
-    /// The signed CID and the app's part files.
+    /// The signed CID, the app's part files and its `record.json`.
     #[cfg(unix)]
     Archive(String, Vec<(String, Vec<u8>)>),
 }
@@ -5177,14 +5177,20 @@ impl Runtime {
                 };
                 match (&admitted_bytes, publisher) {
                     (Some(bytes), Some(did)) => {
-                        let files = files.iter();
-                        bundle_admission::app_parts(
-                            files.map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
-                        )
-                        .and_then(|parts| {
-                            bundle_admission::admit_entrypoint_records(bytes, None, parts, did)
-                        })
-                        .map_err(refused)?
+                        let files = || {
+                            let files = files.iter();
+                            files.map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                        };
+                        let record = files()
+                            .find(|(path, _)| *path == bundle_admission::MODULE_RECORD_FILE)
+                            .map(|(_, bytes)| bytes);
+                        bundle_admission::app_parts(files())
+                            .and_then(|parts| {
+                                bundle_admission::admit_entrypoint_records(
+                                    bytes, record, parts, did,
+                                )
+                            })
+                            .map_err(refused)?
                     }
                     _ => None,
                 }

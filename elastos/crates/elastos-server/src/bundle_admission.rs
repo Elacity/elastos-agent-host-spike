@@ -1265,7 +1265,7 @@ pub(crate) fn admit_staged_provider(
 }
 
 /// Bundle path of the module record.
-const MODULE_RECORD_FILE: &str = "record.json";
+pub(crate) const MODULE_RECORD_FILE: &str = "record.json";
 
 fn provides_is_carrier(provides: &str) -> bool {
     provides == "elastos://carrier" || provides == "elastos://carrier/*"
@@ -1372,16 +1372,25 @@ pub(crate) fn refuse_unsigned_parts(bundle: &CheckedBundle) -> Option<BundleRefu
     })
 }
 
+/// Who the record inside `binary` says made it. Nothing is verified yet, so a
+/// record over the size limit is not parsed.
+fn claimed_creator(binary: &[u8]) -> Option<String> {
+    let (_, record) = elastos_module_record::split_module_record(binary).ok()?;
+    if record.len() > elastos_module_record::MAX_RECORD_BYTES {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_slice(record).ok()?;
+    Some(record.get("creator_did")?.as_str()?.to_string())
+}
+
 /// The part that makes a refused bundle differ from its own record, if one
 /// does. The creator is the one the record claims, so this only finds words
 /// for a refusal that already stands. It admits nothing.
 pub(crate) fn changed_part(bundle: &CheckedBundle) -> Option<BundleRefusal> {
     let manifest = record_manifest(bundle.entry(MANIFEST_FILE)).ok()?;
     let binary = bundle.entry(&manifest.entrypoint)?;
-    let (_, record) = elastos_module_record::split_module_record(binary).ok()?;
-    let record: serde_json::Value = serde_json::from_slice(record).ok()?;
-    let creator = record.get("creator_did")?.as_str()?;
-    admit_module_record(bundle, creator)
+    let creator = claimed_creator(binary)?;
+    admit_module_record(bundle, &creator)
         .err()
         .filter(|refusal| matches!(refusal, BundleRefusal::Part { .. }))
 }
@@ -3121,6 +3130,36 @@ pub(crate) mod tests {
             let result = check_records(&bytes, None);
             let reason = format!("{reason} in elastos.module.v1");
             assert_eq!(result, Err(BundleRefusal::RecordUnparsed(reason)));
+        }
+    }
+
+    /// Dropping the size check in `claimed_creator` parses the second record.
+    #[test]
+    fn an_unverified_record_over_the_limit_is_not_parsed() {
+        let named = |room: usize| {
+            let mut record = br#"{"creator_did":"did:key:someone"}"#.to_vec();
+            record.resize(room, b' ');
+            claimed_creator(&embed_record(record_component(), &record))
+        };
+        let limit = elastos_module_record::MAX_RECORD_BYTES;
+        assert_eq!(named(limit).as_deref(), Some("did:key:someone"));
+        assert_eq!(named(limit + 1), None);
+    }
+
+    /// A program that cannot be parsed to its end is refused at admission,
+    /// with a record and without one.
+    #[test]
+    fn a_program_that_does_not_parse_is_refused() {
+        let component = record_component();
+        let record = signed_record(&component, "demo", &key(27));
+        let embedded = embed_record(component.clone(), &record);
+        for broken in [
+            &b"\0asm"[..],
+            &component[..component.len() - 1],
+            &embedded[..embedded.len() - record.len()],
+        ] {
+            let result = check_records(broken, None);
+            assert!(matches!(result, Err(BundleRefusal::NotAComponent(_))));
         }
     }
 
