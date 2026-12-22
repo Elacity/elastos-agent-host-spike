@@ -44,7 +44,7 @@ pub(crate) async fn tell_v2_grant_revoked(
     session_id: &str,
     token: &elastos_runtime::capability::CapabilityToken,
 ) {
-    let Ok(encoded) = token.to_base64() else {
+    let Ok(encoded) = crate::app_grant_id::id_for_app(token) else {
         return;
     };
     let id = elastos_common::CapsuleId::new(session_id);
@@ -274,7 +274,13 @@ pub async fn request_status(
         elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
             Ok(Json(RequestStatusOutput {
                 status: "granted".to_string(),
-                token: Some(token.to_base64().unwrap_or_default()),
+                // A session here is no person's app, so its grant names nobody
+                // and it holds the grant as it is. One that did name somebody
+                // would leave sealed, as an app gets it.
+                token: Some(match token.principal_did() {
+                    None => token.to_base64().unwrap_or_default(),
+                    Some(_) => crate::app_grant_id::id_for_app(token).unwrap_or_default(),
+                }),
                 reason: None,
             }))
         }
@@ -558,7 +564,7 @@ async fn guest_still_holds(
     let Some(guests) = guests else {
         return false;
     };
-    let Ok(encoded) = token.to_base64() else {
+    let Ok(encoded) = crate::app_grant_id::id_for_app(token) else {
         return false;
     };
     guests.guest_holds_grant(&elastos_common::CapsuleId::new(session_id), &encoded)
@@ -2720,7 +2726,7 @@ mod tests {
             .grant_request(&id, token.clone(), GrantDuration::Once)
             .await
             .unwrap();
-        let encoded = token.to_base64().unwrap();
+        let encoded = crate::app_grant_id::id_for_app(&token).unwrap();
         guests
             .testing_hold_grant(&handle.id, &encoded, "localhost://Public/note.txt", "read")
             .await;
@@ -3116,7 +3122,7 @@ mod tests {
             .grant_request(&id, token.clone(), GrantDuration::Session)
             .await
             .unwrap();
-        let encoded = token.to_base64().unwrap();
+        let encoded = crate::app_grant_id::id_for_app(&token).unwrap();
         guests
             .testing_hold_grant(&handle.id, &encoded, "localhost://Public/note.txt", "read")
             .await;
