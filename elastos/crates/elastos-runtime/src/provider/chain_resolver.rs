@@ -1242,7 +1242,7 @@ mod tests {
             assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
             // One caller is held up while it chooses, and another withdraws
             // meanwhile. The helper that is running afterwards must answer.
-            arm_slow_choice();
+            super::super::arm_slow_choice();
             let (held_up, other) = tokio::join!(
                 started.bridge.end_chain_requests(),
                 started.bridge.end_chain_requests()
