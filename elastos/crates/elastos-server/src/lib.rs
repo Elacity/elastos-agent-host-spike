@@ -10,6 +10,7 @@ pub(crate) mod agent_record_audit;
 pub(crate) mod agent_signing_key;
 pub(crate) mod agents;
 pub mod api;
+pub(crate) mod app_grant_id;
 pub mod audit_record;
 pub mod auth;
 pub(crate) mod auth_state_files;
