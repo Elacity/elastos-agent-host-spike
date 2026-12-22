@@ -1494,6 +1494,81 @@ mod tests {
             .is_empty());
     }
 
+    /// The System app opens while Home saves sign-in state again and again, as
+    /// after a restart, when the person signs in and their windows reopen.
+    #[cfg(unix)]
+    #[test]
+    fn installed_system_page_opens_while_home_saves_sign_in_state() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/system");
+        let archive = crate::setup::tests::pack_tree(&source, "pkg");
+        let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+            "system", archive,
+        );
+        let auth = home.data.join("ElastOS/System/Auth");
+        fs::create_dir_all(&auth).unwrap();
+        let expected = fs::read(source.join("browser/index.html")).unwrap();
+        let router = crate::api::gateway::gateway_router(GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Default::default(),
+            cache_dir: home.data.join("cache"),
+            data_dir: home.data.clone(),
+        });
+        let page = || async {
+            let request = axum::http::Request::get("/apps/system/")
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let page = router.clone().oneshot(request).await.unwrap();
+            let status = page.status();
+            let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
+            (status, body.unwrap_or_default())
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Without a save the page opens, so a refusal below is about the saves.
+        let good = (StatusCode::OK, axum::body::Bytes::from(expected));
+        assert_eq!(runtime.block_on(page()), good);
+        let (stop, saves) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let (asked, refused) = std::thread::scope(|scope| {
+            let saver = scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    fs::write(auth.join(".auth-state.tmp"), b"{}").unwrap();
+                    fs::rename(auth.join(".auth-state.tmp"), auth.join("auth-state.json")).unwrap();
+                    saves.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let requests = async {
+                let (mut asked, mut refused) = (0, 0);
+                // Keep asking until enough saves have happened, on any disk.
+                while (asked < 20 || saves.load(Ordering::Relaxed) < 20) && !saver.is_finished() {
+                    asked += 1;
+                    if page().await != good {
+                        refused += 1;
+                    }
+                }
+                (asked, refused)
+            };
+            let counts = runtime.block_on(requests);
+            stop.store(true, Ordering::Relaxed);
+            counts
+        });
+        assert_eq!(
+            refused, 0,
+            "Home refused its System page {refused} of {asked} times"
+        );
+    }
+
     /// Asset reads of an unchanged signed app reuse its signed closure judgment.
     /// The snapshot is cached once stamps leave the current coarse tick.
     #[cfg(unix)]

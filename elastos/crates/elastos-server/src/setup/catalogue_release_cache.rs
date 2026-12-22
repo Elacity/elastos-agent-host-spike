@@ -46,6 +46,22 @@ impl From<fs::Metadata> for FileState {
 }
 
 impl FileState {
+    /// The same folder with the same owner and access. Home writes its own files
+    /// in some folders above an input, which changes their times and nothing the
+    /// check depends on. Every file the check reads keeps its full state.
+    pub(super) fn same_folder(old: &Option<Self>, now: &Option<Self>) -> bool {
+        match (old, now) {
+            (Some(old), Some(now)) => {
+                old.dev == now.dev
+                    && old.ino == now.ino
+                    && old.uid == now.uid
+                    && old.mode == now.mode
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// The stamp still falls in the current one-second tick.
     ///
     /// A same-size write on a one-second filesystem, or during a coarse Linux
@@ -84,17 +100,18 @@ impl ReleaseKey {
     }
 
     pub(super) fn is_current(&self) -> bool {
+        let publisher = publisher_release_head_path(&self.data);
         self.inputs.iter().all(|(path, state)| {
             let Some(current) = file_state(path) else {
                 return false;
             };
             // Runtime creates its start lock and coordinates in the Home root
-            // while the shell loads. Bind that directory by identity and access
-            // mode. Each release input below it keeps its full stamp.
-            if path == &self.data {
-                return matches!((state, current), (Some(old), Some(now))
-                    if old.dev == now.dev && old.ino == now.ino
-                        && old.uid == now.uid && old.mode == now.mode);
+            // while the shell loads, and saves wallet, library and publisher
+            // files in the folders above the publisher's release. Bind those
+            // folders by identity and access mode. Each release input below
+            // them keeps its full stamp.
+            if path.starts_with(&self.data) && path != &publisher && publisher.starts_with(path) {
+                return FileState::same_folder(state, &current);
             }
             current == *state
         })
