@@ -732,6 +732,96 @@ fn a_component_is_refused_on_every_install_and_start_route() {
     }
 }
 
+/// An app the release does not list, from a publisher the owner approved. The
+/// approval row is written as Home writes it after the owner's passkey.
+#[test]
+fn an_approved_publishers_app_is_held_to_the_same_checks() {
+    let home = Home::new();
+    let maker = SigningKey::from_bytes(&[45; 32]);
+    let write_app = |folder: &str, name: &str, requires: Value| {
+        let folder = home.root().join(folder);
+        for (path, bytes) in app(name, &[]) {
+            let bytes = if path == "capsule.json" {
+                let mut manifest: Value = serde_json::from_slice(&bytes).unwrap();
+                manifest["requires"] = requires.clone();
+                serde_json::to_vec(&manifest).unwrap()
+            } else {
+                bytes
+            };
+            write(&folder.join(path), &bytes, 0o600);
+        }
+        let cid = elastos_server::stage_cmd::bundle_cid(&folder).unwrap();
+        (folder, cid)
+    };
+    let stage = |(folder, cid): &(PathBuf, String), key: &SigningKey| {
+        let signature = home.root().join("guest.sig.json");
+        write(&signature, &home.signature(cid, key), 0o600);
+        home.spawn(&args([
+            "stage-bundle",
+            folder.to_str().unwrap(),
+            "--signature",
+            signature.to_str().unwrap(),
+        ]))
+        .finish(|| false)
+    };
+
+    let part = write_app("offered-part", "guest-part", json!([]));
+    refused(
+        stage(&part, &maker),
+        "stage, before the owner approved the publisher",
+        &["bundle_signature_not_accepted"],
+    );
+    let config = home.data.join("config.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    let approved = format!(
+        "{before}\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1\n",
+        elastos_server::crypto::encode_signing_key_did(&maker),
+        elastos_server::publisher_key::fingerprint(&maker.verifying_key()),
+    );
+    write(&config, approved.as_bytes(), 0o600);
+    let (ok, text) = stage(&part, &maker);
+    assert!(ok, "the approved publisher's app did not stage:\n{text}");
+    let requires = json!([{"name": "guest-part", "kind": "capsule", "cid": part.1}]);
+    let guest = write_app("offered-guest", "guest", requires);
+    let (ok, text) = stage(&guest, &maker);
+    assert!(ok, "the approved publisher's app did not stage:\n{text}");
+
+    let run = || {
+        home.spawn(&args(["run", "--bundle", &guest.1]))
+            .finish(|| false)
+    };
+    let (ok, text) = run();
+    assert!(ok && text.contains("guest"), "it did not run:\n{text}");
+    let slot = |cid: &str| home.data.join("capsules/by-cid").join(cid);
+    with_change(&slot(&guest.1).join("app.component.wasm"), flip, || {
+        refused(run(), "run, changed byte", &["bundle_cid_mismatch"])
+    });
+    with_change(&slot(&part.1), remove, || {
+        refused(run(), "run, missing dependency", &["bundle_missing"]);
+    });
+
+    // The release keeps its names, and a trusted key alone is no approval.
+    refused(
+        stage(&write_app("posing", "member", json!([])), &maker),
+        "stage, a name of the release",
+        &["bundle_not_release_row"],
+    );
+    refused(
+        stage(
+            &write_app("unlisted", "unlisted", json!([])),
+            &home.stranger,
+        ),
+        "stage, a trusted key outside the release",
+        &["bundle_not_release_row"],
+    );
+    write(&config, before.as_bytes(), 0o600);
+    refused(
+        run(),
+        "run, approval withdrawn",
+        &["bundle_signature_not_accepted"],
+    );
+}
+
 /// A page served from its installed folder: the control is its own bytes over
 /// HTTP, and a refused page is never answered.
 #[test]

@@ -2504,6 +2504,12 @@ mod verified_bundle {
                     (None, Some(signed)) => CapsuleSource::Supplied(signed),
                     (None, None) => return Err(BundleRefusal::Unsigned),
                 };
+                let pins = match &accepted {
+                    Some(root) => {
+                        bundle_admission::release_for_root(pins, trust.0, &root.signer_did, bundle)
+                    }
+                    None => pins,
+                };
                 let policy = AdmissionPolicy::ClosureNode(ClosureNode(pins, trust.1, ()));
                 let node = admit_capsule(store, source, policy, budget, store).await?;
                 node.into_bundle()
@@ -5699,6 +5705,13 @@ impl Runtime {
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
+        };
+        // What the root answers to, everything it pins answers to.
+        #[cfg(unix)]
+        let ctx = {
+            let (signer, name) = (&accepted.signer_did, &admitted.manifest().name);
+            let release = bundle_admission::release_for_app(ctx.1, view.0, signer, name);
+            (view, release)
         };
         // For content, what its program may read while it runs: the files
         // this walk has just read, held for the launch. A content whose

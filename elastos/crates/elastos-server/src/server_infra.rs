@@ -15137,6 +15137,21 @@ fn main() {
             );
             installed.push(binary);
         }
+        // A release that ships ipfs-provider ships the kubo it starts.
+        if external.contains_key("ipfs-provider") {
+            let kubo = b"#!/bin/sh\nexit 1\n";
+            crate::test_support::write_from_child(&bin_dir.join("kubo"), kubo, 0o700);
+            external.insert(
+                "kubo".to_string(),
+                serde_json::json!({
+                    "install_path": "bin/kubo",
+                    "platforms": {(elastos_server::setup::detect_platform()): {
+                        "install_path": "bin/kubo",
+                        "checksum": format!("sha256:{}", hex::encode(Sha256::digest(kubo)))
+                    }}
+                }),
+            );
+        }
         let components = serde_json::to_vec(&serde_json::json!({
             "external": external, "capsules": {}, "profiles": {}
         }))

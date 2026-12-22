@@ -13226,6 +13226,82 @@ mod release_by_cid {
         assert_eq!(run.await.err().unwrap().code(), "bundle_not_release_row");
     }
 
+    /// The owner's approval of a publisher covers that publisher's own apps in
+    /// a Home with a signed release. It does not cover a name the release uses,
+    /// and a key that is only trusted still vouches through the release alone.
+    #[tokio::test]
+    async fn an_approved_publishers_app_starts_beside_a_release() {
+        let (publisher, maker) = (key(71), key(72));
+        let quiet = quiet_component();
+        let fixture = release(&[(program("anchor"), &quiet)]);
+        let data = &fixture.data;
+        let runtime = runtime_refusing_unsigned(data, &[&publisher]).await;
+        let sources = tempfile::tempdir().unwrap();
+        let folder = |name: &str, requires: Value| {
+            let folder = sources.path().join(name);
+            let mut manifest = program(name);
+            manifest["requires"] = requires;
+            fs::create_dir_all(&folder).unwrap();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            fs::write(folder.join("capsule.json"), bytes).unwrap();
+            fs::write(folder.join(ENTRYPOINT), &quiet).unwrap();
+            folder
+        };
+        let stage = async |folder: &Path, signer: &SigningKey| {
+            let cid = bundle_cid(folder).unwrap();
+            let signature = sources.path().join(format!("{cid}.sig.json"));
+            fs::write(&signature, signed(&cid, signer)).unwrap();
+            let staged = stage_bundle(&runtime, data, folder, &signature).await;
+            staged
+                .map(|staged| staged.cid)
+                .map_err(|error| error.code())
+        };
+        let start = async |cid: &str| {
+            let run = runtime.run_by_bundle(data, cid, vec![], None).await;
+            run.map(|(handle, _)| handle.manifest.name.clone())
+                .map_err(|error| error.code())
+        };
+
+        let part = folder("guest-part", json!([]));
+        assert_eq!(
+            stage(&part, &maker).await,
+            Err("bundle_signature_not_accepted")
+        );
+        write_approved_publishers_config(data, &[&maker]);
+        let part = stage(&part, &maker).await.unwrap();
+        let requires = json!([{"name": "guest-part", "kind": "capsule", "cid": part}]);
+        let guest = stage(&folder("guest", requires), &maker).await.unwrap();
+        assert_eq!(start(&guest).await.as_deref(), Ok("guest"));
+
+        // Its dependency is checked as its own bytes are.
+        let file = bundle_slot(data, &part.parse().unwrap()).join(ENTRYPOINT);
+        let writable = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600);
+        fs::set_permissions(&file, writable).unwrap();
+        let kept = fs::read(&file).unwrap();
+        fs::write(&file, [&kept[..], b"\0"].concat()).unwrap();
+        assert_eq!(start(&guest).await, Err("bundle_cid_mismatch"));
+        fs::write(&file, kept).unwrap();
+        start(&guest).await.unwrap();
+
+        // The release keeps its own names, and a trusted key is no approval.
+        let named = folder("anchor", json!([]));
+        assert_eq!(stage(&named, &maker).await, Err("bundle_not_release_row"));
+        let planted = rows::sign_slot(data, &named, &maker);
+        assert_eq!(start(&planted).await, Err("bundle_not_release_row"));
+        let foreign = folder("foreign", json!([]));
+        assert_eq!(
+            stage(&foreign, &publisher).await,
+            Err("bundle_not_release_row")
+        );
+
+        write_approved_publishers_config(data, &[]);
+        assert_eq!(
+            start(&guest).await,
+            Err("bundle_signature_not_accepted"),
+            "the approval was withdrawn"
+        );
+    }
+
     // Manifest, entrypoint and two receipts per member.
     #[tokio::test]
     async fn content_keeps_the_walked_page_and_core() {

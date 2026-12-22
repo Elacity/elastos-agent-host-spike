@@ -598,6 +598,40 @@ pub(crate) fn signed_bundle<'a>(
     Ok(SignedBundle { bundle, accepted })
 }
 
+/// The release a signed root answers to. A provider always answers to it. An
+/// app does unless [`release_for_app`] finds the owner's approval.
+#[cfg(unix)]
+pub(crate) fn release_for_root<'p>(
+    pins: Option<&'p crate::capsule_record::ReleasePins>,
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    root: &CheckedBundle,
+) -> Option<&'p crate::capsule_record::ReleasePins> {
+    if root.manifest_role() == "provider" {
+        return pins;
+    }
+    release_for_app(pins, verifier, signer_did, root.manifest_name())
+}
+
+/// The release an app, and everything it pins, answers to. A release judges
+/// every app that carries one of its names, and every app signed by a key this
+/// Home only trusts. The owner's approval of a publisher covers that
+/// publisher's own apps: one the release does not name is judged alone, by its
+/// signature, revocations, manifest and CID pins, as in a Home with no release.
+#[cfg(unix)]
+pub(crate) fn release_for_app<'p>(
+    pins: Option<&'p crate::capsule_record::ReleasePins>,
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    name: &str,
+) -> Option<&'p crate::capsule_record::ReleasePins> {
+    pins.filter(|pins| {
+        pins.component(name).is_some()
+            || !crate::crypto::decode_did_key(signer_did)
+                .is_ok_and(|key| signer_fingerprint_is_approved(verifier, signer_did, &key))
+    })
+}
+
 /// The key a signer whose own key does not decode is checked against: real
 /// key material, so that step is one Ed25519 check like the two a decoded
 /// key's signature gets.
@@ -1483,12 +1517,12 @@ async fn admit_stored_bundle(
     if trust.0.trusted_key_count() == 0 && trust.0.approved_publishers().is_empty() {
         return Err(BundleRefusal::TrustSetEmpty);
     }
-    let Some(pins) = pins else {
-        return staged_without_release(signed, trust, budget, store).await;
-    };
     let bundle = signed.bundle();
     let accepted = signed.accepted();
     let name = bundle.manifest_name();
+    let Some(pins) = release_for_root(pins, trust.0, &accepted.signer_did, bundle) else {
+        return staged_without_release(signed, trust, budget, store).await;
+    };
     let record =
         match bind_release_member(pins, name, &bundle.cid().to_string(), &accepted.signer_did)? {
             Some(record) => record,
