@@ -35,7 +35,9 @@ export function bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyS
       if (error.status === 503) {
         status.textContent = "Home could not save the www policy. Check Home storage and try again.";
       } else {
-        status.textContent = error.status === 400 || error.status === 413
+        status.textContent = error.status === 422
+          ? "Home can use 16 publisher addresses. Remove one first."
+          : error.status === 400 || error.status === 413
           ? "Use up to 64 exact host names without paths or ports."
           : "Could not confirm the change. Check your admin passkey and try again.";
       }

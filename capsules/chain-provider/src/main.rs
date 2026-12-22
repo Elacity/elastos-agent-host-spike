@@ -247,6 +247,9 @@ fn build_http_client(
 ) -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .use_preconfigured_tls(tls_config)
+        // Runtime allowed the configured address, not one an answer names.
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(timeout)
         .build()
         .expect("chain-provider HTTP client should initialize")
@@ -274,6 +277,17 @@ struct ChainProvider {
     /// tests can shorten them.
     rights_read_budget: Duration,
     rights_read_request_timeout: Duration,
+}
+
+fn published_routes(networks: &[ChainNetwork]) -> Vec<Value> {
+    let publish = |n: &ChainNetwork| {
+        let url = n.rpc_url.trim().trim_end_matches('/');
+        (!url.is_empty()).then(|| {
+            json!({"network_id":n.id, "kind":n.kind,
+            "source":{"kind":"network"}, "index":0, "url":url})
+        })
+    };
+    networks.iter().filter_map(publish).collect()
 }
 
 impl ChainProvider {
@@ -673,6 +687,7 @@ impl ChainProvider {
             "provider": "chain",
             "protocol_version": "1.0",
             "network_count": self.networks.len(),
+            "routes": published_routes(&self.networks),
         }))
     }
 

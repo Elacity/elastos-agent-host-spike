@@ -3038,6 +3038,8 @@ mod tests {
         let child = sync_managed_child(&parent.data);
         let resolve = crate::installed_release::verified_managed_home_capsule_parent;
         assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert_eq!(crate::chain_web_access::owner_home(&child), parent.data);
 
         let foreign = sign_managed_provider_home();
         assert!(
@@ -3054,6 +3056,8 @@ mod tests {
             resolve(&child).is_err(),
             "child projects the previous release"
         );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert_eq!(crate::chain_web_access::owner_home(&child), child);
         assert_eq!(sync_managed_child(&parent.data), child);
         assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
 

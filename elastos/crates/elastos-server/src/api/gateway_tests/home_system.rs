@@ -21319,6 +21319,357 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web1_https_owner_journey() -> anyhow::Result<()> {
+    use crate::carrier::{live_source_bootstrap_ticket as fetch, tests::web1_publisher};
+    use crate::carrier_www::{recent_refusals, WwwRefusal::PolicyUnavailable};
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut source = web1_publisher(home).await;
+    assert_eq!(fetch(home, &source).await, None);
+    // A missing ticket alone could also mean that TLS or DNS failed.
+    let (_, reason, _) = recent_refusals(home)
+        .into_iter()
+        .find(|(host, _, _)| host == "localhost")
+        .expect("missing refusal for the publisher");
+    assert_eq!(reason, PolicyUnavailable);
+    assert_eq!(reason.to_string(), "carrier_www_unavailable");
+    save_web1_hosts(home).await?;
+    assert_eq!(
+        fetch(home, &source).await.as_ref(),
+        Some(&source.connect_ticket)
+    );
+    let publisher = std::mem::replace(
+        &mut source.publisher_node_id,
+        iroh::SecretKey::from_bytes(&[6; 32]).public().to_string(),
+    );
+    assert_eq!(fetch(home, &source).await, None);
+    source.publisher_node_id = publisher;
+    let path = home.join("carrier/web-gateway-policy.sig.json");
+    let intact = std::fs::read(&path)?;
+    let mut policy: crate::signature_envelope::EnvelopeV1 = serde_json::from_slice(&intact)?;
+    let sig = &mut policy.signatures[0].sig;
+    sig.replace_range(..1, if sig.starts_with('0') { "1" } else { "0" });
+    std::fs::write(&path, serde_json::to_vec(&policy)?)?;
+    assert_eq!(fetch(home, &source).await, None);
+    assert_eq!(
+        crate::carrier::web_gateway_policy::load_from_data_dir(home)
+            .unwrap_err()
+            .to_string(),
+        "The web gateway signature is invalid."
+    );
+    std::fs::write(&path, intact)?;
+    assert_eq!(
+        fetch(home, &source).await.as_ref(),
+        Some(&source.connect_ticket)
+    );
+    // With no list at all, the owner's save alone makes the source reachable.
+    // The unsigned section that is still in config.toml changes nothing.
+    std::fs::remove_file(&path)?;
+    assert_eq!(fetch(home, &source).await, None);
+    let mut trusted = crate::sources::TrustedSourcesConfig::empty();
+    trusted.sources.push(source.clone());
+    crate::sources::save_trusted_sources(home, &trusted)?;
+    crate::carrier_www::set_policy(home, true, Some(vec!["localhost".into()]))?;
+    assert_eq!(fetch(home, &source).await, Some(source.connect_ticket));
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn web1_owner_sets_exact_hosts() -> anyhow::Result<()> {
+    save_web1_hosts(tempfile::tempdir()?.path()).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn save_web1_hosts(home: &std::path::Path) -> anyhow::Result<()> {
+    use crate::carrier_www::{check_allowed, WwwRefusal::*};
+    const PATH: &str = "/api/home/system/carrier-www";
+    let app = gateway_router(test_state(home));
+    let token = &passkey_authority(home).system_token;
+    let guest = passkey_authority_with_name_role(
+        home,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let post = async |key: &str, body| ai_provider_raw(&app, "POST", PATH, key, Some(body)).await.0;
+    let mut on = json!({"enabled":true,"allowed_hosts":["LocalHost"]});
+    assert_eq!(post(token, on.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(
+            token,
+            json!({"enabled":true,"allowed_hosts":["a".repeat(65536)]})
+        )
+        .await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let sign = |key: &str, body: &Value| {
+        json!(step_up_token_for_app_context(
+            home,
+            "system",
+            key,
+            "system.www.set",
+            body
+        ))
+    };
+    let mut other = on.clone();
+    other["step_up_token"] = sign(&guest.system_token, &on);
+    assert_eq!(
+        post(&guest.system_token, other).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!home.join("carrier/www-policy.json").exists());
+    let url = url::Url::parse("https://localhost/")?;
+    assert_eq!(check_allowed(home, &url), Err(PolicyUnavailable));
+    on["step_up_token"] = sign(token, &on);
+    assert_eq!(post(token, on.clone()).await, StatusCode::OK);
+    assert_eq!(post(token, on).await, StatusCode::FORBIDDEN);
+    check_allowed(home, &url)?;
+    assert_eq!(
+        check_allowed(home, &url::Url::parse("https://sub.localhost")?),
+        Err(HostNotAllowed)
+    );
+    Ok(())
+}
+
+/// The Allow button in Wallet and Marketplace: Home names the hosts, and only an
+/// owner's passkey adds exactly those.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()> {
+    use crate::carrier_www::{allows_host, get_policy, set_policy};
+    const WALLET: &str = "/api/apps/wallet/web-access";
+    const MARKET: &str = "/api/apps/marketplace/web-access";
+    const PRICES: &str = "api.coingecko.com";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let owner = passkey_authority(home);
+    let role = crate::auth::RuntimePrincipalRole::Guest;
+    let guest = passkey_authority_with_name_role(home, Some("Guest"), role);
+    let token = |who: &TestPasskeyAuthority, app: &str| {
+        projection_launch_token_for_authority_context(home, app, who)
+    };
+    let owner_wallet = token(&owner, WALLET_CAPSULE_ID);
+    let owner_marketplace = token(&owner, MARKETPLACE_CAPSULE_ID);
+    let guest_wallet = token(&guest, WALLET_CAPSULE_ID);
+    let read = async |path, token: &str| home_test_get_json(&app, path, token, "null").await;
+    let (_, none) = read(WALLET, &owner_wallet).await;
+    assert_eq!(none, json!({"needs":[],"can_allow":true}));
+    store_wallet_price_http_policy(home, "owner", 1)?;
+    MARKET_DIRECTORY.store_policy(home, "owner", 1)?;
+    let prices = json!([{"host":PRICES,"purpose":"prices"}]);
+    let (_, seen) = read(WALLET, &owner_wallet).await;
+    assert_eq!(seen, json!({"needs":prices,"can_allow":true}));
+    let (_, seen) = read(WALLET, &guest_wallet).await;
+    assert_eq!(seen, json!({"needs":prices,"can_allow":false}));
+    let (_, market) = read(MARKET, &owner_marketplace).await;
+    assert_eq!(market["needs"][0]["purpose"], "items");
+    assert_ne!(market["needs"][0]["host"], PRICES);
+    // A publisher's address is asked for only after Home refused it.
+    const PUBLISHER: &str = "publisher.example";
+    const INCOMPLETE: &str = "incomplete.example";
+    // This publisher's incomplete entry shares its host with the items.
+    let shared = market["needs"][0]["host"].as_str().unwrap();
+    elastos_identity::load_or_create_did(home)?;
+    let node = iroh::SecretKey::from_bytes(&[46; 32]).public().to_string();
+    let mut trusted = crate::sources::TrustedSourcesConfig::empty();
+    for (name, host, node) in [
+        ("Whole", PUBLISHER, node.as_str()),
+        ("Part", INCOMPLETE, ""),
+        ("Shared", shared, ""),
+    ] {
+        trusted.sources.push(serde_json::from_value(json!({
+            "name":name, "gateways":[format!("https://{host}/")], "publisher_node_id":node
+        }))?);
+    }
+    crate::sources::save_trusted_sources(home, &trusted)?;
+    assert_eq!(read(MARKET, &owner_marketplace).await.1, market);
+    for host in [PUBLISHER, INCOMPLETE, shared] {
+        let url = format!("https://{host}").parse()?;
+        assert!(crate::carrier_www::check_allowed(home, &url).is_err());
+    }
+    // An Allow that could not help is not offered. Inbox says what is wrong.
+    let (_, seen) = read(MARKET, &owner_marketplace).await;
+    assert_eq!(seen["needs"].as_array().unwrap().len(), 2);
+    assert_eq!(seen["needs"][1], json!({"host":PUBLISHER,"purpose":"apps"}));
+    let owner_inbox = token(&owner, INBOX_CAPSULE_ID);
+    let (_, inbox) = read("/api/apps/inbox/summary", &owner_inbox).await;
+    let cards = inbox["notifications"]["entries"].as_array().unwrap();
+    let body = |host: &str| {
+        let texts = cards.iter().filter_map(|card| card["body"].as_str());
+        texts.filter(|text| text.contains(host)).collect::<Vec<_>>()
+    };
+    for host in [INCOMPLETE, shared] {
+        assert_eq!(body(host).len(), 1, "{host}");
+        assert!(body(host)[0].contains("its entry for this publisher is incomplete"));
+    }
+    assert!(!body(PUBLISHER)[0].contains("incomplete"));
+
+    let allow = async |path, actor: &str, token: &str, host: &str| {
+        let mut body = json!({"hosts":[host]});
+        body["step_up_token"] = json!(step_up_token_for_app_context(
+            home,
+            actor,
+            token,
+            "web-access.allow",
+            &body
+        ));
+        let sent = ai_provider_raw(&app, "POST", path, token, Some(body.clone())).await;
+        let again = ai_provider_raw(&app, "POST", path, token, Some(body)).await;
+        (sent.0, again.0)
+    };
+    for (path, actor, token, host, refused) in [
+        // A guest, another app's page, and an address Home did not name.
+        (
+            WALLET,
+            "wallet",
+            &guest_wallet,
+            PRICES,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            WALLET,
+            "marketplace",
+            &owner_marketplace,
+            PRICES,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            WALLET,
+            "wallet",
+            &owner_wallet,
+            "evil.example",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            MARKET,
+            "marketplace",
+            &owner_marketplace,
+            PRICES,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            allow(path, actor, token, host).await.0,
+            refused,
+            "{actor} {host}"
+        );
+    }
+    let bare = json!({"hosts":[PRICES],"step_up_token":""});
+    let (status, _) = ai_provider_raw(&app, "POST", WALLET, &owner_wallet, Some(bare)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!home.join("carrier/www-policy.json").exists());
+
+    // Access is off with an older list. Allowing one host brings none of it back.
+    set_policy(home, false, Some(vec!["older.example".into()]))?;
+    let (sent, again) = allow(WALLET, "wallet", &owner_wallet, PRICES).await;
+    // The second press repeats a used passkey approval.
+    assert_eq!((sent, again), (StatusCode::OK, StatusCode::FORBIDDEN));
+    let policy = get_policy(home)?;
+    assert!(policy.enabled && allows_host(home, PRICES));
+    assert_eq!(policy.allowed_hosts, Some(vec![PRICES.into()]));
+    let (_, seen) = read(WALLET, &owner_wallet).await;
+    assert_eq!(seen, none);
+    // Somebody else allowed one of two addresses while the box was open. The
+    // owner's yes to both leaves both allowed, and the answer names them.
+    let items = market["needs"][0]["host"].as_str().unwrap();
+    set_policy(home, true, Some(vec![items.into()]))?;
+    let mut both = json!({"hosts":[items, PUBLISHER]});
+    both["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "marketplace",
+        &owner_marketplace,
+        "web-access.allow",
+        &both
+    ));
+    let (status, answer) =
+        ai_provider_raw(&app, "POST", MARKET, &owner_marketplace, Some(both)).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_str(&answer)?;
+    assert_eq!(answer, json!({"allowed":[items, PUBLISHER]}));
+    assert!(allows_host(home, items) && allows_host(home, PUBLISHER));
+    // Allowed means usable: Home signed the publisher's gateway as well.
+    use crate::carrier::web_gateway_policy::load_from_data_dir;
+    assert_eq!(load_from_data_dir(home)?.len(), 1);
+    Ok(())
+}
+
+/// A Home that was updated tells its owner once. A new Home says nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_access_an_updated_home_says_so_once() -> anyhow::Result<()> {
+    use super::gateway_web_access::{note_first_start, NOTICE_ID};
+    let new = tempfile::tempdir()?;
+    note_first_start(new.path());
+    passkey_authority(new.path());
+    note_first_start(new.path());
+    assert!(super::gateway_web_access::notice(new.path()).is_none());
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let owner = passkey_authority(home);
+    let role = crate::auth::RuntimePrincipalRole::Guest;
+    let guest = passkey_authority_with_name_role(home, Some("Guest"), role);
+    let token = |who: &TestPasskeyAuthority, app: &str| {
+        projection_launch_token_for_authority_context(home, app, who)
+    };
+    let owner_inbox = token(&owner, INBOX_CAPSULE_ID);
+    let guest_inbox = token(&guest, INBOX_CAPSULE_ID);
+    note_first_start(home);
+    let cards = async |token: &str| {
+        let (_, inbox) = home_test_get_json(&app, "/api/apps/inbox/summary", token, "null").await;
+        let entries = inbox["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let mine = entries.iter().filter(|e| e["id"] == NOTICE_ID).count();
+        (
+            mine,
+            inbox["notifications"]["unread_count"].as_u64().unwrap(),
+        )
+    };
+    let (shown, unread) = cards(&owner_inbox).await;
+    assert_eq!(shown, 1);
+    assert!(unread >= 1, "the notice counts in the badge");
+    assert_eq!(cards(&guest_inbox).await.0, 0);
+    // Wallet asks for its price address itself. Only the other refusal is here.
+    store_wallet_price_http_policy(home, "owner", 1)?;
+    for url in [WALLET_PRICE_API_URL, "https://publisher.example/"] {
+        assert!(crate::carrier_www::check_allowed(home, &url.parse()?).is_err());
+    }
+    let (_, inbox) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &owner_inbox, "null").await;
+    let entries = inbox["notifications"]["entries"].as_array().unwrap();
+    let refused = entries
+        .iter()
+        .filter(|e| e["kind"] == "carrier_www_refusal");
+    let refused: Vec<_> = refused.map(|e| e["body"].as_str().unwrap()).collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("publisher.example"), "{refused:?}");
+    // It leaves Inbox once an owner has allowed it.
+    crate::carrier_www::set_policy(home, true, Some(vec!["publisher.example".into()]))?;
+    let (_, inbox) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &owner_inbox, "null").await;
+    assert!(
+        !inbox.to_string().contains("carrier_www_refusal"),
+        "{inbox}"
+    );
+    std::fs::remove_file(home.join("carrier/www-policy.json"))?;
+    let act = async |token: &str| {
+        let body = json!({"action_id": format!("notification-dismiss:{NOTICE_ID}")});
+        ai_provider_raw(&app, "POST", "/api/apps/inbox/actions", token, Some(body)).await
+    };
+    assert_ne!(act(&guest_inbox).await.0, StatusCode::OK);
+    assert_eq!(cards(&owner_inbox).await.0, 1);
+    assert_eq!(act(&owner_inbox).await.0, StatusCode::OK);
+    note_first_start(home);
+    assert_eq!(cards(&owner_inbox).await.0, 0, "it does not come back");
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn carrier_www_owner_control() -> anyhow::Result<()> {
     const PATH: &str = "/api/apps/system/www-policy";
     let dir = tempfile::tempdir()?;
@@ -21373,7 +21724,7 @@ async fn carrier_www_owner_control() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({"enabled":true,"allowed_hosts":null,"can_change":true})
+        json!({"enabled":false,"allowed_hosts":[],"can_change":true})
     );
     use crate::carrier_www::{check_allowed, recent_refusals, WwwRefusal::*};
     let url = url::Url::parse("https://provider.example/x?secret")?;
