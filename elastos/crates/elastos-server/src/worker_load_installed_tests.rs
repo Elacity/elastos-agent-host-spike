@@ -545,6 +545,7 @@ async fn a_pinned_app_runs_in_its_own_process() {
     let core = "elastos:core@0.1";
     let digest = elastos_common::wit_interface_sha256(core).unwrap();
     manifest.bus_contract = None;
+    manifest.wit_world_sha256 = None;
     manifest.wit_interfaces.insert(core.into(), digest);
     let before = children();
     let app = provider
