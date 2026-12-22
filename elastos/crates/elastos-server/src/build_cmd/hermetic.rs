@@ -93,6 +93,7 @@ pub(super) fn run_hermetic_cargo(
     _: Option<&Path>,
     image: BuilderImage,
     _: &super::Modules,
+    _: &str,
 ) -> Result<Vec<u8>> {
     let library = image.wasm_std.map_or_else(String::new, |pin| {
         format!(" and the Rust {} library {}", pin.channel, pin.tree_sha256)
@@ -449,6 +450,7 @@ directory = "/vendor"
         vendor: Option<&Path>,
         image: BuilderImage,
         modules: &build::Modules,
+        contract: &str,
     ) -> Result<Vec<u8>> {
         let workspace = root.join("workspace");
         let name = cdylib(&workspace)?;
@@ -601,7 +603,7 @@ directory = "/vendor"
             .stdout(Stdio::null())
             .status()?;
         ensure!(status.success(), "hermetic cargo build failed ({status})");
-        build::encode_and_scan(&read_core(&target, &name)?, &forbidden)
+        build::encode_and_scan(&read_core(&target, &name)?, contract, &forbidden)
     }
 }
 

@@ -40,16 +40,18 @@ pub(crate) struct LaunchableBrowserCapsule {
     pub entrypoint: String,
     /// Capsule-relative icon directory as declared in the manifest.
     pub icon: Option<String>,
-    /// True only for Bus v2 component capsules attached as a Home typed frame.
+    /// True only for resident component capsules attached as a Home typed frame.
     pub typed_frame: bool,
 }
 
 pub(in crate::api) fn is_typed_frame_contract(
     runtime_abi: Option<&elastos_common::CapsuleRuntimeAbi>,
     bus_contract: Option<&str>,
+    wit_interfaces: &BTreeMap<String, String>,
 ) -> bool {
     runtime_abi == Some(&elastos_common::CapsuleRuntimeAbi::ElastosComponentV1)
-        && bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        && (bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+            || !wit_interfaces.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -575,6 +577,7 @@ pub(super) fn list_launchable_browser_capsules_for(
             && is_typed_frame_contract(
                 manifest.runtime_abi.as_ref(),
                 manifest.bus_contract.as_deref(),
+                &manifest.wit_interfaces,
             );
         let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
             Ok(capsule) => capsule.manifest,
@@ -593,6 +596,7 @@ pub(super) fn list_launchable_browser_capsules_for(
             && is_typed_frame_contract(
                 manifest.runtime_abi.as_ref(),
                 manifest.bus_contract.as_deref(),
+                &manifest.wit_interfaces,
             );
         capsules.insert(
             manifest.name.clone(),

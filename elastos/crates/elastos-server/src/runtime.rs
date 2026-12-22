@@ -75,10 +75,121 @@ fn take_planted_host_panic() -> bool {
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
 pub const CAPSULE_STARTING: &str = "starting";
+/// The one answer to an activation's start: it is ready to run, or it ended
+/// before that, with the cause.
+type StartAnswer = tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>;
+
+/// A listed activation and the launches that wait for it, all under the one
+/// lock of [`Runtime::openings`]. Joining, leaving, taking the answer and the
+/// decision to end it are each one step there.
+struct Opening {
+    answer: StartAnswer,
+    /// The launches that started or joined it and have not left.
+    waiting: usize,
+    /// A launch took the answer, so a person sees the app or its failure.
+    shown: bool,
+    /// Every launch left first. It is being stopped; nobody can join it.
+    ending: bool,
+}
+
+/// An app that is loaded and not started yet. A start that goes away or fails
+/// before that lets go of the app. One that began is ended by its own watcher.
+struct Unstarted(Option<(Arc<ComponentProvider>, elastos_common::CapsuleId)>);
+
+impl Unstarted {
+    fn new(component: Option<&Arc<ComponentProvider>>, handle: &CapsuleHandle) -> Self {
+        let component = component.filter(|_| handle.manifest.is_component_capsule());
+        Self(component.map(|component| (component.clone(), handle.id.clone())))
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some((component, id)) = self.0.take() {
+            tokio::spawn(async move { component.drop_unstarted(&id).await });
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The app that the launch running this start is counted for.
+    static HELD: Arc<StdMutex<Option<String>>>;
+}
+
+/// A launch and its hold on the app it started or joined. It takes the answer
+/// or it leaves. When the last one leaves an app that nobody was shown, the
+/// app ends, ready or not.
+pub(crate) struct Launch {
+    runtime: Arc<Runtime>,
+    held: Arc<StdMutex<Option<String>>>,
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        let held = self.held.lock().expect("held app").take();
+        let Some(id) = held.filter(|id| self.runtime.leave_opening(id)) else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        tokio::spawn(async move {
+            let why = "nobody waited for it to open";
+            let _ = runtime.stop_capsule_with_reason(&id, why).await;
+        });
+    }
+}
+
+impl Launch {
+    /// Runs a start or a join for this launch. The app is held from the moment
+    /// it is counted, so a request that goes away at any await leaves it. A
+    /// start is too large to pass by value: it would fill a thread's stack.
+    pub(crate) async fn of<T>(
+        runtime: &Arc<Runtime>,
+        start: std::pin::Pin<Box<impl std::future::Future<Output = T>>>,
+    ) -> (T, Self) {
+        let launch = Self {
+            runtime: runtime.clone(),
+            held: Arc::default(),
+        };
+        let started = HELD.scope(launch.held.clone(), start).await;
+        (started, launch)
+    }
+
+    /// Waits until the app is ready to run, and returns the status to tell. An
+    /// app in a process of its own compiles there, after its launch let go of
+    /// every lock; the worker's own deadline bounds that. A start that failed,
+    /// or was stopped before that, is an error with its cause, and its entry
+    /// is taken off the list. An agent's end needs its launch lock, so the
+    /// caller holds none.
+    pub(crate) async fn opened(self) -> std::result::Result<&'static str, String> {
+        let held = self.held.lock().expect("held app").clone();
+        let answer = held.and_then(|id| {
+            // The entry stays while this launch is counted.
+            let openings = self.runtime.openings.lock().expect("openings");
+            let answer = openings.get(&id)?.answer.clone();
+            Some((id, answer))
+        });
+        // An app that was compiled before its launch was answered.
+        let Some((id, mut answer)) = answer else {
+            return Ok(CAPSULE_STARTING);
+        };
+        let answer = match answer.wait_for(Option::is_some).await {
+            Ok(answer) => answer.clone().expect("an answer"),
+            Err(_) => Err("its start was lost".into()),
+        };
+        // Nothing is awaited between the answer and this mark.
+        self.runtime.show_opening(&id);
+        let Err(cause) = answer else {
+            return Ok(CAPSULE_RUNNING);
+        };
+        self.runtime.running_capsules.write().await.remove(&id);
+        Err(format!("the app did not start: {cause}"))
+    }
+}
 /// Dock and Launcher name the Documents capsule. A document open names a file.
 pub(crate) const DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT: &str =
     "documents launch requires a selected document";
-/// The status of an activation whose guest entered `run`.
+/// The status of an activation whose guest is compiled, linked and handed to
+/// its `run`.
 pub const CAPSULE_RUNNING: &str = "running";
 /// The status of an activation that ended.
 pub const CAPSULE_STOPPED: &str = "stopped";
@@ -87,7 +198,7 @@ pub const CAPSULE_FAILED: &str = "failed";
 /// The cause of an activation whose guest's `run` returned success.
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
-    "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
+    "Apps with interface pins or elastos:bus@2.0.0 run as Home residents. Start this app with POST /api/capsules.";
 pub(crate) const PAID_AGENT_REFUSAL: &str = "a paid app does not start as an agent";
 
 /// Keep the gate's decision typed until the caller chooses HTTP or CLI errors.
@@ -310,9 +421,17 @@ fn selector_delivery_can_reopen(err: &ElastosError) -> bool {
     }
 }
 
+/// Whether a notice withdraws this bundle. Unreadable notices count as one: a
+/// launch would be refused for them too.
+fn withdrawn(data_dir: &Path, cid: &str) -> bool {
+    bundle_admission::store_revocations(data_dir).map_or(true, |notices| {
+        notices.keys().any(|(_, named)| named == cid)
+    })
+}
+
 fn single_v2_app(manifest: &CapsuleManifest) -> bool {
     manifest.is_component_capsule()
-        && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        && manifest.uses_bounded_bus()
         && manifest.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single)
         && manifest.agent.is_none()
 }
@@ -477,6 +596,44 @@ fn rebuild_verifier(
         verifier.add_approved_publisher(publisher);
     }
     verifier
+}
+
+/// The name of the staged bundle `cid`, when this Home would accept it now:
+/// its publisher is still trusted or approved, and it is not withdrawn.
+#[cfg(unix)]
+pub(crate) fn accepted_bundle_name(
+    data_dir: &Path,
+    cid: &LabCid,
+) -> std::result::Result<String, BundleRefusal> {
+    let invalid = |error: String| BundleRefusal::ManifestInvalid(error);
+    let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(data_dir);
+    let installed = crate::setup::installed_release_source(data_dir)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut base_keys = Vec::new();
+    for key in &config.trusted_keys {
+        let bytes = hex::decode(key.trim())
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or_else(|| invalid("a trusted key is not valid".into()))?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|error| invalid(error.to_string()))?;
+        base_keys.push(key);
+    }
+    for did in installed.iter().flat_map(|source| &source.publisher_dids) {
+        let key = crate::crypto::decode_did_key(did).map_err(|error| invalid(error.to_string()))?;
+        base_keys.push(key);
+    }
+    let verifier = rebuild_verifier(&base_keys, read_trusted_publishers_bounded(data_dir));
+    let file = bundle_admission::bundle_signature_path(data_dir, cid);
+    let accepted = bundle_admission::check_bundle_signature(&file, cid, &verifier)?;
+    let withdrawn = bundle_admission::store_revocations(data_dir)?;
+    bundle_admission::check_bundle_not_revoked(&withdrawn, cid, &accepted.signer_did)?;
+    let manifest = bundle_admission::bundle_slot(data_dir, cid).join("capsule.json");
+    let bytes = elastos_common::capsule_manifest_file::read(&manifest)
+        .map_err(|error| invalid(error.to_string()))?;
+    let manifest: CapsuleManifest =
+        serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
+    Ok(manifest.name)
 }
 
 /// A folder start of a component refuses a requirement: that closure is the
@@ -817,6 +974,10 @@ pub struct Runtime {
     /// activation's ending watcher so the entry it wrote at admission can be
     /// ended without the Runtime handle.
     running_capsules: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
+    /// The starts of listed activations, for [`Launch`].
+    openings: StdMutex<HashMap<String, Opening>>,
+    /// The one task that prepares apps ahead of a person's press.
+    preparing: StdMutex<Option<tokio::task::AbortHandle>>,
     /// Agent starts share this gate so a replay cannot pass between grant
     /// consumption and registration of its running session. The activation's
     /// end holds the same mutex: it puts the start tuple on the one stop
@@ -2521,6 +2682,8 @@ impl ActivationContextHeld {
         // The end of this session is decided here, under the plan lock, before
         // the entry records `ended_at`. `begin_agent_stop` does not decide it.
         plan_book(&self.plan_book).mark_stopping(&self.id.0);
+        #[cfg(unix)]
+        crate::api::home_door::launch_ended(&self.id.0);
         // `release` drops a step's admission. A dispatch after that drop
         // cannot see this mark, so a row reads the refusal in between.
         #[cfg(all(test, unix))]
@@ -2567,6 +2730,9 @@ impl ActivationContextHeld {
             }
         };
         self.release().await;
+        // The app makes no more calls: an event it held is free again.
+        #[cfg(unix)]
+        crate::collaboration_direct_messages::app_inbox::ended_here(&self.id.0);
         #[cfg(test)]
         let ended_key = self.live_run.is_some().then(|| self.plant_key.clone());
         // A refusal before spawn runs inside start_agent_once. It already
@@ -3006,6 +3172,8 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            openings: StdMutex::default(),
+            preparing: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             enclaves: Default::default(),
@@ -3049,6 +3217,8 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            openings: StdMutex::default(),
+            preparing: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             enclaves: Default::default(),
@@ -4961,6 +5131,7 @@ impl Runtime {
         "providers",
         "signature",
         "load",
+        "loaded",
         "principal",
         "register",
     ];
@@ -5355,6 +5526,9 @@ impl Runtime {
             )
             .into());
         }
+        if serve_wasm.is_some() && manifest.uses_bounded_bus() {
+            return Err(ElastosError::InvalidManifest(BOUNDED_V2_REFUSAL.into()).into());
+        }
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
             self.walk_folder_start(
                 path,
@@ -5386,8 +5560,7 @@ impl Runtime {
                     .filter(|_| {
                         manifest.is_component_capsule()
                             && manifest.agent.is_none()
-                            && manifest.bus_contract.as_deref()
-                                == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+                            && manifest.uses_bounded_bus()
                             && selector.valid_for(&manifest.name)
                     })
                     .ok_or_else(|| {
@@ -5397,20 +5570,14 @@ impl Runtime {
                 (None, Some((principal, message)))
             }
         };
-        if document_uri.is_some()
-            && (manifest.name != "documents"
-                || manifest.bus_contract.as_deref()
-                    != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT))
+        if document_uri.is_some() && (manifest.name != "documents" || !manifest.uses_bounded_bus())
         {
             return Err(ElastosError::InvalidManifest(
                 "document launch requires the Documents Bus v2 capsule".into(),
             )
             .into());
         }
-        if document_uri.is_none()
-            && manifest.name == "documents"
-            && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if document_uri.is_none() && manifest.name == "documents" && manifest.uses_bounded_bus() {
             return Err(
                 ElastosError::InvalidManifest(DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into()).into(),
             );
@@ -5787,7 +5954,10 @@ impl Runtime {
                 }
             };
             if let Some(info) = reused {
-                if let Some(handle) = info.handle.clone() {
+                // Joined before a selector is delivered, so that one press
+                // never reaches two apps.
+                let joined = info.handle.clone().filter(|_| self.join_opening(&info.id));
+                if let Some(handle) = joined {
                     let open_fresh = if let Some((principal, message)) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
                             ElastosError::Compute("missing component provider".into())
@@ -5837,11 +6007,13 @@ impl Runtime {
         };
         let component = self.component_provider.clone().filter(|_| foreign);
         let mut prepared = PreparedStart(component.map(|c| (c, handle.id.clone())));
+        let mut unstarted = Unstarted::new(self.component_provider.as_ref(), &handle);
+        #[cfg(test)]
+        self.live_run_await("loaded").await;
         if let (Some(parts), Some(component)) = (parts, &self.component_provider) {
             component.set_module_bundle(&handle.id, parts).await?;
         }
-        let resident = handle.manifest.bus_contract.as_deref()
-            == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let resident = handle.manifest.uses_bounded_bus();
         let detached = handle.manifest.is_component_capsule()
             && (resident || !matches!(mode, LaunchMode::Bounded(..)));
         if let (Signer::Key { did }, Some(cid)) = (&signer, &bundle_cid) {
@@ -5905,7 +6077,104 @@ impl Runtime {
         .await
         .inspect_err(|_| forget_bundle_app(&self.bundle_apps, &handle.id))
         .map_err(ElastosError::from)?;
+        unstarted.0 = None;
+
         Ok((handle, signer))
+    }
+
+    /// Compiles these folders' apps ahead of a press, in this order and one at
+    /// a time, while no launch needs the compiler. Programs of other folders
+    /// are dropped at once, and so is one whose app is removed or withdrawn
+    /// later. A program gives an app no right: a launch checks the app as ever,
+    /// and only then looks for a program made from the bytes it checked.
+    pub(crate) fn prepare_apps(self: &Arc<Self>, folders: Vec<PathBuf>) {
+        let Some(component) = self.component_provider.clone() else {
+            return;
+        };
+        component.keep_prepared(&|folder| {
+            folder.is_none_or(|folder| folders.iter().any(|listed| listed == folder))
+        });
+        let runtime = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let mut ready = Vec::new();
+            for folder in folders {
+                let Some(runtime) = runtime.upgrade() else {
+                    return;
+                };
+                match runtime.prepare_app(&component, &folder).await {
+                    Ok(Some((cid, data))) => ready.push((folder, cid, data)),
+                    Ok(None) => {}
+                    Err(why) => tracing::debug!(folder = %folder.display(), %why, "not prepared"),
+                }
+            }
+            let listed = |ready: &[(PathBuf, String, PathBuf)], folder: &Path| {
+                ready.iter().any(|(kept, ..)| kept == folder)
+            };
+            // Of the programs that early presses left, only listed apps' stay.
+            component.keep_prepared(&|folder| folder.is_some_and(|folder| listed(&ready, folder)));
+            while runtime.strong_count() > 0 && !ready.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                ready.retain(|(folder, cid, data)| {
+                    folder.join("capsule.json").is_file() && !withdrawn(data, cid)
+                });
+                component
+                    .keep_prepared(&|folder| folder.is_none_or(|folder| listed(&ready, folder)));
+            }
+        });
+        let before = (self.preparing.lock().expect("preparing")).replace(task.abort_handle());
+        if let Some(before) = before {
+            before.abort();
+        }
+    }
+
+    /// Prepares one installed app. `None` for a folder that has no app with a
+    /// program of this kind, or that this Home reads only when it is opened.
+    pub(crate) async fn prepare_app(
+        &self,
+        component: &ComponentProvider,
+        folder: &Path,
+    ) -> Result<Option<(String, PathBuf)>> {
+        let start = self.walk_folder_start(folder, None, |_| {}, |_| {}).await?;
+        let Some(start) = start else {
+            return Ok(None);
+        };
+        let (cid, Some(data)) = (start.cid.cid_text(), start.data_dir) else {
+            return Ok(None);
+        };
+        // A paid app is compiled only after a launch has checked its person.
+        if start.manifest.access.is_some() {
+            return Ok(None);
+        }
+        if !start.manifest.is_component_capsule() || withdrawn(&data, &cid) {
+            return Ok(None);
+        }
+        // The same gates as a launch: this Home admitted the folder's bytes,
+        // and the app imports nothing it may not have.
+        if let FolderIdentity::Walk(walked, _) = &start.cid {
+            self.accept_folder_start(folder, &start.manifest, walked, Some(&data))
+                .await?;
+        }
+        crate::component::validate_component_imports_for_manifest(
+            &start.entrypoint,
+            &start.manifest,
+        )
+        .map_err(ElastosError::InvalidManifest)?;
+        let refused = |refusal: BundleRefusal| ElastosError::InvalidManifest(refusal.to_string());
+        let parts = match &start.cid {
+            FolderIdentity::Walk(_, bundle) => {
+                let files = bundle.entries().iter();
+                bundle_admission::app_parts(files.map(|file| (&file.path[..], &file.content[..])))
+            }
+            #[cfg(unix)]
+            FolderIdentity::Archive(_, files) => {
+                let files = files.iter();
+                bundle_admission::app_parts(files.map(|(path, file)| (&path[..], &file[..])))
+            }
+        }
+        .map_err(refused)?;
+        let made = component.prepare(folder, &start.entrypoint, &parts, start.manifest);
+        made.await.map_err(ElastosError::Compute)?;
+        Ok(Some((cid, data)))
     }
 
     /// The dev-only component load: no CID, no closure, maybe no signature.
@@ -6174,7 +6443,7 @@ impl Runtime {
         let root = self
             .admit_bundle_closure(data_dir, cid, budget, false, |_| {})
             .await?;
-        if root.starts.bus_contract() != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+        if !root.starts.manifest().uses_bounded_bus() {
             return Err(BundleRefusal::NotAComponent(
                 "App installation requires Bus v2".into(),
             ));
@@ -6196,7 +6465,7 @@ impl Runtime {
         {
             return Err(BundleRefusal::AsksForAnotherAppsData(ask.resource.clone()));
         }
-        ComponentProvider::check_v2_startable(bytes)
+        self.check_app_opens(bytes, manifest.clone())
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
         Ok(AdmittedApp {
@@ -6204,6 +6473,18 @@ impl Runtime {
             manifest,
             signatures: root.signatures,
         })
+    }
+
+    /// Whether an app of these checked bytes opens, tried in its own worker.
+    pub(crate) async fn check_app_opens(
+        &self,
+        bytes: Vec<u8>,
+        manifest: CapsuleManifest,
+    ) -> Result<()> {
+        let component = self.component_provider.clone().ok_or_else(|| {
+            ElastosError::Compute("No component compute provider is configured".into())
+        })?;
+        component.check_startable(bytes, manifest).await
     }
 
     /// Walk and admit `cid` and every bundle it pins, under one reading of
@@ -6433,10 +6714,8 @@ impl Runtime {
         // returns, and a bounded start by CID gives a resident no lifecycle.
         // So it is refused here, by name, before anything is loaded: asked for
         // by its own CID or as the core under a page alike.
-        let resident = |it: &VerifiedBundle| {
-            it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        };
-        // A paid app is always a Bus v2 resident, so this refuses it too.
+        let resident = |it: &VerifiedBundle| it.manifest().uses_bounded_bus();
+        // A paid app is always such a resident, so this refuses it too.
         if resident(&starts) {
             return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
         }
@@ -6557,9 +6836,9 @@ impl Runtime {
             return Err(BundleRefusal::NotActiveVersion);
         }
         let bus_contract = starts.bus_contract();
-        if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+        if !starts.manifest().uses_bounded_bus() {
             return Err(BundleRefusal::NotAComponent(format!(
-                "a resident bundle start requires {}, got {:?}",
+                "a resident bundle start requires interface pins or {}, got {:?}",
                 elastos_common::ELASTOS_BUS_V2_CONTRACT,
                 bus_contract
             )));
@@ -6583,6 +6862,7 @@ impl Runtime {
         }
         let loaded = component.load_admitted(bytes, manifest).await;
         let mut handle = loaded.map_err(failed)?;
+        let mut unstarted = Unstarted::new(Some(&component), &handle);
         if let Some(parts) = parts {
             let attached = component.set_module_bundle(&handle.id, parts).await;
             attached.map_err(failed)?;
@@ -6604,6 +6884,7 @@ impl Runtime {
             forget_bundle_app(&self.bundle_apps, &handle.id);
             return Err(failure.into());
         }
+        unstarted.0 = None;
         Ok((handle, accepted))
     }
 
@@ -7089,10 +7370,7 @@ impl Runtime {
         handle: &CapsuleHandle,
         principal: Option<&str>,
     ) -> Option<LaunchTurn> {
-        if handle.manifest.name != "documents"
-            || handle.manifest.bus_contract.as_deref()
-                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if handle.manifest.name != "documents" || !handle.manifest.uses_bounded_bus() {
             return None;
         }
         let principal = principal?;
@@ -7106,10 +7384,7 @@ impl Runtime {
         handle: &CapsuleHandle,
         principal: Option<&str>,
     ) -> Result<()> {
-        if handle.manifest.name != "documents"
-            || handle.manifest.bus_contract.as_deref()
-                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if handle.manifest.name != "documents" || !handle.manifest.uses_bounded_bus() {
             return Ok(());
         }
         let Some(component) = &self.component_provider else {
@@ -7215,8 +7490,10 @@ impl Runtime {
     ) -> Result<Option<RunningCapsuleInfo>> {
         let turn = self.resident_turn_for_principal(principal.turn_key());
         let _guard = turn.lock().await;
-        self.reuse_single_resident("documents", None, principal)
-            .await
+        let live = self
+            .reuse_single_resident("documents", None, principal)
+            .await?;
+        Ok(live.filter(|info| self.join_opening(&info.id)))
     }
 
     /// Under the caller's launch turn, end this guest's earlier start of a
@@ -7292,6 +7569,7 @@ impl Runtime {
                         .is_some_and(|h| single_v2_app(&h.manifest))
             })
             .filter(|info| !self.activation_is_stopping(&info.id))
+            .filter(|info| !self.opening_is_ending(&info.id))
             .filter(is_the_same)
             .collect();
         if running.is_empty() {
@@ -7351,8 +7629,7 @@ impl Runtime {
         }
         // A v2 component stays up. A folder start uses this detached path,
         // with the same admission, grants, and limits as a v1 start.
-        let v2_resident = handle.manifest.bus_contract.as_deref()
-            == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let v2_resident = handle.manifest.uses_bounded_bus();
         let detached_component = if (!matches!(mode, LaunchMode::Bounded(..)) || v2_resident)
             && handle.manifest.is_component_capsule()
         {
@@ -7507,7 +7784,22 @@ impl Runtime {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
             drop(register_hold);
-            self.watch_activation(id, handle.clone(), component, held);
+            let (opened, answer) = tokio::sync::watch::channel(None);
+            if component.compiles_at_start() {
+                let listed = self.running_capsules.read().await;
+                let mut openings = self.openings.lock().expect("openings");
+                openings.retain(|id, opening| opening.waiting > 0 || listed.contains_key(id));
+                let opening = Opening {
+                    answer,
+                    waiting: 1,
+                    shown: false,
+                    ending: false,
+                };
+                openings.insert(id.0.clone(), opening);
+                drop(openings);
+                self.hold_opening(&id.0);
+            }
+            self.watch_activation(id, handle.clone(), component, held, opened);
             drop(_documents_guard);
             return Ok(());
         }
@@ -7885,6 +8177,7 @@ impl Runtime {
         handle: CapsuleHandle,
         component: Arc<ComponentProvider>,
         held: ActivationContextHeld,
+        opened: tokio::sync::watch::Sender<Option<std::result::Result<(), String>>>,
     ) {
         use elastos_compute::providers::ActivationOutcome;
 
@@ -7896,6 +8189,7 @@ impl Runtime {
             pause_watch(&held.plant_key, "sees-stop").await;
             if let Some(cause) = held.requested_stop() {
                 held.end_instance(CAPSULE_STOPPED, &cause).await;
+                opened.send_replace(Some(Err(cause)));
                 return;
             }
             #[cfg(all(test, unix))]
@@ -7932,6 +8226,7 @@ impl Runtime {
                     if let Some(info) = registry.write().await.get_mut(&id.0) {
                         info.status = CAPSULE_RUNNING.to_string();
                     }
+                    opened.send_replace(Some(Ok(())));
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
                     if let Some(guest) = &held.stop.flag.guest {
@@ -7978,6 +8273,8 @@ impl Runtime {
                         _ => (CAPSULE_FAILED, message),
                     }
                 }
+                // The worker is gone without a checked end, stop or no stop.
+                Ok(ActivationOutcome::Driver(cause)) => (CAPSULE_FAILED, cause.to_string()),
                 Ok(ActivationOutcome::Stopped) => (
                     CAPSULE_STOPPED,
                     held.requested_stop()
@@ -7995,7 +8292,66 @@ impl Runtime {
                 },
             };
             held.end_instance(status, &cause).await;
+            // Said once: an activation that ran has its answer already.
+            opened.send_if_modified(|answer| {
+                let first = answer.is_none();
+                answer.get_or_insert(Err(cause));
+                first
+            });
         });
+    }
+
+    /// Gives a counted app to the launch that runs this start.
+    fn hold_opening(&self, id: &str) {
+        let held = HELD.try_with(|held| held.lock().expect("held app").replace(id.to_owned()));
+        if let Ok(Some(before)) = held {
+            // It joined an app that had to be replaced.
+            self.leave_opening(&before);
+        }
+    }
+
+    /// Takes one launch off an app. True when that decides that the app ends.
+    fn leave_opening(&self, id: &str) -> bool {
+        let mut openings = self.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(id) else {
+            return false;
+        };
+        opening.waiting = opening.waiting.saturating_sub(1);
+        let ends = opening.waiting == 0 && !opening.shown && !opening.ending;
+        opening.ending |= ends;
+        ends
+    }
+
+    /// Marks an app as shown to a person. False when it is ending.
+    pub(crate) fn show_opening(&self, id: &str) -> bool {
+        let mut openings = self.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(id) else {
+            return true;
+        };
+        opening.shown |= !opening.ending;
+        !opening.ending
+    }
+
+    pub(crate) fn opening_is_ending(&self, id: &str) -> bool {
+        let openings = self.openings.lock().expect("openings");
+        openings.get(id).is_some_and(|opening| opening.ending)
+    }
+
+    /// Counts one more launch of a live app. False when the app is ending or
+    /// has failed: that launch starts a fresh one.
+    fn join_opening(&self, id: &str) -> bool {
+        let compiled_before = |component: &Arc<ComponentProvider>| !component.compiles_at_start();
+        let mut openings = self.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(id) else {
+            return (self.component_provider.as_ref()).is_none_or(compiled_before);
+        };
+        if opening.ending || matches!(&*opening.answer.borrow(), Some(Err(_))) {
+            return false;
+        }
+        opening.waiting += 1;
+        drop(openings);
+        self.hold_opening(id);
+        true
     }
 
     /// Check that all providers required by a capsule are registered
@@ -15009,7 +15365,8 @@ pub(crate) mod tests {
             .await;
         let held =
             ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component, held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component, held, opened);
         (Arc::new(runtime), handle, temp, pause)
     }
 
@@ -15152,6 +15509,50 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    /// Document A is open. The person asks for B and goes away while B waits
+    /// for its turn. A stays as it is, and B is never registered.
+    #[tokio::test]
+    async fn a_cancelled_document_does_not_close_the_open_one() {
+        let principal = "person:local:resident";
+        let (runtime, component, first, _temp) =
+            start_v2_home(v2_home_bytes("stay"), "documents", false).await;
+        wait_v2_status(&runtime, first.id.as_str(), true).await;
+        let runtime = Arc::new(runtime);
+        let mut second = component
+            .load_admitted(v2_home_bytes("stay"), first.manifest.clone())
+            .await
+            .unwrap();
+        component
+            .set_launch_document(&second.id, "localhost://documents/next.md".into())
+            .await
+            .unwrap();
+        let turn = runtime.documents_resident_turn(&second, Some(principal));
+        let turn = turn.expect("Documents has a turn").lock_owned().await;
+        let second_id = second.id.0.clone();
+        let start = runtime.start_loaded(
+            component,
+            &mut second,
+            Vec::new(),
+            Some(principal.to_string()),
+            None,
+            LaunchMode::Detached,
+        );
+        let mut request = Box::pin(Launch::of(&runtime, Box::pin(start)));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(request.as_mut(), cx).is_pending())
+        });
+        assert!(waits.await, "B waits for the turn");
+        drop(request);
+        drop(turn);
+        let turn = runtime.documents_resident_turn(&first, Some(principal));
+        drop(turn.unwrap().lock_owned().await);
+        assert!(runtime.get_capsule(&second_id).await.is_none());
+        let open = runtime.get_capsule(first.id.as_str()).await.unwrap();
+        assert_eq!(open.status, CAPSULE_RUNNING);
+        assert!(!runtime.activation_is_stopping(first.id.as_str()));
+        runtime.stop_capsule_by_id(first.id.as_str()).await.unwrap();
+    }
+
     /// A file open that is replacing resident A holds the Documents turn.
     /// Dock reuse waits for that turn and then returns the new resident.
     #[cfg(unix)]
@@ -15284,7 +15685,14 @@ pub(crate) mod tests {
         if panic_start {
             component.panic_next_v2.store(true, Ordering::Release);
         }
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(
+            handle.id.clone(),
+            handle.clone(),
+            component.clone(),
+            held,
+            opened,
+        );
         (runtime, component, handle, temp)
     }
 
@@ -15444,7 +15852,14 @@ pub(crate) mod tests {
             .await;
         let held =
             ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(
+            handle.id.clone(),
+            handle.clone(),
+            component.clone(),
+            held,
+            opened,
+        );
         tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
             .await
             .expect("the parked invoke reaches the bridge");
@@ -15512,7 +15927,14 @@ pub(crate) mod tests {
             .await;
         let held =
             ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
-        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        let opened = tokio::sync::watch::channel(None).0;
+        runtime.watch_activation(
+            handle.id.clone(),
+            handle.clone(),
+            component.clone(),
+            held,
+            opened,
+        );
         tokio::time::timeout(std::time::Duration::from_secs(2), hold.0.notified())
             .await
             .expect("start did not reach the publish gap");

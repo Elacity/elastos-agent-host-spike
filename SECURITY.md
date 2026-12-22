@@ -26,6 +26,12 @@ publisher, so third-party executable capsules need key-free, confined
 worker processes before they are admitted
 ([World Computer plan](https://github.com/elastos/elastos-runtime/issues/285)).
 
+In an installed Home, apps run in a second Runtime process, and Home trusts
+that process to say which running app is calling when it sends or reads
+messages: if it were taken over, it could use the apps that a person has open
+and has already allowed to use messages, within their rate limit, but no other
+app or person, and it gets no file through that connection.
+
 Providers run as native operating-system processes with the Runtime user's
 rights. The did provider and the wallet provider start through
 `ProviderBridge::spawn_confined` in

@@ -1242,6 +1242,19 @@ fn installed_component_entry(
     })
 }
 
+/// Whether the file at `candidate` is what `data_dir`'s own manifest names for
+/// its installed `bin/<name>`, so it may be put there.
+#[cfg(unix)]
+pub(crate) fn verify_replacement_binary(
+    data_dir: &Path,
+    name: &str,
+    candidate: &Path,
+) -> anyhow::Result<()> {
+    let installed = data_dir.join("bin").join(name);
+    let entry = installed_component_entry(data_dir, name, &installed, None)?;
+    verify_installed_component_bytes(name, candidate, &entry)
+}
+
 /// Verify an installed program whose bytes carry the signed checksum. A program
 /// extracted from a signed archive is refused: its checksum names the archive.
 pub fn verify_installed_component_binary(
@@ -1304,6 +1317,30 @@ pub fn verify_installed_component_start(
     let (_, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
     prepare_installed_component(data_dir, name, path, &manifest)
+}
+
+/// The digest this Home's signed release names for an installed program, or
+/// `None` for a source Home in `dev_mode` without a release. It does not read
+/// the program: the caller pins this digest, and the start checks it on the
+/// very bytes it runs.
+#[cfg(unix)]
+pub(crate) fn installed_component_digest(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> anyhow::Result<Option<String>> {
+    let Some(source) = installed_release_source(data_dir)? else {
+        if !source_home_dev_mode(data_dir) {
+            return Err(missing_trusted_source_error());
+        }
+        tracing::warn!("dev_mode = true: starting source Home component '{name}' unchecked");
+        return Ok(None);
+    };
+    let runtime = fs::canonicalize(&source.install_path)?;
+    let (_, manifest) =
+        crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
+    let (_, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
+    Ok(Some(checksum))
 }
 
 /// Catalogue presentation reuses only a verified release envelope. The

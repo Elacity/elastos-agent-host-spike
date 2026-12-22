@@ -220,6 +220,20 @@ class Source:
             i = stop + 1
         return i, ships, test, spans
 
+    def allocator_ships(self, tokens, spans):
+        """True for #[global_allocator], or cfg_attr whose cfg holds in a release build."""
+        text = tokens.text
+        for start, stop in spans:
+            if text[start + 1:stop] == ["global_allocator"]:
+                return True
+            if text[start + 1] != "cfg_attr" or start + 2 >= stop or text[start + 2] != "(":
+                continue
+            value, after = cfg(text, start + 3, stop, self.features)
+            marked = text[after + 1:stop] == ["global_allocator", ")"]
+            if value is True and after < stop and text[after] == "," and marked:
+                return True
+        return False
+
     def silencers(self, tokens, spans, file, name):
         """allow(dead_code) and friends on something that ships."""
         for start, stop in spans:
@@ -327,6 +341,9 @@ class Source:
                 else:
                     self.scan(tokens, i + 2, stop, item, module)
                     self.add(item, module)
+                    # The program's allocator is called by every allocation, and by no line of code.
+                    if word == "static" and self.allocator_ships(tokens, spans):
+                        self.impl_refs[""].append(item)
             i = stop
 
     def add(self, item, module):

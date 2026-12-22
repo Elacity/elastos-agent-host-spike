@@ -8221,6 +8221,7 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
 # every shard; each of these runs in exactly one.
 SOURCE_HOME_JOURNEY_SHARDS = {
     "installed Documents typed frame and removed web paths": "core",
+    "installed app worker": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
     "local AI engine box on an installed Home": "core",
@@ -8237,7 +8238,7 @@ SOURCE_HOME_SUMMARY = "summarize installed model journey"
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
                         "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
-ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
+ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths", "installed app worker",
                      "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
                      "local AI engine box on an installed Home",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}

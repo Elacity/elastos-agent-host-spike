@@ -692,7 +692,6 @@ fn layer_1_interfaces_and_operations_closed() {
     // The host answers only for an app whose signed parts it admitted. This row
     // records that interface.
     let mut messaging = messaging_interfaces(&messaging_wit()).expect("messaging WIT");
-    let messaging_imports: BTreeSet<_> = messaging.keys().cloned().collect();
     assert_eq!(
         messaging.remove("elastos:messaging/types@0.1.0"),
         Some(BTreeSet::new())
@@ -723,7 +722,6 @@ fn layer_1_interfaces_and_operations_closed() {
         .map(|name| format!("elastos:bus/{name}@2.0.0"))
         .collect();
     admitted.insert("elastos:bus/types@2.0.0".to_owned());
-    admitted.extend(messaging_imports);
     assert_eq!(quoted(enclosed(&source, open, "[", "]")), admitted);
 }
 
@@ -944,7 +942,8 @@ fn declared_versus_mapped_open() {
     // archive_entries, archive_preview_entry, and archive_extract_entries are
     // mapped and absent from the object-provider manifest.
     // The local Assistant bridge owns get and put without a provider manifest.
-    assert_eq!(mapped_only.len(), 50);
+    // The Runtime owns messaging send and next_event, so no manifest does.
+    assert_eq!(mapped_only.len(), 52);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -980,7 +979,8 @@ fn file_operations_first() {
     // operations. The three archive object operations are file operations.
     assert_eq!(file.len(), 65);
     // Assistant get and put operate on the caller's workspace, outside WebSpace.
-    assert_eq!(all.len() - file.len(), 96);
+    // Messaging send and next_event name a person, not a file.
+    assert_eq!(all.len() - file.len(), 98);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -994,8 +994,16 @@ fn third_party_operation_open() {
     let first_party = manifests();
     // Mapped schemes with no first-party manifest. `localhost` has one
     // (elastos/capsules/localhost-provider), found by the repository walk.
-    let internal = ["assistant", "launch", "content", "inspect", "peer"];
+    let internal = [
+        "assistant",
+        "launch",
+        "content",
+        "inspect",
+        "messaging",
+        "peer",
+    ];
     assert!(!first_party.contains_key("assistant"));
+    assert!(!first_party.contains_key("messaging"));
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),
@@ -1251,7 +1259,7 @@ fn not_dispatchable(
 /// the action map does not classify them, and the Message grant list does
 /// not name them. `list_peers` stays on that list. The three archive object
 /// operations are dispatchable, so they stay outside this gap. The mapped
-/// pair count is 161.
+/// pair count is 163.
 #[test]
 fn mapped_but_not_dispatchable_today() {
     let table = mapped_pairs();
@@ -1305,7 +1313,7 @@ fn mapped_but_not_dispatchable_today() {
     .collect();
     // object_resource dispatches all three archive operations. Only the
     // local Assistant bridge dispatches assistant/get and assistant/put.
-    assert_eq!(pairs(&table).len(), 161);
+    assert_eq!(pairs(&table).len(), 163);
     assert_eq!(total, 18);
     assert_eq!(gap, expected);
 }

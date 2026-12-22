@@ -54,6 +54,10 @@ pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TE
 const MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS: &[&str] = &["localhost-provider", "did-provider"];
 #[cfg(any(unix, test))]
 const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &[];
+/// Runs each app in its own process. The child Runtime starts it, so the child
+/// needs its own copy. Without one the rest of Home still starts.
+#[cfg(any(unix, test))]
+const APP_WORKER: &str = "elastos-component-worker";
 
 #[cfg(any(unix, test))]
 enum ManagedRuntimeStart {
@@ -765,6 +769,27 @@ fn sync_managed_runtime_child_components_manifest(
     for (name, parent_binary) in verified_binaries {
         std::fs::copy(parent_binary, child_bin_dir.join(name))?;
     }
+    let parent_worker = parent_data_dir.join("bin").join(APP_WORKER);
+    let child_worker = child_bin_dir.join(APP_WORKER);
+    match crate::binaries::verify_component_binary_with_data_dir(
+        parent_data_dir,
+        APP_WORKER,
+        &parent_worker,
+    ) {
+        Ok(()) => {
+            std::fs::copy(parent_worker, child_worker)?;
+        }
+        Err(error) => {
+            // No earlier copy outlives the parent's. Each app launch is refused.
+            match std::fs::remove_file(child_worker) {
+                Err(remove) if remove.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(remove.into())
+                }
+                _ => {}
+            }
+            eprintln!("Apps cannot start: {error:#}");
+        }
+    }
     match crate::setup::installed_release_source(parent_data_dir)? {
         Some(source) => {
             crate::installed_release::project_verified_release(
@@ -1170,6 +1195,24 @@ async fn terminate_managed_chat_runtime(
     Ok(())
 }
 
+/// Ends the apps' Runtime of an earlier gateway. It has no door to this one,
+/// so its apps could not use messages. Called once, before Home is ready:
+/// later on, ending it would end the apps a person is using.
+#[cfg(unix)]
+pub(crate) async fn stop_earlier_home_runtime(data_dir: &Path) -> anyhow::Result<()> {
+    let path = home_runtime_coord_path(data_dir);
+    match read_runtime_coords(&path).await {
+        Some(coords) if coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME => {
+            tracing::info!(
+                pid = coords.pid,
+                "ending the apps' Runtime of an earlier Home"
+            );
+            terminate_managed_chat_runtime(&coords, &path).await
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn read_operator_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     let coords = read_runtime_coords(path).await?;
     if coords.is_operator_runtime() {
@@ -1554,6 +1597,10 @@ async fn ensure_managed_runtime(
                                 && coords.policy_sha256 == policy_sha256
                                 && coords.dependency_sha256 == dependency_sha256
                             {
+                                let child = managed_runtime_child_home_dir(data_dir, runtime_kind);
+                                if let Err(error) = repair_child_app_worker(data_dir, &child) {
+                                    eprintln!("Apps may not start: {error:#}");
+                                }
                                 terminate_sibling_managed_runtime_children(
                                     runtime_kind,
                                     coords.pid,
@@ -1687,10 +1734,19 @@ async fn ensure_managed_runtime(
         &policy_sha256,
         &dependency_sha256,
     );
+    // Only the process that owns this Home opens the door, and only for the
+    // Runtime that runs its apps.
+    let mut door = match runtime_kind {
+        RUNTIME_KIND_MANAGED_HOME => crate::api::home_door::open(data_dir)?,
+        _ => None,
+    };
     child
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
-        .stdin(std::process::Stdio::null());
+        .stdin(match door.as_mut() {
+            Some(door) => door.childs_end(),
+            None => std::process::Stdio::null(),
+        });
     if subordinate_gateway_host {
         child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
         child.env("ELASTOS_RUNTIME_COORDS_FILE", &coords_path);
@@ -1732,6 +1788,9 @@ async fn ensure_managed_runtime(
     let mut child =
         gateway_children::StartingChild::new(child, gateway_owner.as_ref(), &coords_path)?;
     drop(ownership_lock);
+    if let Some(door) = door {
+        door.serve(child.child.id())?;
+    }
 
     if runtime_notices_enabled() {
         eprintln!(
@@ -2052,6 +2111,28 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(sha256_bytes(&bytes))
+}
+
+/// After `elastos setup` repaired the app worker, give the running child
+/// Runtime its copy again. The child checks its own manifest at every launch, so
+/// no restart is needed, and the apps that run in it keep running.
+#[cfg(unix)]
+fn repair_child_app_worker(data_dir: &Path, child_home: &Path) -> anyhow::Result<()> {
+    let child = managed_runtime_child_data_dir(child_home);
+    let named_by_child =
+        |path: &Path| crate::setup::verify_replacement_binary(&child, APP_WORKER, path).is_ok();
+    let (from, to) = (
+        data_dir.join("bin").join(APP_WORKER),
+        child.join("bin").join(APP_WORKER),
+    );
+    if !child.join("components.json").is_file() || named_by_child(&to) || !named_by_child(&from) {
+        return Ok(());
+    }
+    // A launch sees the old file or the whole new one.
+    let whole = to.with_extension("new");
+    std::fs::copy(from, &whole)?;
+    std::fs::rename(whole, to)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2722,6 +2803,76 @@ mod tests {
         );
         assert!(!child_data_dir.join("model-catalog.json").exists());
     }
+
+    /// Home opens apps in the child Runtime, so that one needs the app worker.
+    /// A changed parent copy is not passed on, and an earlier copy goes.
+    #[cfg(unix)]
+    #[test]
+    fn subordinate_managed_runtime_gets_only_a_verified_app_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
+        let bytes = write_managed_runtime_parent_support_artifacts(tmp.path());
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut row = manifest["external"]["shell"].clone();
+        row["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        for info in row["platforms"].as_object_mut().unwrap().values_mut() {
+            info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(b"worker")));
+            info["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        }
+        manifest["external"][APP_WORKER] = row;
+        std::fs::write(tmp.path().join("components.json"), manifest.to_string()).unwrap();
+        let parent = tmp.path().join("bin").join(APP_WORKER);
+        let child = managed_runtime_child_data_dir(&home)
+            .join("bin")
+            .join(APP_WORKER);
+
+        std::fs::write(&parent, b"worker").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&parent, b"changed").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+        std::fs::remove_file(&parent).unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+
+        // The child runs on. Only a copy that its own manifest names repairs it.
+        let repair = || repair_child_app_worker(tmp.path(), &home).unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"changed").unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"worker").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&child, b"spoiled").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // Setup installed another worker. The child would refuse it at every
+        // launch, so its own copy stays as it is until the child starts anew.
+        let update = |bytes: &[u8]| {
+            std::fs::write(&parent, bytes).unwrap();
+            let mut updated = manifest.clone();
+            let rows = &mut updated["external"][APP_WORKER]["platforms"];
+            for info in rows.as_object_mut().unwrap().values_mut() {
+                info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(bytes)));
+            }
+            std::fs::write(tmp.path().join("components.json"), updated.to_string()).unwrap();
+        };
+        update(b"next worker");
+        std::fs::remove_file(&child).unwrap();
+        repair();
+        assert!(!child.exists());
+        update(b"worker");
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // A good copy stays, whatever becomes of the parent's.
+        std::fs::remove_file(&parent).unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+    }
+
     #[cfg(unix)]
     #[test]
     fn subordinate_managed_runtime_copies_signed_model_catalog_into_child_data_dir() {

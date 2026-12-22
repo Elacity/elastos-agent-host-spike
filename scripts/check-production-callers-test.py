@@ -163,6 +163,22 @@ class CallersTest(unittest.TestCase):
         self.write(SERVER + "src/island.rs", "pub fn feature() { inner() }\nfn inner() {}\n")
         self.caught("dead-module: island: none of its 2 functions")
 
+    def test_the_programs_allocator_is_reached_and_a_plain_static_is_not(self):
+        self.write(SERVER + "src/blocks.rs", "pub struct Blocks;\nunsafe impl GlobalAlloc for Blocks { "
+                   "unsafe fn alloc(&self) { mapped() } }\nfn mapped() {}\n")
+        plain = "mod blocks;\nstatic A: blocks::Blocks = blocks::Blocks;\n"
+        main = FILES[SERVER + "src/main.rs"]
+        self.write(SERVER + "src/main.rs", plain + main)
+        self.caught("dead-module: blocks")
+        self.write(SERVER + "src/main.rs", plain.replace("static", "#[global_allocator]\nstatic") + main)
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        held = plain.replace("static", "#[cfg_attr(unix, global_allocator)]\nstatic")
+        self.write(SERVER + "src/main.rs", held + main)
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        only_tests = plain.replace("static", "#[cfg_attr(test, global_allocator)]\nstatic")
+        self.write(SERVER + "src/main.rs", only_tests + main)
+        self.caught("dead-module: blocks")
+
     def test_a_crate_nobody_links_is_caught(self):
         self.write("elastos/crates/lib-b/Cargo.toml", '[package]\nname = "lib-b"\n')
         self.write("elastos/crates/lib-b/src/lib.rs", "pub fn feature() {}\n")

@@ -7768,3 +7768,44 @@ async fn post_dispatch_already_stopped(retire: bool) {
     assert!(denied, "the waiting ask is denied");
     assert!(kept, "the failed stop is recorded or retirement stays open");
 }
+
+/// Home's agent Runtime, started as Home starts it. A guest it runs is in a
+/// process of its own, below this one.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_started_agent_runtime_runs_a_guest_in_its_own_process() {
+    use crate::worker_load_installed_tests::{
+        children, install_worker, parked_guest, worker_binary,
+    };
+    use elastos_compute::ComputeProvider;
+    let name = "api::gateway::gateway_tests::agent_plane::the_started_agent_runtime_runs_a_guest_in_its_own_process";
+    if !crate::binaries::run_isolated(name) {
+        return;
+    }
+    let home = Home::open();
+    install_worker(&home.data, worker_binary());
+    let plane = crate::api::agent_plane::start(&home.data, None)
+        .await
+        .unwrap();
+    let guests = plane.runtime.component_guests().unwrap();
+    let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
+        &crate::runtime::tests::component_manifest_json("agent-guest"),
+    )
+    .unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let before = children();
+    let handle = guests
+        .load_admitted(parked_guest(), manifest)
+        .await
+        .unwrap();
+    guests.start(&handle).await.unwrap();
+    assert_eq!(children().difference(&before).count(), 1);
+    guests.stop(&handle).await.unwrap();
+    assert_eq!(children(), before);
+    plane.shutdown().await;
+}

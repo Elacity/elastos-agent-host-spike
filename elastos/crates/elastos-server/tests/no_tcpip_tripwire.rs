@@ -255,7 +255,8 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "elastos:core/lifecycle@0.1.0 is the only renamed core import"
     );
     // KIT-2 unit 1 adds the admission string `elastos:bus/modules@2.0.0`.
-    // Bus v2 admits 11 strings: eight world imports, `types` and two messaging interfaces.
+    // Bus v2 admits 9 strings: eight world imports and `types`. Messaging is not among them:
+    // an app gets it only with its own pin.
     // Bus v1 stays 5. Core builtins stay at 21 pairs (42 strings). Forbidden markers stay 15.
     // With `modules` an app can load its own checked parts and nothing else:
     // `child_admission`, `modules_require_a_bundle` and
@@ -268,25 +269,20 @@ fn admission_inventory() -> Vec<Vec<String>> {
             "1.0.0",
             &["types", "runtime", "identity", "capabilities", "providers"],
         ),
-        {
-            let mut v2 = expected_bus_imports(
-                "2.0.0",
-                &[
-                    "types",
-                    "runtime",
-                    "identity",
-                    "capabilities",
-                    "providers",
-                    "clock",
-                    "random",
-                    "ui",
-                    "modules",
-                ],
-            );
-            v2.push("elastos:messaging/types@0.1.0".to_string());
-            v2.push("elastos:messaging/inbox@0.1.0".to_string());
-            v2
-        },
+        expected_bus_imports(
+            "2.0.0",
+            &[
+                "types",
+                "runtime",
+                "identity",
+                "capabilities",
+                "providers",
+                "clock",
+                "random",
+                "ui",
+                "modules",
+            ],
+        ),
         expected_core_builtins(),
         expected_core_markers(),
     ];
@@ -296,7 +292,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 11, 42, 15];
+    let counts = [5, 9, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);
@@ -642,7 +638,7 @@ fn row_5_component_linker() {
         }
     }
     // Every line that links an interface into an app, whole and in order: the
-    // proof a paid app asks Home for, and the two Bus worlds.
+    // proof a paid app asks Home for, the pinned interfaces, the two Bus worlds.
     let link = parts(&["add_to_", "linker"]);
     let (host, proof) = ("providers/component.rs", "providers/component/access.rs");
     assert_eq!(
@@ -650,24 +646,33 @@ fn row_5_component_linker() {
         [
             format!("{proof}: pub(super) fn {link}(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {{"),
             format!("{proof}: proof::{link}::<_, HasSelf<_>>(linker, |state| state)"),
-            format!("{host}: ProductCapsuleV1::{link}::<_, HasSelf<_>>(&mut linker, |state| state).map_err("),
-            format!("{host}: v2::ProductCapsuleV2::{link}::<_, HasSelf<_>>(&mut linker, |state| state)"),
-            format!("{host}: access::{link}(&mut linker)"),
+            format!("{host}: bus::$module::{link}_instance::<_, HasSelf<_>>("),
+            format!("{host}: elastos::ui::ui::{link}::<_, HasSelf<_>>(&mut linker, |s| s)?"),
+            format!("{host}: messaging::types::{link}::<_, HasSelf<_>>(&mut linker, |s| s)?"),
+            format!("{host}: messaging::inbox::{link}::<_, HasSelf<_>>(&mut linker, |s| s)?"),
+            format!("{host}: ProductCapsuleV1::{link}::<_, HasSelf<_>>(linker, |state| state)"),
+            format!("{host}: v2::ProductCapsuleV2::{link}::<_, HasSelf<_>>(linker, |state| state)"),
+            format!("{host}: access::{link}(linker)"),
         ],
         "the interfaces linked into an app changed"
     );
-    // Only an app whose signed manifest names a paid item gets the proof.
+    // Only an app whose signed manifest names a paid item gets the proof, in
+    // this process and in a worker.
     let source = fs::read_to_string(root.join(host)).unwrap();
-    assert!(source.contains(&format!(
-        "if state.paid {{\n            access::{link}(&mut linker)"
-    )));
+    let worker = fs::read_to_string(root.join("providers/component/worker.rs")).unwrap();
+    let worker = worker.split("mod tests {").next().unwrap();
+    assert!(source.contains("if state.paid {\n            link_access(&mut linker)"));
+    assert!(worker
+        .contains("match state.paid {\n                true => super::link_access(&mut linker)"));
+    assert_eq!(source.matches("link_access(").count(), 2);
+    assert_eq!(worker.matches("link_access(").count(), 1);
     assert!(
         wrappers.is_empty(),
         "host function wrappers changed: {wrappers:?}"
     );
     println!(
-        "component host Rust files={}; linked WASI interfaces=0; linked Bus worlds=2; linked proof interfaces=1; host wrappers={}",
-        paths.len(), wrappers.len()
+        "component host Rust files={}; linked WASI interfaces=0; linked host interfaces={}; host wrappers={}",
+        paths.len(), calls.len() - 2, wrappers.len()
     );
 }
 
@@ -687,7 +692,7 @@ fn summary() {
     let v1 = read("elastos/wit/elastos-bus-v1.wit");
     let v2 = read("elastos/wit-bus-v2/elastos-bus-v2.wit");
     let lists = admission_inventory();
-    // Unit 1 adds `elastos:bus/modules@2.0.0` (Bus v2 admission count 11) and
+    // Unit 1 adds `elastos:bus/modules@2.0.0` (Bus v2 admission count 9) and
     // the world import `modules` (eight imports). `inputs` and `instantiate`
     // stay named in the closed inventory.
     println!(

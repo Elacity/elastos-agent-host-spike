@@ -566,7 +566,7 @@ async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<Strin
     Ok(app.to_owned())
 }
 
-async fn resident_frame_body(
+pub(crate) async fn resident_frame_body(
     runtime: &Runtime,
     app: &str,
     principal: &str,
@@ -580,7 +580,17 @@ async fn resident_frame_body(
     let Some(app) = resident_app_id(runtime, app, principal).await else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
-    match crate::component::v2_frame_answer(runtime.host_state().as_ref(), principal, &app).await {
+    let empty = || Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
+    let Some(frame) = runtime.host_state().read_v2_frame(Some(principal), &app) else {
+        return empty();
+    };
+    // From its first frame on a person sees the app. One that is ending because
+    // every launch left it is not shown any more. The frame read above is the
+    // one that goes out: a later one could be the first, and not be marked.
+    if !runtime.show_opening(&app) {
+        return empty();
+    }
+    match crate::component::v2_frame_answer(&frame) {
         Ok(bytes) => (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -852,13 +862,19 @@ pub async fn launch_capsule(
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
             ));
         };
-        return match runtime.reuse_documents_resident(launcher).await {
-            Ok(Some(info)) => Ok(Json(LaunchResponse {
-                id: info.id.clone(),
-                name: info.name,
-                status: info.status,
-                session_id: info.session_id,
-            })),
+        let live = runtime.reuse_documents_resident(launcher);
+        let (live, launch) = crate::runtime::Launch::of(&runtime, Box::pin(live)).await;
+        return match live {
+            Ok(Some(info)) => {
+                let opened = launch.opened().await;
+                let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+                Ok(Json(LaunchResponse {
+                    id: info.id.clone(),
+                    name: info.name,
+                    status: joined_status(opened, info.status),
+                    session_id: info.session_id,
+                }))
+            }
             Ok(None) => Err((
                 StatusCode::BAD_REQUEST,
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
@@ -870,58 +886,64 @@ pub async fn launch_capsule(
     // bridge an agent's own id, and from the bytes admission walked. Every
     // other launch is exactly as it was.
     //
-    // A component answers at admission with a `starting` entry and its
-    // session. The worker changes it to `running` on `started`, and records
-    // the status and cause when the guest ends.
-    let started = match admission {
-        Some(admission) => {
-            let (agent_id, owner, host_cid, launch_id, expires_at) =
-                agent_audit.as_ref().expect("agent admission has a grant");
-            runtime
-                .start_agent_once(
-                    path,
-                    admission,
-                    crate::runtime::AgentStartFacts {
-                        agent_id,
-                        owner,
-                        host_cid,
-                        launch_id,
-                        expires_at: *expires_at,
-                        data_dir: data_dir
-                            .as_deref()
-                            .expect("an admitted agent launch has this Home's data directory"),
-                    },
-                )
-                .await
-                .map_err(LaunchError::Other)
+    // A component is listed at admission with a `starting` entry and its
+    // session. The worker changes it to `running` on `started`, which this
+    // launch waits for, and records the status and cause when the guest ends.
+    let start = Box::pin(async {
+        match admission {
+            Some(admission) => {
+                let (agent_id, owner, host_cid, launch_id, expires_at) =
+                    agent_audit.as_ref().expect("agent admission has a grant");
+                runtime
+                    .start_agent_once(
+                        path,
+                        admission,
+                        crate::runtime::AgentStartFacts {
+                            agent_id,
+                            owner,
+                            host_cid,
+                            launch_id,
+                            expires_at: *expires_at,
+                            data_dir: data_dir
+                                .as_deref()
+                                .expect("an admitted agent launch has this Home's data directory"),
+                        },
+                    )
+                    .await
+                    .map_err(LaunchError::Other)
+            }
+            None => {
+                runtime
+                    .start_local_with_signer(
+                        path,
+                        vec![],
+                        launcher,
+                        grant_name.as_deref(),
+                        document_uri
+                            .map(LaunchInput::Document)
+                            .or_else(|| req.launch_selector.map(LaunchInput::Selector)),
+                    )
+                    .await
+            }
         }
-        None => {
-            runtime
-                .start_local_with_signer(
-                    path,
-                    vec![],
-                    launcher,
-                    grant_name.as_deref(),
-                    document_uri
-                        .map(LaunchInput::Document)
-                        .or_else(|| req.launch_selector.map(LaunchInput::Selector)),
-                )
-                .await
-        }
-    };
+    });
+    let (started, launch) = crate::runtime::Launch::of(&runtime, start).await;
 
     match started {
         Ok((handle, signer)) => {
+            // Nothing is told, recorded or signed as started before it is ready.
+            let opened = launch.opened().await;
+            let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             if let crate::runtime::Signer::Reused(status) = signer {
                 return Ok(Json(LaunchResponse {
                     id: handle.id.0.clone(),
                     name: handle.manifest.name,
-                    status,
+                    status: joined_status(opened, status),
                     session_id: handle.id.0,
                 }));
             }
             let status = if handle.manifest.is_component_capsule() {
-                crate::runtime::CAPSULE_STARTING
+                opened
             } else {
                 "launched"
             };
@@ -1071,6 +1093,33 @@ mod access_http_refusal_tests {
         ] {
             assert_eq!(launch_access_http_refusal(&LaunchError::Other(error)), None);
         }
+    }
+}
+
+/// The folders of the apps a person may open, the likeliest first.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareRequest {
+    paths: Vec<std::path::PathBuf>,
+}
+
+/// Prepares apps ahead of a press. It starts none and grants nothing.
+pub async fn prepare_capsules(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Json(mut request): Json<PrepareRequest>,
+) -> StatusCode {
+    request.paths.truncate(64);
+    runtime.prepare_apps(request.paths);
+    StatusCode::ACCEPTED
+}
+
+/// What a launch says of an app that was already there. If that one was still
+/// starting, this launch has waited for it.
+fn joined_status(opened: &'static str, then: String) -> String {
+    if opened == crate::runtime::CAPSULE_RUNNING {
+        opened.into()
+    } else {
+        then
     }
 }
 
@@ -1756,10 +1805,11 @@ pub async fn resident_launch(
         super::gateway::require_internal_shell_resident_principal(&data_dir, &headers, &req.cid)
             .map_err(|err| (StatusCode::FORBIDDEN, err.to_string()))?;
     let owner = principal.principal_str().to_string();
-    let (handle, accepted) = runtime
-        .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
-        .await
-        .map_err(resident_launch_refusal)?;
+    let start = runtime.start_resident_by_bundle(&data_dir, &req.cid, Some(principal));
+    let (started, launch) = crate::runtime::Launch::of(&runtime, Box::pin(start)).await;
+    let (handle, accepted) = started.map_err(resident_launch_refusal)?;
+    let opened = launch.opened().await;
+    let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
     audit_log.emit(AuditEvent::CapsuleLaunch {
         timestamp: SecureTimestamp::now(),
         capsule_id: handle.id.0.clone(),
@@ -1775,7 +1825,7 @@ pub async fn resident_launch(
     Ok(Json(LaunchResponse {
         id: handle.id.0.clone(),
         name: handle.manifest.name,
-        status: crate::runtime::CAPSULE_STARTING.into(),
+        status: opened.into(),
         session_id: handle.id.0,
     }))
 }

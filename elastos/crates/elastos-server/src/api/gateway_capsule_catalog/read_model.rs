@@ -255,6 +255,7 @@ pub(in crate::api::gateway) fn capsule_interface_registry_summary_from_catalog(
                 capsule_type: capsule.capsule_type.clone(),
                 runtime_abi: capsule.runtime_abi.clone(),
                 bus_contract: capsule.bus_contract.clone(),
+                wit_interfaces: capsule.wit_interfaces.clone(),
                 wit_world_sha256: capsule.wit_world_sha256.clone(),
                 execution: capsule.execution.clone(),
                 projections: capsule.projections.clone(),
@@ -450,6 +451,7 @@ fn catalog_capsule_summary(
         capsule_type,
         runtime_abi,
         bus_contract,
+        wit_interfaces: manifest.wit_interfaces,
         wit_world_sha256,
         execution,
         projections: declared_projections,
@@ -862,6 +864,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_projects_modular_pins() {
+        let json = crate::bundle_start_tests::modular_manifest();
+        let pins = json["wit_interfaces"].clone();
+        let m = serde_json::from_value(json).unwrap();
+        let row = catalog_capsule_summary(m, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(serde_json::json!(row)["wit_interfaces"], pins);
+    }
+
+    #[test]
     fn catalog_reports_actual_execution_for_legacy_wire_manifests() {
         for (source, expected_type, expected_execution) in [
             (
@@ -1168,6 +1179,8 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     pub(in crate::api::gateway) bus_contract: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) wit_world_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::api::gateway) wit_interfaces: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) execution: Option<CapsuleExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1284,6 +1297,8 @@ pub(in crate::api::gateway) struct CapsuleInterfaceSummary {
     pub(in crate::api::gateway) bus_contract: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) wit_world_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::api::gateway) wit_interfaces: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) execution: Option<CapsuleExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

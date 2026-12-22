@@ -179,6 +179,20 @@ pub fn is_system_only_backend_resource(uri: &str) -> bool {
         || name.eq_ignore_ascii_case("kubo")
 }
 
+/// Whether the backend that `uri` names has a pinned interface of its own.
+/// An app reaches such a backend only through that interface, so the pin is
+/// what admits it. The generic provider call refuses it. A package that is
+/// pinned later is refused there without another entry.
+pub fn has_own_interface(uri: &str) -> bool {
+    let Some(name) = resource_authority(uri) else {
+        return false;
+    };
+    crate::PINNED_WIT_PACKAGES
+        .iter()
+        .filter_map(|package| package.pin_id.strip_prefix("elastos:")?.split('@').next())
+        .any(|package| package != "core" && name.eq_ignore_ascii_case(package))
+}
+
 pub fn is_runtime_system_service_resource(uri: &str) -> bool {
     uri.strip_prefix("localhost://").is_some_and(|rest| {
         rest == "ElastOS/SystemServices" || rest.starts_with("ElastOS/SystemServices/")
@@ -188,6 +202,13 @@ pub fn is_runtime_system_service_resource(uri: &str) -> bool {
 pub fn parse_localhost_uri(uri: &str) -> Option<(&str, &str)> {
     let rest = uri.strip_prefix("localhost://")?;
     parse_localhost_path(rest)
+}
+
+/// Whether `uri` names one object in a WebSpace: a path below
+/// `localhost://WebSpaces/` with no empty, `.` or `..` part.
+pub fn is_webspace_object(uri: &str) -> bool {
+    matches!(parse_localhost_uri(uri), Some(("WebSpaces", path))
+        if path.split('/').all(|part| !matches!(part.trim(), "" | "." | "..")))
 }
 
 pub fn parse_localhost_path(path: &str) -> Option<(&str, &str)> {

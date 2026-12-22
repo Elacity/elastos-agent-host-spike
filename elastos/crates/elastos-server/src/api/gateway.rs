@@ -260,6 +260,8 @@ pub(super) use gateway_home_token::bind_device_session_grant;
 pub(crate) use gateway_home_token::home_launch_auth_data_dir;
 #[cfg(test)]
 pub(super) use gateway_home_token::home_session_cookie_name;
+#[cfg(unix)]
+pub(super) use gateway_home_token::home_session_expiry;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;
@@ -876,7 +878,16 @@ async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::R
     let config: elastos_runtime::bootstrap::ConfigFile =
         toml::Value::Table(crate::config_file::read(dir)?).try_into()?;
     let storage = elastos_storage::providers::LocalFSProvider::new(dir).await?;
-    let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+    // The install check opens the app once, in a worker of its own.
+    #[cfg(all(unix, not(test)))]
+    let apps = Some(Arc::new(crate::worker_load_home::app_provider(dir)));
+    #[cfg(test)]
+    let apps = Some(Arc::new(
+        elastos_compute::providers::ComponentProvider::new(),
+    ));
+    #[cfg(all(not(unix), not(test)))]
+    let apps = None;
+    let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), apps);
     runtime
         .configure_capsule_admission(dir, &config.trusted_keys.unwrap_or_default(), false)
         .await?;

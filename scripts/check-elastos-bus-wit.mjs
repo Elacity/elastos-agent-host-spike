@@ -349,12 +349,10 @@ export function checkBusWit() {
   checkMessagingWit(messagingWit, readFileSync(proofMessagingWitPath, "utf8"));
 
   // Guests import the eight world interfaces plus the types interface for the
-  // shared record and variant definitions, and the messaging service package.
+  // shared record and variant definitions. Messaging comes only with its own pin.
   // The componentize tool and the runtime validator must both carry that table.
   const expectedV2Table = [
     ...[...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`),
-    "elastos:messaging/types@0.1.0",
-    "elastos:messaging/inbox@0.1.0",
   ].sort();
   // The componentize binary and `elastos build-capsule` both include this module.
   // The allowlist lives here, so the gate has to read this file.

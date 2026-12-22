@@ -958,6 +958,66 @@ fn instance_has_ended(ctx: &BridgeContext) -> bool {
         .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
 }
 
+/// The call in `dispatch`. The bridge adds its own `op` to a request. Any
+/// other field that is not part of a message refuses it, a sender among them.
+fn app_message_call(
+    dispatch: &ResourceInvokeDispatch,
+) -> Option<crate::collaboration_direct_messages::app_inbox::AppCall> {
+    use crate::collaboration_direct_messages::app_inbox::AppCall;
+    let mut request = dispatch.request.clone();
+    request.as_object_mut()?.remove("op");
+    match dispatch.operation.as_str() {
+        "send" => serde_json::from_value(request).ok().map(AppCall::Send),
+        "next_event" => serde_json::from_value(request).ok().map(AppCall::NextEvent),
+        _ => None,
+    }
+}
+
+/// An app's `send` or `next_event`. In an installed Home the process that
+/// runs apps has no contacts, so the call goes on to the one that does.
+async fn answer_message_call(
+    ctx: &BridgeContext,
+    dispatch: &ResourceInvokeDispatch,
+) -> serde_json::Value {
+    let call = app_message_call(dispatch);
+    let Some(call) = call else {
+        return serde_json::json!({
+            "status": "error", "code": "rejected", "message": "the message is not complete",
+        });
+    };
+    let stopped = || instance_has_ended(ctx);
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_home, home_is_elsewhere, HomeCall};
+        if home_is_elsewhere() {
+            return ask_home(&ctx.session_id, HomeCall::Message(call), stopped).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (call, stopped);
+        return serde_json::json!({
+            "status": "error", "code": "unavailable",
+            "message": "messages are not available on this system",
+        });
+    }
+    #[cfg(unix)]
+    use crate::collaboration_direct_messages::app_inbox;
+    #[cfg(unix)]
+    app_inbox::invoke_for_app(
+        &ctx.provider_registry,
+        &app_inbox::Asker {
+            person: ctx.principal_id.as_deref(),
+            app: &ctx.session_id,
+            launch: &ctx.session_id,
+            since: std::time::Instant::now(),
+        },
+        &call,
+        stopped,
+    )
+    .await
+}
+
 fn stopped_before_send() -> serde_json::Value {
     resource_error_response("stopped", "the agent was stopped before this step was sent")
 }
@@ -4271,6 +4331,15 @@ async fn dispatch_admitted_effect(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
+    // App messages go out as the person this app runs for. The body cannot
+    // name a sender.
+    if dispatch.scheme == "messaging" {
+        let result = answer_message_call(bridge_ctx, &dispatch).await;
+        let outcome = invoke_outcome(&result);
+        let response = serde_json::json!({"type": "resource_result", "result": result});
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
@@ -9916,6 +9985,47 @@ pub(crate) mod tests {
         assert!(is_runtime_control_request("provider_call"));
         assert!(!is_runtime_control_request("resource_invoke"));
         assert!(!is_runtime_control_request("request_capability"));
+    }
+
+    /// The bridge adds `op` to the body, and a message still arrives whole.
+    /// Any other field refuses it, a sender that the app names among them.
+    #[test]
+    fn an_apps_message_survives_the_bridges_own_fields() {
+        let request = |body: serde_json::Value| {
+            serde_json::json!({
+                "uri": "elastos://messaging/inbox/send", "operation": "send", "body": body,
+            })
+        };
+        let call = |body| {
+            let dispatch = resource_invoke_dispatch(&request(body), Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        let message = serde_json::json!({
+            "message_id": "m-1", "to": "p", "body": "hi", "attachments": [],
+        });
+        for extra in ["from", "principal_id", "anything"] {
+            let mut named = message.clone();
+            named[extra] = "person:b".into();
+            assert_eq!(call(named), None, "{extra}");
+        }
+        let expected = Some(serde_json::json!({"send": message}));
+        assert_eq!(call(message), expected);
+        assert_eq!(call(serde_json::json!({"to": "p", "body": "hi"})), None);
+        let request = |body| {
+            let request = serde_json::json!({
+                "uri": "elastos://messaging/inbox/next_event", "operation": "next_event",
+                "body": body,
+            });
+            let dispatch = resource_invoke_dispatch(&request, Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        for body in [serde_json::json!({}), serde_json::json!({"finished": 7})] {
+            let expected = Some(serde_json::json!({ "next_event": body }));
+            assert_eq!(request(body), expected);
+        }
+        assert_eq!(request(serde_json::json!({"principal_id": "b"})), None);
     }
 
     #[test]

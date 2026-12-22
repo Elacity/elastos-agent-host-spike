@@ -451,6 +451,14 @@ fn rows() -> Vec<AuthorityRow> {
             1,
             "home-own",
         ),
+        // The same signed-in person again: whose bar orders the prepared apps.
+        row(
+            HOME_SYSTEM,
+            "home_runtime_ensure",
+            "require_home_token_context",
+            1,
+            "home-own",
+        ),
         row(
             HOME_SYSTEM,
             "require_home_active_shell_token_context",
