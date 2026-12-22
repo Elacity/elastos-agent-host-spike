@@ -156,9 +156,6 @@ class Reply:
 
 
 class Home:
-    ADD_APP = "/api/home/apps/install"
-    added_by_request = False
-
     def __init__(self, folder, record=lambda digest, what: None):
         self.folder, self.record, self.digests = folder, record, {}
         self.data = folder / ("Library/Application Support/elastos" if sys.platform == "darwin"
@@ -167,7 +164,7 @@ class Home:
         self.process = self.port = self.passkey = self.running = None
         self.token = self.system_token = ""
         self.jar = http.cookiejar.CookieJar()
-        self.missing, self.approved, self.trusted = [], [], set()
+        self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
 
     # -- install ----------------------------------------------------------------------------------
     @property
@@ -483,31 +480,57 @@ class Home:
 
     def launch(self, cid):
         """Start an app by its content ID, as a developer does. A person opens it with open_from_launcher()."""
-        return self.post("/api/apps/home/launch/resident", {"cid": cid})
+        reply = self.post("/api/apps/home/launch/resident", {"cid": cid})
+        if reply.status == 200:
+            self.opened.add(reply.json["id"])
+        return reply
+
+    def approved(self, sentence, *args):
+        """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey."""
+        program, base, deadline = self.installed(), "/api/home/cli-mint/", time.monotonic() + LIMIT
+        waiting = subprocess.Popen([str(self.elastos), *map(str, args)], stdout=subprocess.PIPE, text=True,
+                                   stderr=subprocess.PIPE, env=self.env, cwd=self.folder)
+        while waiting.poll() is None and time.monotonic() < deadline:
+            asked = self.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+            if asked:
+                assert asked[0].get("summary") == sentence, f"the owner reads something else: {asked[0]}"
+                request = {"request_id": asked[0]["request_id"]}
+                begun = self.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
+                self.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
+                                               response=self.passkey.sign(begun["options"]["publicKey"], self.origin)))
+                break
+            time.sleep(0.2)
+        out, err = waiting.communicate(timeout=LIMIT)
+        self.record(program, f"command {' '.join(map(str, args[:2]))}")
+        assert waiting.returncode >= 0 and "panicked at" not in err, f"`elastos {args[0]}` crashed: {said(err)}"
+        return waiting.returncode, out, err
+
+    def add_app(self, bundle, cid):
+        """The owner adds a staged app to Home, with the command that a person has for it."""
+        if not self.has_command("capsule", "install"):
+            raise NotConnected("the installed program has no `elastos capsule install`, so a person cannot add an app "
+                               "to Home")
+        manifest = json.loads((bundle / "capsule.json").read_text())
+        code, out, err = self.approved(f"Install {manifest['name']} {manifest['version']}.", "capsule", "install", cid)
+        assert code == 0 and cid in out, f"the owner cannot add the app to Home: {said(err or out)}"
 
     def open_from_launcher(self, name, cid):
-        """Open an installed app as a person does: find it among the apps Home shows, open that one. Its app id.
-        Check the screen afterwards: a name alone does not say which app was opened, and check no_page() at the end."""
-        def entries():
-            return [entry for entry in self.ok("/api/apps/home/summary")["targets"]
-                    if entry["target"] == name or cid in json.dumps(entry)]
-        shown = entries()
-        if not shown:  # the owner may have to add an installed app to Home first
-            answer = self.post(self.ADD_APP, {"cid": cid})
-            if answer.status == 200:
-                self.added_by_request, shown = True, entries()
+        """Open an app as a person does: find it among the apps that Home shows, and open that one. Its app id.
+        Check the screen afterwards: a name alone does not say which app was opened."""
+        shown = [entry for entry in self.ok("/api/apps/home/summary")["targets"]
+                 if entry.get("role") != "shell" and (entry["target"] == name or cid in json.dumps(entry))]
         if not shown:
-            raise NotConnected("the app is installed, but Home's launcher does not show it, so a person cannot open it")
+            raise NotConnected("Home's launcher does not show the installed app, so a person cannot open it")
         assert len(shown) == 1, f"Home's launcher shows the app {len(shown)} times"
         opened = self.ok("/api/apps/home/launch", {"target": shown[0]["target"], "query": {"home_origin": self.origin}})
-        assert opened.get("capsule_id"), f"Home's launcher did not start the app: {one_line(opened)}"
-        return opened["capsule_id"]
-
-    def no_page(self):
-        """Whether an app got into Home's launcher only by a request that none of Home's own pages sends."""
-        return self.added_by_request and not any(
-            self.ADD_APP in page.read_text(errors="replace") for page in (self.data / "capsules").rglob("*")
-            if page.suffix in (".js", ".mjs", ".html") and page.is_file())
+        # What Home's page asks for before it shows the app (launchHomeTarget in home-shell-host.js).
+        app = opened.get("capsule_id")
+        assert app and opened.get("attach_kind") == "component" and \
+            opened.get("launch_status") in (None, "", "launched"), f"Home does not open the app: {one_line(opened)}"
+        if app in self.opened:
+            raise NoResult("the launcher answered with an app that was open before, so it shows nothing about opening one")
+        self.opened.add(app)
+        return app
 
     def frame(self, app, want=None, seconds=LIMIT):
         """The app's current screen, once `want` is in it."""
