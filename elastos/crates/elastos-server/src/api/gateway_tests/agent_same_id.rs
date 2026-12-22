@@ -318,6 +318,50 @@ async fn kit_import_refuses_a_different_root_key_when_agents_open() {
     );
 }
 
+/// A first Recovery Kit does not ask for the list of agents, because a person
+/// without storage protection has none. So whoever replaces their own
+/// protection, or takes another one over, leaves everybody else's in place.
+#[tokio::test]
+async fn replacing_one_owners_protection_leaves_the_others_and_their_agent_alone() {
+    const NEIGHBOUR: &str = "person:local:neighbour";
+    for takes_over in [false, true] {
+        let home = imported_home();
+        let dir = home.temp.path();
+        let neighbour = crate::auth::store_test_principal_root_protection(dir, NEIGHBOUR);
+        crate::api::routes::tests::make_admin(dir, NEIGHBOUR);
+        let planted = crate::agents::tests::plant_opening_agent(dir, NEIGHBOUR, "plant-neighbour");
+        let agents = agent_bytes(dir);
+        let kit = if takes_over {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let returning = "person:local:returning";
+            let kept =
+                crate::auth::store_test_principal_root_protection(elsewhere.path(), returning);
+            let archive = kept.protectors[0].archive.as_ref().unwrap();
+            crate::auth::recovery_kit_from_archive(elsewhere.path(), archive).unwrap()
+        } else {
+            different_root_key(&home)
+        };
+        let done = import_kit(&home, kit.clone(), takes_over).await.unwrap();
+        let stored = |person: &str, root: &str| {
+            crate::auth::load_principal_root_protection(dir, person, root)
+                .unwrap()
+                .unwrap()
+        };
+        let own = stored(&done.principal_id, &done.localhost_root);
+        assert_eq!(own.data_key_id, kit.data_key_id, "replaced: {takes_over}");
+        assert_eq!(
+            json!(stored(NEIGHBOUR, &neighbour.localhost_root)),
+            json!(neighbour),
+            "the neighbour's protection stays: {takes_over}"
+        );
+        assert_eq!(agent_bytes(dir), agents, "their agent stays: {takes_over}");
+        let (id, root) = (&planted.agent_id, &planted.root);
+        let note =
+            crate::auth::read_principal_root_object(dir, id, root, &planted.uri, &planted.path);
+        assert_eq!(note.unwrap(), planted.note, "it still opens: {takes_over}");
+    }
+}
+
 #[tokio::test]
 async fn opening_count_includes_an_agent_after_the_home_turns_agents_off() {
     let home = imported_home();

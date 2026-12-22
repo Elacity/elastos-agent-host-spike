@@ -19,10 +19,10 @@ import time
 import urllib.request
 from pathlib import Path
 
-from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, one_line, script
+from v3home import ROOT, Case, NoResult, NotConnected, Passkey, edit_manifest, one_line, script
 
 AGENTS, SUBMIT = "/api/apps/system/agents", "elastos://inspect/submit_agent_plan"
-PERSON = "localhost://people/self/identity"
+PERSON, DOCUMENTS = "localhost://people/self/identity", "localhost://Users/self/Documents"
 NOT_OFFERED = "not-offered"
 SHARED = "everyones-app"  # the app that is in this Home's release, so that every person here can open it
 RECORDS = "ElastOS/System/Auth/agent-records.json"
@@ -42,6 +42,24 @@ fn who() -> String {
 }
 async fn show(when: &str) -> Result<(), BusError> {
     elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(format!("{when} {}", who()))])]).await
+}
+async fn received() -> String {
+    let asked = elastos::bus::capabilities::request(
+        "DOCUMENTS".to_string(), vec!["read".to_string()], "list your documents".to_string()).await;
+    let mut all = format!("{:?} {asked:?}", elastos::bus::identity::context());
+    if let Ok(grant) = asked {
+        match elastos::bus::providers::invoke(InvokeRequest {
+            resource: "DOCUMENTS".to_string(), operation: "list".to_string(), grant: Some(grant.id),
+            params: br#"{"path":"DOCUMENTS"}"#.to_vec(),
+        }, None).await {
+            Err(error) => all += &format!(" {error:?}"),
+            Ok((status, body, trailer)) => {
+                let body = body.collect().await;
+                all += &format!(" {status:?} {:?} {:?}", String::from_utf8_lossy(&body), trailer.await);
+            }
+        }
+    }
+    all
 }
 async fn ask(name: &str, action: &str) -> Result<String, BusError> {
     let grant = elastos::bus::capabilities::request(
@@ -65,7 +83,10 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
             let person = ask("PERSON", "read").await.is_ok();
             submit(&format!("{} person={}", who(), if person { "given" } else { "refused" })).await?;
         } else {
-            show("before").await?;
+            let all: Vec<char> = received().await.chars().collect();
+            let mut text = vec![Span::Plain(format!("before {}", who()))];
+            text.extend(all.chunks(240).take(60).map(|part| Span::Plain(part.iter().collect())));
+            elastos::bus::ui::present(vec![Block::Paragraph(text)]).await?;
             let allowed = ask("PERSON", "read").await.is_ok();
             show(if allowed { "allowed" } else { "refused" }).await?;
         }
@@ -145,7 +166,7 @@ def build(home, name, agent):
     # KIT-1 brings the interface's field for the identity. Without it the program can only say that it is not there.
     offered = "principal-did" in (project / "wit/elastos-bus-v2.wit").read_text()
     code = PROGRAM.replace("IDENTITY", "me.principal_did.unwrap_or_else(none)" if offered else f'"{NOT_OFFERED}"')
-    code = code.replace("SUBMIT", SUBMIT).replace("PERSON", PERSON).replace("AGENT", str(agent).lower())
+    code = code.replace("DOCUMENTS", DOCUMENTS).replace("SUBMIT", SUBMIT).replace("PERSON", PERSON).replace("AGENT", str(agent).lower())
     (project / "src/lib.rs").write_text(code)
     if agent:
         edit_manifest(project, agent={"kind": "agent"}, asks=[
@@ -203,6 +224,19 @@ def install(home):
 
 
 # -- what Home says ---------------------------------------------------------------------------------
+def holds(received, did):
+    """Whether this identity is anywhere in what an app received, as it is or inside something encoded."""
+    texts = [received.encode()]
+    for run in re.findall(r"[A-Za-z0-9+/_-]{16,}", received):
+        run = run.replace("-", "+").replace("_", "/")
+        for start in range(4):
+            part = run[start:]
+            texts.append(base64.b64decode(part[:len(part) // 4 * 4]))
+        if re.fullmatch(r"[0-9a-fA-F]+", run):
+            texts.append(bytes.fromhex(run[:len(run) // 2 * 2]))
+    return any(did.encode() in text or public_key(did) in text for text in texts)
+
+
 def who(said):
     found = re.search(r"principal=(\S+) identity=(\S+) device=(\S+) end", said)
     assert found, f"the program did not say who it is: {one_line(said)}"
@@ -277,7 +311,19 @@ def answer_probe(person, app, name, answer, owner=None):
     """Read what the app says before the person answers it, give the answer, read what it says after:
     (before, after, the request's id). With an `owner`, somebody else must not see or answer the request."""
     inbox, asked = person.open_app("inbox"), None
-    before = who(json.dumps(person.frame(app, "before principal=" if answer else "refused principal=")))
+
+    def shown():
+        # What the app asks before it asks who the person is, the person allows.
+        first = asked_for(person)
+        if first and "your public identity" not in first:
+            allowed = re.search(r'"(capability-approve-request:[^"]+)"', first).group(1)
+            person.app("/api/apps/inbox/actions", {"action_id": allowed}, token=inbox)
+        return "before principal=" in person.get(f"/api/apps/home/frame?app={app}").text
+    if answer:
+        person.until(shown, 120)
+    screen = person.frame(app, "before principal=" if answer else "refused principal=")
+    before = who(json.dumps(screen))
+    before["received"] = "".join(span["text"] for node in screen["nodes"] for span in node.get("spans", ()))
     if answer:
         if not person.until(lambda: asked_for(person), 120):
             raise NoResult(f"the person was never asked; the app shows {one_line(person.frame(app))}")
@@ -309,31 +355,51 @@ def open_probe(home, bundle, name, answer, **changes):
     return app, *answer_probe(home, app, name, answer)
 
 
+def enrol_to_recover(home):
+    """Sign in as somebody who brings a Recovery Kit: with a passkey, and without a Profile."""
+    intent, home.passkey = {"purpose": "recover"}, Passkey(home.folder / "passkey-recover.pem")
+    begin = home.ok("/api/auth/passkey/register/begin", {"intent": intent})
+    done = home.ok("/api/auth/passkey/register/complete", {
+        "ceremony_id": begin["ceremony_id"], "intent": intent,
+        "response": home.passkey.create(begin["options"]["publicKey"], home.origin)})
+    home.token, home.system_token, home.principal = done["home_token"], done["system_token"], done["principal_id"]
+    return done
+
+
 def person_half(case, home, done, bundle, look):
     """The person's identity, from sign-in to the app that they open."""
     computer, person = computer_of(home), person_of(home)
     look("the person's identity is not the computer's", person != computer, True)
     look("sign-in answers with the person's identity", done.get("principal_did"), person)
     look("Home's signed launch token carries it", in_token(home.token).get("principal_did"), person)
+    again = home.ok("/api/auth/sessions/refresh", {})
+    home.token, home.system_token = again["home_token"], again["system_token"]
+    look("after the sign-in is refreshed it is the same", (again.get("principal_did"),
+                                                           in_token(home.token).get("principal_did")), (person, person))
 
     # Allowed, then taken back.
-    app, before, after, asked = open_probe(home, bundle, "asks", "approve")
+    app, before, after, asked = open_probe(home, bundle, "asks", "approve", asks=[
+        {"resource": name, "actions": ["read"]} for name in (PERSON, DOCUMENTS)])
     look("an app learns which account opened it", before["principal"], home.principal)
     look("an app learns this computer's identity", before["device"], computer)
-    look("before the person says yes, an app does not learn who they are", before["identity"], "none")
-    look("after the person says yes, it does", after["identity"], person)
+    look("before the person says yes, an app does not learn who they are", before["identity"], "none", of_identity=True)
+    assert holds(base64.b64encode(b"." + person.encode()).decode(), person), "this test cannot find an identity"
+    assert "Grant {" in before["received"] and computer in before["received"], \
+        f"this test does not see what the app received: {one_line(before['received'])}"
+    look("nor is it in anything else that the app received by then", holds(before["received"], person), False)
+    look("after the person says yes, it does", after["identity"], person, of_identity=True)
     held = runtime(home, "/api/capability/list?scope=all_sessions_live")["capabilities"]
     look("the approval belongs to that person", [row.get("principal_did") for row in held
                                                  if row["request_id"] == asked], [person])
     runtime(home, f"/api/capability/{asked}", "DELETE")
     look("once it is taken back, the app no longer learns it",
-         who(json.dumps(home.frame(app, "withdrawn principal=")))["identity"], "none")
+         who(json.dumps(home.frame(app, "withdrawn principal=")))["identity"], "none", of_identity=True)
 
     # A no, and an app whose manifest never asked.
     _, _, after, _ = open_probe(home, bundle, "gets-no", "deny")
-    look("after a no, an app does not learn it", after["identity"], "none")
+    look("after a no, an app does not learn it", after["identity"], "none", of_identity=True)
     _, _, after, _ = open_probe(home, bundle, "never-asks", None, asks=None)
-    look("an app that did not declare it cannot ask", after["identity"], "none")
+    look("an app that did not declare it cannot ask", after["identity"], "none", of_identity=True)
 
     # Another person on the same Home is somebody else.
     home.allow_guests()
@@ -345,8 +411,8 @@ def person_half(case, home, done, bundle, look):
     assert opened.get("capsule_id"), f"a guest cannot open an app of this Home: {one_line(opened)}"
     before, after, _ = answer_probe(guest, opened["capsule_id"], SHARED, "approve", owner=home)
     look("their app learns their account", before["principal"], guest.principal)
-    look("before they say yes, it does not learn who they are", before["identity"], "none")
-    look("after they say yes, it learns them, not the owner", after["identity"], other_person)
+    look("before they say yes, it does not learn who they are", before["identity"], "none", of_identity=True)
+    look("after they say yes, it learns them, not the owner", after["identity"], other_person, of_identity=True)
 
     # The same person on another Home.
     system = home.open_app("system")
@@ -359,7 +425,11 @@ def person_half(case, home, done, bundle, look):
         kit, schema="elastos.full-recovery-bundle.export.request/v1", step_up_token=proof), token=system)
     assert saved.status == 200, f"the person cannot save their Recovery Kit: {saved}"
     other = case.home("other").install().start()
-    other.enrol("Somebody")
+    signed_in = enrol_to_recover(other)
+    look("before they have a Profile there, they have no identity",
+         (signed_in.get("principal_did"), in_token(other.token).get("principal_did")), (None, None))
+    _, _, told, _ = open_probe(other, bundle, "no-profile", None)
+    look("and an app is not given another one in its place", told["identity"], "none", of_identity=True)
     system = other.open_app("system")
     here = other.app("/api/auth/recovery/status", token=system)
     assert here.status == 200, f"System does not say who recovers here: {here}"
@@ -374,7 +444,8 @@ def person_half(case, home, done, bundle, look):
     look("the other Home is another computer", theirs != computer, True)
     look("the same person has the same identity there", in_token(other.token).get("principal_did"), person)
     _, before, after, _ = open_probe(other, bundle, "asks", "approve")
-    look("an app there learns the same person", (before["identity"], after["identity"]), ("none", person))
+    look("before they say yes, an app there does not learn who they are", before["identity"], "none", of_identity=True)
+    look("after they say yes, it learns the same person", after["identity"], person, of_identity=True)
     look("and the other computer's identity", after["device"], theirs)
     none_yet = other.app(f"{AGENTS}/apps")
 
@@ -431,7 +502,7 @@ def agent_half(home, computer, person, none_yet, look):
     told = who(said)
     look("an agent cannot ask who the person is", said.rpartition("person=")[2], "refused")
     look("an agent's program learns which agent it is", told["principal"], agent)
-    look("an agent's program learns the agent's identity", told["identity"], did)
+    look("an agent's program learns the agent's identity", told["identity"], did, of_identity=True)
     look("an agent's program learns this computer's identity", told["device"], computer)
 
     def written():
@@ -488,10 +559,10 @@ with Case("ID-1") as case:
     with case.check("ID-1") as proven:
         wrong, later, home = [], [], case.home()
 
-        def look(what, seen, want):
-            """Note every link before judging, so that one run shows all that is missing. Only an identity that the
-            interface cannot give yet is put off; everything else is compared now."""
-            if all(field == NOT_OFFERED for field in (seen if isinstance(seen, tuple) else (seen,))):
+        def look(what, seen, want, of_identity=False):
+            """Note every link before judging, so that one run shows all that is missing. Only a look at the identity
+            that the interface gives (`of_identity`) may be put off while the interface has no field for it."""
+            if of_identity and seen == NOT_OFFERED:
                 print(f"LOOK LATER {what}: the app interface has no field for it", file=sys.stderr, flush=True)
                 later.append(what)
                 return
