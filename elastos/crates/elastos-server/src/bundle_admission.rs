@@ -1335,13 +1335,26 @@ pub(crate) fn development_app_files(folder: &Path) -> Result<AppFiles, BundleRef
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(store(error)),
     }
-    let entries = match std::fs::read_dir(folder.join(PARTS_FOLDER)) {
-        Ok(entries) => entries,
+    // The build refuses the same two things: a folder behind a link, and more
+    // files than an app may have parts.
+    let parts = folder.join(PARTS_FOLDER.trim_end_matches('/'));
+    match parts.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(BundleRefusal::Walk {
+                code: "bundle_walk_not_regular_file",
+                detail: "modules must be a directory without links".into(),
+            });
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
         Err(error) => return Err(store(error)),
-    };
+    }
     let mut left = elastos_module_record::MAX_DEPENDENCIES_BYTES;
-    for entry in entries {
+    for (count, entry) in std::fs::read_dir(parts).map_err(store)?.enumerate() {
+        if count == elastos_module_record::MAX_DEPENDENCIES {
+            let why = "too many module dependencies";
+            return Err(BundleRefusal::RecordUnparsed(why.into()));
+        }
         let name = entry.map_err(store)?.file_name();
         let name = name.to_string_lossy().into_owned();
         let refused = |name: &str, why| BundleRefusal::Part {

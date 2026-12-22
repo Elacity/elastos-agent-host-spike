@@ -196,6 +196,33 @@ async fn a_development_home_gives_a_signed_app_its_part() {
     let said = start().await.unwrap_err().to_string();
     let changed = "the app's part \"greeting\" was changed after the app was signed";
     assert!(said.ends_with(changed), "{said}");
+    // As many files as an app may have parts are looked at, and not one more.
+    let most = elastos_module_record::MAX_DEPENDENCIES;
+    for (count, words) in [
+        (
+            most,
+            "\" is empty or too large; one part may have 2 MiB and all parts 8 MiB",
+        ),
+        (most + 1, "too many module dependencies"),
+    ] {
+        fs::remove_dir_all(folder.join("modules")).unwrap();
+        fs::create_dir(folder.join("modules")).unwrap();
+        for index in 0..count {
+            fs::write(folder.join(format!("modules/m{index}.wasm")), []).unwrap();
+        }
+        let said = start().await.unwrap_err().to_string();
+        assert!(said.ends_with(words), "{count}: {said}");
+    }
+    // The right part behind a link to its folder is refused.
+    fs::rename(folder.join("modules"), folder.join("old")).unwrap();
+    fs::create_dir(folder.join("elsewhere")).unwrap();
+    fs::write(folder.join("elsewhere/greeting.wasm"), &helper).unwrap();
+    std::os::unix::fs::symlink("elsewhere", folder.join("modules")).unwrap();
+    let said = start().await.unwrap_err().to_string();
+    assert!(
+        said.ends_with("modules must be a directory without links"),
+        "{said}"
+    );
 }
 
 /// The launch of a stored agent loads what its admission walked. The app gets
