@@ -1,5 +1,6 @@
 use crate::{
     app_install::{self, InstalledAppRecord},
+    bundle_admission::BundleRefusal,
     carrier,
     marketplace_capsule_discovery::*,
     runtime::Runtime,
@@ -59,7 +60,7 @@ pub async fn install_discovered_capsule(
     client.close().await;
     let folder = temp.path().join("bundle");
     let signature = temp.path().join(format!("{cid}.sig.json"));
-    let bundle = stage_cmd::staged_bundle(&folder)?;
+    let (bundle, report) = stage_cmd::staged_walk(&folder)?;
     ensure!(bundle.cid().to_string() == *cid, mismatch);
     let accepted = runtime
         .check_bundle_signature(&signature, &bundle.cid())
@@ -79,17 +80,17 @@ pub async fn install_discovered_capsule(
     app_install::may_install(home, p)?;
     let withdrawn = crate::bundle_revocation::load_revocations(home)?;
     crate::bundle_admission::check_bundle_not_revoked(&withdrawn, cid, &p.publisher_did)?;
-    let manifest = crate::bundle_admission::admit_bundle_manifest(&bundle)?.manifest;
-    crate::app_data::check_asks(&p.publisher_did, &manifest)?;
-    app_install::refuse_paid(&manifest)?;
-    let component = bundle.entry(&manifest.entrypoint);
-    let component = component.context("app_cannot_open")?.to_vec();
+    // The whole app and all it pins are admitted first, and only then is it
+    // opened once, like every other install.
     runtime
-        .check_app_opens(component, manifest)
+        .admit_app_offer(home, &signature, &bundle, &report)
         .await
-        .map_err(|error| {
-            tracing::warn!(%error, app = %p.name, "The published app cannot open");
-            anyhow::anyhow!("app_cannot_open")
+        .map_err(|refusal| match refusal {
+            BundleRefusal::StartFailed(why) => {
+                tracing::warn!(%why, app = %p.name, "The published app cannot open");
+                anyhow::anyhow!("app_cannot_open")
+            }
+            refusal => refusal.into(),
         })?;
     stage_cmd::stage_bundle(runtime, home, &folder, &signature).await?;
     // The one list of installed apps. Home launches, updates and removes from it.

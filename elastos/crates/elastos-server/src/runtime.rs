@@ -6615,12 +6615,9 @@ impl Runtime {
                 "App installation requires Bus v2".into(),
             ));
         }
-        crate::app_install::refuse_paid(root.starts.manifest())?;
         let (manifest, bytes) = root.starts.into_component();
-        crate::app_data::check_asks(&root.accepted.signer_did, &manifest)?;
-        self.check_app_opens(bytes, manifest.clone())
-            .await
-            .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
+        self.check_admitted_app(&root.accepted.signer_did, bytes, &manifest)
+            .await?;
         Ok(AdmittedApp {
             members: root.members,
             manifest,
@@ -6628,16 +6625,44 @@ impl Runtime {
         })
     }
 
-    /// Whether an app of these checked bytes opens, tried in its own worker.
-    pub(crate) async fn check_app_opens(
+    /// The same admission for an app that is not on this Home yet, before any
+    /// of it is stored.
+    pub(crate) async fn admit_app_offer(
         &self,
+        data_dir: &Path,
+        signature: &Path,
+        bundle: &CheckedBundle,
+        report: &elastos_bundle_identity::WalkReport,
+    ) -> std::result::Result<(), BundleRefusal> {
+        let budget = crate::stage_cmd::STAGING_BUNDLE_WALK_BUDGET;
+        let (accepted, _) = self
+            .admit_staged_bundle(signature, bundle, report, budget, data_dir)
+            .await?;
+        let app = bundle_admission::admit_bundle_manifest(bundle)?;
+        self.check_admitted_app(&accepted.signer_did, app.component, &app.manifest)
+            .await
+    }
+
+    /// What an app still has to show once it and all it pins are admitted, for
+    /// every way in. The last of it opens the app once in a worker, so nothing
+    /// is compiled before the rest has passed.
+    async fn check_admitted_app(
+        &self,
+        signer_did: &str,
         bytes: Vec<u8>,
-        manifest: CapsuleManifest,
-    ) -> Result<()> {
+        manifest: &CapsuleManifest,
+    ) -> std::result::Result<(), BundleRefusal> {
+        crate::app_install::refuse_paid(manifest)?;
+        crate::app_data::check_asks(signer_did, manifest)?;
+        crate::component::validate_component_imports_for_manifest(&bytes, manifest)
+            .map_err(BundleRefusal::NotAComponent)?;
         let component = self.component_provider.clone().ok_or_else(|| {
-            ElastosError::Compute("No component compute provider is configured".into())
+            BundleRefusal::StartFailed("No component compute provider is configured".into())
         })?;
-        component.check_startable(bytes, manifest).await
+        component
+            .check_startable(bytes, manifest.clone())
+            .await
+            .map_err(|error| BundleRefusal::StartFailed(error.to_string()))
     }
 
     /// Walk and admit `cid` and every bundle it pins, under one reading of

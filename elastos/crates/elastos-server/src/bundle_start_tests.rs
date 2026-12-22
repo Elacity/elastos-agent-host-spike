@@ -2144,6 +2144,62 @@ async fn folder_slot_rechecks_module_creator_against_the_slot_signer() {
     home.runtime.run_local(&folder, vec![]).await.unwrap();
 }
 
+/// An offered app is opened once in a worker, and only after the whole of it
+/// was admitted. A record that its publisher did not sign is found before.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_offered_app_is_admitted_before_it_is_opened() {
+    use elastos_compute::providers::ComponentProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (publisher, other) = (key(53), key(54));
+    let home = Home::trusting(&[&publisher]).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let provider = ComponentProvider::in_workers(Arc::new(move |_, _| {
+        count.fetch_add(1, SeqCst);
+        Box::pin(async { Err("not started here".into()) })
+    }));
+    let storage = elastos_storage::providers::LocalFSProvider::new(home.dir.path().join("offers"));
+    let runtime = Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(Arc::new(provider)),
+    );
+    let trusted = [hex::encode(publisher.verifying_key().to_bytes())];
+    runtime
+        .configure_capsule_admission(home.dir.path(), &trusted, false)
+        .await
+        .unwrap();
+    for (signer, code, opened) in [
+        (&other, "bundle_record_unparsed", 0),
+        (&publisher, "bundle_start_failed", 1),
+    ] {
+        let mut bytes = v2_resident_bytes();
+        let creator = did(&publisher.verifying_key());
+        let record = module_record("offer", &creator, &sha256_hex(&bytes), signer);
+        bytes.push(0); // custom section id
+        wasm_encoder::Encode::encode(
+            &wasm_encoder::CustomSection {
+                name: "elastos.module.v1".into(),
+                data: record.as_bytes().into(),
+            },
+            &mut bytes,
+        );
+        let folder = home.bundle(code, &v2_manifest("offer", serde_json::json!([])), &bytes);
+        let (bundle, report) = crate::stage_cmd::staged_walk(&folder).unwrap();
+        let cid = bundle.cid().to_string();
+        let signature = home.dir.path().join(format!("{cid}.offer.sig.json"));
+        fs::write(&signature, signed(&cid, &publisher)).unwrap();
+        let refusal = runtime
+            .admit_app_offer(&home.data(), &signature, &bundle, &report)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code(), code, "{refusal}");
+        assert_eq!(asked.load(SeqCst), opened);
+        assert!(!home.slot_file(&cid, "capsule.json").exists());
+    }
+}
+
 /// P2-12 slice P12-a on the product path: a by-CID start of a component with
 /// one `elastos.module.v1` record runs as before; with two it is refused at
 /// admission, before anything loads.
@@ -2708,7 +2764,8 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     // Installation uses the same fixed budget and requires a program root.
     assert!(install.contains("let budget = bundle_admission::BUNDLE_WALK_BUDGET;"));
     assert!(install.contains(".admit_bundle_closure(data_dir, cid, budget, false,"));
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 10);
+    // An offered app is checked under the budget of staging.
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 11);
     // Shared admission charges the held root before it closes dependencies.
     let admission_source = include_str!("bundle_admission.rs").replace("\r\n", "\n");
     let admission = fn_body(

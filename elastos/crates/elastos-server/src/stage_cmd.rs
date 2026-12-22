@@ -25,7 +25,7 @@ use elastos_compute::CapsuleHandle;
 
 // Staging retains its 4,096-entry limit before signature admission. Release
 // archives can have more entries; the remaining walk limits are shared.
-const STAGING_BUNDLE_WALK_BUDGET: Budget = Budget {
+pub(crate) const STAGING_BUNDLE_WALK_BUDGET: Budget = Budget {
     max_entries: 4_096,
     ..BUNDLE_WALK_BUDGET
 };
@@ -47,7 +47,15 @@ pub struct Staged {
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
 pub(crate) fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
-    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
+    Ok(staged_walk(folder)?.0)
+}
+
+/// The same walk with what it counted, for an admission that shares its budget.
+pub(crate) fn staged_walk(folder: &Path) -> Result<(CheckedBundle, WalkReport), BundleRefusal> {
+    let mut report = WalkReport::default();
+    let bundle = checked_bundle_within_reported(folder, STAGING_BUNDLE_WALK_BUDGET, &mut report)
+        .map_err(walk_refusal)?;
+    Ok((bundle, report))
 }
 
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
