@@ -27,7 +27,7 @@ async fn pending_and_once_grant_keep_the_requesting_identity() {
         v2_guests: None,
     };
     let shell = || Extension(Session::new_shell("shell".into()));
-    let rows = list_pending(State(state.clone()), shell()).await.0;
+    let rows = list_pending(State(state.clone()), shell(), None).await.0;
     assert_eq!(to_value(rows).unwrap()["requests"][0]["principal_did"], did);
     let input = Json(serde_json::from_value(input).unwrap());
     let reply = grant_request(State(state.clone()), shell(), input).await;

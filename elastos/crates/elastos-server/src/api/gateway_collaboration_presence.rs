@@ -578,11 +578,12 @@ async fn publish_runtime_owned_presence_pass(
             continue;
         }
         let localhost_root = runtime_presence_principal_root(data_dir, &principal.principal_id)?;
-        let Some(profile) = crate::collaboration_profile_authority::load_profile_authority(
+        let found = crate::collaboration_profile_authority::load_profile_authority(
             data_dir,
             &principal.principal_id,
             &localhost_root,
-        )?
+        );
+        let Some(profile) = crate::principal_did::or_skip_person(&principal.principal_id, found)?
         else {
             continue;
         };

@@ -172,7 +172,7 @@ pub async fn request_capability(
     }
 
     // This session is not a person's app.
-    if let Some(reason) = crate::principal_did::nobody_to_ask(&input.resource, None) {
+    if let Some(reason) = crate::principal_did::why_it_cannot_ask(&input.resource, None) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".to_string(),
             request_id: None,
@@ -306,6 +306,8 @@ pub struct PendingRequestOutput {
     pub reason: String,
     pub requested_at: u64,
     pub expires_at: u64,
+    #[serde(flatten)]
+    pub(crate) asking: crate::runtime::AskingApp,
 }
 
 #[derive(Debug, Serialize)]
@@ -319,12 +321,16 @@ pub struct ListPendingOutput {
 pub async fn list_pending(
     State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
+    runtime: Option<Extension<Arc<crate::runtime::Runtime>>>,
 ) -> Json<ListPendingOutput> {
-    let pending = state.pending_store.list_pending().await;
-
-    let requests = pending
-        .into_iter()
-        .map(|r| PendingRequestOutput {
+    let mut requests = Vec::new();
+    for r in state.pending_store.list_pending().await {
+        let asking = match &runtime {
+            Some(runtime) => runtime.asking_app(r.session_id.as_str()).await,
+            None => Default::default(),
+        };
+        requests.push(PendingRequestOutput {
+            asking,
             principal_did: r.principal_did,
             request_id: r.id.to_string(),
             session_id: r.session_id.to_string(),
@@ -333,8 +339,8 @@ pub async fn list_pending(
             reason: r.reason,
             requested_at: r.requested_at.unix_secs,
             expires_at: r.expires_at.unix_secs,
-        })
-        .collect();
+        });
+    }
 
     Json(ListPendingOutput { requests })
 }
@@ -1122,6 +1128,38 @@ mod tests {
                     "{resource}"
                 );
             }
+        }
+    }
+
+    /// Nobody could answer it: a session of this call is not a person's app.
+    #[tokio::test]
+    async fn this_call_cannot_ask_who_the_person_is() {
+        let nobody = "this app runs for nobody with a public identity";
+        let exact = "a right that is only about the person is asked by its exact name";
+        let spellings = [
+            ("localhost://people/self/identity", nobody),
+            ("elastos://people/self/identity", nobody),
+        ]
+        .into_iter()
+        .chain(crate::principal_did::ODD_SPELLINGS.map(|odd| (odd, exact)));
+        for (resource, reason) in spellings {
+            let state = test_state();
+            let answer = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "read".into(),
+                    reason: "fixture".into(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(answer.status, "denied", "{resource}");
+            assert_eq!(answer.reason.as_deref(), Some(reason), "{resource}");
+            assert!(answer.request_id.is_none() && answer.token.is_none());
+            assert!(state.pending_store.list_pending().await.is_empty());
         }
     }
 
