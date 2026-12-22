@@ -244,6 +244,10 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        // A reaped process id can belong to somebody else by now.
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
         // Each Home runs in its own group and stops when its controller does.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
         for _ in 0..200 {

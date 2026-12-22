@@ -175,6 +175,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import typing
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -619,6 +620,7 @@ def run(config, output):
 
 
 CLI_MODE = "cli-install-update"
+CLI_APPROVAL = "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202"
 CLI_BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
 CLI_REFUSALS = ("wrong-signer-head", "wrong-signer-release", "tampered-binary", "wrong-platform", "wrong-version")
 # A signed release whose components name a kind this Runtime does not know needs the
@@ -2391,7 +2393,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
     manifest = {"schema": "elastos.update-hop.fixture/v1", "mode": CLI_MODE,
                 "target_version": new_version,
                 "proof_scope": "local-rehearsal" if local_rehearsal is not None else "ci-rehearsal", "proof_kind": "real-runtime",
-                "approval": "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202",
+                "approval": CLI_APPROVAL,
                 "reference": local_rehearsal if local_rehearsal is not None else "ci-rehearsal:" + os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"],
                 "source": source, "channel": "canary", "platform": release_platform,
                 "files": {}, "publications": {}, "holder": {"files": {}, "content": {}},
@@ -2760,6 +2762,7 @@ class CliProcesses:
         self.streams.extend((stdout, stderr))
         proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=stdout, stderr=stderr, start_new_session=True, umask=umask)
+        proc.label = label
         self.processes.append(proc)
         identity = self.process_identity(proc.pid)
         if identity is not None:
@@ -2946,7 +2949,7 @@ class CliProcesses:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 errors.append("owned process survived cleanup")
-            owned.append({"pid": proc.pid, "exit": proc.returncode})
+            owned.append({"label": getattr(proc, "label", ""), "pid": proc.pid, "exit": proc.returncode})
         for stream in self.streams:
             stream.close()
         try:
@@ -4279,8 +4282,8 @@ def cli_v3_protections(processes, manifest, home_path, command, before, did):
     config = Path(processes.text("v3-trust-mode").strip().removeprefix("Set dev_mode in "))
     need(trust["exit"] == 0 and config == directory / "config.toml" and "trusted_keys" not in config.read_text(),
          "the upgraded Home keeps its settings somewhere else")
-    with config.open("a") as stream:
-        stream.write('trusted_keys = ["' + cli_did_public_key(named["signer_did"]) + '"]\n')
+    # First, so it stays a setting of its own when the file ends in a table.
+    config.write_text('trusted_keys = ["' + cli_did_public_key(named["signer_did"]) + '"]\n' + config.read_text())
     altered = refused("v3-bundle-changed", changed, (CLI_CHANGED_REFUSAL,))
     staged = command("v3-bundle-stage", ["stage-bundle", str(app), "--signature", str(signature)])
     need(staged["exit"] == 0 and answer("v3-bundle-stage").get("cid") == named["cid"],
@@ -5248,108 +5251,283 @@ def cli_staged_inventory_file(path, inventory):
     return False
 
 
-def cli_exact(record, expected, label):
-    """Refuse a record with an unknown or missing field, or with a value other than the one it
-    must have. A function in `expected` tests a value that differs with each run."""
-    need(isinstance(record, dict), "missing " + label)
-    differs = sorted(set(record) ^ set(expected))
-    need(not differs, label + " has unknown or missing fields: " + ", ".join(map(str, differs)))
-    for key, wanted in expected.items():
-        value = record[key]
-        need(wanted(value) if callable(wanted) else type(value) is type(wanted) and value == wanted, label + " differs: " + str(key))
+class CliRule(typing.NamedTuple):
+    """A leaf that differs between good runs: its name, and the test it must pass."""
+    name: str
+    test: typing.Callable
 
 
-def cli_check_exact_records(result, home, target, next_version):
-    """The start state, the builds, every command and the shutdown, field by field. The checks
-    before this one name what a person would miss; this one leaves no room for other evidence."""
-    def sha256(value):
-        return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+class CliEach(typing.NamedTuple):
+    """A list with at least `least` rows, each matching `row`."""
+    row: object
+    least: int = 1
 
-    def text(value):
-        return isinstance(value, str) and value != ""
 
-    def count(value):
-        return type(value) is int and value >= 0
+def cli_rule(name, test, kind=str):
+    # bool is an int in Python; a leaf keeps its own kind.
+    return CliRule(name, lambda value: type(value) is kind and bool(test(value)))
 
-    def process(value):
-        return isinstance(value, dict) and all(type(value.get(key)) is int and value[key] > 0 for key in ("pid", "group")) \
-            and text(value.get("start"))
 
-    def reply(code, **fields):
-        return {"exit": code, "timed_out": False, "pid": count, "elapsed_ms": count,
-                "stdout_sha256": sha256, "stderr_sha256": sha256, **fields}
+def cli_pattern(name, pattern):
+    return cli_rule(name, lambda value: re.fullmatch(pattern, value))
 
-    def reaped(label):
-        return lambda value: cli_exact(value, {"passed": True, "errors": [], "remaining_pids": [], "ended": lambda row: isinstance(row, list),
-                                               "owned_processes": lambda row: isinstance(row, list)}, label) is None
 
-    pin, build, local = cli_previous_pin(), result["build"], result.get("proof_scope") == "local-rehearsal"
+CLI_SHA256 = cli_pattern("a SHA-256", "[0-9a-f]{64}")
+CLI_GENERATION = cli_pattern("a generation", "[0-9a-f]{32}")
+CLI_CID = cli_pattern("a content id", "baf[a-z2-7]{4,}")
+CLI_TEXT = cli_rule("some text", lambda value: value.strip())
+CLI_PID = cli_rule("a process number", lambda value: 0 < value <= 0x7fffffff, int)
+CLI_COUNT = cli_rule("a duration", lambda value: value >= 0, int)
+CLI_BOOLEAN = cli_rule("true or false", lambda value: True, bool)
+CLI_PATH = cli_rule("a relative path", lambda value: re.fullmatch(r"[A-Za-z0-9._@+/-]+", value)
+                    and not any(part in ("", ".", "..") for part in value.split("/")))
+
+
+def cli_differences(value, wanted, path="result"):
+    """Every place where `value` is not the described good result."""
+    if isinstance(wanted, CliRule):
+        try:
+            matches = wanted.test(value)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            yield path + " is not " + wanted.name
+    elif isinstance(wanted, CliEach):
+        if type(value) is not list or len(value) < wanted.least:
+            yield path + " is not a list of at least " + str(wanted.least)
+        else:
+            for index, row in enumerate(value):
+                yield from cli_differences(row, wanted.row, f"{path}[{index}]")
+    elif type(wanted) is dict:
+        if type(value) is not dict:
+            yield path + " is not a record"
+            return
+        for key in sorted(set(value) ^ set(wanted), key=str):
+            yield path + "." + str(key) + (" is unknown" if key in value else " is missing")
+        for key in wanted:
+            if key in value:
+                yield from cli_differences(value[key], wanted[key], path + "." + str(key))
+    elif type(wanted) is list:
+        if type(value) is not list or len(value) != len(wanted):
+            yield path + " is not a list of " + str(len(wanted))
+        else:
+            for index, (row, good) in enumerate(zip(value, wanted)):
+                yield from cli_differences(row, good, f"{path}[{index}]")
+    elif type(value) is not type(wanted) or value != wanted:
+        yield path + " is not " + json.dumps(wanted)
+
+
+def cli_good_result(result, target, next_version):
+    """One closed description of a good result: every leaf is a fixed value or a named rule.
+    cli_differences refuses anything missing, unknown or different, so a record that a run
+    starts to write must be described here first. The rules that tie two records together
+    read the other one from `result`; the description of that one judges it."""
+    pin, build, linux = cli_previous_pin(), result["build"], result["platform"].endswith("-linux")
+    home = result["paths"]["m1-install"]["checks"]["initial-home"]
+    old, local = pin["version"], result["proof_scope"] == "local-rehearsal"
+    source = {"commit": cli_pattern("a commit", "[0-9a-f]{40}"), "tree": cli_pattern("a tree", "[0-9a-f]{40}")}
+    same_source = {key: cli_rule("the tested source", lambda value, key=key: value == result["source"][key]) for key in source}
+    sha = {name: cli_rule("the " + name + " program", lambda value, name=name: value == build[name]["sha256"]) for name in ("old", "new")}
+    others = {"old": ("new", CLI_SYSTEM_PHASE), "new": ("old", CLI_SYSTEM_PHASE), CLI_SYSTEM_PHASE: ("old", "new")}
+
+    def program(name, version, **fields):
+        return {"version": version, "sha256": cli_rule("a program of its own", lambda value: re.fullmatch("[0-9a-f]{64}", value)
+                and value not in [build[other]["sha256"] for other in others[name]]), **fields}
+
+    # Every command by its label. A refusal ends with 1; the journey kills three on purpose.
+    crash = result["crash_rollback"]
+    waiting = [name for name in ("staging", "cli") if crash[name]["recovery"] == "offline"]
+    refused = {*("m1-" + case for case in CLI_REFUSALS), *("m2-" + case for case in (*CLI_REFUSALS, CLI_INSTALLER_CASE)),
+               "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", "undo-plain-update", "undo-pre-records",
+               "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed",
+               *(name + end for name in waiting for end in ("-pending", "-offline"))}
+    ends = {**dict.fromkeys(refused, 1), "rollback-home-start": -9, "staging-restored": -9, "cli-interrupt": -9}
+    owned = {row["label"]: row for row in result["cleanup"]["owned_processes"]}
+
+    def pid(label, name="process number"):
+        return cli_rule("the " + name + " of " + label, lambda value: value > 0 and value == owned[label]["pid"], int)
+
+    def reply(label, **fields):
+        return {"exit": ends.get(label, 0), "timed_out": False, "pid": pid(label), "elapsed_ms": CLI_COUNT,
+                "stdout_sha256": CLI_SHA256, "stderr_sha256": CLI_SHA256, **fields}
+
+    def cleanup(labels):
+        def ended(row):
+            return type(row) is dict and set(row) == {"label", "pid", "exit"} and type(row["exit"]) is int \
+                and row["exit"] == ends.get(row["label"], 0)
+        rows = cli_rule("every command once, each with its expected exit", lambda rows: all(ended(row) and CLI_PID.test(row["pid"])
+                        and CLI_TEXT.test(row["label"]) for row in rows) and len({row["label"] for row in rows}) == len(rows)
+                        and labels({row["label"] for row in rows}), list)
+        return {"passed": True, "errors": [], "remaining_pids": [], "owned_processes": rows,
+                "ended": CliEach({"pid": CLI_PID, "reason": cli_rule("a known reason", lambda value: value in (
+                    "gone, zombie or not owned", "process identity changed"))}, 0)}
+
+    def process(number, parent):
+        return {"pid": number, "group": cli_rule("its own group", lambda value: value > 0, int), "parent": parent,
+                "start": cli_pattern("a kernel start time", r"linux:[0-9a-f-]{36}:[0-9]+" if linux else r"macos:[0-9]+:[0-9]+")}
+
+    def grouped(row, number, parent):
+        return {**process(number, parent), "group": cli_rule("its own group", lambda value: value > 0 and value == row["pid"], int)}
+
+    def stage(current, offer=None, changes="", status=CLI_TEXT, same_window=False):
+        return {"shown": True, "frame": True, "offer": offer is not None, "can_apply": offer is not None, "changes": changes,
+                "current_version": current, "installed_version": current, "new_version": offer or "", "same_window": same_window,
+                "status": status}
+
+    def updated(version):
+        return cli_rule("an update to " + version, lambda value: value in (f"Updated to {version}. Reload Home to finish.", "Home is up to date."))
+
+    install = cli_rule("the install command", lambda value: value.endswith(CLI_INSTALL_COMMAND) and "not valid" not in value)
+    system = home["system"]
+    supervisor = pid("cold-restored", "controller")
+    data = {name: {**dict.fromkeys(("same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"), True),
+                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "theme": "light" if name == "undo" else "auto",
+                   "revision": cli_rule("the saved revision", lambda value, name=name: value == (
+                       system["stages"]["post-update-item"] if name == "undo" else home["user_data_zero_loss"]["before"])["revision"] and value > 0, int)}
+            for name in ("before", "rollback", "cutover", "next", "undo")}
+    written = {"theme": "light", "revision": cli_rule("a later revision", lambda value:
+               value > home["user_data_zero_loss"]["before"]["revision"] and value == home["undo"]["account"]["written"]["revision"], int)}
+    older = {"version": old, "head_cid": CLI_CID, "release_files_unchanged": True, "home_kept": True}
+    baseline = cli_rule("the checked snapshot", lambda value: re.fullmatch("[0-9a-f]{64}", value) and value == crash["staging"]["snapshot_sha256"])
+
+    def rolled_back(name):
+        phases, killed, routes = CLI_CRASH_CASES[name]
+        before = CLI_SHA256 if name == "cli" else baseline
+        return {"phase": cli_rule("a phase before the cutover", lambda value: value in phases), "sigkill": killed, "version": old,
+                "recovery": cli_rule("a known recovery", lambda value: value in routes), "snapshot_sha256": before,
+                "restored_sha256": cli_rule("its own snapshot", lambda value: value == crash[name]["snapshot_sha256"]),
+                "snapshot_sha256_matches": True, "user_data_preserved": True,
+                **({"pending_hint": True} if crash[name]["recovery"] == "offline" else {}), **({"clean_teardown": True} if name == "cli" else {})}
+
+    # The runs' own setups, and the Runtime lock that each installed Home left behind.
+    seeds = (*CLI_REFUSALS, CLI_INSTALLER_CASE)
+    setups = {"m1-setup": "old", "crash-setup": "old", "initial-home-setup": "old", **{"seed-setup-" + case: "new" for case in seeds},
+              **({"ubuntu-setup": "new"} if linux else {})}
+    locks = {*setups, "m1-install", "m1-version", "main-identity", "crash-install", "crash-version", "crash-identity", "initial-home-install",
+             "initial-home-version", "initial-home-identity", "m2-check", "m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop",
+             "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", *("m2-" + case for case in seeds),
+             *(start + case + end for case in seeds for start, end in (("seed-", ""), ("seed-version-", ""), ("seed-", "-identity"))),
+             *(("ubuntu-install", "ubuntu-version", "ubuntu-identity", "ubuntu-update", "ubuntu-updated-version") if linux else ())}
+    lock = {"addr": "offline", "pid": CLI_PID, "role": "principal-root-upgrade", "status": "released"}
+    commands = {*locks, *refused, *ends, "initial-home-start", "undo-home-start", "undo-rollback", "undo-version", "cold-restored",
+                "home-system", "cli-crash-home", "cli-system", "cli-restored", "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage",
+                "v3-bundle-run", "v3-lock-status", "holder-identity", "holder-kubo-init", "cutover-version", "previous-did",
+                *(("ubuntu-home",) if linux else ())}
+    holders = {label for label in owned if re.fullmatch("holder-[0-9]+", label)}
+
+    def refusal(label, case):
+        return reply(label, status="passed", preserved=True, boundary=cli_refusal_boundary(case))
+    m1 = {"positive": reply("m1-install", status="passed"), **{case: refusal("m1-" + case, case) for case in CLI_REFUSALS}}
+    m2 = {"check": reply("m2-check", status="passed"), "apply": reply("m2-apply", status="passed"),
+          "repeat": reply("m2-repeat", status="passed", custody_additions=cli_rule(
+              "the archives and the ledger of the release", lambda rows: rows == sorted(set(rows)) and "capsules/install-cids.json" in rows
+              and all(row.startswith("capsules/") and CLI_PATH.test(row) for row in rows), list)),
+          "repeat-noop": reply("m2-repeat-noop", status="passed"), **{case: refusal("m2-" + case, case) for case in seeds},
+          **{case + "-check": refusal("m2-check-" + case, case) for case in ("wrong-signer-head", "wrong-signer-release")}}
+    if linux:
+        m2[CLI_UBUNTU_CASE] = {"status": "passed", "umask": "002", "group_writable": [".local", ".local/bin", ".local/share"], "home_exit": 0,
+                               "home": {"generation": CLI_GENERATION, "authenticated_health": True, "no_open": True},
+                               "update": {"from": target, "to": next_version}}
+    released = dict.fromkeys(("reaped", "groups_absent", "ports_released", "locks_released", "coordinates_removed", "data_preserved"), True)
     optional = {"target_version": target} if "target_version" in result else {}
-    cli_exact(result["previous_release"], {key: pin[key] for key in ("version", "release_cid", "release_sha256")}, "previous release")
-    cli_exact(build, {"schema": "elastos.update-hop.build/v1", "source": result["source"], "command": CLI_BUILD_COMMAND,
-                      "status": "passed", "cleanup": reaped("build cleanup"), **optional,
-                      **({"proof_scope": "local-rehearsal", "reference": result["reference"]} if local else {}),
-                      **dict.fromkeys(("old", "new", CLI_SYSTEM_PHASE), lambda row: isinstance(row, dict))}, "build record")
-    stamps = {"commit", "tree"}
-    for name, version, fields in (
-            ("old", pin["version"], {"release_sha256": pin["release_sha256"], "version_environment": None}),
-            ("new", target, {"version_environment": target}), (CLI_SYSTEM_PHASE, next_version, {"version_environment": next_version})):
-        cli_exact(build[name], {"version": version, "sha256": sha256, **fields, "source": result["source"] if name != "old" else (
-            lambda row: isinstance(row, dict) and set(row) == stamps and all(re.fullmatch("[0-9a-f]{40}", str(row[key])) for key in stamps))},
-            name + " build")
-        if name in result:
-            cli_exact(result[name], {"version": version, "source": build[name]["source"], "binary_sha256": build[name]["sha256"],
-                                     "version_environment": fields["version_environment"]}, name + " release")
-    need(len({build[name]["sha256"] for name in ("old", "new", CLI_SYSTEM_PHASE)}) == 3, "two builds are the same program")
-    # The Home that starts the journey: the pinned release, ready and healthy, and stopped cleanly at the end.
-    ended = dict.fromkeys(("reaped", "groups_absent", "ports_released", "locks_released", "coordinates_removed", "data_preserved"), True)
-    cli_exact(home, {"status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home",
-                     "authenticated_health": True, "home_url": "http://localhost:8090/home/",
-                     "api_url": lambda value: re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", str(value)) is not None,
-                     "generation": lambda value: re.fullmatch("[0-9a-f]{32}", str(value)) is not None,
-                     "controller": process, "host": process, "controller_sha256": build["old"]["sha256"],
-                     **dict.fromkeys(("controller_receipt_sha256", "gateway_coords_sha256", "home_sha256",
-                                      "controller_stdout_sha256", "controller_stderr_sha256"), sha256),
-                     "controller_exit": 0, "cleanup": {"controller_exit": 0, **ended},
-                     "desktop_opener": lambda row: isinstance(row, dict) and row.get("suppressed") is True,
-                     **dict.fromkeys(("interruption", "system", "undo", "post_update_rollback", "user_data_zero_loss", "v3_migration"),
-                                     lambda row: isinstance(row, dict))}, "initial Home")
-    undo, older = home["undo"], {"version": pin["version"], "head_cid": text, "release_files_unchanged": True, "home_kept": True}
-    # `elastos` ends a refusal with 1. A signal, a timeout or a crash is not a refusal.
-    cli_exact(undo["refused_plain_update"], reply(1, boundary="older than installed release"), "plain downgrade refusal")
-    cli_exact(undo["rollback"], reply(0), "Undo command")
-    cli_exact(undo["refused_pre_records"], reply(1, boundary=CLI_PRE_RECORDS_REFUSAL, **older), "pre-records refusal")
-    cli_exact(undo["refused_unsigned_rollback"], reply(1, boundary=CLI_UNSIGNED_REFUSAL, **older), "unsigned refusal")
+    reference = cli_pattern("this run's reference", ("local-rehearsal:" if local else "ci-rehearsal:") + "[A-Za-z0-9._:/-]+")
+    return {
+        "schema": "elastos.update-hop.result/v1", "status": "passed", "mode": CLI_MODE, "proof_kind": "real-runtime", **optional,
+        "proof_scope": "local-rehearsal" if local else "ci-rehearsal", "approval": CLI_APPROVAL, "channel": "canary",
+        "platform": cli_rule("a release platform", lambda value: value in CLI_PLATFORMS), "reference": reference, "retrieval_reference": "",
+        "signer_did": cli_pattern("a publisher identity", "did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}"), "manifest_sha256": CLI_SHA256,
+        "started_at": cli_pattern("a time in UTC", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\.[0-9]+)?\+00:00"), "source": source,
+        "previous_release": {key: pin[key] for key in ("version", "release_cid", "release_sha256")},
+        "old": {"version": old, "source": {key: cli_rule("the pinned release's source", lambda value, key=key: value == build["old"]["source"][key])
+                                           for key in source}, "binary_sha256": sha["old"], "version_environment": None},
+        "new": {"version": target, "source": same_source, "binary_sha256": sha["new"], "version_environment": target},
+        "build": {"schema": "elastos.update-hop.build/v1", "status": "passed", "command": CLI_BUILD_COMMAND, "source": same_source, **optional,
+                  **({"proof_scope": "local-rehearsal", "reference": cli_rule("this run's reference", lambda value: value == result["reference"])}
+                     if local else {}),
+                  "cleanup": cleanup(lambda labels: labels == {"old-version", "build-next", "new-version", "build-system", CLI_SYSTEM_PHASE + "-version"}),
+                  "old": program("old", old, source=source, release_sha256=pin["release_sha256"], version_environment=None),
+                  "new": program("new", target, source=same_source, version_environment=target),
+                  CLI_SYSTEM_PHASE: program(CLI_SYSTEM_PHASE, next_version, source=same_source, version_environment=next_version)},
+        "candidate_support": cli_rule("the sorted files of the new release", lambda rows: len(rows) > 0 and rows == sorted(set(rows))
+                                      and all(CLI_PATH.test(row) for row in rows), list),
+        "transport": {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0},
+        "holder_output": cli_rule("the clean output of every publisher phase", lambda rows: len(rows) > 0 and all(
+            set(row) == {"label", "clean", "stdout_sha256", "stderr_sha256"} and row["clean"] is True and CLI_SHA256.test(row["stdout_sha256"])
+            and CLI_SHA256.test(row["stderr_sha256"]) for row in rows) and sorted(row["label"] for row in rows) == sorted(holders), list),
+        "cleanup": cleanup(lambda labels: labels == commands | holders),
+        "setup": {label: reply(label, status="passed", release=release) for label, release in setups.items()},
+        # A refused fresh install leaves no Home, so no lock either.
+        "coordination": {**dict.fromkeys(locks, lock), **{"m1-" + case: {"status": "absent"} for case in CLI_REFUSALS}},
+        "crash_rollback": {**{name: rolled_back(name) for name in CLI_CRASH_CASES}, "snapshot_sha256_matches": True, "user_data_preserved": True,
+                           "cutover": {"version": target, "user_data_preserved": True, "clean_teardown": True}},
+        "paths": {"m2-discovery": {"status": "passed", "checks": m2}, "m1-install": {"status": "passed", "checks": {**m1, "initial-home": {
+            "status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home", "authenticated_health": True,
+            "home_url": "http://localhost:8090/home/", "api_url": cli_pattern("a loopback address", r"http://127\.0\.0\.1:[1-9][0-9]{3,4}"),
+            "generation": CLI_GENERATION, "controller": grouped(home["controller"], pid("initial-home-start"), CLI_PID),
+            "host": grouped(home["host"], CLI_PID, pid("initial-home-start", "controller")), "controller_sha256": sha["old"],
+            **dict.fromkeys(("controller_receipt_sha256", "gateway_coords_sha256", "home_sha256", "controller_stdout_sha256",
+                             "controller_stderr_sha256"), CLI_SHA256),
+            "controller_exit": 0, "cleanup": {"controller_exit": 0, **released},
+            "desktop_opener": {"suppressed": True, "sha256": CLI_SHA256, "manual_ux": "requires operator acceptance"},
+            "interruption": {"phase": cli_rule("a phase before the cutover", lambda value: value in ("downloading", "verifying")), "cleaned": True,
+                             "staged": cli_rule("a file of the new release", lambda value: cli_staged_inventory_file(value, result["candidate_support"]))},
+            "system": {
+                "did_provider_started": True, "host": grouped(system["host"], CLI_PID, supervisor),
+                "published_system": {"phase": "updated", "from": old, "to": target,
+                                     "host": grouped(system["published_system"]["host"], CLI_PID, supervisor)},
+                "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True, "message": install},
+                "provider_warnings": {"before": CliEach(CLI_TEXT, 0), "new": [], "after": CliEach(cli_rule(
+                    "a warning from before the update", lambda value: value in system["provider_warnings"]["before"]), 0)},
+                "stages": {
+                    "up-to-date": stage(old, status="Home is up to date."), "new-offer": stage(old, target, "Fixture new"),
+                    "retry-offer": stage(old, target, "Fixture new"), "updated": stage(target, status=updated(target), same_window=CLI_BOOLEAN),
+                    "tampered-offer": stage(target, next_version, "Fixture tampered-binary"),
+                    "refused": stage(target, next_version, "Fixture tampered-binary", cli_rule("a new message", lambda value:
+                                     value.strip() and value != system["stages"]["tampered-offer"]["status"]), True),
+                    "installer-offer": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, same_window=True),
+                    "installer-required": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, install, True),
+                    "next-offer": stage(target, next_version, "Fixture " + CLI_SYSTEM_PHASE, same_window=True),
+                    "next-updated": stage(next_version, status=updated(next_version), same_window=CLI_BOOLEAN), "post-update-item": written}},
+            "undo": {
+                "status": "passed", "from": next_version, "version": target, "head_cid": CLI_CID,
+                "refused_plain_update": reply("undo-plain-update", boundary="older than installed release"), "rollback": reply("undo-rollback"),
+                "refused_pre_records": reply("undo-pre-records", boundary=CLI_PRE_RECORDS_REFUSAL, **older),
+                "refused_unsigned_rollback": reply("undo-unsigned-rollback", boundary=CLI_UNSIGNED_REFUSAL, **older),
+                "readiness": {"generation": CLI_GENERATION, "controller_sha256": sha["new"], "authenticated_health": True},
+                "user_data": {"before_update": sorted(("capsules/sentinel", "config", "fixture-tools", "state", *CLI_V3_DATA)),
+                              "after_update": ["state/written-after-update", cli_rule("the staged app", lambda value:
+                                               value == CLI_BUNDLE_STORE + "/" + home["v3_migration"]["admission"]["cid"])]},
+                "account": {"written": {"theme": "light", "revision": cli_rule("the saved revision", lambda value:
+                                        value == system["stages"]["post-update-item"]["revision"], int)},
+                            "after_undo": {"theme": "light", "same_account": True, "revision": cli_rule("the saved revision", lambda value:
+                                           value == system["stages"]["post-update-item"]["revision"], int)}}},
+            "post_update_rollback": {"event": "update.rollback.automatic", "from": next_version, "to": target, "authenticated_health": True,
+                                     "preserved": True, "v3_paths": list(CLI_V3_DATA), "elapsed_ms": cli_rule(
+                                         "within the time for a crash", lambda value: 0 <= value <= CLI_CRASH_RETURN_SECONDS * 1000, int)},
+            "user_data_zero_loss": {**data, "localhost_file_sha256_matches": True},
+            "v3_migration": {
+                "admission": {"cid": CLI_CID, "accepted": True, "kept_after_rollback": True, "changed_refused": CLI_CHANGED_REFUSAL,
+                              "untrusted_refused": cli_rule("a refusal of trust", lambda value: value in CLI_UNTRUSTED_REFUSALS)},
+                "key_custody": {"did_unchanged": True, "device_key_private": True, "locked": False, "kek_backend": CLI_KEY_BACKEND},
+                "workers": dict.fromkeys(("did_provider_started", "component_worker_installed", "component_worker_ready"), True),
+                "app_kit": {"signed_app_ended": "ok", "library_document_stages": sorted(("before", "rollback", "cutover", "next", "undo"))}}}}}}}
 
-    def refusals(cases):
-        return {case: reply(lambda code: type(code) is int and 0 < code < 124, status="passed", preserved=True,
-                            boundary=cli_refusal_boundary(case.removesuffix("-check"))) for case in cases}
-    passed = reply(0, status="passed")
-    checks = {"m1-install": {"positive": passed, **refusals(CLI_REFUSALS)},
-              "m2-discovery": {"check": passed, "apply": passed, "repeat-noop": passed,
-                               "repeat": {**passed, "custody_additions": lambda row: isinstance(row, list)},
-                               **refusals((*CLI_REFUSALS, CLI_INSTALLER_CASE, "wrong-signer-head-check", "wrong-signer-release-check"))}}
-    others = {"m1-install": {"initial-home"}, "m2-discovery": {CLI_UBUNTU_CASE} if result["platform"].endswith("-linux") else set()}
-    for name, rows in checks.items():
-        path = result["paths"][name]
-        cli_exact(path, {"status": "passed", "checks": lambda row: isinstance(row, dict)}, name)
-        need(set(path["checks"]) == set(rows) | others[name], name + " has unknown or missing checks: "
-             + ", ".join(sorted(set(path["checks"]) ^ (set(rows) | others[name]))))
-        for case, row in rows.items():
-            cli_exact(path["checks"][case], row, name + " " + case)
-    cli_exact(result["transport"], {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0}, "transport")
-    need(isinstance(result["holder_output"], list) and all(row.get("clean") is True for row in result["holder_output"]), "holder output differs")
-    reaped("cleanup")(result["cleanup"])
-    cli_exact(result, {"schema": "elastos.update-hop.result/v1", "status": "passed", "mode": CLI_MODE, "proof_kind": "real-runtime",
-                       "platform": result["platform"], "previous_release": result["previous_release"], **optional,
-                       **dict.fromkeys(("signer_did", "channel", "proof_scope", "reference", "started_at", "approval"), text),
-                       "manifest_sha256": sha256, "retrieval_reference": lambda value: isinstance(value, str),
-                       **dict.fromkeys(("source", "old", "new", "build", "paths", "coordination", "setup", "crash_rollback", "cleanup", "transport"),
-                                       lambda row: isinstance(row, dict)),
-                       **dict.fromkeys(("candidate_support", "holder_output"), lambda row: isinstance(row, list))}, "result")
+
+def cli_check_good_result(result, target, next_version):
+    differences = list(cli_differences(result, cli_good_result(result, target, next_version)))
+    need(not differences, "the result is not the described good one: " + "; ".join(differences[:8])
+         + (f"; and {len(differences) - 8} more" if len(differences) > 8 else ""))
 
 
 def cli_check_result(result, platform):
+    """The verdict on a run. A damaged record is a refusal too, never a crash of the checker."""
+    try:
+        return cli_judge_result(result, platform)
+    except (AttributeError, IndexError, KeyError, TypeError) as error:
+        raise ValueError("the result lacks a record or holds one of another kind: " + repr(error)) from error
+
+
+def cli_judge_result(result, platform):
     """The CI verdict on a run's result.json, which the job summary shows: the journey passed
     along the supported path from the pinned published release (its System installed the
     release with changed support), this source's System refused a tampered offer, showed the
@@ -5434,7 +5612,7 @@ def cli_check_result(result, platform):
     cleanup = result.get("cleanup")
     need(isinstance(cleanup, dict) and cleanup.get("passed") is True and cleanup.get("remaining_pids") == [],
          "crash journey left fixture processes behind")
-    cli_check_exact_records(result, home, target, next_version)
+    cli_check_good_result(result, target, next_version)
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
             "cli_installer_required": CLI_INSTALLER_CASE, "system_installer_required": CLI_INSTALLER_CASE,

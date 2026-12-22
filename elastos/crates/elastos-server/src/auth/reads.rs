@@ -624,6 +624,7 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
 }
 
 /// The command that protects old files needs the key, which a locked Home has not.
+#[cfg(unix)]
 pub(crate) fn explain_locked_home(error: anyhow::Error) -> anyhow::Error {
     if error.is::<super::PrincipalRootMigrationRequiredV1>() {
         return anyhow!("This Home is locked and some of its files are not protected yet. Open and unlock Home, save those files again, then try again.");

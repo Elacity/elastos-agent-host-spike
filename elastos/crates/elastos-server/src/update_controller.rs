@@ -1868,7 +1868,6 @@ impl Controller {
         }
         drop(offline);
         self.start_restored_previous(&transaction).await?;
-        crate::update::finish_ready_restart(&transaction, || self.started_home_runs())?;
         transaction.finish_restart()?;
         self.finish_request()?;
         Ok(())
@@ -1925,11 +1924,12 @@ impl Controller {
                 self.previous_start_limit_message()
             );
             let record = transaction.claim_start(true)?;
-            let Err(error) = crate::update::RestartOwner::start(self, transaction, record).await
+            let Err(error) = crate::update::start_and_record(self, transaction, record).await
             else {
                 return Ok(());
             };
             self.stop_child().await?;
+            transaction.withdraw_ready()?;
             crate::update::retire_stopped_previous_start(transaction)?;
             let updated = self.previous_start_count(&request_id)?;
             if updated == count {

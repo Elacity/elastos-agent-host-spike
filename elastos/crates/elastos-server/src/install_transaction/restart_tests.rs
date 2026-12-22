@@ -190,6 +190,47 @@ fn restart_plan() -> RestartPlan {
     }
 }
 
+/// v2.0.2 does not know "candidate_undecided". Its reader has the same shape as
+/// this one: a closed list of words. Such a reader refuses the journal and
+/// changes nothing, so it can neither finish the update nor remove the copy.
+#[test]
+fn a_reader_refuses_a_restart_word_it_does_not_know_and_keeps_every_file() {
+    let fixture = RestartFixture::new();
+    let writer = fixture.activated();
+    let claim = started(&writer, false);
+    writer
+        .record_undecided(&claim.generation, CANDIDATE_PID)
+        .unwrap();
+    let path = writer.journal_path();
+    let journal = fs::read_to_string(&path).unwrap();
+    assert!(journal.contains("\"candidate_undecided\""));
+    fs::write(
+        &path,
+        journal.replace("candidate_undecided", "a_later_word"),
+    )
+    .unwrap();
+    let before = fixture.snapshot();
+    let refused = |error: anyhow::Error| {
+        assert!(
+            format!("{error:#}").contains("unknown variant"),
+            "{error:#}"
+        );
+    };
+    refused(writer.restart_record().unwrap_err());
+    refused(writer.recover().unwrap_err());
+    refused(writer.restore_for_restart().unwrap_err());
+    refused(writer.finish_restart().unwrap_err());
+    refused(pending_restart_recovery(&fixture.data, &fixture.binary, || Ok(false)).unwrap_err());
+    assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+/// Both steps of a candidate that is good.
+fn record_good(writer: &InstallTransaction, generation: &str) {
+    writer.record_undecided(generation, CANDIDATE_PID).unwrap();
+    writer.record_ready(generation, CANDIDATE_PID).unwrap();
+}
+
 #[test]
 fn plan_from_an_older_controller_without_support_paths_still_parses() {
     let mut value = serde_json::to_value(restart_plan()).unwrap();
@@ -375,6 +416,13 @@ fn candidate_success_retains_verified_rollback_until_exact_generation_is_ready()
         .unwrap();
     let before = fixture.snapshot();
     assert!(writer.finish_restart().is_err());
+    // Ready follows undecided, never the running state.
+    assert!(writer
+        .record_ready(&claim.generation, CANDIDATE_PID)
+        .is_err());
+    assert!(writer
+        .record_undecided("wrong-generation", CANDIDATE_PID)
+        .is_err());
     assert!(writer
         .record_ready("wrong-generation", CANDIDATE_PID)
         .is_err());
@@ -382,9 +430,7 @@ fn candidate_success_retains_verified_rollback_until_exact_generation_is_ready()
         .record_ready(&claim.generation, PREVIOUS_PID)
         .is_err());
     assert_eq!(fixture.snapshot(), before);
-    writer
-        .record_ready(&claim.generation, CANDIDATE_PID)
-        .unwrap();
+    record_good(&writer, &claim.generation);
     let before = fixture.snapshot();
     assert!(writer.restore_for_restart().is_err());
     assert!(writer
@@ -395,9 +441,11 @@ fn candidate_success_retains_verified_rollback_until_exact_generation_is_ready()
     writer.withdraw_ready().unwrap();
     assert_eq!(
         writer.restart_record().unwrap().phase,
-        RestartPhase::CandidateRunning
+        RestartPhase::CandidateUndecided
     );
+    let before = fixture.snapshot();
     assert!(writer.finish_restart().is_err());
+    assert_eq!(fixture.snapshot(), before);
     writer
         .record_ready(&claim.generation, CANDIDATE_PID)
         .unwrap();
@@ -952,9 +1000,7 @@ fn foreign_live_or_scratch_changes_preserve_the_whole_set_on_restore_and_cleanup
             let writer = fixture.activated();
             let running = started(&writer, false);
             if ready {
-                writer
-                    .record_ready(&running.generation, CANDIDATE_PID)
-                    .unwrap();
+                record_good(&writer, &running.generation);
             }
             fixture.write_new_owner_data();
             match tamper {
@@ -2060,9 +2106,7 @@ fn finished_restart_records_support_capsule_folders() {
     writer.prepare_restart(restart_plan()).unwrap();
     writer.commit_checked(|| Ok(())).unwrap();
     let candidate_start = started(&writer, false);
-    writer
-        .record_ready(&candidate_start.generation, CANDIDATE_PID)
-        .unwrap();
+    record_good(&writer, &candidate_start.generation);
     writer.finish_restart().unwrap();
     assert_eq!(
         crate::setup::recorded_install_cid(&fixture.data, &destination),
@@ -2112,9 +2156,7 @@ fn staged_support_ready_cleanup_can_resume_after_its_scratch_was_removed() {
     writer.prepare_restart(restart_plan()).unwrap();
     writer.commit_checked(|| Ok(())).unwrap();
     let record = started(&writer, false);
-    writer
-        .record_ready(&record.generation, CANDIDATE_PID)
-        .unwrap();
+    record_good(&writer, &record.generation);
     fs::remove_dir_all(fixture.data.join(support::SCRATCH)).unwrap();
     drop(writer);
     let writer = fixture.writer();
@@ -2140,9 +2182,7 @@ fn staged_support_removal_of_an_uninstalled_component_keeps_its_parents_absent()
     assert!(!fixture.data.join("tools").exists());
     writer.verify_support(false).unwrap();
     let record = started(&writer, false);
-    writer
-        .record_ready(&record.generation, CANDIDATE_PID)
-        .unwrap();
+    record_good(&writer, &record.generation);
     writer.finish_restart().unwrap();
     assert_no_transaction_scratch(&writer);
 }
@@ -2282,9 +2322,7 @@ fn ready_python_support_repairs_exact_candidate_then_allows_undo() {
         writer.prepare_restart(restart_plan()).unwrap();
         writer.commit_checked(|| Ok(())).unwrap();
         let running = started(&writer, false);
-        writer
-            .record_ready(&running.generation, CANDIDATE_PID)
-            .unwrap();
+        record_good(&writer, &running.generation);
         fs::create_dir(destination.join("__pycache__")).unwrap();
         write_new(
             &destination.join("__pycache__/module.cpython-312.pyc"),

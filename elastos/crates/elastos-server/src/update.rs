@@ -2143,10 +2143,7 @@ async fn run_upgrade_with_restart(
                 let record = transaction.claim_start(false)?;
                 // Until the new release is recorded as good, any failure goes
                 // back to the previous one.
-                match owner.start(&transaction, record).await {
-                    Ok(()) => finish_ready_restart(&transaction, || owner.started_home_runs()),
-                    Err(error) => Err(error),
-                }
+                start_and_record(&mut **owner, &transaction, record).await
             }
             Err(error) => Err(error),
         };
@@ -2160,10 +2157,13 @@ async fn run_upgrade_with_restart(
                 "update-recovery",
                 "offline",
             )?;
+            transaction.withdraw_ready()?;
             transaction.auto_rollback_failed_generation()?;
             drop(offline);
             let previous = transaction.claim_start(true)?;
-            if let Err(previous_error) = owner.start(&transaction, previous).await {
+            if let Err(previous_error) =
+                start_and_record(&mut **owner, &transaction, previous).await
+            {
                 owner
                     .stop()
                     .await
@@ -2175,7 +2175,6 @@ async fn run_upgrade_with_restart(
                 return Err(previous_error
                     .context("previous Home did not become ready; retain recovery journal"));
             }
-            finish_ready_restart(&transaction, || owner.started_home_runs())?;
             transaction.finish_restart()?;
             return Err(
                 error.context("previous release restored and Home restarted; user data preserved")
@@ -2252,32 +2251,56 @@ pub(crate) fn verify_restart_support(transaction: &InstallTransaction) -> anyhow
     Ok(())
 }
 
-/// Record a Home that proved itself ready as good. The decision falls after the
-/// record is on disk: it is read back, and the Home must still run then.
-/// Whatever is not proven good at that moment is withdrawn, also if the file
-/// already says ready, so the caller and any later start go back.
+/// Start a Home and record it as good: one attempt, for the new release and for
+/// the previous one. After any error the caller stops that Home; it never keeps
+/// one whose record failed.
+pub(crate) async fn start_and_record(
+    owner: &mut dyn RestartOwner,
+    transaction: &InstallTransaction,
+    record: RestartRecord,
+) -> anyhow::Result<()> {
+    owner.start(transaction, record).await?;
+    finish_ready_restart(transaction, || owner.started_home_runs())
+}
+
+/// Record a Home that proved itself ready as good, in two steps on disk. A start
+/// that finds the first, "undecided", goes back to the previous release. With it
+/// saved and read back, the Home must still run: that is the decision. Only then
+/// is it recorded as ready, and only after that may the rollback copy go. A Home
+/// that ends while that second record is saved is taken back too.
+///
+/// The restored previous release needs no such step: there is nothing older to
+/// go back to.
 pub(crate) fn finish_ready_restart(
     transaction: &InstallTransaction,
-    still_runs: impl FnOnce() -> anyhow::Result<()>,
+    still_runs: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     verify_restart_support(transaction)?;
     let started = transaction.restart_record()?;
     let pid = started.pid.context("ready host identity is missing")?;
-    let decided = (|| {
-        transaction.record_ready(&started.generation, pid)?;
+    let saved = |phases: &[RestartPhase]| {
         let recorded = transaction.restart_record()?;
         anyhow::ensure!(
-            matches!(
-                recorded.phase,
-                RestartPhase::CandidateReady | RestartPhase::PreviousReady
-            ) && recorded.generation == started.generation
+            phases.contains(&recorded.phase)
+                && recorded.generation == started.generation
                 && recorded.pid == started.pid
                 && recorded.process_start == started.process_start,
             "The record of the ready Home differs from the Home that was started."
         );
+        Ok(())
+    };
+    let decided = (|| {
+        if started.phase == RestartPhase::CandidateRunning {
+            transaction.record_undecided(&started.generation, pid)?;
+            saved(&[RestartPhase::CandidateUndecided])?;
+        }
+        still_runs()?;
+        transaction.record_ready(&started.generation, pid)?;
+        saved(&[RestartPhase::CandidateReady, RestartPhase::PreviousReady])?;
         still_runs()
     })();
     if decided.is_err() {
+        // The caller tries again once the Home is stopped.
         if let Err(error) = transaction.withdraw_ready() {
             eprintln!("Home could not correct its update record: {error:#}");
         }

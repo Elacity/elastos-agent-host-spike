@@ -139,6 +139,11 @@ pub(crate) enum RestartPhase {
     CandidatePending,
     CandidateStartClaimed,
     CandidateRunning,
+    /// The candidate proved itself ready. Whether it still runs with this record
+    /// on disk is not decided, so a start that finds it goes back. An updater
+    /// that does not know this word refuses the journal and keeps every file.
+    CandidateUndecided,
+    /// Decided: the candidate is good, and its rollback copy may go.
     CandidateReady,
     Restoring,
     Restored,
@@ -1106,27 +1111,58 @@ impl InstallTransaction {
         self.write_journal(&journal)
     }
 
+    /// The first of a candidate's two records. It changes nothing for a later
+    /// start: that still goes back.
+    pub(crate) fn record_undecided(&self, generation: &str, pid: u32) -> anyhow::Result<()> {
+        self.advance_ready(
+            generation,
+            pid,
+            &[(
+                RestartPhase::CandidateRunning,
+                RestartPhase::CandidateUndecided,
+            )],
+        )
+    }
+
     pub(crate) fn record_ready(&self, generation: &str, pid: u32) -> anyhow::Result<()> {
+        self.advance_ready(
+            generation,
+            pid,
+            &[
+                (
+                    RestartPhase::CandidateUndecided,
+                    RestartPhase::CandidateReady,
+                ),
+                (RestartPhase::PreviousRunning, RestartPhase::PreviousReady),
+            ],
+        )
+    }
+
+    fn advance_ready(
+        &self,
+        generation: &str,
+        pid: u32,
+        steps: &[(RestartPhase, RestartPhase)],
+    ) -> anyhow::Result<()> {
         let mut journal = self.read_journal()?.context("restart journal missing")?;
         let restart = journal.restart.as_mut().context("restart record missing")?;
         if restart.generation != generation || restart.pid != Some(pid) {
             bail!("ready Home differs from the claimed generation");
         }
-        restart.phase = match restart.phase {
-            RestartPhase::CandidateRunning => RestartPhase::CandidateReady,
-            RestartPhase::PreviousRunning => RestartPhase::PreviousReady,
-            _ => bail!("restart process is not awaiting readiness"),
+        let Some((_, next)) = steps.iter().find(|(from, _)| *from == restart.phase) else {
+            bail!("restart process is not awaiting readiness");
         };
+        restart.phase = *next;
         self.write_journal(&journal)
     }
 
-    /// The record says ready, but the Home was not proven good. Any later step,
-    /// also a new controller, then treats it as a start that failed.
+    /// The Home ended after all. Take a record that says ready back, so any later
+    /// step, also a new controller, treats it as a start that failed.
     pub(crate) fn withdraw_ready(&self) -> anyhow::Result<()> {
         let mut journal = self.read_journal()?.context("restart journal missing")?;
         let restart = journal.restart.as_mut().context("restart record missing")?;
         restart.phase = match restart.phase {
-            RestartPhase::CandidateReady => RestartPhase::CandidateRunning,
+            RestartPhase::CandidateReady => RestartPhase::CandidateUndecided,
             RestartPhase::PreviousReady => RestartPhase::PreviousRunning,
             _ => return Ok(()),
         };
@@ -1454,14 +1490,20 @@ impl InstallTransaction {
         let mut file = open_new(&temporary, 0o600)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        #[cfg(all(test, unix))]
+        let fault = journal_fault(journal.restart.as_ref().map(|restart| restart.phase));
+        #[cfg(all(test, unix))]
+        match fault {
+            Some(JournalFault::NotSaved) => bail!("fixture could not save the journal"),
+            Some(JournalFault::StopBefore) => panic!("fixture stopped before the journal"),
+            _ => {}
+        }
         fs::rename(&temporary, self.journal_path())?;
         #[cfg(all(test, unix))]
-        if let Some(restart) = &journal.restart {
-            let fault = JOURNAL_SYNC_FAULT.with(|slot| slot.get());
-            if fault == Some(restart.phase) {
-                JOURNAL_SYNC_FAULT.with(|slot| slot.set(None));
-                bail!("fixture lost the journal folder's sync");
-            }
+        match fault {
+            Some(JournalFault::SyncLost) => bail!("fixture lost the journal folder's sync"),
+            Some(JournalFault::StopAfter) => panic!("fixture stopped after the journal"),
+            _ => {}
         }
         sync_directory(self.binary.parent().unwrap())
     }
@@ -1893,9 +1935,9 @@ fn validate_restart_record(journal: &Journal) -> anyhow::Result<()> {
             ),
         ),
         RestartPhase::CandidateStartClaimed => (true, false, journal.phase == Phase::Committed),
-        RestartPhase::CandidateRunning | RestartPhase::CandidateReady => {
-            (true, true, journal.phase == Phase::Committed)
-        }
+        RestartPhase::CandidateRunning
+        | RestartPhase::CandidateUndecided
+        | RestartPhase::CandidateReady => (true, true, journal.phase == Phase::Committed),
         RestartPhase::Restoring | RestartPhase::Restored => {
             (false, false, journal.phase == Phase::Recovering)
         }
@@ -2312,8 +2354,39 @@ thread_local! {
 thread_local! {
     /// ETXTBSY results observed on this thread, so tests prove the retry ran.
     pub(crate) static TEXT_FILE_BUSY_SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Fail once after the rename that records this phase, as a lost folder sync.
-    pub(crate) static JOURNAL_SYNC_FAULT: std::cell::Cell<Option<RestartPhase>> = const { std::cell::Cell::new(None) };
+    /// One-shot faults of the journal: the phase it records, how many such
+    /// records pass first, and what goes wrong.
+    pub(crate) static JOURNAL_FAULTS: std::cell::RefCell<Vec<(RestartPhase, u32, JournalFault)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum JournalFault {
+    NotSaved,
+    SyncLost,
+    /// The controller dies.
+    StopBefore,
+    StopAfter,
+}
+
+#[cfg(all(test, unix))]
+fn journal_fault(phase: Option<RestartPhase>) -> Option<JournalFault> {
+    JOURNAL_FAULTS.with(|faults| {
+        let mut faults = faults.borrow_mut();
+        let mut due = None;
+        for (index, (at, pass, fault)) in faults.iter_mut().enumerate() {
+            if Some(*at) == phase {
+                if *pass == 0 && due.is_none() {
+                    due = Some((index, *fault));
+                }
+                *pass = pass.saturating_sub(1);
+            }
+        }
+        due.map(|(index, fault)| {
+            faults.remove(index);
+            fault
+        })
+    })
 }
 
 #[cfg(all(test, windows))]

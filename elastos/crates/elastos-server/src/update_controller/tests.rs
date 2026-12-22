@@ -3823,7 +3823,9 @@ struct RealRestartOwner {
 enum EndCandidate {
     Never,
     BeforeTheRecord,
-    /// The record on disk already says ready.
+    /// The record on disk says "undecided".
+    AtTheDecision,
+    /// The record on disk already says "ready".
     AfterTheRecord,
 }
 
@@ -3844,11 +3846,16 @@ fn end_child(controller: &Controller) -> Result<()> {
 impl crate::update::RestartOwner for RealRestartOwner {
     fn started_home_runs(&self) -> Result<()> {
         if self.starts == [RestartPhase::CandidateStartClaimed] {
-            // The controller decides only once the record is on disk.
+            // The controller looks only once a record is on disk.
             let journal = self.controller.receipt.binary.parent().unwrap();
             let journal = fs::read_to_string(journal.join(".elastos.update-journal.json")).unwrap();
-            assert!(journal.contains("candidate_ready"), "{journal}");
-            if self.end_candidate == EndCandidate::AfterTheRecord {
+            let moment = if journal.contains("candidate_undecided") {
+                EndCandidate::AtTheDecision
+            } else {
+                assert!(journal.contains("candidate_ready"), "{journal}");
+                EndCandidate::AfterTheRecord
+            };
+            if self.end_candidate == moment {
                 end_child(&self.controller)?;
             }
         }
@@ -4811,40 +4818,56 @@ async fn a_home_proved_ready_just_after_the_deadline_is_rolled_back() {
     }
 }
 
-/// A new Home answers, but is not proven good once its record is on disk: it
-/// ended before the record, or while it was written, or the record itself may
-/// not last. The previous release comes back by itself each time, also when the
-/// file already says ready.
+async fn ready_candidate_scenario(
+    heavy: &crate::test_support::HeavyTestPermit,
+    end: EndCandidate,
+) -> RestartScenario {
+    let mut scenario = restart_scenario(
+        heavy,
+        |_| {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+                fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")
+            )
+        },
+        0,
+        None,
+    )
+    .await;
+    scenario.owner.end_candidate = end;
+    scenario
+}
+
+/// A new Home answers, but is not proven good: it ends before the first record,
+/// at the decision or while the second record is saved, or a record may not
+/// last. The previous release comes back by itself each time, also when the file
+/// already says ready and the first try to take that back is not saved.
 #[tokio::test]
 async fn a_home_not_proven_good_after_its_record_is_rolled_back() {
-    use crate::install_transaction::JOURNAL_SYNC_FAULT;
+    use crate::install_transaction::{JournalFault::*, JOURNAL_FAULTS};
+    use EndCandidate::*;
+    use RestartPhase::{CandidateReady, CandidateUndecided};
     const ENDED: &str = "Home ended before it was recorded as ready.";
+    const LOST: &str = "fixture lost the journal folder's sync";
+    const UNSAVED: &str = "fixture could not save the journal";
     let heavy = crate::test_support::enter_heavy_test().await;
-    for (end, lost_sync, reason) in [
-        (EndCandidate::BeforeTheRecord, false, ENDED),
-        (EndCandidate::AfterTheRecord, false, ENDED),
+    for (end, faults, reason) in [
+        (BeforeTheRecord, vec![], ENDED),
+        (AtTheDecision, vec![], ENDED),
+        (AfterTheRecord, vec![], ENDED),
+        (Never, vec![(CandidateUndecided, 0, NotSaved)], UNSAVED),
+        (Never, vec![(CandidateUndecided, 0, SyncLost)], LOST),
+        (Never, vec![(CandidateReady, 0, NotSaved)], UNSAVED),
+        (Never, vec![(CandidateReady, 0, SyncLost)], LOST),
         (
-            EndCandidate::Never,
-            true,
-            "fixture lost the journal folder's sync",
+            AfterTheRecord,
+            vec![(CandidateUndecided, 1, NotSaved)],
+            ENDED,
         ),
     ] {
-        let mut scenario = restart_scenario(
-            &heavy,
-            |_| {
-                format!(
-                    "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
-                    fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")
-                )
-            },
-            0,
-            None,
-        )
-        .await;
-        scenario.owner.end_candidate = end;
-        if lost_sync {
-            JOURNAL_SYNC_FAULT.with(|fault| fault.set(Some(RestartPhase::CandidateReady)));
-        }
+        let case = format!("{faults:?} {reason}");
+        let mut scenario = ready_candidate_scenario(&heavy, end).await;
+        JOURNAL_FAULTS.with(|slot| *slot.borrow_mut() = faults);
         let fixture = &scenario.fixture;
         let result = crate::update::run_restarting_update(
             &fixture.data,
@@ -4853,32 +4876,215 @@ async fn a_home_not_proven_good_after_its_record_is_rolled_back() {
             &mut scenario.owner,
         )
         .await;
-        assert_eq!(JOURNAL_SYNC_FAULT.with(|fault| fault.take()), None);
+        let left = JOURNAL_FAULTS.with(|slot| slot.take());
+        assert!(left.is_empty(), "{case}: {left:?} never happened");
         let owner = &mut scenario.owner;
         owner.controller.publish_apply_result(&result).unwrap();
         let restored = status(&fixture.data).unwrap().unwrap();
         owner.controller.stop_child().await.unwrap();
         assert!(
             fixture.data.join("candidate-ready").exists(),
-            "the new Home never became ready, so this proves nothing"
+            "{case}: the new Home never became ready, so this proves nothing"
         );
-        assert_eq!(result.unwrap_err().root_cause().to_string(), reason);
+        assert_eq!(
+            result.unwrap_err().root_cause().to_string(),
+            reason,
+            "{case}"
+        );
         assert_eq!(
             owner.starts,
             [
                 RestartPhase::CandidateStartClaimed,
                 RestartPhase::PreviousStartClaimed
-            ]
+            ],
+            "{case}"
         );
-        assert_eq!(restored.phase, "restored");
-        assert_eq!(restored.current_version, "0.7.0");
-        assert!(!InstallTransaction::has_pending_recovery(
-            &owner.controller.receipt.binary
-        ));
+        assert_eq!(restored.phase, "restored", "{case}");
+        assert_eq!(restored.current_version, "0.7.0", "{case}");
+        assert_no_recovery_files(fixture);
         for (path, bytes) in scenario.old {
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{case} {}", path.display());
+        }
+    }
+}
+
+/// The controller itself dies at each write of the two records. The next start
+/// keeps the new release only when "ready" is on disk; it was decided then.
+#[tokio::test]
+async fn a_controller_that_dies_at_either_record_leaves_no_undecided_release() {
+    use crate::install_transaction::{JournalFault::*, JOURNAL_FAULTS};
+    use RestartPhase::{CandidateReady, CandidateRunning, CandidateUndecided};
+    let heavy = crate::test_support::enter_heavy_test().await;
+    for (phase, fault, recorded) in [
+        (CandidateUndecided, StopBefore, CandidateRunning),
+        (CandidateUndecided, StopAfter, CandidateUndecided),
+        (CandidateReady, StopBefore, CandidateUndecided),
+        (CandidateReady, StopAfter, CandidateReady),
+    ] {
+        let case = format!("{fault:?} {phase:?}");
+        let RestartScenario {
+            fixture,
+            mut owner,
+            request,
+            fetch,
+            old,
+            ..
+        } = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+        let data = fixture.data.clone();
+        let stopped = tokio::spawn(async move {
+            JOURNAL_FAULTS.with(|slot| *slot.borrow_mut() = vec![(phase, 0, fault)]);
+            let _ =
+                crate::update::run_restarting_update(&data, &fetch, request.head_cid, &mut owner)
+                    .await;
+        })
+        .await
+        .expect_err("the fixture controller did not stop at its record");
+        assert!(stopped.is_panic(), "{case}");
+        let transaction = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+        assert_eq!(
+            transaction.restart_record().unwrap().phase,
+            recorded,
+            "{case}"
+        );
+        drop(transaction);
+        assert!(update_can_roll_back(&fixture.data), "{case}");
+        let mut next = retained_controller(&fixture);
+        next.reconcile_pending().await.unwrap();
+        let kept = recorded == CandidateReady;
+        assert_eq!(next.child.is_none(), kept, "{case}");
+        if next.child.is_some() {
+            next.stop_child().await.unwrap();
+        }
+        assert_no_recovery_files(&fixture);
+        assert_eq!(
+            installed_source(&fixture.data).unwrap().installed_version,
+            if kept { "0.7.1" } else { "0.7.0" },
+            "{case}"
+        );
+        for (path, bytes) in old {
+            // Some files are the same in both releases; the program never is.
+            if path == fixture.binary || !kept {
+                assert_eq!(
+                    fs::read(&path).unwrap() == bytes,
+                    !kept,
+                    "{case} {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// The previous Home is back, but its record is not saved. That start failed
+/// too: the controller stops it and ends, so the advised next start works. In a
+/// recovery the same failure is tried again.
+#[tokio::test]
+async fn a_previous_home_without_its_record_is_stopped_and_started_again() {
+    use crate::install_transaction::{JournalFault, JOURNAL_FAULTS};
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let unsaved = || {
+        JOURNAL_FAULTS.with(|slot| {
+            *slot.borrow_mut() = vec![(RestartPhase::PreviousReady, 0, JournalFault::SyncLost)]
+        })
+    };
+    for in_recovery in [false, true] {
+        let RestartScenario {
+            fixture,
+            mut owner,
+            request,
+            fetch,
+            old,
+            ..
+        } = ready_candidate_scenario(&heavy, EndCandidate::AtTheDecision).await;
+        if in_recovery {
+            let data = fixture.data.clone();
+            let stopped = tokio::spawn(async move {
+                JOURNAL_FAULTS.with(|slot| {
+                    *slot.borrow_mut() =
+                        vec![(RestartPhase::CandidateUndecided, 0, JournalFault::StopAfter)]
+                });
+                let _ = crate::update::run_restarting_update(
+                    &data,
+                    &fetch,
+                    request.head_cid,
+                    &mut owner,
+                )
+                .await;
+            })
+            .await
+            .expect_err("the fixture controller did not stop at its record");
+            assert!(stopped.is_panic());
+            unsaved();
+        } else {
+            unsaved();
+            let result = crate::update::run_restarting_update(
+                &fixture.data,
+                &fetch,
+                request.head_cid,
+                &mut owner,
+            )
+            .await;
+            assert!(JOURNAL_FAULTS.with(|slot| slot.take()).is_empty());
+            assert_eq!(
+                result.as_ref().unwrap_err().root_cause().to_string(),
+                "fixture lost the journal folder's sync"
+            );
+            owner.controller.publish_apply_result(&result).unwrap();
+            assert!(!owner.controller.host_ready && owner.controller.child.is_none());
+            assert_eq!(status(&fixture.data).unwrap().unwrap().phase, "failed");
+            drop(owner);
+        }
+        assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
+        let mut next = retained_controller(&fixture);
+        next.reconcile_pending().await.unwrap();
+        assert!(JOURNAL_FAULTS.with(|slot| slot.take()).is_empty());
+        assert!(next.host_ready && next.child.is_some());
+        next.stop_child().await.unwrap();
+        assert_no_recovery_files(&fixture);
+        for (path, bytes) in old {
             assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
         }
     }
+}
+
+/// The new Home ended after its release was decided, and no write is saved any
+/// more. The update reports failure and keeps its record and rollback copy.
+#[tokio::test]
+async fn a_withdrawal_that_cannot_be_saved_keeps_the_recovery_files() {
+    use crate::install_transaction::{JournalFault::NotSaved, JOURNAL_FAULTS};
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = ready_candidate_scenario(&heavy, EndCandidate::AfterTheRecord).await;
+    let undecided = RestartPhase::CandidateUndecided;
+    JOURNAL_FAULTS
+        .with(|slot| *slot.borrow_mut() = vec![(undecided, 1, NotSaved), (undecided, 2, NotSaved)]);
+    let fixture = &scenario.fixture;
+    let result = crate::update::run_restarting_update(
+        &fixture.data,
+        &scenario.fetch,
+        scenario.request.head_cid,
+        &mut scenario.owner,
+    )
+    .await;
+    assert!(JOURNAL_FAULTS.with(|slot| slot.take()).is_empty());
+    assert_eq!(
+        result.as_ref().unwrap_err().root_cause().to_string(),
+        "fixture could not save the journal"
+    );
+    let owner = &mut scenario.owner;
+    owner.controller.publish_apply_result(&result).unwrap();
+    assert!(!owner.controller.host_ready && owner.controller.child.is_none());
+    let state = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(state.phase, "failed");
+    assert!(state.message.contains("elastos home --browser"));
+    let transaction = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+    assert_eq!(
+        transaction.restart_record().unwrap().phase,
+        RestartPhase::CandidateReady
+    );
+    let copy = fixture.binary.parent().unwrap();
+    assert!(copy
+        .join(".elastos.update-rollback/runtime_binary")
+        .is_file());
 }
 
 #[tokio::test]
