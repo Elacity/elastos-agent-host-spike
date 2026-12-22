@@ -138,6 +138,11 @@ impl LaunchContent {
         launch
     }
 
+    #[cfg(test)]
+    pub(crate) fn holder(&self) -> Option<&str> {
+        self.paid.as_ref().map(PaidLaunch::holder)
+    }
+
     /// `Err` holds the listing's length when it would pass the cap.
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> std::result::Result<Self, usize> {
         let entry = |(path, bytes): (&String, &Vec<u8>)| serde_json::json!({"path": path, "size": bytes.len()});
@@ -6188,7 +6193,7 @@ pub(crate) mod tests {
             let challenge = AccessProofChallenge {
                 trusted_signer_dids: &[&signer],
                 expected_item_id: &format!("base-mainnet:0x{}:7", "ab".repeat(20)),
-                expected_holder_did: "did:example:holder",
+                expected_holder_did: ctx.launch.as_ref().unwrap().holder().unwrap(),
                 expected_session: id,
                 expected_nonce: &nonce,
                 now_unix_secs: UNIX_EPOCH.elapsed().unwrap().as_secs(),

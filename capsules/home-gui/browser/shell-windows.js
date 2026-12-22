@@ -1921,6 +1921,16 @@ function launchFailureError(launched) {
     error.userMessage = "Home could not connect to the running Runtime. Open Home again.";
   } else if (detail === "managed local runtime could not start") {
     error.userMessage = "Home could not start Runtime. Open Home again.";
+  } else if (detail === "access_not_held") {
+    error.userMessage = "You need the pass for this app.";
+  } else if (detail === "access_no_wallet") {
+    error.userMessage = "You need the pass for this app. Add the wallet that holds it to Home.";
+  } else if (detail === "access_sign_in") {
+    error.userMessage = "Sign in to open this app.";
+  } else if (detail === "access_unchecked") {
+    error.userMessage = "Home could not check your pass right now. Try again.";
+  } else if (detail === "access_not_supported") {
+    error.userMessage = "This Home cannot check the pass for this app.";
   } else if (detail.startsWith("runtime launch failed (")) {
     error.userMessage = "Runtime refused to open this app.";
   }

@@ -43,7 +43,6 @@ bindgen!({
 });
 
 mod access;
-pub use access::ACCESS_CHECK_DEADLINE;
 pub(super) mod worker;
 
 mod v2 {
@@ -205,6 +204,8 @@ struct LaunchContext {
     cid: Option<String>,
     session: String,
     device: Option<String>,
+    /// Set for a paid app: its person, as only this start names them.
+    holder: Option<String>,
     document_uri: Option<String>,
     spent_document: Option<String>,
 }
@@ -1196,10 +1197,19 @@ impl ComponentProvider {
             cid,
             session: id.0.clone(),
             device,
+            holder: None,
             document_uri: None,
             spent_document: None,
         };
         Ok(())
+    }
+
+    /// Whom a paid app that is not started yet will name as its holder. An app
+    /// that is told nobody accepts no proof.
+    pub async fn set_launch_holder(&self, id: &CapsuleId, holder: String) {
+        if let Some(instance) = self.instances.write().await.get_mut(id) {
+            instance.launch.holder = Some(holder);
+        }
     }
 
     /// Navigation does not enter the launch document or its read grant.

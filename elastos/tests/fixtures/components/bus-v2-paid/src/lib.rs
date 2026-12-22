@@ -7,7 +7,7 @@ wit_bindgen::generate!({
     generate_all,
 });
 
-use elastos::access::proof::{check, AccessError};
+use elastos::access::proof::{check, holder, AccessError};
 use elastos::bus::types::{BusError, Event};
 use elastos::bus::ui::{present, Block, Button, Span};
 use elastos::bus::{identity, random};
@@ -32,8 +32,8 @@ struct Held {
 struct App {
     home: String,
     session: String,
-    /// Fixed by the first proof that passes. A later one must name the same.
-    holder: Option<String>,
+    /// The person of this start. Home names them before any proof arrives.
+    holder: String,
     first: Option<Held>,
     /// The newest proof that arrived. A pasted proof must answer its challenge.
     last: Option<Held>,
@@ -57,7 +57,7 @@ impl App {
             signature: answer.signature,
             proof: AccessProof {
                 item_id: answer.item_id,
-                holder_did: answer.holder_did,
+                holder_did: answer.holder,
                 block: answer.block,
                 session: answer.session,
                 expires_at: answer.expires_at,
@@ -73,7 +73,7 @@ impl App {
         let challenge = AccessProofChallenge {
             trusted_signer_dids: &[&self.home],
             expected_item_id: ITEM,
-            expected_holder_did: self.holder.as_deref().unwrap_or(&held.proof.holder_did),
+            expected_holder_did: &self.holder,
             expected_session: &self.session,
             expected_nonce: &held.nonce,
             now_unix_secs: now,
@@ -94,8 +94,6 @@ impl App {
                 token = pack(&held);
                 let passed = self.judge(&held, held.checked_at);
                 if passed.is_ok() {
-                    self.holder
-                        .get_or_insert_with(|| held.proof.holder_did.clone());
                     self.first.get_or_insert_with(|| held.clone());
                 }
                 let outcome = passed.and_then(|()| also.map_or(Ok(()), |also| also(self, &held)));
@@ -154,7 +152,7 @@ impl exports::elastos::bus::lifecycle::Guest for Paid {
         let mut app = App {
             home,
             session: context.session,
-            holder: None,
+            holder: holder(),
             first: None,
             last: None,
         };

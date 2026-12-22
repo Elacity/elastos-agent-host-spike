@@ -328,8 +328,8 @@ async fn a_real_paid_app_starts_from_its_installed_folder() {
     shown.stop().await;
 }
 
-/// What a dishonest answer changes, after the honest proof is made and before
-/// or after it is signed.
+/// What a dishonest answer changes in the honest proof, before or after it is
+/// signed.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fault {
     None,
@@ -340,8 +340,8 @@ enum Fault {
     OtherSigner,
     Expired,
     TooLong,
-    HolderNotSigned,
-    OtherHolderLater,
+    BlockNotSigned,
+    OtherHolder,
 }
 
 /// Every proof here is signed by a real key, so the app refuses each for the
@@ -367,7 +367,9 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
         let fault = fault.clone();
         let policy: elastos_common::AccessPolicy =
             serde_json::from_value(app_manifest()["access"].clone()).unwrap();
+        let rt = home.runtime.clone();
         move |line: &str, session: &str| {
+            let launch = rt.bridge_tables_for_test(session).launch.unwrap();
             let request: Value = serde_json::from_str(line).unwrap();
             assert_eq!(request["request"]["type"], "access_proof");
             let fault = *fault.lock().unwrap();
@@ -375,7 +377,7 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
             let mut key = home_key.clone();
             let mut proof = AccessProof {
                 item_id: policy.canonical_item_id(),
-                holder_did: HOLDER.into(),
+                holder_did: launch.holder().unwrap().into(),
                 block: 44,
                 session: session.into(),
                 expires_at: checked_at + 60,
@@ -392,8 +394,8 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
                 }
                 Fault::Expired => proof.expires_at = checked_at,
                 Fault::TooLong => proof.expires_at += 1,
-                Fault::OtherHolderLater => proof.holder_did = "did:example:other".into(),
-                Fault::None | Fault::ChangedSignature | Fault::HolderNotSigned => {}
+                Fault::OtherHolder => proof.holder_did = HOLDER.into(),
+                Fault::None | Fault::ChangedSignature | Fault::BlockNotSigned => {}
             }
             let mut signature = key
                 .sign(&proof.canonical_bytes().unwrap())
@@ -401,7 +403,7 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
                 .to_vec();
             match fault {
                 Fault::ChangedSignature => signature[0] ^= 1,
-                Fault::HolderNotSigned => proof.holder_did = "did:example:other".into(),
+                Fault::BlockNotSigned => proof.block += 1,
                 _ => {}
             }
             let data = json!({"proof": proof, "signature": signature, "checked_at": checked_at});
@@ -429,7 +431,8 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
         (Fault::OtherSigner, "not in the trusted signer list"),
         (Fault::Expired, "has expired"),
         (Fault::TooLong, "lasts too long"),
-        (Fault::HolderNotSigned, "signature is invalid"),
+        (Fault::BlockNotSigned, "signature is invalid"),
+        (Fault::OtherHolder, "does not match the expected holder"),
     ] {
         *fault.lock().unwrap() = wrong;
         let shown = Shown::start(&home, &cid).await;
@@ -440,7 +443,7 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
     *fault.lock().unwrap() = Fault::None;
     let mut shown = Shown::start(&home, &cid).await;
     assert!(shown.open(), "{}", shown.text);
-    *fault.lock().unwrap() = Fault::OtherHolderLater;
+    *fault.lock().unwrap() = Fault::OtherHolder;
     shown.press("again").await;
     assert!(
         shown.text.contains("does not match the expected holder"),

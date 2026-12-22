@@ -3,7 +3,7 @@ package elastos:access@0.1.0;
 interface proof {
   record access-proof {
     item-id: string,
-    holder-did: string,
+    holder: string,
     block: u64,
     session: string,
     nonce: list<u8>,
@@ -18,6 +18,11 @@ interface proof {
     invalid(string),
     unavailable(string),
   }
+
+  /// The person this start belongs to: a value good only for this app and this
+  /// start. It does not say who the person is. Every proof must name it, the
+  /// first one too.
+  holder: func() -> string;
 
   check: async func(nonce: list<u8>) -> result<access-proof, access-error>;
 }

@@ -60,12 +60,15 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 // GUI 315 s > Home 300 s > POST until second 299. Startup, health
 // (2 s each) and attach (5 s) spend the same Home budget. Runtime's
 // 30 s compiler-slot wait does not bound compilation or registration.
-const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
+// A paid app's rights check spends it too, and its check while it runs may
+// take as long: no step of a launch has a shorter limit of its own.
+pub(crate) const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
 const HOME_REPLY_MARGIN: Duration = Duration::from_secs(1);
 tokio::task_local! { static HOME_DEADLINE: tokio::time::Instant; }
 const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
 
-type HomeLaunchResult = Result<Json<HomeLaunchResponse>, (StatusCode, Json<serde_json::Value>)>;
+pub(in crate::api) type HomeLaunchAnswer<T> = Result<T, (StatusCode, Json<serde_json::Value>)>;
+type HomeLaunchResult = HomeLaunchAnswer<Json<HomeLaunchResponse>>;
 
 pub(super) async fn home_launch(
     state: State<GatewayState>,
@@ -76,9 +79,9 @@ pub(super) async fn home_launch(
     finish_home_launch(launch_home_app(state, headers, req, platform)).await
 }
 
-async fn finish_home_launch(
-    launch: impl std::future::Future<Output = HomeLaunchResult>,
-) -> HomeLaunchResult {
+pub(in crate::api) async fn finish_home_launch<T>(
+    launch: impl std::future::Future<Output = HomeLaunchAnswer<T>>,
+) -> HomeLaunchAnswer<T> {
     let start = tokio::time::Instant::now();
     let deadline = start + HOME_LAUNCH_LIMIT;
     tokio::time::timeout_at(deadline, HOME_DEADLINE.scope(deadline, launch))
@@ -87,10 +90,15 @@ async fn finish_home_launch(
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let limit_s = HOME_LAUNCH_LIMIT.as_secs();
             tracing::warn!(elapsed_ms, limit_s, "Home launch timed out");
-            let body = serde_json::json!({"code": "launch_unconfirmed",
-                "error": "Home could not confirm that the app opened."});
-            (StatusCode::GATEWAY_TIMEOUT, Json(body))
+            launch_unconfirmed()
         })?
+}
+
+/// Runtime may have opened the app: neither a success nor a failure.
+pub(in crate::api) fn launch_unconfirmed() -> (StatusCode, Json<serde_json::Value>) {
+    let body = serde_json::json!({"code": "launch_unconfirmed",
+        "error": "Home could not confirm that the app opened."});
+    (StatusCode::GATEWAY_TIMEOUT, Json(body))
 }
 
 async fn launch_home_app(
@@ -916,7 +924,7 @@ async fn send_runtime_capsule_launch(
     post_runtime_capsule(&client, &coords.api_url, &home_token, request).await
 }
 
-fn home_launch_client() -> reqwest::Result<reqwest::Client> {
+pub(in crate::api) fn home_launch_client() -> reqwest::Result<reqwest::Client> {
     crate::tls_provider::reqwest_client_builder()
         .timeout(RUNTIME_ATTACH_LIMIT)
         .connect_timeout(RUNTIME_ATTACH_LIMIT)
@@ -973,6 +981,9 @@ async fn post_runtime_capsule(
     if !status.is_success() {
         tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, %status, "Runtime refused Home launch");
         let text = response.text().await.unwrap_or_default();
+        if let Some(code) = crate::access_gate::AccessDenial::code_of(&text) {
+            anyhow::bail!(code);
+        }
         anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
     }
     let payload = match response.json::<GatewayRuntimeLaunchResponse>().await {
@@ -2816,7 +2827,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn home_launch_deadline_reports_an_unconfirmed_result() {
         let start = tokio::time::Instant::now();
-        let Err((status, Json(body))) = finish_home_launch(std::future::pending()).await else {
+        let pending = std::future::pending::<HomeLaunchResult>();
+        let Err((status, Json(body))) = finish_home_launch(pending).await else {
             panic!("a missing answer cannot confirm a launch");
         };
         assert_eq!(start.elapsed().as_secs(), 300);
@@ -2863,7 +2875,7 @@ mod tests {
         time::pause();
         let start = Instant::now();
         let mut refusal = None;
-        let _ = finish_home_launch(async {
+        let _: HomeLaunchResult = finish_home_launch(async {
             time::advance(Duration::from_secs(100)).await;
             let mut post = std::pin::pin!(launch());
             let _stream = tokio::select! {

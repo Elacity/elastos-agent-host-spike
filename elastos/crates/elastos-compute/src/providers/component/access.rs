@@ -14,12 +14,6 @@ mod bindings {
 use bindings::elastos::access::proof;
 pub(super) use proof::{AccessError, AccessProof};
 
-/// How long an app waits for its proof. Home ends its rights check itself, and
-/// that limit must be shorter: else a person whose check passed at launch
-/// would be locked out by the app's own, equally slow check. Stop ends it
-/// sooner.
-pub const ACCESS_CHECK_DEADLINE: Duration = Duration::from_secs(70);
-
 /// Only the linker of an app whose signed manifest names a paid item gets
 /// this. Any other app that imports it does not start.
 pub(super) fn add_to_linker(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
@@ -78,7 +72,7 @@ fn proof_of(mut data: serde_json::Value) -> Option<AccessProof> {
     let proof: elastos_common::AccessProof = serde_json::from_value(data["proof"].take()).ok()?;
     Some(AccessProof {
         item_id: proof.item_id,
-        holder_did: proof.holder_did,
+        holder: proof.holder_did,
         block: proof.block,
         session: proof.session,
         nonce: proof.nonce,
@@ -89,7 +83,11 @@ fn proof_of(mut data: serde_json::Value) -> Option<AccessProof> {
     })
 }
 
-impl proof::Host for ComponentState {}
+impl proof::Host for ComponentState {
+    fn holder(&mut self) -> String {
+        self.launch.holder.clone().unwrap_or_default()
+    }
+}
 impl proof::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn check(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
@@ -102,7 +100,9 @@ impl proof::HostWithStore<ComponentState> for HasSelf<ComponentState> {
         });
         let _guard = arm_host_wait(opened, &bucket);
         let raw = match &bridge {
-            Ok(bridge) => await_v2_bridge(bridge, ACCESS_CHECK_DEADLINE).await,
+            // Home ends its check itself, or the app is stopped. A limit here
+            // could only lock out a person whose slow check passed at launch.
+            Ok(bridge) => await_v2_bridge(bridge, Duration::MAX).await,
             Err(_) => Err(String::new()),
         };
         accessor.with(|mut access| {

@@ -348,6 +348,10 @@ def paid_path(home, chain):
         assert still.status == 200 and OPEN in still.text and still.json["revision"] == first.revision, \
             f"the holder's screen was not open all that time: {still}"
 
+        # The proof says that this Home signed it, and not who the person is.
+        signed = bytes.fromhex(first.proof)
+        assert signed.count(b"did:") == 1 and signed.count(b"holder:") == 1, f"the proof names a person: {signed}"
+
         # 4. A proof made for another session or for another app opens nothing.
         reply = home.launch(other)
         assert reply.status == 200, f"the second paid app does not start: {reply}"
@@ -360,7 +364,7 @@ def paid_path(home, chain):
         assert reply.status == 200 and reply.json["id"] != first.app, f"no second session: {reply}"
         again = Screen(home, reply.json["id"])
         assert again.open, f"the second session is locked: {again.why!r}"
-        again.paste(old).locked("session does not match", "a proof from another session")
+        again.paste(old).locked("holder", "a proof from another session")
         assert again.press("again").open, "a good proof no longer opens the app"
         assert again.paste(again.proof).open, "the app refuses its own newest proof"
         changed = again.proof[:-128] + ("00" if again.proof[-128:-126] != "00" else "01") + again.proof[-126:]
@@ -404,30 +408,48 @@ def paid_path(home, chain):
         chain.holders = set()
         icon.press("again").locked(denied, "an item lost while the installed app runs")
 
-        # 9. The holder has five wallets, the item is in the one Home asks about last, and the chain is slow. The
-        # check takes most of its minute, once at the start and once more for the app. Both must wait for it.
+        def not_opened(code, what):
+            answer = home.ok("/api/apps/home/launch", {"target": INSTALLED, "query": {"home_origin": home.origin}})
+            shown = [answer.get(key) for key in ("launch_status", "launch_detail", "capsule_id")]
+            assert shown == ["failed", code, None], f"{what}: {answer}"
+        # Home's page has its own words for each of these.
+        not_opened("access_not_held", "the icon without the item")
+        chain.down = True
+        not_opened("access_unchecked", "the icon while the chain is down")
+        chain.down = False
+
+        # 9. The holder has five wallets, the item is in the one Home asks about last, and the chain is slow. A check
+        # takes about 76 seconds: once at each start, by CID and by icon, and once more for the app that asks itself.
+        # That is longer than every limit a single step ever had, and 15 of the 20 seconds Home gives one wallet.
         chain.wallets += new_wallets(home, 4)
         chain.order = []
         refused(home, cid, 403, denied, "five wallets without the item")
         assert len(chain.order) == 5, f"Home asked about {len(chain.order)} of the holder's five wallets"
         chain.holders, chain.delay, began = {(chain.order[-1], 7)}, 0.5, time.monotonic()
         refused(home, other, 403, denied, "five wallets without the other item")
-        chain.delay = 0.5 * 42 / (time.monotonic() - began)  # aim at 42 seconds for one check
-        began = time.monotonic()
-        app = home.open_from_launcher(INSTALLED, INSTALLED)
-        started = time.monotonic()
-        slow = Screen(home, app)
-        proved, chain.delay = time.monotonic(), 0
-        both = started - began, proved - started
-        if min(both) < 32 or max(both) > 58:
-            raise NoResult(f"the slow checks took {both[0]:.0f} and {both[1]:.0f} seconds, not about 42")
-        assert slow.open, f"the holder started the app but stays locked out of it: {slow.why!r}"
+        slow, took = 0.5 * 76 / (time.monotonic() - began), []
+        assert slow < 5, f"the chain would answer after {slow:.1f} seconds, which Home takes for no answer"
+
+        def timed(work):
+            began, chain.delay = time.monotonic(), slow
+            done = work()
+            took.append(time.monotonic() - began)
+            chain.delay = 0
+            return done
+        reply = timed(lambda: home.launch(cid))
+        assert reply.status == 200, f"the holder's slow start by CID after {took[-1]:.0f} seconds: {reply}"
+        late = Screen(home, reply.json["id"])
+        assert late.open, f"the holder started the app but stays locked out of it: {late.why!r}"
+        app = timed(lambda: home.open_from_launcher(INSTALLED, INSTALLED))
+        late = timed(lambda: Screen(home, app))
+        assert late.open, f"the holder started the app but stays locked out of it: {late.why!r}"
+        if min(took) < 71:  # the app is open, but the check was not slow enough to show anything
+            raise NoResult(f"the slow checks took {', '.join(f'{one:.0f}' for one in took)} seconds, not about 76")
     assert not chain.wrong, f"Home asked the chain something else: {chain.wrong[:2]}"
 
 
 with Case("PAID-1") as case:
     with case.check("PAID-1") as proven:
         paid_path(case.home(), LocalChain())
-        proven("a holder opens the paid app and the app verifies the proof; others are refused before any app code "
-               "is read, by CID and by icon; old, foreign and expired proofs and a sold item lock it; "
-               "a slow check does not")
+        proven("a holder opens the paid app by CID and by icon, and the app verifies the proof; others are refused and "
+               "get no app; old, foreign and expired proofs and a sold item lock it; a slow check does not")

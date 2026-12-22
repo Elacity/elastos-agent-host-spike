@@ -1032,7 +1032,13 @@ test("an immediate launch refusal explains the cause and cancels the opening not
     ["runtime_unavailable", "Home could not reach Runtime. Open Home again."],
     ["runtime_attach_failed", "Home could not connect to the running Runtime. Open Home again."],
     ["managed local runtime could not start", "Home could not start Runtime. Open Home again."],
+    ["access_not_held", "You need the pass for this app."],
+    ["access_no_wallet", "You need the pass for this app. Add the wallet that holds it to Home."],
+    ["access_sign_in", "Sign in to open this app."],
+    ["access_unchecked", "Home could not check your pass right now. Try again."],
+    ["access_not_supported", "This Home cannot check the pass for this app."],
     ["runtime launch failed (400 Bad Request): Invalid manifest", "Runtime refused to open this app."],
+    ["runtime launch failed (403 Forbidden): access_not_held", "Runtime refused to open this app."],
   ]) {
     const h = homeLaunchHarness();
     h.open();

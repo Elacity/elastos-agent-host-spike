@@ -2737,8 +2737,12 @@ impl Runtime {
     }
 
     // A paid app's launch stays here until ActivationContextHeld::release.
-    fn bind_paid_launch(&self, handle: &CapsuleHandle, paid: Option<PaidLaunch>) {
+    async fn bind_paid_launch(&self, handle: &CapsuleHandle, paid: Option<PaidLaunch>) {
         if let Some(paid) = paid {
+            if let Some(component) = &self.component_provider {
+                let holder = paid.holder().to_string();
+                component.set_launch_holder(&handle.id, holder).await;
+            }
             let launch = LaunchContent::paid(paid.for_session(handle.id.as_str()));
             self.launch_contents
                 .write()
@@ -5317,7 +5321,7 @@ impl Runtime {
                     .await?;
             }
         }
-        self.bind_paid_launch(&handle, paid);
+        self.bind_paid_launch(&handle, paid).await;
         self.start_loaded(
             provider,
             &mut handle,
@@ -5922,7 +5926,7 @@ impl Runtime {
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;
-        self.bind_paid_launch(&handle, paid);
+        self.bind_paid_launch(&handle, paid).await;
         let started = self.start_loaded(
             component,
             &mut handle,

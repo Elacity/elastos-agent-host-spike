@@ -8,17 +8,7 @@ use async_trait::async_trait;
 use elastos_common::{AccessPolicy, AccessProof};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
-
-/// Every rights check ends in this time, at launch and for a running app. All
-/// who wait for one wait longer, so nobody gives up on an answer that comes.
-pub(crate) const RIGHTS_CHECK_LIMIT: Duration = Duration::from_secs(60);
-const _: () = {
-    let limit = RIGHTS_CHECK_LIMIT.as_secs() + 5;
-    assert!(limit < elastos_compute::providers::ACCESS_CHECK_DEADLINE.as_secs());
-    assert!(limit < crate::api::viewer_gateway::CAPSULE_LAUNCH_TIMEOUT.as_secs());
-};
 
 /// How long a proof stays valid after the ownership check it reports.
 const PROOF_SECONDS: u64 = 60;
@@ -75,6 +65,35 @@ impl std::fmt::Display for AccessDenial {
 
 impl std::error::Error for AccessDenial {}
 
+impl AccessDenial {
+    /// The name of this refusal between Home's programs and on Home's page,
+    /// which has its own words for each.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NotConfigured | Self::UnsupportedChain(_) => "access_not_supported",
+            Self::PrincipalRequired => "access_sign_in",
+            Self::NoVerifiedWallet => "access_no_wallet",
+            Self::OwnershipDenied => "access_not_held",
+            Self::Unavailable(_) => "access_unchecked",
+        }
+    }
+
+    /// The code at the front of Runtime's answer, if a rights check refused.
+    pub(crate) fn code_of(answer: &str) -> Option<&'static str> {
+        let code = answer.split_once(": ")?.0;
+        [
+            Self::NotConfigured,
+            Self::PrincipalRequired,
+            Self::NoVerifiedWallet,
+            Self::OwnershipDenied,
+            Self::Unavailable(String::new()),
+        ]
+        .iter()
+        .map(Self::code)
+        .find(|known| *known == code)
+    }
+}
+
 /// The rights check a Runtime calls before it compiles a paid capsule.
 #[async_trait]
 pub trait AccessGate: Send + Sync {
@@ -108,11 +127,17 @@ impl InstalledGate {
         *self.0.write().await = gate;
     }
 
+    /// The one limit of every rights check, at launch and for a running app.
+    /// All who wait for a check wait for this one, so a check that passed at
+    /// launch is never too slow for the app that asks again.
     pub(crate) async fn check(&self, query: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
         let gate = Arc::clone(&*self.0.read().await);
-        tokio::time::timeout(RIGHTS_CHECK_LIMIT, gate.check_access(query))
-            .await
-            .unwrap_or_else(|_| Err(AccessDenial::Unavailable("it took too long".into())))
+        tokio::time::timeout(
+            crate::api::gateway::HOME_LAUNCH_LIMIT,
+            gate.check_access(query),
+        )
+        .await
+        .unwrap_or_else(|_| Err(AccessDenial::Unavailable("it took too long".into())))
     }
 }
 
@@ -121,7 +146,9 @@ impl InstalledGate {
 pub(crate) struct PaidLaunch {
     gate: InstalledGate,
     query: AccessQuery,
-    holder_did: String,
+    /// Known to this launch only, so nobody can turn `holder` into a person.
+    salt: [u8; 32],
+    holder: String,
     /// One question at a time, so an app cannot flood the check.
     asking: Mutex<()>,
 }
@@ -131,13 +158,21 @@ impl PaidLaunch {
         gate: InstalledGate,
         query: AccessQuery,
     ) -> Result<Self, AccessDenial> {
-        let holder_did = gate.check(&query).await?.holder_did;
+        let grant = gate.check(&query).await?;
+        let salt = rand::random();
         Ok(Self {
             gate,
             query,
-            holder_did,
+            holder: holder_of(&salt, &grant.holder_did),
+            salt,
             asking: Mutex::new(()),
         })
+    }
+
+    /// The person as this one start names them to its app, with the start and
+    /// in every proof. An app learns who the person is only by asking for it.
+    pub(crate) fn holder(&self) -> &str {
+        &self.holder
     }
 
     /// The session exists only after the load, so it is bound then.
@@ -161,13 +196,14 @@ impl PaidLaunch {
             return Err(AccessDenial::Unavailable("a check is still open".into()));
         };
         let grant = self.gate.check(&self.query).await?;
+        let holder = holder_of(&self.salt, &grant.holder_did);
         // The app was opened for this holder and no other.
-        if grant.holder_did != self.holder_did {
+        if holder != self.holder {
             return Err(AccessDenial::OwnershipDenied);
         }
         let item_id = self.query.policy.canonical_item_id();
         let session = self.query.session.clone().unwrap_or_default();
-        tokio::task::spawn_blocking(move || sign(home, item_id, session, grant, nonce))
+        tokio::task::spawn_blocking(move || sign(home, item_id, session, holder, grant, nonce))
             .await
             .ok()
             .flatten()
@@ -175,10 +211,19 @@ impl PaidLaunch {
     }
 }
 
+fn holder_of(salt: &[u8; 32], holder_did: &str) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new_with_prefix(b"elastos.paid-holder/v1\0");
+    hash.update(salt);
+    hash.update(holder_did);
+    format!("holder:{}", hex::encode(hash.finalize()))
+}
+
 fn sign(
     home: PathBuf,
     item_id: String,
     session: String,
+    holder: String,
     grant: AccessGrant,
     nonce: Vec<u8>,
 ) -> Option<serde_json::Value> {
@@ -193,7 +238,7 @@ fn sign(
     }
     let proof = AccessProof {
         item_id,
-        holder_did: grant.holder_did,
+        holder_did: holder,
         block: grant.block,
         session,
         expires_at,
@@ -330,12 +375,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn every_check_ends_before_those_who_wait_for_it_give_up() {
+    async fn a_check_ends_with_the_launch_budget() {
         let gate = InstalledGate::default();
         gate.set(Arc::new(StuckGate)).await;
         let start = tokio::time::Instant::now();
         let refusal = gate.check(&sample_query()).await.unwrap_err();
-        assert_eq!(start.elapsed(), RIGHTS_CHECK_LIMIT);
+        assert_eq!(start.elapsed(), crate::api::gateway::HOME_LAUNCH_LIMIT);
         assert_plain_words(&refusal.to_string());
         assert!(matches!(refusal, AccessDenial::Unavailable(_)));
     }
@@ -374,12 +419,18 @@ mod tests {
         gate.set(script.clone()).await;
         let mut query = sample_query();
         query.session = None;
+        let other = PaidLaunch::open(gate.clone(), query.clone()).await;
         let paid = PaidLaunch::open(gate, query).await.ok().unwrap();
+        // Two starts for one person share no name, and neither says who it is.
+        assert_ne!(other.ok().unwrap().holder(), paid.holder());
+        assert!(!paid.holder().contains("did:"), "{}", paid.holder());
         assert!(!paid.is_session("one"));
         let paid = paid.for_session("one");
         assert!(paid.is_session("one") && !paid.is_session("two"));
         let prove = || paid.prove(home.path().into(), vec![9; 32]);
-        assert_eq!(prove().await.unwrap()["proof"]["session"], "one");
+        let proof = prove().await.unwrap()["proof"].clone();
+        assert_eq!(proof["session"], "one");
+        assert_eq!(proof["holder_did"], paid.holder());
 
         // A second question waits for no one: it is refused.
         let (first, second) = tokio::join!(prove(), prove());

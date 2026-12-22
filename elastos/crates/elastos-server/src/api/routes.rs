@@ -812,7 +812,7 @@ fn launch_access_http_refusal(err: &LaunchError) -> Option<(StatusCode, String)>
     } else {
         StatusCode::FORBIDDEN
     };
-    Some((status, denial.to_string()))
+    Some((status, format!("{}: {denial}", denial.code())))
 }
 
 fn resident_launch_refusal(err: crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
@@ -867,8 +867,11 @@ mod access_http_refusal_tests {
             let err = LaunchError::Access(denial.clone());
             assert_eq!(
                 launch_access_http_refusal(&err),
-                Some((status, text.clone()))
+                Some((status, format!("{}: {text}", denial.code())))
             );
+            let answer = launch_access_http_refusal(&err).unwrap().1;
+            assert_eq!(AccessDenial::code_of(&answer), Some(denial.code()));
+            assert_eq!(AccessDenial::code_of(&text), None);
             let common = elastos_access_error(denial.clone());
             assert_eq!(err.to_string(), common.to_string());
             assert!(match common {
