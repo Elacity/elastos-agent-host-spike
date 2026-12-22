@@ -49,6 +49,7 @@ import { catalogCardControl, formatBadge } from "./src/market-card.js";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
+import { foundAction, installFoundApp, readFoundApps, removeInstalledApp } from "./src/found-apps.js";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 
 (function () {
@@ -68,6 +69,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   const state = {
     apps: [],
+    // Apps other people published. `foundBusy` is the one being installed.
+    foundApps: [],
+    foundBusy: "",
     mediaListings: [],
     destination: "discover",
     // Which of Media's three surfaces is showing. Held here and nowhere else:
@@ -276,6 +280,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // Every model row and detail, local or shared, uses the content icon.
   const MODEL_ICON = { icon: "document", gradient: "gradient-green", iconRoute: "" };
+  const FOUND_ICON = { icon: "package", gradient: appGradient("app"), iconRoute: "" };
 
   const icons = {
     package: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16.5 9.4l-9-5.19M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>',
@@ -359,6 +364,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     await loadData();
     render();
     applyModelsLaunch(modelsQueryFromLocation());
+    window.setInterval(() => {
+      if (document.visibilityState === "visible" && !state.foundBusy) loadFoundApps();
+    }, 20_000);
   }
 
   function announceHomeChrome() {
@@ -622,6 +630,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     state.mediaLoadError = null;
     renderSurfaceState();
     await Promise.all([
+      loadFoundApps(),
       loadCatalogData().then(() => {
         render();
         if (!state.protectedContent) {
@@ -633,6 +642,64 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ...(state.sharedLoaded ? [loadSharedModels()] : []),
       loadPayTokens().then(render),
     ]);
+  }
+
+  // Published apps arrive while Home runs, so this list is read again now and
+  // then. A Home that cannot look for them shows no section, not an error.
+  async function loadFoundApps() {
+    let found = [];
+    try {
+      found = await readFoundApps({ fetch: (...args) => fetch(...args), token: homeToken });
+    } catch {
+      found = [];
+    }
+    const changed = JSON.stringify(found) !== JSON.stringify(state.foundApps);
+    state.foundApps = found;
+    if (changed && !state.appLoading) render();
+  }
+
+  async function installFound(appId) {
+    if (state.foundBusy) return;
+    const app = state.foundApps.find((candidate) => candidate.id === appId);
+    if (!app) return;
+    closeDetail();
+    state.foundBusy = app.id;
+    render();
+    const ask = { fetch: (...args) => fetch(...args), token: homeToken };
+    // Home's card for a new publisher stays open for five minutes.
+    const giveUpAt = Date.now() + 300_000;
+    let answer = await attempt(() => installFoundApp({ ...ask, app }));
+    if (answer.waiting) showToast(answer.message);
+    while (answer.waiting && Date.now() < giveUpAt) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      const rows = await readFoundApps(ask).catch(() => []);
+      if (!rows.some((row) => row.id === app.id && row.trusted)) continue;
+      answer = await attempt(() => installFoundApp({ ...ask, app }));
+    }
+    if (answer.waiting) answer = { failed: true, message: "The publisher was not approved. The app was not installed." };
+    state.foundBusy = "";
+    await Promise.all([loadCatalogData(), loadFoundApps()]);
+    render();
+    showToast(answer.message, Boolean(answer.failed));
+  }
+
+  async function removeInstalled(appId) {
+    const app = state.apps.find((candidate) => candidate.id === appId);
+    if (!app?.removable) return;
+    closeDetail();
+    const answer = await attempt(() => removeInstalledApp({
+      fetch: (...args) => fetch(...args), token: homeToken, app: app.removable }));
+    await Promise.all([loadCatalogData(), loadFoundApps()]);
+    render();
+    showToast(answer.message, Boolean(answer.failed));
+  }
+
+  async function attempt(work) {
+    try {
+      return await work();
+    } catch {
+      return { failed: true, message: "Home did not answer. Try again." };
+    }
   }
 
   async function loadSharedModels() {
@@ -1037,6 +1104,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       description: model ? modelDescription(capsule) : publicDescription(capsule),
       version: String(capsule.version || ""),
       installed,
+      // Only an app from another publisher can be removed here.
+      removable: capsule.active_cid && capsule.publisher_did
+        ? { publisher_did: capsule.publisher_did, app_name: String(capsule.name || "") } : null,
       walletConnector,
       launchable,
       launchTarget: model ? "" : String(capsule.launch_target || ""),
@@ -1531,6 +1601,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       parts.push(renderSection("Installed", installed.slice(0, 9), {
         seeAllDestination: "installed",
       }));
+    }
+    const found = state.foundApps.filter((app) => foundAction(app)
+      && (!state.search || `${app.name} ${app.description}`.toLowerCase().includes(state.search)));
+    if (found.length) {
+      parts.push(`
+      <section class="store-section" id="found-apps">
+        <div class="store-section-head"><h2 class="store-section-title">Published by other people</h2></div>
+        <div class="store-row-grid">${found.map(renderFoundRow).join("")}</div>
+      </section>`);
     }
     for (const category of categories) {
       const apps = state.apps.filter((app) => app.category === category.id && matchesSearch(app));
@@ -2816,6 +2895,42 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return `${value.slice(0, 8)}...${value.slice(-6)}`;
   }
 
+  function foundButton(app, className) {
+    const busy = state.foundBusy === app.id;
+    return `<button class="${className}" type="button" data-action="install-found" data-app="${escapeAttr(app.id)}"${state.foundBusy ? " disabled" : ""}>${busy ? "Installing…" : foundAction(app)}</button>`;
+  }
+
+  function renderFoundRow(app) {
+    return `
+      <article class="store-row" data-action="found-detail" data-app="${escapeAttr(app.id)}" tabindex="0">
+        ${appIconHtml(FOUND_ICON, "store-row-icon")}
+        <div class="store-row-text">
+          <div class="store-row-title">${escapeHtml(app.name)}</div>
+          <div class="store-row-sub">${escapeHtml(app.description)}</div>
+        </div>
+        ${foundButton(app, "store-pill")}
+      </article>
+    `;
+  }
+
+  // Everything a person needs before Install: who published it, whether they
+  // approved that publisher, and what the app and its helper ask for.
+  function showFoundDetail(appId) {
+    const app = state.foundApps.find((candidate) => candidate.id === appId);
+    if (!app) return;
+    renderDetail({
+      icon: appIconHtml(FOUND_ICON, "modal-icon-size"), title: app.name, version: app.version, badges: "",
+      developer: `Publisher key ${app.fingerprint}`, developerTitle: app.publisher,
+      footerNote: app.trusted ? "You approved this publisher" : "New publisher",
+      body: `${aboutSection(app.description)}
+        ${listSection("What it asks for", app.asks)}
+        ${app.helper.length ? listSection("Its helper", app.helper) : ""}
+        ${app.trusted ? "" : listSection("Before it installs", ["Home asks you to approve this publisher. Check that the key matches the one the publisher gave you."])}`,
+      actions: foundAction(app) ? foundButton(app, "modal-btn primary") : "",
+    });
+    activateDetail();
+  }
+
   function actionButton(app) {
     if (!app.launchable) {
       return "";
@@ -2901,9 +3016,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${listSection("Available actions", availableActionItems(app))}
         ${technicalDetails(app)}`,
       actions: app.modelCid ? '<span class="model-actions" data-model-actions></span>'
-        : app.launchable
+        : `${app.removable
+          ? `<button class="modal-btn secondary" type="button" data-action="remove-installed" data-app="${escapeAttr(app.id)}">Remove</button>` : ""}
+          ${app.launchable
           ? `<button class="modal-btn primary" type="button" data-action="open" data-app="${escapeAttr(app.id)}">Open</button>`
-          : "",
+          : ""}`,
     });
     if (app.modelCid) {
       // Runtime owns the model's state: the shared controller fills Status and
@@ -4177,6 +4294,22 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           closeDetail();
           openApp(appId);
         }
+        if (action === "found-detail") {
+          target.focus();
+          showFoundDetail(appId);
+        }
+        if (action === "install-found") {
+          installFound(appId);
+        }
+        if (action === "remove-installed") {
+          // The first press asks. The second one, on the same button, removes.
+          if (target.dataset.sure === "true") {
+            removeInstalled(appId);
+          } else {
+            target.dataset.sure = "true";
+            target.textContent = "Remove this app?";
+          }
+        }
         if (action === "retry") {
           state.appLoading = true;
           state.appLoadError = null;
@@ -4348,9 +4481,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       });
       node.addEventListener("keydown", (event) => {
         if (event.target === node && (event.key === "Enter" || event.key === " ")
-            && ["detail", "model-detail", "shared-detail"].includes(node.dataset.action)) {
+            && ["detail", "model-detail", "shared-detail", "found-detail"].includes(node.dataset.action)) {
           event.preventDefault();
           if (node.dataset.action === "shared-detail") showSharedModelDetail(node.dataset.offer);
+          else if (node.dataset.action === "found-detail") showFoundDetail(node.dataset.app);
           else showAppDetail(node.dataset.app);
         }
       });

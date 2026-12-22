@@ -147,33 +147,58 @@ pub(super) async fn request(
     blocking(move || {
         request_origin(&headers)?;
         let hash = secret_hash(&input.requester_secret)?;
-        let fingerprint = fingerprint(&input.did)?;
-        anyhow::ensure!(
-            !input.app_name.trim().is_empty()
-                && input.app_name.len() <= 128
-                && !input.app_name.chars().any(char::is_control),
-            "invalid publisher app name"
-        );
-        let home = table(&state.data_dir)?;
-        let mut records = home
-            .lock()
-            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
-        records.retain(|_, record| record.expires_at > now_ts());
-        anyhow::ensure!(records.len() < CAPACITY, "publisher request capacity");
-        let record = PublisherRequest {
-            request_id: gateway_home_token::uuid_like_token(),
-            did: input.did,
-            fingerprint,
-            app_name: input.app_name,
-            expires_at: now_ts().saturating_add(TTL),
-            state: "waiting".into(),
-            secret_hash: hash,
-        };
-        let response = serde_json::to_value(&record)?;
-        records.insert(record.request_id.clone(), record);
-        Ok(response)
+        add_request(&state.data_dir, input.did, input.app_name, hash)
     })
     .await
+}
+fn add_request(
+    data_dir: &Path,
+    did: String,
+    app_name: String,
+    secret_hash: [u8; 32],
+) -> anyhow::Result<serde_json::Value> {
+    let fingerprint = fingerprint(&did)?;
+    anyhow::ensure!(
+        !app_name.trim().is_empty()
+            && app_name.len() <= 128
+            && !app_name.chars().any(char::is_control),
+        "invalid publisher app name"
+    );
+    let home = table(data_dir)?;
+    let mut records = home
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+    records.retain(|_, record| record.expires_at > now_ts());
+    anyhow::ensure!(records.len() < CAPACITY, "publisher request capacity");
+    let record = PublisherRequest {
+        request_id: gateway_home_token::uuid_like_token(),
+        did,
+        fingerprint,
+        app_name,
+        expires_at: now_ts().saturating_add(TTL),
+        state: "waiting".into(),
+        secret_hash,
+    };
+    let response = serde_json::to_value(&record)?;
+    records.insert(record.request_id.clone(), record);
+    Ok(response)
+}
+/// The owner chose Install in Marketplace. Home shows the same card as for a
+/// terminal, but nobody waits with a secret. One card for each publisher.
+pub(super) fn ask_owner(data_dir: &Path, did: &str, app_name: &str) -> anyhow::Result<()> {
+    let waiting = table(data_dir)?
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?
+        .values()
+        .any(|record| {
+            record.did == did && record.state == "waiting" && record.expires_at > now_ts()
+        });
+    if waiting {
+        return Ok(());
+    }
+    let mut nobody = [0u8; 32];
+    getrandom::getrandom(&mut nobody).map_err(|_| anyhow::anyhow!("random source unavailable"))?;
+    add_request(data_dir, did.into(), app_name.into(), nobody).map(|_| ())
 }
 pub(super) async fn waiting(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     blocking(move || {

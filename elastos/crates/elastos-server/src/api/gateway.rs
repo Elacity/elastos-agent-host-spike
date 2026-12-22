@@ -1901,6 +1901,7 @@ fn gateway_routes(
         .route("/api/apps/marketplace/capsules", get(capsules))
         .route("/api/apps/marketplace/capsules/publish", post(capsules))
         .route("/api/apps/marketplace/capsules/install", post(capsules))
+        .route("/api/apps/marketplace/capsules/remove", post(capsules))
         .route("/api/apps/marketplace/channels", get(marketplace_channels))
         .route(
             "/api/apps/marketplace/items",
@@ -2777,8 +2778,11 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     crate::app_install::restore_installed_app(b, twin)?;
     assert!(crate::app_install::unshared_services(b, &apps[0])?.is_empty());
     crate::app_install::take_installed_app(b, did, "twin")?;
-    let owner = "person:local:owner";
-    gateway_home_runtime::remove_home_app(b, owner, did, &apps[0].app_name, false).await?;
+    let mine = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(mine["capsules"][0]["install_state"], "installed");
+    let app = json!({"publisher_did":did, "app_name":apps[0].app_name});
+    let gone = call(&buyer, "/remove", app, 200).await?;
+    assert_eq!(gone["saved_state"], "kept");
     assert!(crate::provider_install::pending(b)?.is_empty());
     assert!(!b.join("capsules/by-cid").join(&pin).exists());
     assert!(crate::app_install::list_installed_apps(b)?.is_empty());

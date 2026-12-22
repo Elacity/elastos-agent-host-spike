@@ -4,60 +4,12 @@ import shutil
 import subprocess
 import time
 
+from notes_app import APP, NOTE, SAVE, SHOW, build
 from v3home import LIMIT, Case, NotConnected, edit_manifest, one_line, said
 
-APP, OTHER, SPARE = "notes-demo", "tasks-demo", "spare-demo"
-NOTE = f"localhost://Users/self/.AppData/{APP}/note.txt"
+OTHER, SPARE = "tasks-demo", "spare-demo"
 REASON = "It loses notes"
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes meet on this machine only
-
-# The first version saves a note. The second one shows the note it finds.
-NOTES_APP = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block, Span};
-struct Capsule;
-async fn show(text: String) -> Result<(), BusError> {
-    elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)])]).await
-}
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let asked = elastos::bus::capabilities::request(
-            "NOTE".to_string(), vec!["ACTION".to_string()], "my note".to_string()).await;
-        let text = match asked {
-            Err(error) => format!("VERSION request refused: {error:?}"),
-            Ok(grant) => match elastos::bus::providers::invoke(InvokeRequest {
-                resource: "NOTE".to_string(), operation: "ACTION".to_string(),
-                grant: Some(grant.id), params: br#"PARAMS"#.to_vec() }, None).await {
-                Err(error) => format!("VERSION call refused: {error:?}"),
-                Ok((status, body, trailer)) => {
-                    let body = body.collect().await;
-                    match trailer.await {
-                        Err(error) => format!("VERSION answer refused: {error:?}"),
-                        Ok(()) => format!("VERSION ACTION {}: {}", status.status, String::from_utf8_lossy(&body)),
-                    }
-                }
-            },
-        };
-        show(text).await?;
-        while let Some(event) = events.next().await {
-            if matches!(event, Event::StopRequested) { break; }
-        }
-        Ok(())
-    }
-}
-export!(Capsule);
-'''
-
-
-def build(home, project, version, action, params):
-    code = NOTES_APP
-    for name, value in (("NOTE", NOTE), ("ACTION", action), ("PARAMS", json.dumps(params)), ("VERSION", version)):
-        code = code.replace(name, value)
-    (project / "src/lib.rs").write_text(code)
-    edit_manifest(project, version=version, asks=[{"resource": NOTE, "actions": ["read", "write"]}])
-    bundle = home.folder / f"{APP}-{version}"  # the build makes a new folder and never replaces one
-    home.build_app(project, "--out", bundle)
-    return bundle
 
 
 def publish(home, bundle, name):
@@ -151,7 +103,7 @@ with Case("CC-4") as case:
         _, other_bundle = publisher.new_app(OTHER, title="The other app")
 
         # 1. Follow the publisher, install its two apps and save a note in one of them.
-        bundle = build(publisher, project, "0.1.0", "write", {"content": "first note"})
+        bundle = build(publisher, project, "0.1.0", SAVE)
         catalog, entry = publish(publisher, bundle, APP)
         did = catalog["publisher_did"]
         other = publish(publisher, other_bundle, OTHER)[1]
@@ -175,7 +127,7 @@ with Case("CC-4") as case:
         home.frame(beside, "The other app")
 
         # 2. The publisher offers a new version. After a refresh it opens and still has the note.
-        bundle = build(publisher, project, "0.2.0", "read", {"max_bytes": 64})
+        bundle = build(publisher, project, "0.2.0", SHOW)
         entry = publish(publisher, bundle, APP)[1]
         refresh(home, did, 4)
         second = entry["bundle_cid"]
