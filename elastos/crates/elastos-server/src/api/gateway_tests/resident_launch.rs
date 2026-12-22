@@ -258,6 +258,8 @@ async fn post_gateway(
 
 #[tokio::test]
 async fn resident_owner_cid_route_two_process_journey_and_refusals() {
+    // It reads a frame from another Runtime, which empties the shared shells.
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let owner = passkey_authority(root.path());
     approve(root.path(), false);
