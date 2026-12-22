@@ -5,7 +5,12 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -20,32 +25,40 @@ const MAX_BYTES: u64 = elastos_common::MAX_WHOLE_CONTENT_BYTES as u64;
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(65);
 
-// The provider returns one encoded object per read. Check the authenticated
+// The provider returns one encoded object per read. Each Home, named by its
+// data folder, sends at most two objects and one per peer. A Home that shares
+// the process never takes another Home's capacity. Check the authenticated
 // peer first, then the two-object limit under one lock. Never hold it over I/O.
-static READS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static READS: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
-struct ReadSlot<'a>(&'a str);
+struct ReadSlot((PathBuf, String));
 
-impl<'a> ReadSlot<'a> {
-    fn reserve(peer: &'a str) -> Result<Self, &'static str> {
+impl ReadSlot {
+    fn reserve(home: &Path, peer: &str) -> Result<Self, &'static str> {
         let mut active = READS.lock().unwrap_or_else(|e| e.into_inner());
-        if active.contains(peer) {
+        let key = (home.to_path_buf(), peer.to_owned());
+        if active.contains(&key) {
             return Err("This Home is already sending you content.");
         }
-        if active.len() >= 2 {
+        if active
+            .iter()
+            .filter(|(owner, _)| owner.as_path() == home)
+            .count()
+            >= 2
+        {
             return Err("This Home is busy sending content. Try again soon.");
         }
-        active.insert(peer.to_owned());
-        Ok(Self(peer))
+        active.insert(key.clone());
+        Ok(Self(key))
     }
 }
 
-impl Drop for ReadSlot<'_> {
+impl Drop for ReadSlot {
     fn drop(&mut self) {
         READS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(self.0);
+            .remove(&self.0);
     }
 }
 
@@ -75,8 +88,8 @@ where
             None => MAX_BYTES,
             Some(n) => n.as_u64().context("Invalid size")?.min(MAX_BYTES),
         };
-        let permit =
-            ReadSlot::reserve(&context.transport.sending_runtime_did).map_err(|reason| {
+        let permit = ReadSlot::reserve(context.data_dir, &context.transport.sending_runtime_did)
+            .map_err(|reason| {
                 busy = Some(reason);
                 anyhow::Error::msg(reason)
             })?;
