@@ -362,7 +362,7 @@ def live_grants(home):
 def bare_grant(home, session, resource):
     """A good grant to read this resource, as it is: every field right, and signed with the key that signs this Home's
     grants. Home gives nobody such a thing; the test makes it from the files of the Home."""
-    child, = {path.parent for path in home.data.glob("managed-runtimes/managed-home/**/signing_key")}
+    child, = {path.parent for path in home.data.glob("managed-runtimes/home/**/signing_key")}
     seed, epoch = (child / "signing_key").read_bytes(), child / "capability_store/epoch"
     epoch = int(epoch.read_text()) if epoch.exists() else 0
     _, issuer = signature(seed, b"")
