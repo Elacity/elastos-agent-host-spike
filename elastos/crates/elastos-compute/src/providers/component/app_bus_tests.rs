@@ -346,10 +346,14 @@ async fn home_refuses_what_a_hostile_worker_claims() {
     assert!(bus.receive(again).is_err());
     let read = pack(&FromWorker::<Block>::SelectorRead {}, &[]).unwrap();
     assert!(bus.receive(read).is_err());
-    let unknown = br#"{"ask":{"id":6,"ask":{"line":{"extra":1}}}}"#;
-    let mut message = (unknown.len() as u32).to_be_bytes().to_vec();
-    message.extend(unknown);
-    assert!(bus.receive(message).is_err());
+    // The same line passes without the field nobody knows.
+    let (mut bus, _events, _revoked) = home_of(false, state());
+    for (id, line, known) in [(1, "{}", true), (2, r#"{"extra":1}"#, false)] {
+        let json = format!(r#"{{"ask":{{"id":{id},"ask":{{"line":{line}}}}}}}"#);
+        let mut message = (json.len() as u32).to_be_bytes().to_vec();
+        message.extend(json.as_bytes());
+        assert_eq!(bus.receive(message).is_ok(), known, "{json}");
+    }
 }
 
 /// The largest read takes the whole budget, and an old-style answer carries it
@@ -420,10 +424,11 @@ async fn unread_answers_are_counted_for_each_person() {
 }
 
 /// A bridge call that does not return keeps its thread, whatever becomes of the
-/// app. One person can hold only so many.
+/// app. One person can hold only so many, also after their last app has ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_v1_calls_are_limited_for_each_person_also_after_their_app_ended() {
-    let share = Arc::<Share>::default();
+    let host = HostState::new();
+    let share = || host.share(Some("person".into()));
     let open = Arc::new(AtomicBool::new(false));
     let ask = || {
         let mut state = state();
@@ -434,7 +439,7 @@ async fn open_v1_calls_are_limited_for_each_person_also_after_their_app_ended() 
             }
             Ok(String::new())
         }));
-        let (mut bus, _events, _revoked) = home_with(share.clone(), false, state);
+        let (mut bus, _events, _revoked) = home_with(share(), false, state);
         let ask = Ask::<Block>::Line {};
         let message = pack(&FromWorker::Ask { id: 1, ask }, b"{}").unwrap();
         bus.receive(message).unwrap().expect("a call")
@@ -451,7 +456,7 @@ async fn open_v1_calls_are_limited_for_each_person_also_after_their_app_ended() 
     assert_eq!(why(&answer), Refusal::Unavailable);
     open.store(true, Ordering::Release);
     within(async {
-        while share.lines.available_permits() < OPEN_LINES {
+        while share().lines.available_permits() < OPEN_LINES {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

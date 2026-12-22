@@ -279,5 +279,5 @@ if spread["status"] == "incomplete" or any(result != "passed" for result in resu
     raise SystemExit("installed journey acceptance is incomplete")
 PY
         ;;
-    *) echo "Usage: $0 prepare|home|home-repeat|documents|model-repair|two-home-messages|summary" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare|home|home-repeat|documents|app-worker|model-repair|two-home-messages|summary" >&2; exit 2 ;;
 esac

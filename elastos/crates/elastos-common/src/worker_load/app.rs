@@ -42,6 +42,13 @@ pub enum Ask<Block> {
         actions: Vec<String>,
         reason: String,
     },
+    /// Whether an Invoke of this resource with this grant would be let in. The
+    /// worker asks before it waits for the app's body. The Invoke itself is
+    /// checked again.
+    MayInvoke {
+        resource: String,
+        grant: Option<String>,
+    },
     /// The bytes are the streamed body, or the params when there was none.
     Invoke {
         resource: String,
@@ -86,6 +93,7 @@ pub enum Answer {
         id: String,
         expires_at_ms: Option<u64>,
     },
+    MayInvoke {},
     /// The bytes are the result the guest streams.
     Invoked {
         status: String,
