@@ -14889,15 +14889,46 @@ mod tests {
             CapsuleStatus::Running
         );
 
-        let idle_join = provider.instances.read().await[&idle.id]
-            .join
-            .clone()
-            .unwrap();
         cooperative_stop(&provider, &idle, provider.stop_resident(&idle)).await;
-        assert!(!idle_join.is_aborted(), "idle Stop must not wait out grace");
         assert_eq!(idle_activation.ended().await, ActivationOutcome::Stopped);
         assert!(provider.instances.read().await.is_empty());
         assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v2_join_accepts_worker_exit_before_grace() {
+        let provider = ComponentProvider::new();
+        let handle = load_v2_fixture(&provider, v2_variant(&[])).await;
+        provider.start(&handle).await.unwrap();
+        v2_pending_read(&provider, &handle).await;
+
+        // The worker runs on its own thread. After closing the stream, do
+        // not yield to the natural exit task until the sender disconnects.
+        // Release the instance map before taking the worker_done lock.
+        let join = {
+            let mut entries = provider.instances.write().await;
+            let guest = entries.get_mut(&handle.id).unwrap();
+            raise_flag(&guest.stop_requested, &guest.wake);
+            drop(guest.events.take());
+            guest.join.clone().unwrap()
+        };
+        let (done, deadline) = {
+            let slot = join.worker_done.lock().expect("join");
+            let exit = slot.as_ref().expect("worker exit");
+            let done = exit.done.recv_timeout(V2_HOST_DEADLINE);
+            (done, exit.stop_deadline_elapsed.clone())
+        };
+        assert_eq!(done, Err(thread_mpsc::RecvTimeoutError::Disconnected));
+        assert!(!join.was_started());
+
+        // Stop starts the join with the channel already disconnected. The
+        // 20 ms grace check runs inside the existing 2 s join bound.
+        provider.stop(&handle).await.unwrap();
+        assert!(join.finished());
+        assert!(join.join_on_exit.get().is_none());
+        assert!(!join.is_aborted(), "Stop aborted an exited worker");
+        assert!(!deadline.load(Ordering::Acquire), "Stop recorded a timeout");
+        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
