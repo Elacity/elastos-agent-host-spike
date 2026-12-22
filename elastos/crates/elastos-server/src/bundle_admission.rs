@@ -286,7 +286,7 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::RecordHashMismatch => {
                 write!(
                     f,
-                    "{code}: record.json names other bytes than the binary it ships"
+                    "{code}: the module record names different entrypoint bytes"
                 )
             }
             BundleRefusal::RecordCreatorMismatch => {
@@ -1201,12 +1201,20 @@ pub(crate) async fn admit_pinned_closure(
     .await
 }
 
-/// Validate a provider's manifest before judging its pins, preserving the
-/// staging refusal order after signature verification.
+/// Check modular imports and provider offers before staging. Only providers
+/// need an installation card.
 pub(crate) fn admit_staged_provider(
     bundle: &CheckedBundle,
 ) -> Result<Option<AdmittedBundle>, BundleRefusal> {
     if bundle.manifest_role() != "provider" {
+        if record_manifest(bundle.entry(MANIFEST_FILE))?.is_modular_bus() {
+            let app = admit_bundle_manifest(bundle)?;
+            crate::component::validate_component_imports_for_manifest(
+                &app.component,
+                &app.manifest,
+            )
+            .map_err(BundleRefusal::NotAComponent)?;
+        }
         return Ok(None);
     }
     let admitted = admit_bundle_manifest(bundle)?;
@@ -1218,34 +1226,9 @@ pub(crate) fn admit_staged_provider(
 
 /// Bundle path of the module record.
 const MODULE_RECORD_FILE: &str = "record.json";
-/// `schema` of that record.
-const MODULE_RECORD_SCHEMA: &str = "elastos.module.v1";
-
-/// P2-12's record shape. S1 checks `creator_did` and `module_sha256` only.
-/// The record's own signature stays unchecked until that work lands.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModuleRecord {
-    schema: String,
-    name: String,
-    creator_did: String,
-    module_sha256: String,
-    dependencies: Vec<serde_json::Value>,
-    signature: String,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(bytes))
-}
 
 fn provides_is_carrier(provides: &str) -> bool {
     provides == "elastos://carrier" || provides == "elastos://carrier/*"
-}
-
-fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
-    let bytes = bundle.entry(MANIFEST_FILE)?;
-    ordinary_manifest(bytes).ok()
 }
 
 #[cfg(unix)]
@@ -1256,50 +1239,84 @@ fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
         .is_some_and(|provides| provides_is_carrier(&provides))
 }
 
-/// When `bundle` holds `record.json`, `module_sha256` must be the SHA-256 of
-/// the manifest entrypoint and `creator_did` must be `signer_did`, the signer
-/// admission already accepted. A Carrier bundle with no record is refused.
-/// `Runtime::admit_staged_bundle` and `admit_capsule` both call this. It
-/// opens no new trust path.
+fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusal> {
+    let bytes = bytes.ok_or_else(|| {
+        BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
+    })?;
+    ordinary_manifest(bytes).map_err(|error| BundleRefusal::ManifestInvalid(error.to_string()))
+}
+
+/// Authenticate both forms against the same publisher and unsigned bytes.
+/// Only the bundle walk supplies bytes. No child modules are supplied here,
+/// so the verifier refuses records that require any.
 pub(crate) fn admit_module_record(
     bundle: &CheckedBundle,
     signer_did: &str,
 ) -> Result<(), BundleRefusal> {
-    let manifest = read_manifest(bundle);
-    let Some(bytes) = bundle.entry(MODULE_RECORD_FILE) else {
-        if manifest
-            .as_ref()
-            .and_then(|manifest| manifest.provides.as_deref())
+    let manifest = record_manifest(bundle.entry(MANIFEST_FILE))?;
+    let sidecar = bundle.entry(MODULE_RECORD_FILE);
+    if sidecar.is_none()
+        && manifest
+            .provides
+            .as_deref()
             .is_some_and(provides_is_carrier)
-        {
-            return Err(BundleRefusal::RecordMissing);
-        }
+    {
+        return Err(BundleRefusal::RecordMissing);
+    }
+    let entry = bundle.entry(&manifest.entrypoint);
+    if sidecar.is_none() && !entry.is_some_and(|b| b.starts_with(b"\0asm")) {
         return Ok(());
-    };
-    let record: ModuleRecord = serde_json::from_slice(bytes)
-        .map_err(|error| BundleRefusal::RecordUnparsed(error.to_string()))?;
-    if record.schema != MODULE_RECORD_SCHEMA {
-        return Err(BundleRefusal::RecordUnparsed(format!(
-            "schema is not {MODULE_RECORD_SCHEMA}"
-        )));
     }
-    // Name, dependencies and signature ride in the signed bytes. S1 does not
-    // judge them. P2-12 checks the signature.
-    let _carried = (record.name, record.dependencies, record.signature);
-    if record.creator_did != signer_did {
-        return Err(BundleRefusal::RecordCreatorMismatch);
-    }
-    let manifest = manifest.ok_or_else(|| {
-        BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
-    })?;
-    let binary = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
+    let binary = entry.ok_or_else(|| {
         BundleRefusal::RecordUnparsed(format!(
             "entrypoint {:?} is not a file of the bundle",
             manifest.entrypoint
         ))
     })?;
-    if record.module_sha256 != sha256_hex(binary) {
-        return Err(BundleRefusal::RecordHashMismatch);
+    admit_entrypoint_records(binary, sidecar, signer_did)
+}
+
+pub(crate) fn admit_entrypoint_records(
+    binary: &[u8],
+    sidecar: Option<&[u8]>,
+    signer_did: &str,
+) -> Result<(), BundleRefusal> {
+    use elastos_module_record::{split_module_record, verify_module_record, ModuleRecordError};
+    let refused = |source: &'static str| {
+        move |error: ModuleRecordError| match error {
+            ModuleRecordError::UntrustedCreator => BundleRefusal::RecordCreatorMismatch,
+            ModuleRecordError::ModuleHashMismatch => BundleRefusal::RecordHashMismatch,
+            _ => BundleRefusal::RecordUnparsed(format!("{error} in {source}")),
+        }
+    };
+    // Count across nested modules too. Only a single outer record can
+    // be stripped by the signer and verifier.
+    let section = refused(elastos_module_record::SCHEMA);
+    let mut embedded = false;
+    if binary.starts_with(b"\0asm") {
+        for payload in wasmparser::Parser::new(0).parse_all(binary) {
+            let part = payload.map_err(|e| BundleRefusal::NotAComponent(e.to_string()))?;
+            if matches!(part, wasmparser::Payload::CustomSection(s) if s.name() == elastos_module_record::SCHEMA)
+            {
+                if embedded {
+                    return Err(section(ModuleRecordError::DuplicateRecordSection));
+                }
+                embedded = true;
+            }
+        }
+    }
+    let unsigned;
+    let module = if embedded {
+        let (bytes, record) = split_module_record(binary).map_err(section)?;
+        verify_module_record(record, &bytes, &[], &[signer_did]).map_err(section)?;
+        unsigned = bytes;
+        unsigned.as_slice()
+    } else {
+        binary
+    };
+    if let Some(record) = sidecar {
+        verify_module_record(record, module, &[], &[signer_did])
+            .map_err(refused(MODULE_RECORD_FILE))?;
     }
     Ok(())
 }
@@ -1452,6 +1469,7 @@ async fn close_release(
                 let accepted =
                     check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
                 check_bundle_not_revoked(revocations, cid, &accepted.signer_did)?;
+                admit_module_record(&walked.bundle, &accepted.signer_did)?;
                 // A store bundle is not a release member. An unpinned name
                 // inside it is refused even when the root has no records.
                 (walked, RequirementRelease::UnpinnedRefused)
@@ -1789,7 +1807,7 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
-pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
+pub const BUNDLE_MANIFEST_KEYS: [&str; 19] = [
     // What it is called.
     "schema",
     "name",
@@ -1804,6 +1822,7 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
     "runtime_abi",
     "bus_contract",
     "wit_world_sha256",
+    "wit_interfaces",
     "entrypoint",
     // Presentation. Home reads these; a start from the command line makes no
     // window and registers no projection.
@@ -2718,6 +2737,20 @@ pub(crate) mod tests {
         assert!(
             manifest_bytes_are_carrier(&pinned),
             "a pin must not hide a Carrier from the archive record guard"
+        );
+    }
+
+    #[test]
+    fn record_manifest_preserves_the_parse_error() {
+        let bytes = br#"{"requires":[{"name":"dep","kind":"capsule","cid":123}]}"#;
+        let cause = ordinary_manifest(bytes).unwrap_err();
+        assert_eq!(
+            record_manifest(Some(bytes)).unwrap_err().to_string(),
+            format!("bundle_manifest_invalid: {cause}")
+        );
+        assert_eq!(
+            record_manifest(None).unwrap_err().to_string(),
+            "bundle_record_unparsed: the bundle has no capsule.json"
         );
     }
 
