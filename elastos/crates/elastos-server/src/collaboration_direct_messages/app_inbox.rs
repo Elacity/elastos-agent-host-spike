@@ -6,6 +6,11 @@
 //!
 //! The Runtime names the sender. An app cannot choose who it sends as.
 //! The queue is in memory: a restart drops messages no app has taken.
+//!
+//! The app that sent a message, and no other app, hears what became of it:
+//! `delivered` once the recipient's Home holds it, and `read` once an app of
+//! the recipient took it, which does not say that the person saw it. A `read`
+//! notice is sent once, so one that cannot reach the sender's Home is lost.
 
 use super::*;
 use crate::did_route_resolver::{
@@ -16,6 +21,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 pub(super) const APP_DELIVER_OP: &str = "app_deliver";
+pub(super) const APP_READ_OP: &str = "app_read";
 pub(super) const APP_SEND_OP: &str = "app_send";
 pub(super) const APP_NEXT_EVENT_OP: &str = "app_next_event";
 const APP_SOURCE: &str = "messaging-inbox";
@@ -25,6 +31,9 @@ const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_ATTACHMENTS: usize = 16;
 const MAX_ATTACHMENT_BYTES: usize = 512;
 const MAX_QUEUED: usize = 64;
+/// Sent messages whose `read` is still open, and waiting notices, for one
+/// person. The oldest gives way: a notice never stops a message.
+const MAX_NOTICES: usize = 256;
 /// Connect plus reply is 7 s, inside the worker's 10 s `send` deadline.
 const CONNECT_TIMEOUT_MS: u64 = 2_000;
 const REPLY_WAIT_MS: u64 = 5_000;
@@ -60,6 +69,87 @@ struct AppDelivery {
     message_id: String,
     body: String,
     attachments: Vec<String>,
+}
+
+/// A recipient's Home says that one of their apps took a message.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppRead {
+    op: String,
+    to: String,
+    from: String,
+    message_id: String,
+}
+
+/// A message on its way to `to`. Only `app` hears what becomes of it.
+struct SentMessage {
+    message_id: String,
+    to: String,
+    app: String,
+    delivered: bool,
+}
+
+/// What waits for one person's apps.
+#[derive(Default)]
+pub(super) struct AppInbox {
+    messages: VecDeque<Value>,
+    sent: VecDeque<SentMessage>,
+    /// `(app, event)`, oldest first.
+    notices: VecDeque<(String, Value)>,
+}
+
+fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
+    if queue.len() >= MAX_NOTICES {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+impl AppInbox {
+    fn notice(&mut self, app: &str, kind: &str, message_id: &str) {
+        let event = json!({"kind": kind, "message_id": message_id});
+        push_bounded(&mut self.notices, (app.to_string(), event));
+    }
+
+    /// The recipient's Home holds the message. A read notice can overtake
+    /// this answer; it has then said `delivered` itself.
+    fn delivered(&mut self, message_id: &str) {
+        let Some(sent) = self.sent.iter_mut().find(|s| s.message_id == message_id) else {
+            return;
+        };
+        if !std::mem::replace(&mut sent.delivered, true) {
+            let app = sent.app.clone();
+            self.notice(&app, "delivered", message_id);
+        }
+    }
+
+    /// `reader` can speak only for a message that was sent to them, once.
+    fn read(&mut self, reader: &str, message_id: &str) -> bool {
+        self.sent_to(reader, message_id).is_some_and(|index| {
+            self.delivered(message_id);
+            let sent = self.sent.remove(index).expect("just found");
+            self.notice(&sent.app, "read", message_id);
+            true
+        })
+    }
+
+    fn sent_to(&self, reader: &str, message_id: &str) -> Option<usize> {
+        self.sent
+            .iter()
+            .position(|sent| sent.message_id == message_id && sent.to == reader)
+    }
+
+    fn forget(&mut self, message_id: &str) {
+        self.sent.retain(|sent| sent.message_id != message_id);
+    }
+
+    /// The next event for `app`: its own notices first, then a message.
+    fn next(&mut self, app: &str) -> Option<Value> {
+        match self.notices.iter().position(|(owner, _)| owner == app) {
+            Some(index) => self.notices.remove(index).map(|(_, event)| event),
+            None => self.messages.pop_front(),
+        }
+    }
 }
 
 fn refused((code, message): Refusal) -> Value {
@@ -107,6 +197,7 @@ fn is_local_app_call(runtime: &Value) -> bool {
 pub(crate) async fn invoke_for_app(
     registry: &ProviderRegistry,
     principal_id: Option<&str>,
+    app: &str,
     operation: &str,
     message: &Value,
     stopped: impl Fn() -> bool,
@@ -116,7 +207,7 @@ pub(crate) async fn invoke_for_app(
         "next_event" => APP_NEXT_EVENT_OP,
         _ => return refused(UNAVAILABLE),
     };
-    let request = json!({"op": op, "principal_id": principal_id, "message": message});
+    let request = json!({"op": op, "principal_id": principal_id, "app": app, "message": message});
     let deadline = tokio::time::Instant::now() + NEXT_EVENT_WAIT;
     loop {
         if stopped() {
@@ -158,26 +249,32 @@ impl CollaborationDirectMessageService {
         let Some(context) = self.context_for_principal(request["principal_id"].as_str()) else {
             return Ok(refused(UNAVAILABLE));
         };
+        let Some(app) = request["app"].as_str().filter(|app| !app.is_empty()) else {
+            return Ok(refused(UNAVAILABLE));
+        };
         if request["op"] == APP_NEXT_EVENT_OP {
             let event = self
                 .app_inboxes()
                 .get_mut(&context.profile.document().profile_did)
-                .and_then(VecDeque::pop_front);
+                .and_then(|inbox| inbox.next(app));
             return Ok(match event {
-                Some(event) => json!({"status": "ok", "data": event}),
+                Some(event) => {
+                    self.say_read(&context, &event);
+                    json!({"status": "ok", "data": event})
+                }
                 None => json!({"status": "empty"}),
             });
         }
         let Ok(message) = serde_json::from_value::<AppMessage>(request["message"].clone()) else {
             return Ok(refused(("rejected", "the message is not complete")));
         };
-        Ok(match self.send_app_message(&context, message).await {
+        Ok(match self.send_app_message(&context, app, message).await {
             Ok(message_id) => json!({"status": "ok", "data": {"message_id": message_id}}),
             Err(refusal) => refused(refusal),
         })
     }
 
-    fn app_inboxes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, VecDeque<Value>>> {
+    fn app_inboxes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, AppInbox>> {
         self.inner
             .app_inboxes
             .lock()
@@ -200,27 +297,62 @@ impl CollaborationDirectMessageService {
     async fn send_app_message(
         &self,
         context: &DirectContext,
+        app: &str,
         message: AppMessage,
     ) -> Result<String, Refusal> {
         check_content(&message.body, &message.attachments)?;
         let device_did = verified_device(context, &message.to)?;
         let message_id = random_hex().map_err(|_| UNAVAILABLE)?;
-        let request = serde_json::to_value(AppDelivery {
+        let sender = context.profile.document().profile_did.clone();
+        // Noted before the call: the read notice can overtake the answer.
+        let sent = SentMessage {
+            message_id: message_id.clone(),
+            to: message.to.clone(),
+            app: app.to_string(),
+            delivered: false,
+        };
+        push_bounded(
+            &mut self.app_inboxes().entry(sender.clone()).or_default().sent,
+            sent,
+        );
+        let delivery = AppDelivery {
             op: APP_DELIVER_OP.to_string(),
             to: message.to,
-            from: context.profile.document().profile_did.clone(),
+            from: sender.clone(),
             message_id: message_id.clone(),
             body: message.body,
             attachments: message.attachments,
-        })
-        .map_err(|_| UNAVAILABLE)?;
-        let answer = self
-            .inner
+        };
+        let answer = self.call_home(device_did, APP_DELIVER_OP, &delivery).await;
+        let outcome = match &answer {
+            Ok(answer) if answer["status"] == "ok" => Ok(message_id.clone()),
+            Ok(answer) if answer["code"] == "busy" => Err(INBOX_FULL),
+            Ok(_) => Err(NOT_ACCEPTED),
+            Err(refusal) => Err(*refusal),
+        };
+        let mut inboxes = self.app_inboxes();
+        let inbox = inboxes.entry(sender).or_default();
+        match outcome {
+            Ok(_) => inbox.delivered(&message_id),
+            Err(_) => inbox.forget(&message_id),
+        }
+        outcome
+    }
+
+    /// One call to another person's Home, at the device already verified.
+    async fn call_home(
+        &self,
+        device_did: String,
+        op: &str,
+        request: &impl Serialize,
+    ) -> Result<Value, Refusal> {
+        let request = serde_json::to_value(request).map_err(|_| UNAVAILABLE)?;
+        self.inner
             .registry
             .invoke_provider(ProviderInvocation {
                 source: DIRECT_MESSAGE_PROVIDER_SCHEME.to_string(),
                 target: DIRECT_MESSAGE_PROVIDER_SCHEME.to_string(),
-                op: APP_DELIVER_OP.to_string(),
+                op: op.to_string(),
                 request,
                 transfer: ProviderTransfer::Json,
                 range: None,
@@ -233,13 +365,53 @@ impl CollaborationDirectMessageService {
             })
             .await
             .map_err(|error| {
-                tracing::debug!(%error, "app message was not delivered");
+                tracing::debug!(%error, op, "a call for an app message failed");
                 UNREACHABLE
-            })?;
-        match (answer["status"].as_str(), answer["code"].as_str()) {
-            (Some("ok"), _) => Ok(message_id),
-            (_, Some("busy")) => Err(INBOX_FULL),
-            _ => Err(NOT_ACCEPTED),
+            })
+    }
+
+    /// Tells the sender's Home that an app took this message. The app that
+    /// reads does not wait for it. A sender who is no verified contact any
+    /// more is told nothing.
+    fn say_read(&self, context: &DirectContext, event: &Value) {
+        let (true, Some(sender), Some(message_id)) = (
+            event["kind"] == "received",
+            event["from"].as_str(),
+            event["message_id"].as_str(),
+        ) else {
+            return;
+        };
+        let Ok(device_did) = verified_device(context, sender) else {
+            return;
+        };
+        let notice = AppRead {
+            op: APP_READ_OP.to_string(),
+            to: sender.to_string(),
+            from: context.profile.document().profile_did.clone(),
+            message_id: message_id.to_string(),
+        };
+        let service = self.clone();
+        tokio::spawn(async move {
+            let _ = service.call_home(device_did, APP_READ_OP, &notice).await;
+        });
+    }
+
+    /// Every refusal reads the same, as for a message.
+    pub(super) fn receive_app_read(&self, request: Value, source_device: &str) -> Value {
+        let accepted = serde_json::from_value::<AppRead>(request)
+            .ok()
+            .is_some_and(|notice| {
+                self.context(&notice.to, now_ts()).is_ok_and(|context| {
+                    verified_device(&context, &notice.from).is_ok_and(|d| d == source_device)
+                }) && self
+                    .app_inboxes()
+                    .get_mut(&notice.to)
+                    .is_some_and(|inbox| inbox.read(&notice.from, &notice.message_id))
+            });
+        if accepted {
+            json!({"status": "ok"})
+        } else {
+            refused(NOT_ACCEPTED)
         }
     }
 
@@ -268,10 +440,10 @@ impl CollaborationDirectMessageService {
         }
         let mut inboxes = self.app_inboxes();
         let inbox = inboxes.entry(delivery.to).or_default();
-        if inbox.len() >= MAX_QUEUED {
+        if inbox.messages.len() >= MAX_QUEUED {
             return Err(INBOX_FULL);
         }
-        inbox.push_back(json!({
+        inbox.messages.push_back(json!({
             "kind": "received",
             "message_id": delivery.message_id,
             "from": delivery.from,
@@ -337,14 +509,15 @@ mod tests {
         let registry = &direct.inner.registry;
         let owner = Some(b.store.principal_id());
         let none = Value::Null;
-        let event = invoke_for_app(registry, owner, "next_event", &none, || false).await;
+        let event = invoke_for_app(registry, owner, "reader", "next_event", &none, || false).await;
         assert_eq!(event["data"]["from"], alice);
         assert_eq!(event["data"]["body"], "hi");
         for principal in [None, Some("someone-else")] {
-            let other = invoke_for_app(registry, principal, "next_event", &none, || false).await;
+            let other =
+                invoke_for_app(registry, principal, "reader", "next_event", &none, || false).await;
             assert_eq!(other["code"], "unavailable");
         }
-        let stopped = invoke_for_app(registry, owner, "next_event", &none, || true).await;
+        let stopped = invoke_for_app(registry, owner, "reader", "next_event", &none, || true).await;
         assert_eq!(stopped["code"], "stopped");
 
         let now = now_ts();
@@ -354,8 +527,72 @@ mod tests {
             .unwrap();
         assert_eq!(direct.receive_app_message(good, device), refusal);
         let to_removed = json!({"to": alice, "body": "hi", "attachments": []});
-        let sent = invoke_for_app(registry, owner, "send", &to_removed, || false).await;
+        let sent = invoke_for_app(registry, owner, "writer", "send", &to_removed, || false).await;
         assert_eq!(sent["message"], NOT_VERIFIED.1);
+    }
+
+    /// `read` is believed only from the recipient's verified device, for a
+    /// message sent to them, and once. It carries `delivered` with it when it
+    /// overtakes the answer to `send`. Only the sending app hears either.
+    #[tokio::test]
+    async fn only_the_recipient_can_say_a_message_was_read() {
+        let (_root, a, b) = crate::did_route_resolver::tests::contacts::crossed_pair().await;
+        let direct = b.service.direct_message_service();
+        direct
+            .register_verified_context_for_test(b.store.clone(), b.identity.profile.clone())
+            .unwrap();
+        let (alice, bob) = (a.store.local_profile_did(), b.store.local_profile_did());
+        let device = a.store.local_device_did();
+        let stranger = elastos_identity::derive_did(&[7; 32]).1;
+        for (message_id, to) in [("m-1", alice), ("m-2", alice), ("m-3", stranger.as_str())] {
+            let sent = SentMessage {
+                message_id: message_id.into(),
+                to: to.into(),
+                app: "writer".into(),
+                delivered: false,
+            };
+            let mut inboxes = direct.app_inboxes();
+            inboxes.entry(bob.into()).or_default().sent.push_back(sent);
+        }
+        let notice = |from: &str, message_id: &str| json!({"op": APP_READ_OP, "to": bob, "from": from, "message_id": message_id});
+        let refusal = refused(NOT_ACCEPTED);
+        for (request, source) in [
+            (notice(alice, "m-1"), stranger.as_str()),
+            (notice(alice, "m-3"), device),
+            (notice(alice, "m-9"), device),
+            (notice(&stranger, "m-3"), stranger.as_str()),
+        ] {
+            assert_eq!(direct.receive_app_read(request, source), refusal);
+        }
+        direct.app_inboxes().get_mut(bob).unwrap().delivered("m-1");
+        for message_id in ["m-2", "m-1"] {
+            let read = direct.receive_app_read(notice(alice, message_id), device);
+            assert_eq!(read, json!({"status": "ok"}));
+            let again = direct.receive_app_read(notice(alice, message_id), device);
+            assert_eq!(again, refusal);
+        }
+        let mut inboxes = direct.app_inboxes();
+        let inbox = inboxes.get_mut(bob).unwrap();
+        assert_eq!(inbox.next("reader"), None);
+        let heard: Vec<_> = std::iter::from_fn(|| inbox.next("writer"))
+            .map(|e| format!("{} {}", e["kind"], e["message_id"]).replace('"', ""))
+            .collect();
+        assert_eq!(
+            heard,
+            ["delivered m-1", "delivered m-2", "read m-2", "read m-1"]
+        );
+    }
+
+    /// The oldest notice gives way, and notices take no room from messages.
+    #[test]
+    fn notices_are_bounded() {
+        let mut inbox = AppInbox::default();
+        for index in 0..=MAX_NOTICES {
+            inbox.notice("writer", "read", &index.to_string());
+        }
+        assert_eq!(inbox.notices.len(), MAX_NOTICES);
+        assert_eq!(inbox.next("writer").unwrap()["message_id"], "1");
+        assert!(inbox.messages.is_empty());
     }
 
     /// Dropping the `is_local_app_call` check fails this test.

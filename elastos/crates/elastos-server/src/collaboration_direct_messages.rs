@@ -100,8 +100,8 @@ struct DirectServiceInner {
     retry_offsets: Mutex<BTreeMap<String, usize>>,
     failure_warning: Mutex<Option<std::time::Instant>>,
     delivery_issues: Mutex<BTreeMap<String, DirectDeliveryIssue>>,
-    /// App messages waiting for an app, by the receiving Profile.
-    app_inboxes: Mutex<BTreeMap<String, VecDeque<serde_json::Value>>>,
+    /// What waits for each person's apps, by their Profile.
+    app_inboxes: Mutex<BTreeMap<String, app_inbox::AppInbox>>,
 }
 
 #[derive(Clone)]
@@ -1798,6 +1798,9 @@ impl Provider for CollaborationDirectMessageProvider {
         if object.get("op").and_then(serde_json::Value::as_str) == Some(app_inbox::APP_DELIVER_OP) {
             return Ok(service.receive_app_message(request, &source_endpoint_did));
         }
+        if object.get("op").and_then(serde_json::Value::as_str) == Some(app_inbox::APP_READ_OP) {
+            return Ok(service.receive_app_read(request, &source_endpoint_did));
+        }
         let request: DirectDeliveryRequest = serde_json::from_value(request).map_err(|_| {
             ProviderError::Provider("invalid direct message provider request".to_string())
         })?;
@@ -1848,13 +1851,14 @@ fn validate_direct_runtime_invocation(value: Option<&serde_json::Value>) -> anyh
     let runtime = value
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| anyhow::anyhow!("direct message provider invocation is missing"))?;
-    // Three ops share this plane; the capability must match the invoked op
+    // Four ops share this plane; the capability must match the invoked op
     // exactly — a deliver grant is not a revoke grant.
     let op = match runtime.get("op").and_then(serde_json::Value::as_str) {
         Some(
             op @ (DIRECT_MESSAGE_PROVIDER_OP
             | DIRECT_REVOCATION_PROVIDER_OP
-            | app_inbox::APP_DELIVER_OP),
+            | app_inbox::APP_DELIVER_OP
+            | app_inbox::APP_READ_OP),
         ) => op,
         _ => anyhow::bail!("direct message provider invocation is invalid"),
     };

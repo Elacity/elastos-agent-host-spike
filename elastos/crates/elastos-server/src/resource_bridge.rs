@@ -3152,6 +3152,7 @@ async fn dispatch_admitted_effect(
         let result = crate::collaboration_direct_messages::app_inbox::invoke_for_app(
             &bridge_ctx.provider_registry,
             bridge_ctx.principal_id.as_deref(),
+            &bridge_ctx.capsule_id,
             &dispatch.operation,
             &dispatch.request,
             || instance_has_ended(bridge_ctx),

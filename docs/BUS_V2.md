@@ -67,7 +67,14 @@ to an accepted contact, at the one device that contact's signed Profile
 authorizes, and the receiving Home applies the same rule to the sender. Anything
 else is `rejected`. A Home queues up to 64 messages per person in memory, and one
 of that person's apps holding a `next_event` grant takes each one; a restart
-drops what no app has taken. `delivered` and `read` events are not sent yet.
+drops what no app has taken.
+
+The running app that sent a message, and no other app, gets a `delivered` event
+once the recipient's Home holds the message, and a `read` event once one of the
+recipient's apps took it. `read` does not mean that the person saw the message,
+and no screen may say so because of it. The app needs its own `next_event` grant
+for both. A `read` event is believed only from the recipient's verified device. It is sent once: it
+is lost when the sender's Home cannot be reached at that moment.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch
