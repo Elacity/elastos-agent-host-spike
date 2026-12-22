@@ -24,7 +24,11 @@ try {
     // The page's policy blocks what it does not know; the browser says so on its console.
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
-    page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
+    page.on("console", (message) => {
+      // The browser asks every site for an icon by itself.
+      const icon = `${message.text()} ${message.location().url}`.includes("/favicon.ico");
+      if (message.type() === "error" && !icon) errors.push(message.text());
+    });
     assert((await page.goto(address)).ok());
     const app = page.locator("#dev-frame-root");
     const shows = (text) => app.getByText(text).first().waitFor({ state: "visible", ...wait });
@@ -41,8 +45,7 @@ try {
     await shows(note);
     const wider = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert(wider <= 0, `${size}: the page is ${wider} px wider than its screen`);
-    // The browser asks every site for an icon by itself.
-    assert.deepEqual(errors.filter((text) => !text.includes("favicon")), [], size);
+    assert.deepEqual(errors, [], size);
     await context.close();
     console.log(`PASS ${size}`);
   }
