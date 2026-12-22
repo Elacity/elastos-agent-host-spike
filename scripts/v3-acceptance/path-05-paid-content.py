@@ -11,7 +11,6 @@ import http.server
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -201,10 +200,14 @@ def write_app(folder, name, wasm, item="7"):
 
 
 def app_bundle(home, name, wasm, item="7"):
-    """The paid app as its publisher ships it: staged and signed."""
+    """The paid app as its publisher ships it: a folder and its signature."""
     folder = home.folder / name
     write_app(folder, name, wasm, item)
-    signature = home.folder / f"{name}.sig.json"
+    return sign_app(home, folder)
+
+
+def sign_app(home, folder):
+    signature = home.folder / f"{folder.name}.sig.json"
     signed = json.loads(home.run("sign-bundle", folder, "--out", signature).splitlines()[-1])
     return folder, signature, signed
 
@@ -226,8 +229,6 @@ def paid_path(home, chain):
         add_app(home, built["program"])
 
     home.install(with_app)
-    # The release and its signed archive stay. Home itself installs the app when its icon is first opened.
-    shutil.rmtree(home.data / "capsules" / INSTALLED)
     program = built["program"]
     chain_arguments = [part for url in chain.urls for part in ("--evidence-rpc-url", url)]
     home.run("protected-content-config", "generate-chain-config", "--data-dir", home.data,
@@ -258,6 +259,11 @@ def paid_path(home, chain):
         accepted, other = home.stage(*app_bundle(home, "paid-other", program, item="8")[:2])
         assert accepted, f"the second paid app cannot be installed: {other}"
 
+        # An app of this Home's release starts from its folder only when Home accepted those exact bytes. A download
+        # records that. This Home has no place to download from, so its owner stages the same folder, signed.
+        accepted, why = home.stage(*sign_app(home, home.data / "capsules" / INSTALLED)[:2])
+        assert accepted, f"the app of this Home's release is not accepted: {why}"
+
         # 1. Nobody holds the item yet, and a chain that does not answer is not a yes.
         denied = DENIED
         refused(home, cid, 403, denied, "a person without the item")
@@ -268,7 +274,6 @@ def paid_path(home, chain):
         status, why, app = open_installed(home)
         assert status == "failed" and "403" in why and denied in why and not app, \
             f"the installed app for a person without the item: {status} {why} {app}"
-        assert (home.data / "capsules" / INSTALLED / WASM).is_file(), "Home did not install the app from its release"
         chain.holders = {(holder.wallet, 7), (holder.wallet, 8)}
         chain.down = True
         refused(home, cid, 503, "the rights check is unavailable", "a chain that does not answer")
