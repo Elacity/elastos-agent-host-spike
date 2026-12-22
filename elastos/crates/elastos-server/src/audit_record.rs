@@ -4,21 +4,35 @@ use ed25519_dalek::SigningKey;
 use elastos_identity::decode_did_key_public;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fmt, fs::File, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 const DOMAIN: &str = "elastos.security-audit.v1";
 const SCHEMA: &str = "elastos.security-audit.record/v1";
-const SURFACES: [&str; 5] = [
+const SURFACES: [&str; 6] = [
     "admission",
     "confinement",
     "embedded-loader",
     "enclave-wipe",
     "paid-proof",
+    "sign-in-and-updates",
 ];
-const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
+/// What no review of these surfaces speaks for. A person reads it before signing.
+pub const NOT_COVERED: &str = "messages between Homes";
+const FAMILIES: [&str; 6] = ["claude", "codex", "deepseek", "gemini", "glm", "grok"];
+/// A family that wrote more of a surface than this does not judge it.
+const JUDGE_WROTE_AT_MOST: u8 = 10;
 const REPORTS: &str = "docs/security-audit/reports/";
 const SCOPE: &str = "docs/security-audit/SCOPE.json";
 const TRUSTED: &str = "elastos/trusted-code.json";
+/// The digest of the file lists in SCOPE.json, sorted, in the order of [`SURFACES`].
+/// Only a deliberate change here can take a file out of the review.
+const REVIEWED: &str = "658f7a58ef3b53585a29ffa7a403145106c4d26f0ff29c0ff982a3284eab61a1";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -39,10 +53,12 @@ const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct SecurityAuditRecordV1 {
     pub schema: String,
-    /// The commit all four families reviewed, in lowercase hex.
+    /// The commit every family reviewed, in lowercase hex.
     pub commit: String,
-    pub surfaces: [AuditedSurfaceV1; 5],
-    pub reviewers: [ReviewerAttestationV1; 4],
+    pub surfaces: [AuditedSurfaceV1; 6],
+    pub reviewers: Vec<ReviewerAttestationV1>,
+    /// Families that were asked and declined to review.
+    pub declined: Vec<String>,
     pub findings: Vec<AuditFindingV1>,
     pub human_signoff: HumanSignoffV1,
 }
@@ -52,7 +68,6 @@ pub struct SecurityAuditRecordV1 {
 pub struct AuditedSurfaceV1 {
     pub name: String,
     pub files: Vec<FileDigestV1>,
-    pub fix_author_family: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,10 +83,27 @@ pub struct ReviewerAttestationV1 {
     pub family: String,
     pub model: String,
     pub verdict: String,
-    pub authored_exclusion_confirmed: bool,
-    pub surfaces: Vec<String>,
+    pub read: Vec<SurfaceReadV1>,
     pub report_path: String,
     pub report_sha256: String,
+}
+
+/// One surface that a family read, and what the family itself wrote there.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceReadV1 {
+    pub surface: String,
+    /// Its share of the product code, in percent.
+    pub written_percent: u8,
+    /// It wrote a repair of a finding of this review there.
+    pub repaired: bool,
+}
+
+impl SurfaceReadV1 {
+    /// Only a family that did not write the code can judge it.
+    pub fn is_judge(&self) -> bool {
+        self.written_percent <= JUDGE_WROTE_AT_MOST && !self.repaired
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +135,23 @@ impl fmt::Display for AuditRecordError {
 impl std::error::Error for AuditRecordError {}
 
 impl SecurityAuditRecordV1 {
+    /// Every family that read `surface`, with what it wrote there.
+    pub fn readers<'a>(
+        &'a self,
+        surface: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a SurfaceReadV1)> {
+        self.reviewers.iter().flat_map(move |r| {
+            let rows = r.read.iter().filter(move |row| row.surface == surface);
+            rows.map(|row| (r.family.as_str(), row))
+        })
+    }
+
+    /// The families whose PASS counts for `surface`.
+    fn judges<'a>(&'a self, surface: &'a str) -> impl Iterator<Item = &'a str> {
+        let judges = self.readers(surface).filter(|(_, row)| row.is_judge());
+        judges.map(|(family, _)| family)
+    }
+
     /// What a person reads before signing cannot move the cursor or hide text.
     fn is_printable(&self) -> bool {
         let clean = |text: &str| !text.chars().any(|c| c.is_control() || is_direction_mark(c));
@@ -120,7 +169,7 @@ impl SecurityAuditRecordV1 {
 
 /// Marks that reorder the text around them on a screen.
 fn is_direction_mark(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{061c}' | '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 pub fn sign_audit_record(
@@ -390,7 +439,14 @@ struct Scope {
     embedded_loader: Vec<String>,
     enclave_wipe: Vec<String>,
     paid_proof: Vec<String>,
+    sign_in_and_updates: Vec<String>,
+    /// Trusted files that belong to no surface, each named under its reason.
+    outside: Outside,
 }
+
+type Outside = BTreeMap<String, Vec<String>>;
+/// The sorted files of each surface, and the trusted files outside of them by reason.
+type ScopeLists = ([Vec<String>; 6], Outside);
 
 #[derive(Deserialize)]
 struct Trusted {
@@ -563,12 +619,13 @@ fn find_tests(path: &str, mut text: &str, missing: &mut HashSet<&str>) {
 }
 
 /// The files each surface must cover, in the order of [`SURFACES`]. A trusted-code
-/// file that belongs to a surface but is not listed there is refused.
+/// file that belongs to a surface but is not listed there is refused, and so is one
+/// that stands neither in a surface nor in the list of files outside.
 fn coverage(
     root: &Path,
     manifest: &[u8],
     inventory: &[u8],
-) -> Result<[Vec<String>; 5], AuditRecordError> {
+) -> Result<ScopeLists, AuditRecordError> {
     let object = |bytes: &[u8]| bytes.trim_ascii_start().starts_with(b"{");
     require(object(manifest), "Expected a scope object")?;
     require(object(inventory), "Expected a trusted code object")?;
@@ -588,11 +645,14 @@ fn coverage(
         scope.embedded_loader,
         scope.enclave_wipe,
         scope.paid_proof,
+        scope.sign_in_and_updates,
     ];
     // Crate prefixes omit elastos/crates/elastos-. Keep this policy independent of SCOPE.json.
-    let prefixes: [&str; 5] = [
+    let prefixes: [&str; 6] = [
         "bundle-identity runtime/src/signature/ server/src/bundle_admission
          server/src/release_closure server/src/installed_release server/src/provider_install
+         server/src/bundle_revocation server/src/api/gateway_home_publisher_trust
+         server/src/provider_claims server/src/stage_cmd
          server/src/agent_admission server/src/runtime.rs server/src/loader_census",
         "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
          compute/src/providers/component/worker.rs server/src/server_infra
@@ -601,6 +661,19 @@ fn coverage(
         "server/src/enclave/ server/src/home_key_custody",
         "protected-content- server/src/protected_content_ server/src/access_gate
          server/src/runtime.rs",
+        "identity/ auth/ runtime/src/capability/ runtime/src/session/ runtime/src/auth
+         server/src/auth server/src/home_audit server/src/audit_record server/src/crypto server/src/signature_envelope
+         server/src/update server/src/api/auth_ server/src/api/middleware
+         server/src/api/gateway_passkey_ server/src/api/gateway_wallet_signin
+         server/src/api/gateway_walletconnect server/src/api/routes.rs
+         server/src/capsule_record server/src/setup.rs common/src/localhost.rs
+         server/src/provider_resource server/src/resource_bridge
+         server/src/api/gateway_home_system.rs server/src/api/handlers/provider
+         server/src/api/handlers/storage server/src/api/handlers/namespace
+         server/src/api/home_lock_gateway server/src/api/gateway_home_token
+         server/src/api/gateway_home_cli_mint server/src/api/gateway_frontdoor
+         server/src/api/gateway_home_update server/src/api/handlers/capability
+         server/src/api/handlers/settle server/src/api/handlers/attach",
     ];
     for (paths, rules) in groups.iter_mut().zip(prefixes) {
         require(!paths.is_empty(), "Empty audit surface")?;
@@ -630,13 +703,50 @@ fn coverage(
             "Missing admission decision file",
         )?;
     }
-    Ok(groups)
+    let mut outside = scope.outside;
+    outside.values_mut().for_each(|files| files.sort_unstable());
+    let mut named: Vec<&String> = outside.values().flatten().collect();
+    named.sort_unstable();
+    let mut left_over: Vec<&String> = trusted.files.iter().collect();
+    left_over.retain(|file| !groups.iter().any(|paths| paths.binary_search(file).is_ok()));
+    left_over.sort_unstable();
+    require(
+        left_over == named,
+        "A trusted file has no place in the scope",
+    )?;
+    Ok((groups, outside))
+}
+
+/// How many trusted files stand in no surface, by reason. For a checked record these
+/// are the lists that this program carries.
+pub fn outside(root: &Path) -> Result<Vec<(String, usize)>, AuditRecordError> {
+    let lists = coverage(root, &read(root, SCOPE)?.bytes, &read(root, TRUSTED)?.bytes)?;
+    require(
+        scope_digest(&lists) == REVIEWED,
+        "Audit scope membership changed",
+    )?;
+    let rows = lists.1.into_iter();
+    Ok(rows.map(|(reason, files)| (reason, files.len())).collect())
+}
+
+fn scope_digest(scope: &ScopeLists) -> String {
+    let lists = serde_json::to_vec(scope).unwrap_or_default();
+    hex::encode(Sha256::digest(lists))
 }
 
 pub fn verify_signed_audit_record(
     envelope_bytes: &[u8],
     pins: &[&str],
     root: &Path,
+) -> Result<SecurityAuditRecordV1, AuditRecordError> {
+    verify_record(envelope_bytes, pins, root, REVIEWED)
+}
+
+fn verify_record(
+    envelope_bytes: &[u8],
+    pins: &[&str],
+    root: &Path,
+    scope_pin: &str,
 ) -> Result<SecurityAuditRecordV1, AuditRecordError> {
     let policy = SignaturePolicy {
         required: &["ed25519"],
@@ -648,7 +758,7 @@ pub fn verify_signed_audit_record(
     let canonical = pins.iter().all(|d| decode_did_key_public(d).is_ok());
     require(!pins.is_empty() && canonical, "Invalid custodian list")?;
     require(pins.contains(&signer.as_str()), "Untrusted custodian")?;
-    check_audit_record(&payload, &signer, root)
+    check_record(&payload, &signer, root, scope_pin)
 }
 
 /// Everything but the signature: the record that `signer` signs, or is about to
@@ -657,6 +767,15 @@ pub fn check_audit_record(
     payload: &[u8],
     signer: &str,
     root: &Path,
+) -> Result<SecurityAuditRecordV1, AuditRecordError> {
+    check_record(payload, signer, root, REVIEWED)
+}
+
+fn check_record(
+    payload: &[u8],
+    signer: &str,
+    root: &Path,
+    scope_pin: &str,
 ) -> Result<SecurityAuditRecordV1, AuditRecordError> {
     let record: SecurityAuditRecordV1 =
         serde_json::from_slice(payload).map_err(|_| AuditRecordError("Invalid audit fields"))?;
@@ -671,13 +790,13 @@ pub fn check_audit_record(
     let reviewers = &record.reviewers;
     let mut reports = HashSet::new();
     let mut report_files = HashSet::new();
-    let families = reviewers.each_ref().map(|r| r.family.as_str());
-    let complete = FAMILIES.iter().all(|f| families.contains(f));
-    require(complete, "Missing reviewer family")?;
+    let mut families = HashSet::new();
     for r in reviewers {
+        let family = FAMILIES.iter().find(|f| **f == r.family);
+        let once = family.is_some_and(|f| families.insert(*f));
+        require(once, "Invalid reviewer family")?;
         require(r.verdict == "PASS", "Review did not pass")?;
         require(!r.model.trim().is_empty(), "Missing review model")?;
-        require(r.authored_exclusion_confirmed, "Unconfirmed independence")?;
         // Compare names independently of volume case sensitivity. Read the signed spelling.
         let valid =
             r.report_path.starts_with(REPORTS) && reports.insert(r.report_path.to_lowercase());
@@ -694,16 +813,37 @@ pub fn check_audit_record(
             "Reviewers share a report file",
         )?;
         require(report.digest() == r.report_sha256, "Report digest mismatch")?;
-        let named = String::from_utf8_lossy(&report.bytes).contains(&record.commit);
+        let text = std::str::from_utf8(&report.bytes)
+            .map_err(|_| AuditRecordError("A report is not text"))?;
+        let title = format!("# SEC-AUD / {}", r.family);
+        let own = text.lines().next() == Some(title.as_str());
+        require(own, "A report belongs to another family")?;
+        let named = text.contains(&record.commit);
         require(named, "A report does not name the reviewed commit")?;
-        let known = r.surfaces.iter().all(|s| SURFACES.contains(&s.as_str()));
-        require(known && !r.surfaces.is_empty(), "Invalid review scope")?;
+        let known = r.read.iter().enumerate().all(|(index, row)| {
+            SURFACES.contains(&row.surface.as_str())
+                && row.written_percent <= 100
+                && r.read[..index]
+                    .iter()
+                    .all(|other| other.surface != row.surface)
+        });
+        require(known && !r.read.is_empty(), "Invalid review scope")?;
     }
+    // A family either reviews or declines, and no family is named twice.
+    let declined = record.declined.iter().all(|name| {
+        let family = FAMILIES.iter().find(|f| *f == name);
+        family.is_some_and(|f| families.insert(*f))
+    });
+    require(declined, "Invalid declined family")?;
     let surfaces = &record.surfaces;
     let names = surfaces.each_ref().map(|s| s.name.as_str());
     let complete = SURFACES.iter().all(|s| names.contains(s));
     require(complete, "Incomplete audit scope")?;
     let scope = coverage(root, &read(root, SCOPE)?.bytes, &read(root, TRUSTED)?.bytes)?;
+    require(
+        scope_digest(&scope) == scope_pin,
+        "Audit scope membership changed",
+    )?;
     let mut missing: HashSet<_> = record
         .findings
         .iter()
@@ -716,7 +856,7 @@ pub fn check_audit_record(
         signed.sort_unstable();
         let expected = SURFACES
             .iter()
-            .zip(&scope)
+            .zip(&scope.0)
             .find(|(name, _)| **name == s.name);
         let same = expected.is_some_and(|(_, paths)| signed.iter().eq(paths.iter()));
         require(same, "Audited files differ from the audit scope")?;
@@ -729,15 +869,10 @@ pub fn check_audit_record(
                 find_tests(&f.path, text, &mut missing);
             }
         }
-        let covers = |r: &ReviewerAttestationV1| r.surfaces.contains(&s.name);
-        let count = reviewers.iter().filter(|r| covers(r)).count();
-        let complete = match &s.fix_author_family {
-            None => count == 4,
-            Some(author) => {
-                count >= 2 && reviewers.iter().any(|r| r.family == *author && !covers(r))
-            }
-        };
-        require(complete, "Incomplete independent review")?;
+        require(
+            record.judges(&s.name).count() >= 2,
+            "Incomplete independent review",
+        )?;
     }
     for f in &record.findings {
         require(!f.id.trim().is_empty(), "Missing finding id")?;
@@ -771,7 +906,13 @@ pub(crate) mod tests {
     use std::fs;
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     fn said(family: &str) -> String {
-        format!("{family} {COMMIT}")
+        format!("# SEC-AUD / {family}\n{COMMIT}")
+    }
+    /// The digest that a program with this scope would carry.
+    fn pin(root: &Path) -> String {
+        let bytes = |name| read(root, name).map(|file| file.bytes);
+        let scope = bytes(SCOPE).and_then(|scope| coverage(root, &scope, &bytes(TRUSTED)?));
+        scope.map_or_else(|_| REVIEWED.to_string(), |scope| scope_digest(&scope))
     }
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[61; 32])
@@ -809,19 +950,23 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let surfaces = SURFACES.map(|name| json!({"name":name,"files":files}));
+        let read =
+            SURFACES.map(|name| json!({"surface":name,"written_percent":0,"repaired":false}));
         let scope = SURFACES.map(|name| (name.to_string(), json!(paths)));
-        fs::write(root.join(SCOPE), Value::from_iter(scope).to_string()).unwrap();
+        let mut scope = Value::from_iter(scope);
+        scope["outside"] = json!({});
+        fs::write(root.join(SCOPE), scope.to_string()).unwrap();
         let trusted = json!({"schema":"elastos.trusted-code/v1","files":[path]});
         fs::write(root.join(TRUSTED), trusted.to_string()).unwrap();
-        let reviewers = FAMILIES.map(|family| {
+        let reviewers = ["gemini", "codex", "grok", "deepseek"].map(|family| {
             let report = format!("{REPORTS}{family}.md");
             let text = said(family);
             fs::write(root.join(&report), &text).unwrap();
-            json!({"family":family,"model":"Review: v1 📋","verdict":"PASS","surfaces":SURFACES,
-                "authored_exclusion_confirmed":true,"report_path":report,
+            json!({"family":family,"model":"Review: v1 📋","verdict":"PASS","read":read,
+                "report_path":report,
                 "report_sha256":hex::encode(Sha256::digest(text))})
         });
-        let v = json!({"schema":SCHEMA,"commit":COMMIT,"surfaces":surfaces,"reviewers":reviewers,
+        let v = json!({"schema":SCHEMA,"commit":COMMIT,"surfaces":surfaces,"reviewers":reviewers,"declined":[],
             "human_signoff":{"custodian_did":did(&key())},"findings":[{"id":"A: 1","severity":"High",
             "status":"Fixed","regression_test":"tests::case","tracking_issue":null,"security":true,"changed_code":true}]});
         (dir, v)
@@ -830,7 +975,7 @@ mod tests {
     pub(crate) fn check(root: &Path, v: &Value) -> Result<SecurityAuditRecordV1, AuditRecordError> {
         let payload = serde_json::to_vec(v).unwrap();
         let signed = sign_envelope(&key(), &payload, "elastos.security-audit.v1").unwrap();
-        verify_signed_audit_record(&signed, &[&did(&key())], root)
+        verify_record(&signed, &[&did(&key())], root, &pin(root))
     }
 
     #[test]
@@ -1105,7 +1250,8 @@ mod tests {
         let (dir, v) = setup();
         let mut record: SecurityAuditRecordV1 = serde_json::from_value(v).unwrap();
         let b = sign_audit_record(&key(), &record).unwrap();
-        let verify = |b: &[u8], pins: &[&str]| verify_signed_audit_record(b, pins, dir.path());
+        let scope = pin(dir.path());
+        let verify = |b: &[u8], pins: &[&str]| verify_record(b, pins, dir.path(), &scope);
         let other = did(&SigningKey::from_bytes(&[7; 32]));
         let accepted = verify(&b, &[&other, &did(&key())]).unwrap();
         assert_eq!(accepted.reviewers[0].model, "Review: v1 📋");
@@ -1154,14 +1300,15 @@ mod tests {
         reject!("/human_signoff/custodian_did", "other" => "Signoff mismatch");
         reject!("/surfaces/0/name", "paid-proof" => "Incomplete audit scope");
         reject!("/surfaces/0/files", [] => "Missing audited files");
-        reject!("/reviewers/0/family", "grok" => "Missing reviewer family");
+        reject!("/reviewers/0/family", "grok" => "A report belongs to another family");
         reject!("/reviewers/0/verdict", "HOLD" => "Review did not pass");
         reject!("/reviewers/0/model", " " => "Missing review model");
-        reject!("/reviewers/0/authored_exclusion_confirmed", false => "Unconfirmed independence");
         reject!("/reviewers/0/report_sha256", "" => "Report digest mismatch");
         reject!("/reviewers/0/report_path", "source 📄.rs" => "Invalid report path");
-        reject!("/reviewers/0/surfaces", ["admission"] => "Incomplete independent review");
-        reject!("/reviewers/0/surfaces", [] => "Invalid review scope");
+        reject!("/reviewers/0/read", [] => "Invalid review scope");
+        reject!("/reviewers/0/read/0/written_percent", 256 => "Invalid audit fields");
+        reject!("/reviewers/0/read/0/written_percent", null => "Invalid audit fields");
+        reject!("/reviewers/0/read/0/repaired", null => "Invalid audit fields");
         reject!("/findings/0/status", "Open" => "Finding requires a fix");
         reject!("/findings/0/id", "  " => "Missing finding id");
         reject!("/findings/0/regression_test", " " => "Missing regression test");
@@ -1175,13 +1322,13 @@ mod tests {
             "Missing regression test"
         );
         for name in ["ADMISSION", "AdMission", "admissions", "paidProof"] {
-            reject!("/reviewers/0/surfaces", [name] => "Invalid review scope");
+            reject!("/reviewers/0/read/0/surface", name => "Invalid review scope");
         }
         reject!("/reviewers/3/report_path", "docs/security-audit/reports/grok.md" => "Invalid report path");
-        reject!("/reviewers", [] => "Invalid audit fields");
+        reject!("/reviewers", [] => "Incomplete independent review");
         let mut five = v["reviewers"].as_array().unwrap().clone();
         five.push(five[0].clone());
-        reject!("/reviewers", five => "Invalid audit fields");
+        reject!("/reviewers", five => "Invalid reviewer family");
         reject!("/surfaces", [] => "Invalid audit fields");
         let mut extra = v;
         extra["reviewers"][0]["modelName"] = json!(true);
@@ -1233,9 +1380,8 @@ mod tests {
         let path = format!("{REPORTS}grök.md");
         fs::write(root.join(&path), said("grok")).unwrap();
         v["reviewers"][2]["report_path"] = json!(path);
-        v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
-        fs::write(root.join(REPORTS).join("deepseek.md"), said("grok")).unwrap();
         check(root, &v).unwrap();
+        v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
         for name in ["another.md", "gro\u{308}k.md"] {
             let alias = format!("{REPORTS}{name}");
             // APFS resolves the decomposed spelling directly. Use the same
@@ -1349,17 +1495,117 @@ mod tests {
     }
 
     #[test]
-    fn fix_author() {
+    fn two_families_that_did_not_write_an_area_judge_it() {
         let (dir, mut v) = setup();
-        v["surfaces"][0]["fix_author_family"] = json!("codex");
-        let error = "Incomplete independent review";
-        assert_eq!(check(dir.path(), &v).unwrap_err().0, error);
-        let rest = json!(&SURFACES[1..]);
-        v["reviewers"][1]["surfaces"] = rest.clone();
-        v["reviewers"][2]["surfaces"] = rest.clone();
+        let mut read = |shares: &[(usize, u8, bool)]| {
+            for (index, reviewer) in v["reviewers"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                let mut rows = reviewer["read"].as_array().unwrap().clone();
+                rows.retain(|row| row["surface"] != "admission");
+                for (_, percent, repaired) in shares.iter().filter(|share| share.0 == index) {
+                    rows.push(json!({"surface":"admission","written_percent":percent,"repaired":repaired}));
+                }
+                reviewer["read"] = json!(rows);
+            }
+            check(dir.path(), &v).err().map(|e| e.0)
+        };
+        let error = Some("Incomplete independent review");
+        assert_eq!(read(&[(0, 10, false), (3, 0, false)]), None);
+        assert_eq!(
+            read(&[(0, 10, false), (1, 62, true), (2, 32, false), (3, 0, false)]),
+            None
+        );
+        // One percent too much, a repair, one judge alone, nobody.
+        assert_eq!(read(&[(0, 11, false), (3, 0, false)]), error);
+        assert_eq!(read(&[(0, 0, true), (3, 0, false)]), error);
+        assert_eq!(read(&[(3, 0, false)]), error);
+        assert_eq!(read(&[]), error);
+        // The same family twice is one judge, and the entry is refused.
+        let invalid = Some("Invalid review scope");
+        assert_eq!(
+            read(&[(0, 0, false), (0, 0, false), (3, 0, false)]),
+            invalid
+        );
+        assert_eq!(
+            read(&[(0, 101, false), (2, 0, false), (3, 0, false)]),
+            invalid
+        );
+    }
+
+    #[test]
+    fn any_families_of_the_closed_list_can_review() {
+        let (dir, v) = setup();
+        let with = |names: &[&str]| {
+            let mut row = v.clone();
+            let reviewers = row["reviewers"].as_array_mut().unwrap();
+            reviewers.truncate(names.len());
+            for (reviewer, name) in reviewers.iter_mut().zip(names) {
+                let text = said(name);
+                let path = reviewer["report_path"].as_str().unwrap();
+                fs::write(dir.path().join(path), &text).unwrap();
+                reviewer["family"] = json!(name);
+                reviewer["report_sha256"] = json!(hex::encode(Sha256::digest(text)));
+            }
+            check(dir.path(), &row).err().map(|e| e.0)
+        };
+        assert_eq!(with(&["claude", "glm"]), None);
+        assert_eq!(with(&["gemini", "grok", "deepseek"]), None);
+        assert_eq!(with(&["claude"]), Some("Incomplete independent review"));
+        for names in [
+            &["claude", "claude"][..],
+            &["claude", "Claude"],
+            &["claude", "human"],
+        ] {
+            assert_eq!(with(names), Some("Invalid reviewer family"));
+        }
+    }
+
+    #[test]
+    fn a_report_counts_only_for_the_family_in_its_title() {
+        let (dir, v) = setup();
+        let other = Some("A report belongs to another family");
+        let mut renamed = v.clone();
+        renamed["reviewers"][0]["family"] = json!("claude");
+        assert_eq!(check(dir.path(), &renamed).err().map(|e| e.0), other);
+        let path = dir.path().join(format!("{REPORTS}gemini.md"));
+        for text in [
+            format!("# SEC-AUD / codex\n{COMMIT}"),
+            format!("# SEC-AUD / gemini and codex\n{COMMIT}"),
+            format!("\n# SEC-AUD / gemini\n{COMMIT}"),
+            COMMIT.to_string(),
+        ] {
+            fs::write(&path, &text).unwrap();
+            let mut row = v.clone();
+            row["reviewers"][0]["report_sha256"] = json!(hex::encode(Sha256::digest(&text)));
+            assert_eq!(check(dir.path(), &row).err().map(|e| e.0), other, "{text}");
+        }
+    }
+
+    #[test]
+    fn this_program_accepts_only_the_scope_it_knows() {
+        let (dir, v) = setup();
         check(dir.path(), &v).unwrap();
-        v["reviewers"][0]["surfaces"] = rest;
-        assert_eq!(check(dir.path(), &v).unwrap_err().0, error);
+        let payload = serde_json::to_vec(&v).unwrap();
+        let refused = check_audit_record(&payload, &did(&key()), dir.path()).unwrap_err();
+        assert_eq!(refused.0, "Audit scope membership changed");
+    }
+
+    #[test]
+    fn a_family_that_declined_is_named_and_does_not_review() {
+        let (dir, mut v) = setup();
+        let mut with = |names: Value| {
+            v["declined"] = names;
+            check(dir.path(), &v).err().map(|e| e.0)
+        };
+        assert_eq!(with(json!(["claude", "glm"])), None);
+        for names in [json!(["codex"]), json!(["glm", "glm"]), json!(["human"])] {
+            assert_eq!(with(names), Some("Invalid declined family"));
+        }
+        assert_eq!(with(json!(null)), Some("Invalid audit fields"));
     }
 
     #[test]
@@ -1412,12 +1658,8 @@ mod scope_tests {
 
     fn coverage(root: &Path, manifest: &[u8], inventory: &[u8]) -> Result<(), AuditRecordError> {
         let groups = super::coverage(root, manifest, inventory)?;
-        // Pin the sorted path lists in surface order, including files outside trusted-code.json.
-        const REVIEWED: &str = "d09689f0f2f447140cdda5fffd98b85febccc152886e955b714e5be28f196942";
-        let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &groups).unwrap();
-        let actual = hex::encode(hash.finalize());
-        require(actual == REVIEWED, "Audit scope membership changed")
+        let unchanged = scope_digest(&groups) == REVIEWED;
+        require(unchanged, "Audit scope membership changed")
     }
 
     #[test]
@@ -1487,6 +1729,40 @@ mod scope_tests {
     }
 
     #[test]
+    fn every_trusted_file_has_a_place() {
+        let (scope, trusted) = lists();
+        let refusal = "A trusted file has no place in the scope";
+        let reasons = scope["outside"].as_object().unwrap();
+        assert!(!reasons.is_empty());
+        for reason in reasons.keys() {
+            let change = |edit: fn(&mut Vec<Value>)| {
+                let mut row = scope.clone();
+                edit(row["outside"][reason].as_array_mut().unwrap());
+                reject(&row, &trusted, refusal);
+            };
+            change(|files| drop(files.pop()));
+            // No file twice, and none that is not trusted or that a surface covers.
+            change(|files| files.push(files[0].clone()));
+            change(|files| files.push(json!("README.md")));
+            change(|files| {
+                files.push(json!(
+                    "elastos/crates/elastos-server/src/bundle_admission.rs"
+                ))
+            });
+            let mut renamed = scope.clone();
+            let files = renamed["outside"].as_object_mut().unwrap().remove(reason);
+            renamed["outside"]["another reason"] = files.unwrap();
+            reject(&renamed, &trusted, "Audit scope membership changed");
+        }
+        let mut trusted = trusted;
+        trusted["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("elastos/new.rs"));
+        reject(&scope, &trusted, refusal);
+    }
+
+    #[test]
     fn scope_replacement() {
         let (mut scope, trusted) = lists();
         let paths = scope["confinement"].as_array_mut().unwrap();
@@ -1517,6 +1793,9 @@ mod scope_tests {
             "elastos/crates/elastos-protected-content-rights/src/",
             "elastos/crates/elastos-server/src/server_infra/",
             "elastos/tests/fixtures/module-record-guest/",
+            "elastos/crates/elastos-runtime/src/capability/",
+            "elastos/crates/elastos-server/src/auth/",
+            "elastos/crates/elastos-server/src/update_controller/",
         ] {
             trusted["files"] = json!([format!("{prefix}newFile.rs")]);
             reject(&scope, &trusted, "Trusted file missing from its surface");

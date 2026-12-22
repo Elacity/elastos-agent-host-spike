@@ -1839,6 +1839,19 @@ mod tests {
         .unwrap()
     }
 
+    /// The save needs a folder that can be synced, which a Windows folder cannot.
+    #[cfg(all(unix, elastos_unsupported_os_check))]
+    #[tokio::test]
+    async fn unsupported_unix_system_keeps_one_ended_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capability_store");
+        let store = CapabilityStore::with_persistence(&path).await.unwrap();
+        let ended = TokenId::new();
+        store.revoke_token(ended).await.unwrap();
+        let reopened = CapabilityStore::with_persistence(&path).await.unwrap();
+        assert!(reopened.is_token_revoked(&ended).await);
+    }
+
     #[cfg(any(not(unix), elastos_unsupported_os_check))]
     #[tokio::test]
     async fn unsupported_platform_refuses_capability_writes() {
