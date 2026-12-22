@@ -1,0 +1,473 @@
+//! The built `elastos` binary rolls a failed update back by itself.
+//!
+//! `CARGO_BIN_EXE_elastos` is the installed Runtime, the retained update
+//! controller and the Home that must come back. A publisher in this test
+//! serves a signed newer release over loopback. Its Runtime passes the version
+//! check and then either exits at start, or starts and never becomes healthy.
+//! The binary has no hook for this test: the second case waits for the real
+//! readiness deadline, so it takes over two minutes.
+
+#![cfg(unix)]
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use elastos_runtime::signature::SigningKey;
+use elastos_server::update_controller::{queue_update, status, UpdateRequest, UpdateStatus};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncBufReadExt;
+
+const HOME_ARCHIVE: &str = "home.tar.gz";
+const NEXT_VERSION: &str = "99.0.0";
+/// `runtime_control::RUNTIME_READY_TIMEOUT`: how long a new Home may take.
+const READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn private(path: &Path, bytes: &[u8], mode: u32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .unwrap();
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn raw_cid(bytes: &[u8]) -> String {
+    let hash = cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap();
+    cid::Cid::new_v1(0x55, hash).to_string()
+}
+
+fn descriptor(bytes: &[u8]) -> Value {
+    json!({"cid": raw_cid(bytes), "sha256": sha256(bytes), "size": bytes.len()})
+}
+
+fn signed(key: &SigningKey, domain: &str, payload: Value) -> Vec<u8> {
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    let (signature, signer_did) =
+        elastos_server::crypto::domain_separated_sign(key, domain, &bytes);
+    serde_json::to_vec(
+        &json!({"payload": payload, "signature": signature, "signer_did": signer_did}),
+    )
+    .unwrap()
+}
+
+fn home_folder() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home")
+}
+
+/// The Home app of this repository, packed as a release packs it.
+fn home_archive() -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut archive = tar::Builder::new(encoder);
+    archive.mode(tar::HeaderMode::Deterministic);
+    archive.append_dir_all("pkg", home_folder()).unwrap();
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
+struct Release {
+    head: Vec<u8>,
+    release: Vec<u8>,
+    components: Vec<u8>,
+}
+
+fn release(
+    key: &SigningKey,
+    version: &str,
+    binary: &[u8],
+    home: &[u8],
+    bundle_cid: &str,
+) -> Release {
+    let platform = elastos_server::setup::detect_platform();
+    let archive = descriptor(home);
+    let components = serde_json::to_vec(&json!({
+        "schema": "elastos.components/v1", "capsules": {}, "profiles": {},
+        "external": {"home": {"install_path": "capsules/home", "platforms": {(platform.clone()): {
+            "release_path": HOME_ARCHIVE, "extract_path": "pkg", "install_path": "capsules/home",
+            "cid": archive["cid"], "size": archive["size"], "bundle_cid": bundle_cid,
+            "checksum": format!("sha256:{}", sha256(home))
+        }}}}
+    }))
+    .unwrap();
+    // Home serves only an app its signed release vouches for.
+    let record = json!({
+        "schema": "elastos.capsule.record/v2", "name": "home", "platform": platform,
+        "capsule_version": null, "sha256": sha256(home), "size": archive["size"],
+        "cid": archive["cid"], "bundle_cid": bundle_cid, "release_path": HOME_ARCHIVE,
+        "signer_did": elastos_server::crypto::encode_signing_key_did(key)
+    });
+    let mut older = record.clone();
+    older["schema"] = "elastos.capsule.record/v1".into();
+    older.as_object_mut().unwrap().remove("bundle_cid");
+    let row = |domain: &str, payload: Value| -> Value {
+        serde_json::from_slice(&signed(key, domain, payload)).unwrap()
+    };
+    let release = signed(
+        key,
+        "elastos.release.v1",
+        json!({
+            "schema": "elastos.release/v1", "version": version, "channel": "stable",
+            "platforms": {(elastos_server::update::detect_release_platform()): {
+                "binary": descriptor(binary), "components": descriptor(&components)
+            }},
+            "capsule_records": [row("elastos.capsule.record.v1", older)],
+            "capsule_records_v2": [row("elastos.capsule.record.v2", record)]
+        }),
+    );
+    let head = signed(
+        key,
+        "elastos.release.head.v1",
+        json!({
+            "schema": "elastos.release.head/v1", "version": version, "channel": "stable",
+            "latest_release_cid": raw_cid(&release), "release_sha256": sha256(&release)
+        }),
+    );
+    Release {
+        head,
+        release,
+        components,
+    }
+}
+
+/// Serve `items` by CID on loopback, as a release publisher does.
+async fn publisher(items: HashMap<String, Vec<u8>>) -> (iroh::Endpoint, String) {
+    let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .alpns(vec![b"elastos/carrier/1".to_vec()])
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let address = iroh::EndpointAddr::from(server.id()).with_addrs(
+        server
+            .bound_sockets()
+            .into_iter()
+            .map(iroh::TransportAddr::Ip),
+    );
+    let ticket = serde_json::to_vec(&json!({"topic": null, "endpoints": [address]})).unwrap();
+    let endpoint = server.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(connection) = incoming.await else {
+                continue;
+            };
+            while let Ok((mut send, recv)) = connection.accept_bi().await {
+                let mut line = String::new();
+                tokio::io::BufReader::new(recv)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let Some(bytes) = request["cid"].as_str().and_then(|cid| items.get(cid)) else {
+                    continue;
+                };
+                send.write_all(&(bytes.len() as u64).to_be_bytes())
+                    .await
+                    .unwrap();
+                send.write_all(bytes).await.unwrap();
+                send.finish().unwrap();
+            }
+        }
+    });
+    let ticket = data_encoding::BASE32_NOPAD.encode(&ticket);
+    (server, ticket.to_ascii_lowercase())
+}
+
+/// The controller and its Homes. Dropping it stops them all.
+struct Home {
+    child: Child,
+    log: PathBuf,
+    data: PathBuf,
+}
+
+impl Home {
+    fn status(&self) -> Option<UpdateStatus> {
+        status(&self.data).ok().flatten()
+    }
+
+    fn evidence(&self) -> String {
+        let runtime = fs::read_to_string(self.data.join("update-controller/runtime.log"));
+        format!(
+            "status: {:?}\n--- controller\n{}\n--- Home\n{}",
+            self.status().map(|status| (status.phase, status.message)),
+            fs::read_to_string(&self.log).unwrap_or_default(),
+            runtime.unwrap_or_default()
+        )
+    }
+
+    fn wait(&mut self, phase: &str, limit: Duration) -> UpdateStatus {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.status().filter(|status| status.phase == phase) {
+                return status;
+            }
+            let exited = self.child.try_wait().unwrap();
+            assert!(
+                exited.is_none() && Instant::now() < deadline,
+                "Home did not reach {phase} (exit {exited:?})\n{}",
+                self.evidence()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn stop(mut self) {
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "Home did not stop\n{}",
+                self.evidence()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        // Each Home runs in its own group and stops when its controller does.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        for _ in 0..200 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn running(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Install the built Runtime, start its Home, approve a signed release whose
+/// Runtime runs `start`, and return how long the previous Home took to return.
+async fn update_to(start: &str) -> Duration {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let data = if cfg!(target_os = "macos") {
+        root.join("Library/Application Support/elastos")
+    } else {
+        root.join(".local/share/elastos")
+    };
+    let binary = root.join(".local/bin/elastos");
+    let runtime = fs::read(env!("CARGO_BIN_EXE_elastos")).unwrap();
+    private(&binary, &runtime, 0o755);
+    let reported = Command::new(&binary).arg("--version").output().unwrap();
+    let version = String::from_utf8(reported.stdout).unwrap();
+    let version = version.trim().strip_prefix("elastos ").unwrap().to_owned();
+
+    let candidate = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'elastos {NEXT_VERSION}'; exit 0; fi\n\
+         echo $$ >> '{}'\n{start}\n",
+        root.join("candidate-pids").display()
+    );
+    let key = SigningKey::from_bytes(&[47; 32]);
+    let archive = home_archive();
+    fs::create_dir_all(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    // Unpack the Home app with the receipts that setup leaves beside it. The
+    // signed record names this installed folder.
+    let home_app = data.join("capsules/home");
+    tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()))
+        .unpack(data.join("capsules"))
+        .unwrap();
+    fs::rename(data.join("capsules/pkg"), &home_app).unwrap();
+    for (name, value) in [
+        (".elastos-cid", raw_cid(&archive)),
+        (".elastos-artifact-sha256", sha256(&archive)),
+    ] {
+        private(&home_app.join(name), (value + "\n").as_bytes(), 0o600);
+    }
+    let bundle_cid = elastos_server::stage_cmd::bundle_cid(&home_app).unwrap();
+    let installed = release(&key, &version, &runtime, &archive, &bundle_cid);
+    let next = release(
+        &key,
+        NEXT_VERSION,
+        candidate.as_bytes(),
+        &archive,
+        &bundle_cid,
+    );
+    let items = [
+        &next.head,
+        &next.release,
+        &next.components,
+        &candidate.clone().into_bytes(),
+    ]
+    .map(|bytes| (raw_cid(bytes), bytes.clone()));
+    let (server, ticket) = {
+        let mut items = HashMap::from(items);
+        items.insert(raw_cid(&archive), archive.clone());
+        publisher(items).await
+    };
+
+    let source = elastos_server::sources::TrustedSource {
+        name: "publisher".into(),
+        publisher_dids: vec![elastos_server::crypto::encode_signing_key_did(&key)],
+        channel: "stable".into(),
+        discovery_uri: String::new(),
+        connect_ticket: ticket,
+        gateways: Vec::new(),
+        install_path: binary.to_str().unwrap().into(),
+        installed_version: version.clone(),
+        head_cid: raw_cid(&installed.head),
+        publisher_node_id: server.id().to_string(),
+        ipns_name: String::new(),
+    };
+    elastos_server::sources::save_trusted_sources(
+        &data,
+        &elastos_server::sources::TrustedSourcesConfig {
+            schema: "elastos.trusted-sources/v1".into(),
+            default_source: source.name.clone(),
+            sources: vec![source.clone()],
+        },
+    )
+    .unwrap();
+    let config = b"dev_mode = false\ncarrier_bind_addr = \"127.0.0.1:0\"\n";
+    private(&data.join("config.toml"), config, 0o600);
+    fs::create_dir(data.join("installation")).unwrap();
+    fs::set_permissions(data.join("installation"), fs::Permissions::from_mode(0o700)).unwrap();
+    let head_path = elastos_common::localhost::installation_release_head_path(&data);
+    let release_path = elastos_common::localhost::installation_release_manifest_path(&data);
+    let user_file = data.join("state/written-by-the-owner");
+    let document = data.join("capsules/home/browser/index.html");
+    let files = [
+        (data.join("components.json"), installed.components.clone()),
+        (head_path, installed.head.clone()),
+        (release_path, installed.release.clone()),
+        (user_file, b"kept".to_vec()),
+    ];
+    for (path, bytes) in &files {
+        private(path, bytes, 0o600);
+    }
+
+    let log = root.join("controller.log");
+    let output = fs::File::create(&log).unwrap();
+    let child = Command::new(&binary)
+        .args(["home", "--browser", "--no-open"])
+        .env_clear()
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("TMPDIR", &root)
+        .env("ELASTOS_CARRIER_NETWORK", "direct")
+        .env("ELASTOS_CARRIER_MDNS", "0")
+        .env("ELASTOS_COLLABORATION_STARTUP_MODE", "isolated")
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut home = Home {
+        child,
+        log,
+        data: data.clone(),
+    };
+    let before = home.wait("ready", Duration::from_secs(300));
+    assert_eq!(before.current_version, version);
+    // The failed update must leave every one of these files as it is now.
+    let kept: Vec<_> = files
+        .iter()
+        .map(|(path, _)| path.clone())
+        .chain([data.join("sources.json"), document.clone()])
+        .map(|path| (fs::read(&path).unwrap(), path))
+        .collect();
+
+    let request = UpdateRequest {
+        id: "0123456789abcdef0123456789abcdef".into(),
+        source_name: source.name.clone(),
+        channel: "stable".into(),
+        publisher_did: source.publisher_dids[0].clone(),
+        current_version: version.clone(),
+        new_version: NEXT_VERSION.into(),
+        head_cid: raw_cid(&next.head),
+        release_cid: raw_cid(&next.release),
+    };
+    queue_update(&data, request.clone()).unwrap();
+    home.wait("restarting", Duration::from_secs(300));
+    let pids = root.join("candidate-pids");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pids.exists() {
+        assert!(Instant::now() < deadline, "{}", home.evidence());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started = Instant::now();
+    let after = home.wait("restored", READY_TIMEOUT + Duration::from_secs(180));
+    let elapsed = started.elapsed();
+
+    assert_eq!(after.current_version, version);
+    assert_eq!(after.controller_pid, before.controller_pid);
+    assert_ne!(after.generation, before.generation);
+    assert_ne!(after.host_pid, before.host_pid);
+    // The new release ran exactly once and is gone.
+    let started_pids = fs::read_to_string(&pids).unwrap();
+    let candidate_pid: i32 = started_pids.trim().parse().expect("one candidate start");
+    assert!(!running(candidate_pid), "the failed release still runs");
+    assert_eq!(sha256(&fs::read(&binary).unwrap()), sha256(&runtime));
+    for (bytes, path) in &kept {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(data.join("update-controller/last-rollback.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        receipt,
+        json!({
+            "event": "update.rollback.automatic", "request_id": request.id,
+            "generation": after.generation, "from": NEXT_VERSION, "to": version
+        })
+    );
+    for folder in [binary.parent().unwrap(), &data, &data.join("installation")] {
+        for entry in fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.starts_with(".elastos.update-"), "{name} was left");
+        }
+    }
+    // The restored Home answers a person's browser.
+    let port = elastos_server::update_controller::BROWSER_HOME_PORT;
+    let page = reqwest::get(format!("http://localhost:{port}/home/"))
+        .await
+        .unwrap();
+    assert_eq!(page.bytes().await.unwrap(), fs::read(document).unwrap());
+    home.stop();
+    server.close().await;
+    elapsed
+}
+
+/// One test, because both cases use the Home port.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_built_program_rolls_back_a_release_that_dies_or_never_becomes_healthy() {
+    // A crash is seen at once; it does not wait for the readiness deadline.
+    let died = update_to("exit 1").await;
+    eprintln!("a release that dies: previous Home back after {died:?}");
+    assert!(died < READY_TIMEOUT / 2, "crash rollback took {died:?}");
+
+    // This release stays alive, ignores a polite stop and never serves Home.
+    let hung = update_to("trap '' TERM\nwhile :; do sleep 1; done").await;
+    eprintln!("a release that hangs: previous Home back after {hung:?}");
+    assert!(
+        hung >= READY_TIMEOUT - Duration::from_secs(5),
+        "a slow release was given only {hung:?}"
+    );
+}
