@@ -1327,6 +1327,8 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          # The live two-Home message test starts these programs, and --lib builds none.
+          cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker
           cargo test --locked -p elastos-server --lib --features prototype-agents
       - name: cargo test custody without product-bundle
         working-directory: elastos
