@@ -856,7 +856,7 @@ async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
     let signer = crate::bundle_admission::tests::key(143);
     let keys = [key.signing_key(), &signer].map(|k| hex::encode(k.verifying_key().to_bytes()));
     rt.configure_capsule_admission(dir, &keys, false).await?;
-    let stage = async |version: &str, inside: bool, by_other: bool| -> Result<String> {
+    let stage = async |version: &str, inside: bool| -> Result<String> {
         publish(dir, version, false)?;
         let folder = dir.join(version);
         if inside {
@@ -869,15 +869,7 @@ async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
             fs::write(path, serde_json::to_vec(&app)?)?;
         }
         let sig = dir.join("slot.sig.json");
-        match by_other {
-            true => {
-                let cid = bundle_cid(&folder)?;
-                fs::write(&sig, crate::bundle_admission::tests::signed(&cid, &signer))?;
-            }
-            false => {
-                crate::publisher_key::sign_bundle(dir, &folder, Some(&sig))?;
-            }
-        }
+        crate::publisher_key::sign_bundle(dir, &folder, Some(&sig))?;
         let staged = stage_bundle(&rt, dir, &folder, &sig).await?;
         Ok(staged.cid)
     };
@@ -887,30 +879,45 @@ async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
         rt.start_local_with_signer(&slot, vec![], who, None, None)
             .await
     };
-    let first = stage("0.1.0", true, false).await?;
+    let first = stage("0.1.0", true).await?;
     let (handle, _) = start(&first).await?;
     let asking = rt.asking_app(handle.id.as_str(), "elastos://x/y").await;
     assert_eq!(asking.publisher_did, key.did());
     assert_eq!(asking.app, "notes-app");
     wait_capsule_running(&rt, handle.id.as_str()).await;
 
-    // This app has one window, so a second start joins the running copy. An
-    // app of another publisher, or other files, with the same name does not.
+    // This app has one window, so a second start joins the running copy.
     assert_eq!(start(&first).await?.0.id, handle.id);
-    let theirs = stage("0.1.5", true, true).await?;
-    let (stranger, _) = start(&theirs).await?;
+
+    // The very same files, signed by another publisher, are another app.
+    let sig = dir.join("other.sig.json");
+    fs::write(
+        &sig,
+        crate::bundle_admission::tests::signed(&first, &signer),
+    )?;
+    let staged = stage_bundle(&rt, dir, &dir.join("0.1.0"), &sig).await?;
+    assert_eq!(staged.cid, first);
+    let (stranger, _) = start(&first).await?;
     assert_ne!(stranger.id, handle.id);
     let asking = rt.asking_app(stranger.id.as_str(), "elastos://x/y").await;
     assert_ne!(asking.publisher_did, key.did());
-    let newer = stage("0.1.6", true, false).await?;
-    let (other_files, _) = start(&newer).await?;
-    assert_ne!(other_files.id, handle.id);
-    assert_eq!(start(&theirs).await?.0.id, stranger.id);
+    wait_capsule_running(&rt, stranger.id.as_str()).await;
+    assert_eq!(start(&first).await?.0.id, stranger.id);
 
-    // The list decides first, also while the old version still runs.
-    let second = stage("0.2.0", false, false).await?;
+    // Other files of the same publisher do not join either.
+    let newer = stage("0.1.6", true).await?;
+    let (newer_copy, _) = start(&newer).await?;
+    assert_ne!(newer_copy.id, handle.id);
+    assert_ne!(newer_copy.id, stranger.id);
+    wait_capsule_running(&rt, newer_copy.id.as_str()).await;
+
+    // The list decides before a running copy is looked for. This one still
+    // runs, but another version is installed by now.
+    let second = stage("0.2.0", false).await?;
     install_or_update_staged_app(&rt, dir, &second).await?;
-    let refused = start(&first).await.unwrap_err().to_string();
+    let still = rt.get_capsule(newer_copy.id.as_str()).await.unwrap();
+    assert!(still.ended_at.is_none(), "the copy to join is gone");
+    let refused = start(&newer).await.unwrap_err().to_string();
     assert!(refused.contains("bundle_not_active_version"), "{refused}");
     Ok(())
 }
