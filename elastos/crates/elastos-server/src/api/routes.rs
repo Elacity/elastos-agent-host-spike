@@ -682,12 +682,16 @@ pub async fn launch_capsule(
             ));
         };
         return match runtime.reuse_documents_resident(launcher).await {
-            Ok(Some(info)) => Ok(Json(LaunchResponse {
-                id: info.id.clone(),
-                name: info.name,
-                status: info.status,
-                session_id: info.session_id,
-            })),
+            Ok(Some(info)) => {
+                let opened = runtime.opened(&info.id).await;
+                let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+                Ok(Json(LaunchResponse {
+                    id: info.id.clone(),
+                    name: info.name,
+                    status: joined_status(opened, info.status),
+                    session_id: info.session_id,
+                }))
+            }
             Ok(None) => Err((
                 StatusCode::BAD_REQUEST,
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
@@ -740,16 +744,19 @@ pub async fn launch_capsule(
 
     match started {
         Ok((handle, signer)) => {
+            // Nothing is told, recorded or signed as started before it runs.
+            let opened = runtime.opened(&handle.id.0).await;
+            let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             if let crate::runtime::Signer::Reused(status) = signer {
                 return Ok(Json(LaunchResponse {
                     id: handle.id.0.clone(),
                     name: handle.manifest.name,
-                    status,
+                    status: joined_status(opened, status),
                     session_id: handle.id.0,
                 }));
             }
             let status = if handle.manifest.is_component_capsule() {
-                crate::runtime::CAPSULE_STARTING
+                opened
             } else {
                 "launched"
             };
@@ -794,6 +801,16 @@ pub async fn launch_capsule(
             Err((StatusCode::CONFLICT, message))
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+/// What a launch says of an app that was already there. If that one was still
+/// starting, this launch has waited for it.
+fn joined_status(opened: &'static str, then: String) -> String {
+    if opened == crate::runtime::CAPSULE_RUNNING {
+        opened.into()
+    } else {
+        then
     }
 }
 
@@ -1484,6 +1501,8 @@ pub async fn resident_launch(
             }
             err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
         })?;
+    let opened = runtime.opened(&handle.id.0).await;
+    let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
     audit_log.emit(AuditEvent::CapsuleLaunch {
         timestamp: SecureTimestamp::now(),
         capsule_id: handle.id.0.clone(),
@@ -1499,7 +1518,7 @@ pub async fn resident_launch(
     Ok(Json(LaunchResponse {
         id: handle.id.0.clone(),
         name: handle.manifest.name,
-        status: crate::runtime::CAPSULE_STARTING.into(),
+        status: opened.into(),
         session_id: handle.id.0,
     }))
 }

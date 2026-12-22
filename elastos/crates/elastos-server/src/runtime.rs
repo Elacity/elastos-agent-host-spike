@@ -74,13 +74,36 @@ fn take_planted_host_panic() -> bool {
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
 pub const CAPSULE_STARTING: &str = "starting";
-/// How long a launch waits for an app's worker to be ready. Home's page asks
-/// with a limit of five seconds, and gets an answer before that.
-const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// The one answer to an activation's start: it runs, or it ended before that,
+/// with the cause.
+type Opening = tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>;
 
-/// Answers with the cause if an activation fails before it runs, and closes
-/// without one when it runs or is stopped.
-struct FailedStart(tokio::sync::oneshot::Receiver<String>);
+/// A launch that waits for the answer. Either it takes the answer, or it goes
+/// away. If every launch of an app went away, the app is stopped, ready or not:
+/// nobody would see it run.
+struct Waiting {
+    runtime: Arc<Runtime>,
+    id: String,
+    /// Shared by the launches that wait. It says whether one took the answer.
+    shown: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let abandoned = {
+            // The list of openings and this launch hold the last two.
+            let _openings = self.runtime.openings.lock().expect("openings");
+            !self.shown.load(Ordering::Acquire) && Arc::strong_count(&self.shown) <= 2
+        };
+        if abandoned {
+            let (runtime, id) = (self.runtime.clone(), std::mem::take(&mut self.id));
+            tokio::spawn(async move {
+                let why = "nobody waited for it to open";
+                let _ = runtime.stop_capsule_with_reason(&id, why).await;
+            });
+        }
+    }
+}
 /// Dock and Launcher name the Documents capsule. A document open names a file.
 pub(crate) const DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT: &str =
     "documents launch requires a selected document";
@@ -672,6 +695,8 @@ pub struct Runtime {
     /// activation's ending watcher so the entry it wrote at admission can be
     /// ended without the Runtime handle.
     running_capsules: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
+    /// How each listed activation's start went, for [`Runtime::opened`].
+    openings: StdMutex<HashMap<String, (Opening, Arc<std::sync::atomic::AtomicBool>)>>,
     /// Agent starts share this gate so a replay cannot pass between grant
     /// consumption and registration of its running session. The activation's
     /// end holds the same mutex: it puts the start tuple on the one stop
@@ -2581,6 +2606,7 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            openings: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             plan_book: new_plan_book(),
@@ -2621,6 +2647,7 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            openings: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             plan_book: new_plan_book(),
@@ -6330,23 +6357,19 @@ impl Runtime {
             }
             drop(register_hold);
             let compiles_at_start = component.compiles_at_start();
-            let FailedStart(failed) = self.watch_activation(
+            let opening = self.watch_activation(
                 id.clone(),
                 handle.clone(),
                 component,
                 held.expect("detached context"),
             );
-            drop(_documents_guard);
-            // Nobody is told that an app started when its worker could not
-            // compile it. A slow start is still "starting" after this wait.
             if compiles_at_start {
-                if let Ok(Ok(cause)) = tokio::time::timeout(OPENING_WAIT, failed).await {
-                    self.running_capsules.write().await.remove(&id.0);
-                    return Err(ElastosError::Compute(format!(
-                        "the app did not start: {cause}"
-                    )));
-                }
+                let listed = self.running_capsules.read().await;
+                let mut openings = self.openings.lock().expect("openings");
+                openings.retain(|id, _| listed.contains_key(id));
+                openings.insert(id.0, (opening, Arc::default()));
             }
+            drop(_documents_guard);
             return Ok(());
         }
 
@@ -6623,11 +6646,10 @@ impl Runtime {
         handle: CapsuleHandle,
         component: Arc<ComponentProvider>,
         held: ActivationContextHeld,
-    ) -> FailedStart {
+    ) -> Opening {
         use elastos_compute::providers::ActivationOutcome;
 
-        let (opened, failed) = tokio::sync::oneshot::channel();
-        let mut opened = Some(opened);
+        let (opened, opening) = tokio::sync::watch::channel(None);
         let registry = self.running_capsules.clone();
         tokio::spawn(async move {
             // A stop that arrived while the activation was still starting: the
@@ -6636,6 +6658,7 @@ impl Runtime {
             pause_watch(&held.plant_key, "sees-stop").await;
             if let Some(cause) = held.requested_stop() {
                 held.end_instance(CAPSULE_STOPPED, &cause).await;
+                opened.send_replace(Some(Err(cause)));
                 return;
             }
             #[cfg(all(test, unix))]
@@ -6668,7 +6691,7 @@ impl Runtime {
                     if let Some(info) = registry.write().await.get_mut(&id.0) {
                         info.status = CAPSULE_RUNNING.to_string();
                     }
-                    opened = None;
+                    opened.send_replace(Some(Ok(())));
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
                     Ok(activation.ended().await)
@@ -6721,11 +6744,50 @@ impl Runtime {
                 },
             };
             held.end_instance(status, &cause).await;
-            if let Some(opened) = opened.filter(|_| status == CAPSULE_FAILED) {
-                let _ = opened.send(cause);
-            }
+            // Said once: an activation that ran has its answer already.
+            opened.send_if_modified(|answer| {
+                let first = answer.is_none();
+                answer.get_or_insert(Err(cause));
+                first
+            });
         });
-        FailedStart(failed)
+        opening
+    }
+
+    /// Waits until a started app runs, and returns the status to tell. An app
+    /// in a process of its own compiles there, after its launch let go of every
+    /// lock; the worker's own deadline bounds that. A start that failed, or was
+    /// stopped before the app ran, is an error with its cause, and its entry is
+    /// taken off the list. The caller holds no launch lock: an agent's end
+    /// needs one.
+    pub(crate) async fn opened(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> std::result::Result<&'static str, String> {
+        let opening = self.openings.lock().expect("openings").get(id).cloned();
+        let Some((mut opening, shown)) = opening else {
+            return Ok(CAPSULE_STARTING);
+        };
+        let waiting = Waiting {
+            runtime: self.clone(),
+            id: id.to_owned(),
+            shown,
+        };
+        let answer = match opening.wait_for(Option::is_some).await {
+            Ok(answer) => answer.clone().expect("an answer"),
+            Err(_) => Err("its start was lost".into()),
+        };
+        // Nothing is awaited between the answer and this mark, so a launch that
+        // goes away has either taken the answer or stops the app.
+        waiting.shown.store(true, Ordering::Release);
+        drop(waiting);
+        match answer {
+            Ok(()) => Ok(CAPSULE_RUNNING),
+            Err(cause) => {
+                self.running_capsules.write().await.remove(id);
+                Err(format!("the app did not start: {cause}"))
+            }
+        }
     }
 
     /// Check that all providers required by a capsule are registered

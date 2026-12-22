@@ -110,39 +110,55 @@ async fn installed(
 ) -> (Runtime, tempfile::TempDir, PathBuf) {
     let home = tempfile::tempdir().unwrap();
     let data = home.path().canonicalize().unwrap();
-    // The fixture release's own publisher signs the app too.
+    let folder = signed_app(&data, "load-app", v2, &bytes, None);
+    install_worker(&data, worker);
+    crate::setup::record_install_cid(&data, &folder, &folder);
+    let provider = ComponentProvider::in_workers(launcher(data.clone()));
+    (runtime_of(&data, provider).await, home, folder)
+}
+
+/// An app folder signed by the fixture release's own publisher.
+fn signed_app(
+    data: &Path,
+    name: &str,
+    v2: bool,
+    bytes: &[u8],
+    window: Option<elastos_common::CapsuleWindowPolicy>,
+) -> PathBuf {
     let key = SigningKey::from_bytes(&[0x71; 32]);
-    let folder = data.join("load-app");
+    let folder = data.join(name);
     fs::create_dir(&folder).unwrap();
     let mut manifest: CapsuleManifest =
-        serde_json::from_str(&tests::component_manifest_json("load-app")).unwrap();
+        serde_json::from_str(&tests::component_manifest_json(name)).unwrap();
     if v2 {
         manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
         manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
     }
-    sign_capsule(&key, &mut manifest, &hash_content(&bytes)).unwrap();
+    manifest.window_policy = window.or(manifest.window_policy);
+    sign_capsule(&key, &mut manifest, &hash_content(bytes)).unwrap();
     fs::write(
         folder.join("capsule.json"),
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    fs::write(folder.join(manifest.entrypoint), &bytes).unwrap();
-    install_worker(&data, worker);
-    crate::setup::record_install_cid(&data, &folder, &folder);
+    fs::write(folder.join(manifest.entrypoint), bytes).unwrap();
+    folder
+}
+
+async fn runtime_of(data: &Path, provider: ComponentProvider) -> Runtime {
     let storage = elastos_storage::providers::LocalFSProvider::new(data.join("storage"))
         .await
         .unwrap();
-    let provider = ComponentProvider::in_workers(launcher(data.clone()));
     let runtime = Runtime::with_providers_and_component(
         Arc::new(storage),
         Vec::new(),
         Some(Arc::new(provider)),
     );
     runtime
-        .configure_capsule_admission(&data, &[], false)
+        .configure_capsule_admission(data, &[], false)
         .await
         .unwrap();
-    (runtime, home, folder)
+    runtime
 }
 
 pub(crate) fn parked_guest() -> Vec<u8> {
@@ -596,8 +612,164 @@ async fn an_app_that_cannot_be_compiled_is_not_launched() {
     assert_ne!(broken, text);
     let bytes = wat::parse_str(&broken).unwrap();
     let (runtime, _home, folder) = installed(true, bytes, worker_binary()).await;
-    let error = start(&runtime, &folder).await.unwrap_err().to_string();
+    let runtime = Arc::new(runtime);
+    let id = start(&runtime, &folder).await.unwrap();
+    let error = runtime.opened(&id).await.unwrap_err();
     assert!(error.contains("the app did not start"), "{error}");
     assert!(error.contains("could not be compiled"), "{error}");
     assert!(runtime.list_capsules().await.is_empty());
+}
+
+/// Workers whose compiler takes no app. Each says so once `told` lets it.
+pub(crate) fn workers_that_cannot_compile(told: Arc<tokio::sync::Semaphore>) -> ComponentProvider {
+    workers_that_wait(told, false)
+}
+
+/// Workers that finish compiling once `told` lets them, with this result.
+fn workers_that_wait(told: Arc<tokio::sync::Semaphore>, compiles: bool) -> ComponentProvider {
+    use elastos_common::worker_load::Outcome;
+    use elastos_compute::providers::WorkerStart;
+    ComponentProvider::in_workers(Arc::new(move |_| {
+        let told = told.clone();
+        Box::pin(async move {
+            let start: WorkerStart = Box::new(move |job| {
+                Box::pin(async move {
+                    let (ready, mut stop) = (job.ready, job.stop);
+                    tokio::select! {
+                        permit = told.acquire() => permit.unwrap().forget(),
+                        _ = &mut stop => return Ok(Outcome::Stopped),
+                    }
+                    if !compiles {
+                        return Ok(Outcome::Trapped);
+                    }
+                    let _ = ready.send(());
+                    let _ = stop.await;
+                    Ok(Outcome::Stopped)
+                })
+            });
+            Ok(start)
+        })
+    }))
+}
+
+/// However long the worker takes, the answer is its own: the same sentence for
+/// a late failure and for a stop that came first, and no row stays.
+#[tokio::test]
+async fn a_slow_start_is_answered_by_what_became_of_it() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let folder = signed_app(&data, "slow", true, &parked_guest(), None);
+    install_worker(&data, b"not started here");
+    crate::setup::record_install_cid(&data, &folder, &folder);
+    let told = Arc::new(tokio::sync::Semaphore::new(0));
+    let runtime = Arc::new(runtime_of(&data, workers_that_cannot_compile(told.clone())).await);
+    for stopped in [false, true] {
+        let id = start(&runtime, &folder).await.unwrap();
+        let mut answer = Box::pin(runtime.opened(&id));
+        let soon = std::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(soon, &mut answer).await.is_err());
+        assert_eq!(runtime.get_capsule(&id).await.unwrap().status, "starting");
+        if stopped {
+            runtime.stop_capsule_by_id(&id).await.unwrap();
+        } else {
+            told.add_permits(1);
+        }
+        let why = answer.await.unwrap_err();
+        assert!(why.starts_with("the app did not start: "), "{why}");
+        assert_eq!(why.contains("could not be compiled"), !stopped, "{why}");
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+}
+
+/// A launch and its app: either the launch takes the answer, or the app ends.
+/// Two launches wait for this one-window app. While one still waits or has
+/// taken the answer, the other may go away and nothing happens to the app.
+#[tokio::test]
+async fn no_app_runs_that_no_launch_answered_for() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let single = Some(elastos_common::CapsuleWindowPolicy::Single);
+    let folder = signed_app(&data, "slow", true, &parked_guest(), single);
+    install_worker(&data, b"not started here");
+    crate::setup::record_install_cid(&data, &folder, &folder);
+    let told = Arc::new(tokio::sync::Semaphore::new(0));
+    let runtime = Arc::new(runtime_of(&data, workers_that_wait(told.clone(), true)).await);
+    let press = || async {
+        let person = Some(crate::resource_bridge::BridgePrincipal::for_test("person"));
+        let start = runtime.start_local_with_signer(&folder, vec![], person, Some("slow"), None);
+        start.await.unwrap().0.id.0
+    };
+    let within = std::time::Duration::from_secs(5);
+    // Whether the app is ready when the launches go away, and whether one of
+    // them has taken the answer by then.
+    for (ready, taken) in [(false, false), (true, false), (true, true)] {
+        let id = press().await;
+        assert_eq!(press().await, id, "a one-window app is joined");
+        let mut one = Box::pin(runtime.opened(&id));
+        let mut two = Box::pin(runtime.opened(&id));
+        for launch in [&mut one, &mut two] {
+            assert!(poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx).is_pending())).await);
+        }
+        if ready {
+            told.add_permits(1);
+            row(&runtime, &id, "running").await;
+        }
+        if taken {
+            assert_eq!(one.await, Ok("running"));
+        } else {
+            drop(one);
+        }
+        let live = || async {
+            let row = runtime.get_capsule(&id).await;
+            row.is_some_and(|row| row.ended_at.is_none())
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(live().await, "one launch still waits: {ready} {taken}");
+        drop(two);
+        if taken {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(live().await, "a launch shows this app");
+            runtime.stop_capsule_by_id(&id).await.unwrap();
+        }
+        let ended = async {
+            while live().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(within, ended).await.unwrap();
+    }
+}
+
+/// One person opens two one-window apps. The first is still starting, and the
+/// second is accepted all the same: no lock is held while a worker works.
+#[tokio::test]
+async fn two_one_window_apps_opened_together_do_not_wait_for_each_other() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let single = Some(elastos_common::CapsuleWindowPolicy::Single);
+    let folders =
+        ["left", "right"].map(|name| signed_app(&data, name, true, &parked_guest(), single));
+    install_worker(&data, b"not started here");
+    for folder in &folders {
+        crate::setup::record_install_cid(&data, folder, folder);
+    }
+    let told = Arc::new(tokio::sync::Semaphore::new(0));
+    let runtime = Arc::new(runtime_of(&data, workers_that_cannot_compile(told.clone())).await);
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test("person"));
+    let open = |i: usize, name| {
+        runtime.start_local_with_signer(&folders[i], vec![], person(), Some(name), None)
+    };
+    let soon = std::time::Duration::from_secs(5);
+    let both = async { tokio::join!(open(0, "left"), open(1, "right")) };
+    let (left, right) = tokio::time::timeout(soon, both).await.unwrap();
+    let ids = [left.unwrap().0.id.0, right.unwrap().0.id.0];
+    let rows = runtime.list_capsules().await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.status == "starting"), "{rows:?}");
+    told.add_permits(2);
+    for id in ids {
+        assert!(runtime.opened(&id).await.is_err());
+    }
 }
