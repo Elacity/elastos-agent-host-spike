@@ -1427,7 +1427,7 @@ fn columns() -> Vec<TrustColumn> {
             checks: "checksum",
             trust_root: own_command_trust_root(),
             verified_when: own_command_verified_when(),
-            evidence: "command.spawn().context(\"Runtime could not start Home\")?".into(),
+            evidence: "command.spawn()".into(),
             os_path: "",
         },
         TrustColumn {
