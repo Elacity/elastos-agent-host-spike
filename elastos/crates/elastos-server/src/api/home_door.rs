@@ -52,7 +52,7 @@ const PERSONS_SENDS_PER_MINUTE: usize = 120;
 const MINUTE: Duration = Duration::from_secs(60);
 /// Over the 25 s wait of `next_event`, inside the app's own 30 s deadline.
 const NEXT_EVENT_TIMEOUT: Duration = Duration::from_secs(28);
-/// Over the 7 s of `send`, inside the app's own 10 s deadline.
+/// Over the 7.5 s of `send`, inside the app's own 10 s deadline.
 const SEND_TIMEOUT: Duration = Duration::from_secs(9);
 const MESSAGING: &str = "elastos://messaging/";
 const SEND_RESOURCE: &str = "elastos://messaging/inbox/send";
@@ -939,7 +939,7 @@ impl Entrance {
         }
     }
 
-    /// `None` when Home is gone or gives no answer in time.
+    /// `None` when Home is gone.
     async fn ask(&self, launch: &str, call: HomeCall) -> Option<Value> {
         let timeout = call.timeout();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -958,8 +958,11 @@ impl Entrance {
             launch: launch.to_string(),
             call,
         })?;
-        let answered = tokio::time::timeout(timeout, answered).await;
-        answered.ok()?.ok()
+        match tokio::time::timeout(timeout, answered).await {
+            Ok(answer) => answer.ok(),
+            // Home may still do what it was asked.
+            Err(_) => Some(refused("timeout", "Home gave no answer in time")),
+        }
     }
 }
 

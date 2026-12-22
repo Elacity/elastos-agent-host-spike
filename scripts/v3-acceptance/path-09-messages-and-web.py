@@ -783,6 +783,8 @@ def messages_to_people(case):
     receiver, sender = reopened(receiver, program), reopened(sender, chat)
     assert sender.type("ask|send") == "granted", "the owner allowed sending again, but the app did not get it"
     reply = sender.type("next")
+    assert reply == f"read|{early_id}", f"Alice's reopened app did not get the event back that it held when it failed: {reply}"
+    reply = sender.type("next")
     assert reply == f"delivered|{sent}", f"Alice's reopened app was not told that its message arrived: {reply}"
     reply = sender.type("next")
     assert reply.startswith("refused|timeout|"), f"Alice's app heard more than there is to say: {reply}"
@@ -797,6 +799,9 @@ def messages_to_people(case):
     # old call cannot take it away needs calls that overtake each other, which only the program's own tests can force.
     second = Messenger(bob, install(bob, variant(bundle, "second-chat"), "second-chat"))
     assert second.type("ask|next_event") == "granted", "the owner allowed reading, but the second app did not get it"
+    nothing = receiver.finish()
+    assert nothing.startswith("refused|timeout|"), f"Bob's app got a message that nobody sent: {nothing}"
+    receiver.start("next")
     second.start("next")
     one = "only one of you gets this " + os.urandom(8).hex()
     reply = sender.type(f"send|{bob_did}|{one}")
@@ -805,20 +810,20 @@ def messages_to_people(case):
     winner, other = (receiver, second) if receiver.answered() else (second, receiver)
     got = winner.finish()
     assert got == f"received|{reply[5:]}|{alice_did}|{one}", f"Bob's app got something else: {got}"
-    for _ in range(2):
-        nothing = other.finish()
+    for nothing in (other.finish(), other.type("next")):
         assert nothing.startswith("refused|timeout|"), f"both of Bob's apps got one message: {nothing}"
-        other.start("next")
     winner.start("next")
     heard = [sender.type("next"), sender.type("next")]
     assert heard == [f"delivered|{reply[5:]}", f"read|{reply[5:]}"], f"Alice's app was not told what became of it: {heard}"
+    nothing = winner.finish()
+    assert nothing.startswith("refused|timeout|"), f"Bob's app got a message that nobody sent: {nothing}"
     second.crash()
 
     # An attachment that the app may read arrives as a reference.
     assert sender.type(f"ask to read|{PHOTO}") == "granted", "the owner allowed the object, but the app did not get it"
     reply = sender.type(f"attach|{bob_did}|{PHOTO}")
     assert reply.startswith("sent|"), f"an attachment that the app may read was not sent: {reply}"
-    got = receiver.finish()
+    got = receiver.type("next")
     assert got == f"received|{reply[5:]}|{alice_did}|see this|{PHOTO}", f"Bob's app did not get the attachment: {got}"
 
     # Its own interface is the only way to messages, also for an app that may use them.
