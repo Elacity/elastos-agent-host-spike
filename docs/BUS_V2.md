@@ -91,10 +91,11 @@ while let Ok(event) = next_event().await {
 }
 ```
 
-An app that ends before it asks again, or loses the right to read, leaves its
-last event as the next one, with the same message ID. So an app that takes one
-message and closes gets that message again when it is opened, and the sender
-does not hear `read`.
+An app that ends before it asks again leaves its last event as the next one, with
+the same message ID. So an app that takes one message and closes gets that message
+again when it is opened, and the sender does not hear `read`. While an open app may
+not read, its last event is free for the person's other apps. If none took it, the
+app goes on after it when it may read again.
 
 The app that sent a message, and no other app, gets a `delivered` event
 once the recipient's Home holds the message, and a `read` event once one of the

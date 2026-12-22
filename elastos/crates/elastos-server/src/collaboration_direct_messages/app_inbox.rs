@@ -1267,6 +1267,24 @@ mod tests {
         assert_eq!(inbox.taken_in.len(), MAX_NOTICES);
     }
 
+    /// The right to read is taken back from an open app. Another app gets what
+    /// it held. If none asked, the app goes on after it.
+    #[test]
+    fn an_event_is_free_while_its_app_may_not_read() {
+        for another_asks in [true, false] {
+            let mut inbox = AppInbox::default();
+            let message = json!({"kind": "received", "message_id": "m-1"});
+            inbox.messages.push_back(message);
+            let loan = inbox.lend("chat", "open").unwrap()["loan"].as_u64();
+            if another_asks {
+                inbox.free_all_but(&["other".to_string()]);
+                assert_eq!(inbox.lend("mail", "other").unwrap()["message_id"], "m-1");
+            }
+            assert_eq!(inbox.finish("open", loan).is_some(), !another_asks);
+            assert!(inbox.lend("chat", "open").is_none());
+        }
+    }
+
     /// A message that an app holds keeps its place until the app is finished.
     #[test]
     fn a_lent_message_keeps_its_place() {

@@ -883,15 +883,15 @@ def messages_to_people(case):
     got = receiver.type("next")
     assert got == f"received|{reply[5:]}|{alice_did}|{again}", f"Bob's app got something else than the message after the new approval: {got}"
 
-    # Bob takes reading back while his app holds that message. The app hears it, and gets the message again after he
-    # allows it once more. He takes it back again while the app waits: the wait ends at once, and says why.
+    # Bob takes reading back while his app holds that message. The app hears it, and when he allows it once more, the app
+    # goes on after the message it had. He takes it back again while the app waits: the wait ends at once, and says why.
     reads = "people-chat wants to read messages that your contacts send to your apps."
     take_right_back(bob, receiver.app, reads)
     reply = receiver.type("next")
     assert reply.startswith("refused|no-capability|"), f"an app still read messages after its right was withdrawn: {reply}"
     assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
-    back = receiver.type("next")
-    assert back == got, f"the message that the app held when its right was withdrawn did not come back: {back}"
+    nothing = receiver.type("next")
+    assert nothing.startswith("refused|timeout|"), f"an app got a message twice after its right was withdrawn: {nothing}"
     receiver.start("next")
     take_right_back(bob, receiver.app, reads)
     reply = receiver.finish()
