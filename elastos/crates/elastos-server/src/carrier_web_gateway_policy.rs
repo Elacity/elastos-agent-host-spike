@@ -569,7 +569,7 @@ pub(super) mod tests {
         let refused = crate::carrier_www::allow_hosts_if(home, vec![extra.clone()], || {
             panic!("the passkey is not asked for")
         });
-        assert!(refused.unwrap_err().is::<TooManyGateways>());
+        assert!(refused.err().unwrap().is::<TooManyGateways>());
         assert_eq!(saved()?, before);
         all[0] = extra;
         set_policy(home, true, Some(all.clone()))?;
