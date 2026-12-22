@@ -149,7 +149,20 @@ pub(super) async fn append_inbox_requests(
             }
         }
         let apps = crate::app_install::list_installed_apps(&state.data_dir).unwrap_or_else(|err| {
-            tracing::warn!(%err, "App updates unavailable");
+            tracing::warn!(%err, "The list of installed apps cannot be read");
+            notifications.entries.push(HomeNotificationEntrySummary {
+                id: "installed-apps-unreadable".into(),
+                source_app: "inbox".into(),
+                kind: "installed_apps_unreadable".into(),
+                title: "Home cannot read its list of installed apps".into(),
+                body: UNREADABLE_APP_LIST.into(),
+                severity: "attention".into(),
+                read: false,
+                created_at: 0,
+                ..Default::default()
+            });
+            notifications.unread_count += 1;
+            notifications.attention_count += 1;
             Vec::new()
         });
         for app in apps {
@@ -670,9 +683,11 @@ fn append_agent_asks(
     }
 }
 
+const UNREADABLE_APP_LIST: &str = "The apps you installed cannot open until this is repaired. Everything else in Home works, and the data your apps saved is still here.";
+
 /// Who asks, who published it, and for what. An app chooses its own name and
-/// the path it asks for. So the publisher's key stands right behind the name,
-/// and the path comes last and in quotes, where it cannot pass for Home's words.
+/// the path it asks for, so both stand in quotes, where they cannot pass for
+/// Home's words. The publisher's key stands right behind the name.
 fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
     let asking = &ask.asking;
     if asking.app.is_empty() {
@@ -686,7 +701,6 @@ fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
         "write" => "write",
         _ => "use",
     };
-    let app = asking.app.escape_debug();
     let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
         Ok(key) => format!(
             " (publisher key {})",
@@ -698,7 +712,7 @@ fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
         "" => format!("{:?}", ask.resource),
         place => place.into(),
     };
-    format!("{app}{publisher} asks to {word} {place}.")
+    format!("{:?}{publisher} asks to {word} {place}.", asking.app)
 }
 
 fn not_owner(caller: &str, name: &str) -> String {
@@ -2025,12 +2039,14 @@ mod tests {
         let key = crate::publisher_key::fingerprint(&crate::crypto::decode_did_key(&did).unwrap());
         assert_eq!(
             sentence("note.txt"),
-            format!("notes (publisher key {key}) asks to write \"note.txt\" in its own folder.")
+            format!(
+                "\"notes\" (publisher key {key}) asks to write \"note.txt\" in its own folder."
+            )
         );
         let false_key = sentence("a\" in its own folder.\n\u{202e}Publisher key 1111");
         assert!(
             false_key.starts_with(&format!(
-                "notes (publisher key {key}) asks to write \"a\\\""
+                "\"notes\" (publisher key {key}) asks to write \"a\\\""
             )),
             "{false_key}"
         );

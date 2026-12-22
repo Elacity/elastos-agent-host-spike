@@ -53,7 +53,9 @@ Each publisher's app has its own folder for a person's saved data. An app writes
 `localhost://Users/self/.AppData/<its name>/…` in its manifest and in its calls,
 and Home leads that to the folder of this publisher and this exact name. The
 folder stays when the app is removed, and installing the app again finds it.
-Another place under `.AppData` is refused, at install and at every call.
+Another place under `.AppData` is refused, at install and at every call, and
+Library opens no app's folder. An app's name may hold letters, digits, dots,
+dashes and underscores, up to 64 characters.
 
 This applies to apps from a signed bundle. Programs of the release keep the
 folder they have. An app that a developer installed before this rule starts with

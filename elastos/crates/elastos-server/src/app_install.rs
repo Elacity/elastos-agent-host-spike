@@ -27,6 +27,11 @@ struct Ledger {
     /// what still runs of these apps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     open_removals: Vec<Removal>,
+    /// Earlier test versions wrote these two. They are read and forgotten.
+    #[serde(default, skip_serializing, rename = "kept_data")]
+    _kept_data: serde::de::IgnoredAny,
+    #[serde(default, skip_serializing, rename = "kept_data_incomplete")]
+    _kept_data_incomplete: serde::de::IgnoredAny,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +178,8 @@ fn read_ledger(dir: &Path) -> Result<Ledger> {
                 apps: Vec::new(),
                 number: 0,
                 open_removals: Vec::new(),
+                _kept_data: Default::default(),
+                _kept_data_incomplete: Default::default(),
             })
         }
         Err(e) => return Err(e.into()),

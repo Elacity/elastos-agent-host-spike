@@ -2,8 +2,13 @@
 //!
 //! In its manifest and its calls an installed app writes `.AppData/<its name>`.
 //! Home leads that to the folder of this publisher and this exact name. Any
-//! other place under `.AppData` belongs to somebody else and is refused. All
-//! calls of an app come through one hostcall, and that is where this runs.
+//! other place under `.AppData` belongs to somebody else and is refused.
+//!
+//! All calls of an app come through one hostcall, the only place that knows
+//! which app asks. The rule runs there, over every text in the call, so a new
+//! operation or a new field is covered without knowing this module. Library
+//! resolves its addresses in a place of its own, for everybody, and refuses the
+//! apps' folders there as well.
 //!
 //! Apps of the release are not started from a signed bundle. They keep the
 //! folder and the name they have.
@@ -49,10 +54,11 @@ impl AppData {
         };
         let rest = rest.ok_or(NOT_ITS_FOLDER)?;
         let mut parts = rest.splitn(2, '/');
-        if parts.next() != Some(self.name.as_str()) {
+        let folder = &self.folder;
+        // Home's answers name the folder itself, and an app may use them again.
+        if !matches!(parts.next(), Some(first) if first == self.name || first == folder) {
             return Err(NOT_ITS_FOLDER);
         }
-        let folder = &self.folder;
         Ok(match parts.next() {
             Some(inside) => format!("{root}/.AppData/{folder}/{inside}"),
             None => format!("{root}/.AppData/{folder}"),
@@ -75,18 +81,47 @@ impl AppData {
         let Ok(mut envelope) = serde_json::from_str::<Value>(line.trim()) else {
             return Ok(line.into());
         };
-        let mut changed = false;
-        for place in ["/request/resource", "/request/uri", "/request/body/path"] {
-            if let Some(Value::String(address)) = envelope.pointer_mut(place) {
-                let own = self.own_address(address)?;
-                changed |= own != *address;
-                *address = own;
-            }
-        }
-        Ok(match changed {
+        let request = &mut envelope["request"];
+        let looks = request["operation"].as_str().is_none_or(|operation| {
+            matches!(
+                operation,
+                "list" | "stat" | "exists" | "roots" | "status" | "events"
+            )
+        });
+        let before = request.clone();
+        self.own_values("", request, looks)?;
+        Ok(match *request != before {
             true => envelope.to_string(),
             false => line.into(),
         })
+    }
+
+    /// Every text at any depth. Only what an app saves is its own business.
+    fn own_values(&self, key: &str, value: &mut Value, looks: bool) -> Result<(), &'static str> {
+        match value {
+            Value::String(_) if SAVED_BYTES.contains(&key) => {}
+            Value::String(text) => {
+                // The person's whole folder holds the folders of all apps. An
+                // app may look at it, and put a file or folder into it. It may
+                // not unpack an archive there, which can name any place inside.
+                if !looks && WHOLE_THINGS.contains(&key) && is_whole_root(text) {
+                    return Err(NOT_ITS_FOLDER);
+                }
+                *text = self.own_address(text)?;
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.own_values(key, item, looks)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    self.own_values(key, field, looks)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The place inside this app's own folder, in words a person can read. The
@@ -108,25 +143,58 @@ pub(crate) fn refusal(line: &str, message: &str) -> String {
     serde_json::json!({"id": sent["id"].as_u64().unwrap_or(0), "response": error}).to_string()
 }
 
-/// `localhost://Users/<person>` and what follows `.AppData/` in an address, or
-/// `None` when the address does not lead under a person's `.AppData`. A disk
-/// may ignore capital letters, empty parts and dots, so those are found too.
-fn under_app_data(address: &str) -> Option<(String, Option<String>)> {
-    let rooted = rooted_localhost_uri(address)?;
+/// The fields that name what a call acts on as a whole.
+const WHOLE_THINGS: [&str; 4] = ["uri", "uris", "path", "destination_uri"];
+
+/// The fields that hold the bytes of a file, in `localhost` and in Library.
+const SAVED_BYTES: [&str; 2] = ["content", "data"];
+
+/// The parts of an address in a person's folder. Library ignores spaces around
+/// an address, and a disk may ignore capital letters, empty parts and dots, so
+/// those are found too.
+fn person_parts(address: &str) -> Option<Vec<String>> {
+    let rooted = rooted_localhost_uri(address.trim())?;
     let parts: Vec<_> = rooted
         .strip_prefix("localhost://")?
         .split('/')
         .filter(|part| !matches!(part.trim(), "" | "."))
+        .map(str::to_owned)
         .collect();
+    (parts.len() > 1 && matches!(parts[0].as_str(), "Users" | "UsersAI")).then_some(parts)
+}
+
+fn is_whole_root(address: &str) -> bool {
+    person_parts(address).is_some_and(|parts| parts.len() == 2)
+}
+
+/// `localhost://Users/<person>` and what follows `.AppData/` in an address, or
+/// `None` when the address does not lead under a person's `.AppData`.
+fn under_app_data(address: &str) -> Option<(String, Option<String>)> {
+    let parts = person_parts(address)?;
     let [area, person, data, inside @ ..] = parts.as_slice() else {
         return None;
     };
-    if !matches!(*area, "Users" | "UsersAI") || !folds_to_segment(data.trim(), ".appdata") {
+    if !folds_to_segment(data.trim(), ".appdata") {
         return None;
     }
-    let inside = (*data == ".AppData" && !inside.is_empty() && !inside.contains(&".."))
-        .then(|| inside.join("/"));
+    let plain = data == ".AppData" && !inside.is_empty() && !inside.iter().any(|it| it == "..");
+    let inside = plain.then(|| inside.join("/"));
     Some((format!("localhost://{area}/{person}"), inside))
+}
+
+/// Whether an address leads into the folder of an app from a signed bundle,
+/// whoever asks and however it is spelled.
+pub(crate) fn in_an_apps_folder(address: &str) -> bool {
+    let Some(parts) = person_parts(address) else {
+        return false;
+    };
+    let [_, _, data, folder, ..] = parts.as_slice() else {
+        return false;
+    };
+    folds_to_segment(data.trim(), ".appdata")
+        && folder.trim().rsplit_once('.').is_some_and(|(name, key)| {
+            !name.is_empty() && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 #[cfg(test)]
@@ -144,12 +212,28 @@ mod tests {
             assert!(!notes.folder.eq_ignore_ascii_case(&other.folder));
         }
         assert_eq!(capital.folder, capital.folder.to_lowercase());
+        for folder in [&notes.folder, &capital.folder.to_uppercase()] {
+            for data in [".AppData", ".appdata"] {
+                let place = format!("Users/0123456789abcdef/{data}/{folder}/note.txt");
+                assert!(in_an_apps_folder(&place), "{place}");
+            }
+        }
+        for place in [
+            "ElastOS/Profile/x.json",
+            "notes/note.txt",
+            "notes.0123/x",
+            "",
+        ] {
+            let place = format!("localhost://Users/self/.AppData/{place}");
+            assert!(!in_an_apps_folder(&place), "{place}");
+        }
 
         let own = notes
             .own_address("localhost://Users/self/.AppData/notes/a/b.txt")
             .unwrap();
         let folder = format!("localhost://Users/self/.AppData/{}", notes.folder);
         assert_eq!(own, format!("{folder}/a/b.txt"));
+        assert_eq!(notes.own_address(&own).unwrap(), own, "Home's own answer");
         assert_eq!(
             notes.own_place(&own).unwrap(),
             "\"a/b.txt\" in its own folder"
@@ -187,7 +271,6 @@ mod tests {
             "/./tasks/a.txt",
             "//tasks/a.txt",
             &format!("/{other}/a.txt"),
-            &format!("/{}/a.txt", notes.folder),
         ] {
             for data in [
                 ".AppData",
@@ -234,5 +317,95 @@ mod tests {
             );
         }
         assert_eq!(notes.own_request("not json").unwrap(), "not json");
+    }
+
+    /// Every field of every Library request, read from its definition, and
+    /// every input of a file operation. A new field is walked here by itself.
+    /// If it holds file bytes under a new name, this test fails until somebody
+    /// has decided that.
+    #[test]
+    fn no_field_of_a_call_carries_the_address_of_another_app() {
+        let notes = AppData::new("did:key:zA", "notes");
+        let theirs = AppData::new("did:key:zB", "notes").folder;
+        let source = include_str!("library.rs").replace("\r\n", "\n");
+        let start = source.find("enum ObjectProviderRequest {").unwrap();
+        let request = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let mut fields: Vec<String> = request
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(',')?.split_once(": "))
+            .filter(|(name, _)| !name.contains(' ') && !name.starts_with("//"))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        for known in [
+            "uri",
+            "uris",
+            "parent_uri",
+            "target_parent_uri",
+            "target_uri",
+            "destination_uri",
+        ] {
+            assert!(fields.iter().any(|field| field == known), "{known}");
+        }
+        fields.extend(crate::provider_resource::localhost_operation_inputs().map(str::to_owned));
+        fields.push("a_field_that_comes_later".into());
+        fields.sort();
+        fields.dedup();
+        for field in fields {
+            for address in [
+                format!("localhost://Users/self/.AppData/{theirs}/note.txt"),
+                format!(" localhost://Users/0123456789abcdef//.APPDATA/./{theirs}"),
+                "Users/self/.AppData/tasks/note.txt".into(),
+                "localhost://Users/self/.AppData".into(),
+            ] {
+                for value in [
+                    serde_json::json!(address),
+                    serde_json::json!([address]),
+                    serde_json::json!({"inside": {field.clone(): [address]}}),
+                ] {
+                    let call = serde_json::json!({"id": 1, "request": {"type": "resource_invoke",
+                        "uri": "elastos://object/read", "operation": "read",
+                        "body": {field.clone(): value}}});
+                    let answer = notes.own_request(&call.to_string());
+                    match SAVED_BYTES.contains(&field.as_str()) {
+                        true => assert_eq!(answer.unwrap(), call.to_string(), "{call}"),
+                        false => assert_eq!(answer, Err(NOT_ITS_FOLDER), "{call}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_app_may_look_at_the_whole_folder_but_not_take_it() {
+        let notes = AppData::new("did:key:zA", "notes");
+        for root in [
+            "localhost://Users/self",
+            " localhost://Users/self//./ ",
+            "Users/self",
+        ] {
+            let call = |operation: &str, field: &str| {
+                let call = serde_json::json!({"id": 1, "request": {"type": "resource_invoke",
+                    "uri": "elastos://object/x", "operation": operation, "body": {field: root}}});
+                notes.own_request(&call.to_string())
+            };
+            for operation in ["list", "stat", "roots"] {
+                assert!(call(operation, "uri").is_ok(), "{operation} {root}");
+            }
+            for operation in [
+                "copy", "move", "trash", "publish", "delete", "read", "later",
+            ] {
+                assert_eq!(
+                    call(operation, "uri"),
+                    Err(NOT_ITS_FOLDER),
+                    "{operation} {root}"
+                );
+            }
+            assert!(
+                call("copy", "target_parent_uri").is_ok(),
+                "copy into {root}"
+            );
+            let unpack = call("archive_extract_entries", "destination_uri");
+            assert_eq!(unpack, Err(NOT_ITS_FOLDER), "unpack into {root}");
+        }
     }
 }

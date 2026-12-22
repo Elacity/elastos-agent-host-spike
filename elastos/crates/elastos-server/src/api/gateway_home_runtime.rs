@@ -2836,9 +2836,18 @@ async fn end_home_removal(
 
 /// End the removals a stopped Home left halfway.
 pub(crate) async fn end_open_removals(data_dir: &FsPath) -> anyhow::Result<()> {
+    // One that fails does not keep the others waiting.
+    let mut left = Vec::new();
     for removal in crate::app_install::open_removals(data_dir)? {
-        end_home_removal(data_dir, &removal).await?;
+        if let Err(error) = end_home_removal(data_dir, &removal).await {
+            left.push(format!("{}: {error:#}", removal.app_name));
+        }
     }
+    anyhow::ensure!(
+        left.is_empty(),
+        "These removals wait for the next start: {}",
+        left.join("; ")
+    );
     Ok(())
 }
 
