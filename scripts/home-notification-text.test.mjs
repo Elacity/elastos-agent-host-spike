@@ -121,6 +121,17 @@ for (const sourceRef of compareRef ? [compareRef, null] : [null]) {
       await capture("toast", "#home-notification-title, #home-notification-body");
       await page.locator("#home-notification-dismiss").click();
       assert(await page.locator("#home-notification-toast").isHidden(), "toast can be dismissed");
+      if (!sourceRef) {
+        // A guest's app asks for something of the Home: the guest reads who can allow it.
+        await page.evaluate(() => window.fixture.surface.maybeShowInboxRequestToast(
+          { notifications: { entries: [] } },
+          { targets: [{ target: 'inbox' }], notifications: { entries: [{ id: 'waits', kind: 'capability_request', read: false }] } }
+        ));
+        await capture("waits-for-owner", "#home-notification-title, #home-notification-body");
+        assert.equal(await page.locator("#home-notification-title").textContent(), "Waiting for the owner");
+        assert.match(await page.locator("#home-notification-body").textContent(), /the owner of this Home has to allow/);
+        await page.locator("#home-notification-dismiss").click();
+      }
       for (const presentation of ["rail", "window"]) {
         await page.goto(`${origin}/apps/inbox/?presentation=${presentation}#home_token=fixture`);
         await capture(`inbox-${presentation}`, ".entry-row-title, .entry-row-snippet");

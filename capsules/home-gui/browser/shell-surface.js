@@ -2596,6 +2596,14 @@ const INBOX_REQUEST_TOAST_TITLES = new Map([
   ["community_presence_request", "Community presence request"],
 ]);
 const INBOX_REQUEST_TOAST_BODY = "A request waits for your answer in Inbox.";
+/* An app this person opened asks for something of the Home: only the owner can
+   answer, so this entry has no action. */
+const WAITS_FOR_OWNER_TOAST_TITLE = "Waiting for the owner";
+const WAITS_FOR_OWNER_TOAST_BODY = "An app asks for something that the owner of this Home has to allow.";
+
+function waitsForOwner(entry) {
+  return entry?.kind === "capability_request" && !entry.action_ref;
+}
 
 export function maybeShowInboxRequestToast(previousSummary, summary) {
   if (!previousSummary || !targetById(summary, "inbox")) {
@@ -2619,7 +2627,7 @@ function inboxRequestEntries(summary) {
     : [];
   return entries.filter((entry) => INBOX_REQUEST_TOAST_TITLES.has(entry?.kind)
     && entry?.read !== true
-    && typeof entry?.action_ref?.action_id === "string");
+    && (typeof entry?.action_ref?.action_id === "string" || waitsForOwner(entry)));
 }
 
 function inboxRequestKey(entry) {
@@ -2643,8 +2651,10 @@ function showHomeNotificationToast(entry) {
   }
   bindHomeNotificationToast();
   lastHomeNotificationToastId = inboxRequestKey(entry);
-  homeNotificationTitle.textContent = INBOX_REQUEST_TOAST_TITLES.get(entry.kind);
-  homeNotificationBody.textContent = INBOX_REQUEST_TOAST_BODY;
+  homeNotificationTitle.textContent = waitsForOwner(entry)
+    ? WAITS_FOR_OWNER_TOAST_TITLE : INBOX_REQUEST_TOAST_TITLES.get(entry.kind);
+  homeNotificationBody.textContent = waitsForOwner(entry)
+    ? WAITS_FOR_OWNER_TOAST_BODY : INBOX_REQUEST_TOAST_BODY;
   homeNotificationAction.hidden = false;
   homeNotificationAction.textContent = "Review";
   setOverlayOpen(homeNotificationToast, true);

@@ -639,6 +639,51 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
     }
 }
 
+/// Someone signed in while their Profile could not be read. Their own Recovery
+/// Kit gives the open session its identity at once.
+#[tokio::test]
+async fn full_recovery_into_the_same_account_gives_the_session_its_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let authority = passkey_authority_with_profile(dir, "Saved Name");
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &authority.proof_binding_id).unwrap();
+    let app = gateway_router(wallet_test_state(dir).await);
+    let saved = create_and_export_raw_full_recovery_bundle(&app, dir, &authority, &principal).await;
+    let bundle = saved.get("bundle").unwrap_or(&saved);
+    let session = || {
+        crate::auth::load_active_session_grant(dir, &authority.session_id, now_ts())
+            .unwrap()
+            .principal_did
+    };
+    let person = bundle["people_identity"]
+        .pointer("/profile_authority_bundle/signed_profile/payload/profile_did")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let path = crate::collaboration_profile_authority::profile_authority_path(
+        dir,
+        &principal.localhost_root,
+    )
+    .unwrap();
+    std::fs::write(&path, b"damaged").unwrap();
+    // What a sign-in with the damaged Profile leaves.
+    crate::principal_did::bind_active(dir, &authority.session_id).unwrap();
+    assert_eq!(session(), None);
+    std::fs::remove_file(&path).unwrap();
+    let (status, imported) = import_raw_full_recovery_bundle(
+        &app,
+        &authority.system_token,
+        &authority.principal_id,
+        &principal.localhost_root,
+        bundle,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(session(), Some(person));
+}
+
 async fn import_raw_full_recovery_bundle_with_terminal_retry(
     app: &axum::Router,
     token: &str,

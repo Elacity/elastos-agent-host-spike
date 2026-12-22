@@ -171,6 +171,16 @@ pub async fn request_capability(
         }));
     }
 
+    // This session is not a person's app.
+    if let Some(reason) = crate::principal_did::nobody_to_ask(&input.resource, None) {
+        return Ok(Json(RequestCapabilityOutput {
+            status: "denied".to_string(),
+            request_id: None,
+            token: None,
+            reason: Some(reason.to_string()),
+        }));
+    }
+
     let resource = ResourceId::new(&input.resource);
 
     // For now, all requests go to pending (no auto-grant policy yet)

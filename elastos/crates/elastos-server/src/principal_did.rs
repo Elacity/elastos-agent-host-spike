@@ -65,3 +65,17 @@ pub(crate) fn bind_active(dir: &Path, session_id: &str) -> anyhow::Result<AuthSe
     let grant = crate::auth::load_active_session_grant(dir, session_id, crate::auth::now_ts())?;
     bind(dir, grant)
 }
+
+/// Whether `resource` is the right to know who the person is, in the
+/// `localhost://` or the older `elastos://` spelling.
+pub(crate) fn is_the_question(resource: &str) -> bool {
+    use elastos_common::localhost::{canonicalize_resource_uri, PERSON_IDENTITY_URI};
+    canonicalize_resource_uri(resource) == PERSON_IDENTITY_URI
+}
+
+/// Why that question cannot be asked: it is put to the person themself, so
+/// there has to be one with an identity.
+pub(crate) fn nobody_to_ask(resource: &str, did: Option<&str>) -> Option<&'static str> {
+    (did.is_none() && is_the_question(resource))
+        .then_some("this app runs for nobody with a public identity")
+}
