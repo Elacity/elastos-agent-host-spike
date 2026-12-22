@@ -248,7 +248,8 @@ change, run `elastos capsule build --replace`, then `sign` and `dev` again.
 Without `--replace`, `build` keeps an existing `dist/bundle`. A build lists its
 files and their SHA-256 in `dist/bundle.built.json`. `--replace` deletes the
 earlier folder only when it still is exactly that; otherwise it moves the folder
-to `dist/bundle.kept-1` and says so.
+to `dist/bundle.kept-1` and says so. A file that has the list's name and is no
+list of a build stops the build.
 
 `dev` opens the app in your browser until Ctrl-C. It admits the bundle by the
 same checks as an installed Home and trusts only the key that signed on this

@@ -1,27 +1,32 @@
 //! What a build made, so that the next one may take exactly that away.
 //!
-//! `capsule build` writes `<bundle>.built.json` beside the bundle, with every
-//! file and its SHA-256; `capsule sign` adds the record that it writes. A folder
-//! that differs from its list in any way holds something a person put there.
+//! `capsule build` writes `<bundle>.built.json` beside the bundle: the app's
+//! name, and every file with its SHA-256, taken from its private work folder
+//! before the bundle gets its place. `capsule sign` adds the record that it
+//! writes. A folder that differs from its list in any way holds something else.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = "elastos.capsule.build-list/v1";
 const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024;
+/// More than any bundle may hold.
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildList {
     schema: String,
+    app: String,
     /// Path with `/`, and SHA-256.
     files: BTreeMap<String, String>,
 }
 
-fn list_path(bundle: &Path) -> io::Result<PathBuf> {
+pub fn list_path(bundle: &Path) -> io::Result<PathBuf> {
     let mut name = bundle
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the bundle has no name"))?
@@ -30,41 +35,20 @@ fn list_path(bundle: &Path) -> io::Result<PathBuf> {
     Ok(bundle.with_file_name(name))
 }
 
-/// Write down what is in `bundle` now. Only the build that just made it does so.
-pub fn write(bundle: &Path) -> io::Result<()> {
-    let list = BuildList {
-        schema: SCHEMA.to_string(),
-        files: files(bundle, usize::MAX)?,
-    };
-    save(bundle, &list)
-}
-
-fn save(bundle: &Path, list: &BuildList) -> io::Result<()> {
-    let path = list_path(bundle)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut file, list)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
-}
-
 /// The list beside `bundle`. A missing or damaged one proves nothing.
 pub fn read(bundle: &Path) -> Option<BuildList> {
-    use std::io::Read as _;
-    let path = list_path(bundle).ok()?;
-    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
-        return None;
-    }
     let mut bytes = Vec::new();
-    let file = std::fs::File::open(path).ok()?;
+    let file = open(&list_path(bundle).ok()?).ok()?;
     file.take(MAX_LIST_BYTES).read_to_end(&mut bytes).ok()?;
     serde_json::from_slice::<BuildList>(&bytes)
         .ok()
         .filter(|list| list.schema == SCHEMA)
+}
+
+/// Whether the list's name is free, or taken by a list of a build.
+pub fn may_write(bundle: &Path) -> io::Result<bool> {
+    let taken = std::fs::symlink_metadata(list_path(bundle)?).is_ok();
+    Ok(!taken || read(bundle).is_some())
 }
 
 /// Add a file that this program has just written into a listed bundle.
@@ -74,53 +58,115 @@ pub(crate) fn add(bundle: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     };
     let digest = hex::encode(Sha256::digest(bytes));
     list.files.insert(name.to_string(), digest);
-    save(bundle, &list)
+    list.save(bundle)
 }
 
 impl BuildList {
-    /// `folder` holds exactly the listed files, with the listed bytes.
-    pub fn matches(&self, folder: &Path) -> bool {
-        files(folder, self.files.len()).is_ok_and(|now| now == self.files)
+    /// The list of what a build of `app` made in `work`, a folder of its own.
+    pub fn of(app: &str, work: &Path) -> io::Result<Self> {
+        let mut files = BTreeMap::new();
+        walk(work, "", &mut |path, file| {
+            files.insert(path.to_string(), digest(file)?);
+            Ok(())
+        })?;
+        Ok(Self {
+            schema: SCHEMA.to_string(),
+            app: app.to_string(),
+            files,
+        })
     }
-}
 
-/// Every file of `folder` with its digest. A link, a special file, an empty
-/// folder or more than `most` files is an error.
-fn files(folder: &Path, most: usize) -> io::Result<BTreeMap<String, String>> {
-    fn walk(
-        folder: &Path,
-        prefix: &str,
-        most: usize,
-        found: &mut BTreeMap<String, String>,
-    ) -> io::Result<()> {
-        let other = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
-        let mut empty = true;
-        for entry in std::fs::read_dir(folder)? {
-            let entry = entry?;
-            empty = false;
-            let name = entry.file_name();
-            let name = name
-                .to_str()
-                .ok_or_else(|| other("a file name is not UTF-8".to_string()))?;
-            let path = format!("{prefix}{name}");
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                walk(&entry.path(), &format!("{path}/"), most, found)?;
-            } else if kind.is_file() && found.len() < most {
-                let digest = Sha256::digest(std::fs::read(entry.path())?);
-                found.insert(path, hex::encode(digest));
-            } else {
-                return Err(other(format!("{path} is not a listed file")));
-            }
-        }
-        if empty {
-            return Err(other(format!("{prefix} is empty")));
+    /// Write it beside `bundle`, over an earlier list but over nothing else.
+    pub fn save(&self, bundle: &Path) -> io::Result<()> {
+        let path = list_path(bundle)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut file, self)?;
+        file.as_file().sync_all()?;
+        if read(bundle).is_some() {
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
         }
         Ok(())
     }
-    let mut found = BTreeMap::new();
-    walk(folder, "", most, &mut found)?;
-    Ok(found)
+
+    /// `folder` is this app's, and holds exactly the listed files with the
+    /// listed bytes. It opens no file and enters no folder that is not listed.
+    pub fn matches(&self, app: &str, folder: &Path) -> bool {
+        let mut seen = 0;
+        let walked = walk(folder, "", &mut |path, file| {
+            let listed = self.files.get(path).ok_or(io::ErrorKind::InvalidData)?;
+            if digest(file)? != *listed {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            seen += 1;
+            Ok(())
+        });
+        self.app == app && walked.is_ok() && seen == self.files.len()
+    }
+}
+
+/// A regular file, without following a link or waiting for a pipe.
+fn open(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+fn digest(path: &Path) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut file = open(path)?.take(MAX_FILE_BYTES);
+    io::copy(&mut file, &mut hash)?;
+    if file.limit() == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// Give each file under `folder` to `visit`. A link, a special file, an empty
+/// folder and a path as deep as no bundle has are errors.
+fn walk(
+    folder: &Path,
+    prefix: &str,
+    visit: &mut dyn FnMut(&str, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let other = || io::Error::from(io::ErrorKind::InvalidData);
+    let depth = prefix.matches('/').count();
+    if depth > 16 || !std::fs::symlink_metadata(folder)?.is_dir() {
+        return Err(other());
+    }
+    let mut empty = true;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        empty = false;
+        let name = entry.file_name();
+        let path = format!("{prefix}{}", name.to_str().ok_or_else(other)?);
+        match entry.file_type()? {
+            kind if kind.is_dir() => walk(&entry.path(), &format!("{path}/"), visit)?,
+            kind if kind.is_file() => visit(&path, &entry.path())?,
+            _ => return Err(other()),
+        }
+    }
+    if empty {
+        return Err(other());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -129,16 +175,20 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn only_the_exact_folder_matches_its_list() {
+    fn only_the_exact_folder_of_the_same_app_matches() {
         let temp = tempfile::tempdir().unwrap();
         let bundle = temp.path().join("bundle");
         fs::create_dir_all(bundle.join("icons")).unwrap();
         fs::write(bundle.join("app.wasm"), "app").unwrap();
         fs::write(bundle.join("icons/a.png"), "icon").unwrap();
         assert!(read(&bundle).is_none());
-        write(&bundle).unwrap();
-        let matches = || read(&bundle).unwrap().matches(&bundle);
+        BuildList::of("demo", &bundle)
+            .unwrap()
+            .save(&bundle)
+            .unwrap();
+        let matches = || read(&bundle).unwrap().matches("demo", &bundle);
         assert!(matches());
+        assert!(!read(&bundle).unwrap().matches("other", &bundle));
 
         // The signature's record becomes part of the list, with its bytes.
         fs::write(bundle.join("record.json"), "record").unwrap();
@@ -158,12 +208,36 @@ mod tests {
         assert!(matches());
         #[cfg(unix)]
         {
+            use std::os::unix::fs::symlink;
+            let link = temp.path().join("link");
+            symlink(&bundle, &link).unwrap();
+            assert!(!read(&bundle).unwrap().matches("demo", &link));
             fs::remove_file(bundle.join("app.wasm")).unwrap();
             fs::write(temp.path().join("app"), "app").unwrap();
-            std::os::unix::fs::symlink("../app", bundle.join("app.wasm")).unwrap();
+            symlink("../app", bundle.join("app.wasm")).unwrap();
             assert!(!matches());
         }
-        fs::write(temp.path().join("bundle.built.json"), "{}").unwrap();
-        assert!(read(&bundle).is_none());
+    }
+
+    #[test]
+    fn a_file_that_is_no_list_is_never_written_over() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        fs::write(bundle.join("app.wasm"), "app").unwrap();
+        let list = BuildList::of("demo", &bundle).unwrap();
+        let path = temp.path().join("bundle.built.json");
+        assert!(may_write(&bundle).unwrap());
+        for mine in ["{}", "my notes"] {
+            fs::write(&path, mine).unwrap();
+            assert!(!may_write(&bundle).unwrap());
+            assert!(list.save(&bundle).is_err());
+            assert!(add(&bundle, "record.json", b"record").is_ok());
+            assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+        }
+        fs::remove_file(&path).unwrap();
+        list.save(&bundle).unwrap();
+        list.save(&bundle).unwrap();
+        assert!(may_write(&bundle).unwrap());
     }
 }

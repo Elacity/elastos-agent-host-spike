@@ -38,27 +38,41 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Put the finished bundle in place and write its list. A folder that has the
-/// name already moves aside first. It is deleted only at the end, and only when
-/// it is exactly what an earlier build and signature made.
-fn publish(staging: tempfile::TempDir, dest: &Path) -> anyhow::Result<()> {
-    let list = build_list::read(dest);
-    let aside = match dest.try_exists()? {
-        true => Some(free_name(dest)?),
-        false => None,
+/// Put the finished bundle in place and write its list, which describes the
+/// private work folder. With `replace`, a folder that has the name moves aside
+/// first. It is deleted only at the end, and only when it is exactly what an
+/// earlier build and signature of this app made.
+fn publish(
+    staging: tempfile::TempDir,
+    dest: &Path,
+    app: &str,
+    replace: bool,
+) -> anyhow::Result<()> {
+    let list = build_list::BuildList::of(app, staging.path())?;
+    let earlier = build_list::read(dest);
+    let aside = match std::fs::symlink_metadata(dest) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+        Ok(meta) if replace && meta.is_dir() => Some(free_name(dest)?),
+        Ok(_) => anyhow::bail!(
+            "{} appeared while this app was built; it is left as it is",
+            dest.display()
+        ),
     };
     if let Some(aside) = &aside {
         std::fs::rename(dest, aside)?;
     }
+    // A folder that is not empty is never replaced by a rename, so a build that
+    // got the name a moment ago stays.
     if let Err(error) = std::fs::rename(staging.path(), dest) {
         return Err(put_back(&staging.keep(), aside.as_deref(), dest, error));
     }
     let _ = staging.keep();
-    build_list::write(dest)?;
+    list.save(dest)?;
     let Some(aside) = aside else {
         return Ok(());
     };
-    if list.is_some_and(|list| list.matches(&aside)) {
+    if earlier.is_some_and(|earlier| earlier.matches(app, &aside)) {
         std::fs::remove_dir_all(&aside)?;
     } else {
         eprintln!(
@@ -91,9 +105,8 @@ fn free_name(dest: &Path) -> anyhow::Result<PathBuf> {
 /// says where.
 fn put_back(new: &Path, aside: Option<&Path>, dest: &Path, error: std::io::Error) -> anyhow::Error {
     let earlier = match aside {
-        Some(aside) if std::fs::rename(aside, dest).is_ok() => dest,
-        Some(aside) => aside,
-        None => return error.into(),
+        Some(aside) if std::fs::rename(aside, dest).is_err() => aside,
+        _ => dest,
     };
     anyhow::anyhow!(
         "cannot put the new build at {}: {error}. The earlier one is at {}, the new one at {}",
@@ -111,7 +124,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     }
     let (manifest, bytes) = checked_entry(&dir)?;
     // Check before Cargo and again at assembly in case the path changed.
-    bundle_place(&dir, &out, options.replace)?;
+    bundle_place(&dir, &out, &manifest.name, options.replace)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
     let component = build_component(&dir)?;
@@ -311,30 +324,40 @@ fn checked_bundle_path(dir: &Path, out: &Path) -> anyhow::Result<(PathBuf, PathB
 
 /// The checked place for the bundle. It is free, or `replace` may use it: the
 /// project's own `dist/bundle`, or a folder that is exactly an earlier build.
-fn bundle_place(dir: &Path, out: &Path, replace: bool) -> anyhow::Result<(PathBuf, PathBuf)> {
+fn bundle_place(
+    dir: &Path,
+    out: &Path,
+    app: &str,
+    replace: bool,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
     let (root, relative) = checked_bundle_path(dir, out)?;
     let dest = root.join(&relative);
-    if !dest.try_exists()? {
-        return Ok((root, relative));
-    }
+    anyhow::ensure!(
+        build_list::may_write(&dest)?,
+        "{} is not a list that a build wrote; the build needs that name",
+        build_list::list_path(&dest)?.display()
+    );
+    let meta = match std::fs::symlink_metadata(&dest) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((root, relative)),
+        meta => meta?,
+    };
     if !replace {
         anyhow::bail!(
             "bundle directory {} already exists; add --replace to build this app again",
             out.display()
         );
     }
-    let is_folder = std::fs::symlink_metadata(&dest)?.is_dir();
-    let built = || build_list::read(&dest).is_some_and(|list| list.matches(&dest));
+    let built = || build_list::read(&dest).is_some_and(|list| list.matches(app, &dest));
     anyhow::ensure!(
-        is_folder && (dest == dir.join("dist/bundle") || built()),
-        "{} is not what a build made there, so --replace leaves it as it is",
+        meta.is_dir() && (dest == dir.join("dist/bundle") || built()),
+        "{} is not what a build of this app made there, so --replace leaves it as it is",
         out.display()
     );
     Ok((root, relative))
 }
 
-fn bundle_destination(dir: &Path, out: &Path, replace: bool) -> anyhow::Result<PathBuf> {
-    let (root, relative) = bundle_place(dir, out, replace)?;
+fn bundle_destination(dir: &Path, out: &Path, app: &str, replace: bool) -> anyhow::Result<PathBuf> {
+    let (root, relative) = bundle_place(dir, out, app, replace)?;
     create_missing_parents(&root, &relative, "bundle destination")?;
     Ok(root.join(relative))
 }
@@ -351,7 +374,7 @@ fn assemble_clean_bundle(
     use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
     use std::io::{Read, Write};
 
-    let dest = bundle_destination(dir, out_dir, replace)?;
+    let dest = bundle_destination(dir, out_dir, &manifest.name, replace)?;
     let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
     let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
     for (path, bytes) in [
@@ -379,7 +402,7 @@ fn assemble_clean_bundle(
         }
     }
     let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
-    publish(staging, &dest)?;
+    publish(staging, &dest, &manifest.name, replace)?;
     Ok(cid)
 }
 
@@ -1628,7 +1651,11 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                 fs::read_to_string(kept(2).join("capsule.json")).unwrap(),
                 "mine"
             );
-            fs::remove_file(dist.join("bundle.built.json")).unwrap();
+            let list = dist.join("bundle.built.json");
+            fs::write(&list, "my notes").unwrap();
+            build(true).unwrap_err();
+            assert_eq!(fs::read_to_string(&list).unwrap(), "my notes");
+            fs::remove_file(&list).unwrap();
             build(true).unwrap();
             assert!(kept(3).join("capsule.json").is_file());
 
@@ -1655,6 +1682,134 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             assert!(out.join("capsule.json").is_file());
             assert!(!kept(4).exists());
         });
+    }
+
+    /// Every state of the bundle's name and of its list's name, with and without
+    /// `--replace`: whatever a build cannot prove to be its own stays on disk.
+    #[test]
+    fn a_build_takes_away_only_what_a_build_of_this_app_made() {
+        use super::build_list::{list_path, BuildList};
+        use std::fs;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Found {
+            Nothing,
+            Mine,
+            MineChanged,
+            AnotherApps,
+            /// It appears after the checks and before the last step.
+            SecondBuild,
+            Link,
+            NoList,
+            NotesInsteadOfList,
+        }
+        use Found::*;
+        // The bytes a person would miss, at `root` or in any folder below it.
+        fn holds(root: &Path, text: &str) -> bool {
+            fs::read_dir(root).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                match path.is_dir() && !path.is_symlink() {
+                    true => holds(&path, text),
+                    false => fs::read_to_string(&path).is_ok_and(|now| now == text),
+                }
+            })
+        }
+        for (found, plain, replaced, kept) in [
+            // What was there; does a build work without and with --replace; and
+            // does the old folder stay as bundle.kept-1 then.
+            (Nothing, true, true, false),
+            (Mine, false, true, false),
+            (MineChanged, false, true, true),
+            (AnotherApps, false, true, true),
+            (SecondBuild, false, false, false),
+            (Link, false, false, false),
+            (NoList, false, true, true),
+            (NotesInsteadOfList, false, false, false),
+        ] {
+            for own_place in [true, false] {
+                for replace in [false, true] {
+                    let case = format!("{found:?} own place {own_place} replace {replace}");
+                    let temp = tempfile::tempdir().unwrap();
+                    let root = temp.path().canonicalize().unwrap();
+                    let dir = root.join("project");
+                    let dist = if own_place {
+                        dir.join("dist")
+                    } else {
+                        root.join("elsewhere")
+                    };
+                    let dest = dist.join("bundle");
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::create_dir_all(&dist).unwrap();
+                    let put = |text: &str| {
+                        fs::create_dir(&dest).unwrap();
+                        fs::write(dest.join("app"), text).unwrap();
+                    };
+                    let list = |app| BuildList::of(app, &dest).unwrap().save(&dest).unwrap();
+                    match found {
+                        Nothing | SecondBuild => {}
+                        Link => {
+                            fs::create_dir(root.join("target")).unwrap();
+                            fs::write(root.join("target/app"), "earlier").unwrap();
+                            #[cfg(unix)]
+                            std::os::unix::fs::symlink(root.join("target"), &dest).unwrap();
+                            #[cfg(not(unix))]
+                            continue;
+                        }
+                        _ => put("earlier"),
+                    }
+                    match found {
+                        Mine => list("demo"),
+                        MineChanged => {
+                            list("demo");
+                            fs::write(dest.join("mine"), "added").unwrap();
+                        }
+                        AnotherApps => list("other"),
+                        NotesInsteadOfList => {
+                            fs::write(list_path(&dest).unwrap(), "my notes").unwrap()
+                        }
+                        _ => {}
+                    }
+                    let staging = tempfile::tempdir_in(&dist).unwrap();
+                    fs::write(staging.path().join("app"), "new").unwrap();
+                    let built = super::bundle_place(&dir, &dest, "demo", replace).and_then(|_| {
+                        if found == SecondBuild {
+                            put("second");
+                        }
+                        super::publish(staging, &dest, "demo", replace)
+                    });
+                    // Outside the project only an unchanged build of this app may go.
+                    let works = match (replace, own_place) {
+                        (false, _) => plain,
+                        (true, true) => replaced || found == SecondBuild,
+                        (true, false) => matches!(found, Nothing | Mine | SecondBuild),
+                    };
+                    assert_eq!(built.is_ok(), works, "{case}: {built:?}");
+                    if works {
+                        assert_eq!(
+                            fs::read_to_string(dest.join("app")).unwrap(),
+                            "new",
+                            "{case}"
+                        );
+                        let list = super::build_list::read(&dest).unwrap();
+                        assert!(list.matches("demo", &dest), "{case}");
+                    }
+                    let aside = dist.join("bundle.kept-1").exists();
+                    let expected = works && replace && (kept || found == SecondBuild);
+                    assert_eq!(aside, expected, "{case}");
+                    if !matches!(found, Nothing | SecondBuild) {
+                        // Only a proven build of this app is gone, and only after it worked.
+                        let gone = found == Mine && works;
+                        assert_eq!(holds(&root, "earlier"), !gone, "{case}");
+                    }
+                    for (state, text) in [
+                        (MineChanged, "added"),
+                        (SecondBuild, "second"),
+                        (NotesInsteadOfList, "my notes"),
+                    ] {
+                        assert!(found != state || holds(&root, text), "{case}: lost {text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1688,10 +1843,10 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             std::fs::create_dir(&source).unwrap();
             let dir = source.canonicalize().unwrap();
             assert_eq!(
-                super::bundle_destination(&dir, &root.join("out"), false).unwrap(),
+                super::bundle_destination(&dir, &root.join("out"), "app", false).unwrap(),
                 root.canonicalize().unwrap().join("out")
             );
-            assert!(super::bundle_destination(&dir, &source.join("out"), false).is_err());
+            assert!(super::bundle_destination(&dir, &source.join("out"), "app", false).is_err());
         }
     }
 
@@ -1723,7 +1878,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
         let link = root.join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         for out in [&dir, &dir.join("src/out"), &link, &link.join("missing/out")] {
-            assert!(super::bundle_destination(&dir, out, false).is_err());
+            assert!(super::bundle_destination(&dir, out, "app", false).is_err());
         }
         assert!(!dir.join("src").exists());
         assert!(!root.join("missing").exists());

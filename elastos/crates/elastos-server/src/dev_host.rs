@@ -91,32 +91,86 @@ const STORE_PREFIX: &str = "elastos-preview-";
 /// Holds the full name of the store it lies in, with that store's random part.
 const STORE_MARK: &str = ".elastos-preview-store";
 
-/// A new temporary store, named after this process. It first removes the stores
-/// that previews made and left when they were killed.
-fn preview_store(root: &std::path::Path) -> std::io::Result<tempfile::TempDir> {
-    #[cfg(unix)]
-    for entry in std::fs::read_dir(root)?.flatten() {
-        if is_left_store(&entry) {
-            let _ = std::fs::remove_dir_all(entry.path());
+/// The preview's temporary store. It is deleted only while the folder at its
+/// place still carries its own mark.
+struct PreviewStore(Option<tempfile::TempDir>);
+
+impl PreviewStore {
+    /// A new store, named after this process. It first removes the stores that
+    /// previews made and left when they were killed.
+    fn new(root: &std::path::Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        for entry in std::fs::read_dir(root)?.flatten() {
+            if is_left_store(&entry) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
+        let store = tempfile::Builder::new()
+            .prefix(&format!("{STORE_PREFIX}{}-", std::process::id()))
+            .rand_bytes(24)
+            .tempdir_in(root)?;
+        let name = store.path().file_name().unwrap_or_default();
+        std::fs::write(store.path().join(STORE_MARK), name.as_encoded_bytes())?;
+        Ok(Self(Some(store)))
     }
-    let store = tempfile::Builder::new()
-        .prefix(&format!("{STORE_PREFIX}{}-", std::process::id()))
-        .rand_bytes(24)
-        .tempdir_in(root)?;
-    let name = store.path().file_name().unwrap_or_default();
-    std::fs::write(store.path().join(STORE_MARK), name.as_encoded_bytes())?;
-    Ok(store)
+
+    fn path(&self) -> &std::path::Path {
+        self.0.as_ref().expect("an open store").path()
+    }
+
+    fn close(mut self) -> std::io::Result<()> {
+        self.end()
+    }
+
+    fn end(&mut self) -> std::io::Result<()> {
+        let Some(store) = self.0.take() else {
+            return Ok(());
+        };
+        if carries_own_mark(store.path()) {
+            return store.close();
+        }
+        let path = store.keep();
+        Err(std::io::Error::other(format!(
+            "{} is no longer this preview's folder, so it was not deleted",
+            path.display()
+        )))
+    }
 }
 
-/// A preview made this folder, and that preview's process is gone.
+impl Drop for PreviewStore {
+    fn drop(&mut self) {
+        let _ = self.end();
+    }
+}
+
+/// The folder itself, not what a link points to, holds the mark with its name.
+fn carries_own_mark(folder: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut mark = Vec::new();
+        let file = options.open(folder.join(STORE_MARK))?;
+        file.take(256).read_to_end(&mut mark)?;
+        Ok(mark)
+    };
+    let is_folder = std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir());
+    let name = folder.file_name().unwrap_or_default();
+    is_folder && read().is_ok_and(|mark| mark == name.as_encoded_bytes())
+}
+
+/// A preview of this person made this folder, and its process is gone.
 #[cfg(unix)]
 fn is_left_store(entry: &std::fs::DirEntry) -> bool {
     use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     let name = entry.file_name();
-    let Some(pid) = name
+    let owner = name
         .to_str()
         .and_then(|name| {
             name.strip_prefix(STORE_PREFIX)?
@@ -125,25 +179,11 @@ fn is_left_store(entry: &std::fs::DirEntry) -> bool {
                 .parse()
                 .ok()
         })
-        .filter(|pid: &i32| *pid > 0)
-    else {
-        return false;
-    };
-    // The entry itself, not what a link points to.
-    let mine = entry
-        .metadata()
-        .is_ok_and(|meta| meta.is_dir() && meta.uid() == nix::unistd::getuid().as_raw());
-    let marked = || -> std::io::Result<bool> {
-        let mut mark = Vec::new();
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(entry.path().join(STORE_MARK))?
-            .take(256)
-            .read_to_end(&mut mark)?;
-        Ok(mark == name.as_encoded_bytes())
-    };
-    mine && marked().unwrap_or(false) && kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH)
+        .filter(|pid: &i32| *pid > 0);
+    let uid = nix::unistd::getuid().as_raw();
+    owner.is_some_and(|pid| kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH))
+        && entry.metadata().is_ok_and(|meta| meta.uid() == uid)
+        && carries_own_mark(&entry.path())
 }
 
 impl DevHost {
@@ -172,7 +212,7 @@ impl DevHost {
         loader: Result<dev_loader::EmbeddedLoaderReceipt, String>,
     ) -> anyhow::Result<Self> {
         let loader = loader.map_err(anyhow::Error::msg)?;
-        let store = preview_store(&std::env::temp_dir())?;
+        let store = PreviewStore::new(&std::env::temp_dir())?;
         let dir = store.path();
         anyhow::ensure!(
             runtime::shared_home_bundle_and_trust_dir(dir) == dir,
@@ -436,13 +476,24 @@ mod tests {
         // A person's folder, a copy of a store, and a store that is in use.
         let own = folder(&name("notes"), None);
         let copy = folder(&name("b"), Some(&name("a")));
-        let live = preview_store(root.path()).unwrap();
+        let live = PreviewStore::new(root.path()).unwrap();
         assert!(!gone.exists());
         let linked = root.path().join(name("c"));
         std::os::unix::fs::symlink(live.path(), &linked).unwrap();
-        let next = preview_store(root.path()).unwrap();
+        let next = PreviewStore::new(root.path()).unwrap();
         assert!(own.join("mine").is_file() && copy.join("mine").is_file());
         assert!(live.path().is_dir() && next.path().is_dir() && linked.exists());
+
+        // Another folder at the store's place is not the preview's to delete.
+        let place = next.path().to_owned();
+        fs::rename(&place, root.path().join("moved")).unwrap();
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join("mine"), "x").unwrap();
+        next.close().unwrap_err();
+        assert!(place.join("mine").is_file());
+        let place = live.path().to_owned();
+        drop(live);
+        assert!(!place.exists());
     }
 
     #[test]
