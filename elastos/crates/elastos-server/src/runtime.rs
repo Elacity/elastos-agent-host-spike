@@ -522,7 +522,9 @@ enum LaunchMode {
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
     /// The activation's stop owns these identities until the watcher ends it.
-    DetachedBundle(BundleMembers, Option<PathBuf>),
+    /// The last field says whether Home listed the app as installed when this
+    /// start was admitted. A folder start is not checked against the list.
+    DetachedBundle(BundleMembers, Option<PathBuf>, Option<bool>),
 }
 
 impl LaunchMode {
@@ -5373,7 +5375,7 @@ impl Runtime {
         let mode = if members.is_empty() || !handle.manifest.is_component_capsule() {
             mode
         } else if detached {
-            LaunchMode::DetachedBundle(members.into(), folder_data_dir)
+            LaunchMode::DetachedBundle(members.into(), folder_data_dir, None)
         } else {
             LaunchMode::Bounded(members.into(), folder_data_dir)
         };
@@ -6014,6 +6016,7 @@ impl Runtime {
                 tracing::warn!(%error, "Could not read the installed apps");
                 BundleRefusal::StartFailed("installed app list unavailable".into())
             })?;
+        let listed = active.is_some();
         if active.is_some_and(|active| active != starts.cid().to_string()) {
             return Err(BundleRefusal::NotActiveVersion);
         }
@@ -6044,7 +6047,7 @@ impl Runtime {
             Vec::new(),
             Some(principal.into_bridge_principal_string()),
             None,
-            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf())),
+            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),
         );
         started.await?;
         Ok((handle, accepted))
@@ -6053,7 +6056,7 @@ impl Runtime {
     /// Writes the revocation for an ended activation whose first settle did
     /// not save, or for a selected id whose row is already gone. The
     /// activation stop is removed only after that write succeeds.
-    async fn persist_unsettled_revocation(&self, id: &str) -> anyhow::Result<()> {
+    async fn persist_unsettled_revocation(&self, id: &str, reason: &str) -> anyhow::Result<()> {
         let unlisted = {
             let stops = self
                 .activation_stops
@@ -6082,7 +6085,7 @@ impl Runtime {
             settle_instance_authority(
                 authority.as_ref(),
                 id,
-                "revoked",
+                reason,
                 Some(host.as_ref()),
                 guests.map(Arc::as_ref),
             )
@@ -6215,10 +6218,10 @@ impl Runtime {
             let persisted = match result {
                 Ok(Some(row)) if row.ended_at.is_some() && row.authority_settled => Ok(()),
                 Ok(Some(row)) if row.ended_at.is_some() => {
-                    self.persist_unsettled_revocation(&row.id).await
+                    self.persist_unsettled_revocation(&row.id, reason).await
                 }
                 Ok(Some(_)) => Err(anyhow::anyhow!("{reason} capsule did not stop cleanly")),
-                Ok(None) => self.persist_unsettled_revocation(id).await,
+                Ok(None) => self.persist_unsettled_revocation(id, reason).await,
                 Err(error) => Err(error.into()),
             };
             if let Err(error) = persisted {
@@ -6744,11 +6747,10 @@ impl Runtime {
         // The agent id, copied before the token moves into the watcher.
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
-        let (members, data_dir) = match mode {
-            LaunchMode::DetachedBundle(members, dir) | LaunchMode::Bounded(members, dir) => {
-                (members, dir)
-            }
-            LaunchMode::Detached => (Arc::default(), None),
+        let (members, data_dir, listed) = match mode {
+            LaunchMode::DetachedBundle(members, dir, listed) => (members, dir, listed),
+            LaunchMode::Bounded(members, dir) => (members, dir, None),
+            LaunchMode::Detached => (Arc::default(), None, None),
         };
         let bundle_cid = members.first().map(|(cid, _)| cid.clone());
         let held = detached_component.as_ref().map(|component| {
@@ -6783,6 +6785,10 @@ impl Runtime {
             let _version_guard = match version_turn.as_ref() {
                 Some(turn) => {
                     let guard = turn.lock().await;
+                    // Loading took time. An update or a removal in between
+                    // decides, so an old version cannot close the new one.
+                    self.recheck_active_version(handle, &members, data_dir.as_deref(), listed)
+                        .map_err(StartFailure::Bundle)?;
                     self.replace_other_app_version(handle, principal_id.as_deref(), &members)
                         .await?;
                     Some(guard)
@@ -6819,10 +6825,18 @@ impl Runtime {
                     .as_ref()
                     .map(|run| run.data_dir.as_path())
                     .or(data_dir.as_deref());
-                if let Err(refusal) = self.recheck_launch_members(&held.stop.members, dir) {
+                let checked = self
+                    .recheck_launch_members(&held.stop.members, dir)
+                    .and_then(|()| {
+                        // A removal stops what it can see. One that ran before
+                        // this row was there has already emptied the list.
+                        self.recheck_active_version(handle, &held.stop.members, dir, listed)
+                    });
+                if let Err(refusal) = checked {
                     drop(register_hold);
                     let cause = match &refusal {
                         BundleRefusal::Revoked { .. } => "revoked",
+                        BundleRefusal::NotActiveVersion => "not the active version",
                         _ => "revocation store unreadable",
                     };
                     held.finish_instance(CAPSULE_STOPPED, cause, true).await;
@@ -6863,6 +6877,44 @@ impl Runtime {
         let start = provider.start(handle).await;
         self.release_launch_context(&handle.id).await;
         start.map_err(StartFailure::from)
+    }
+
+    /// The installed list, read again after the load. `listed` is what it said
+    /// at admission: an app that was on it and is gone was removed since.
+    fn recheck_active_version(
+        &self,
+        handle: &CapsuleHandle,
+        members: &[(String, String)],
+        data_dir: Option<&Path>,
+        listed: Option<bool>,
+    ) -> std::result::Result<(), BundleRefusal> {
+        let (Some(listed), Some(dir), Some((cid, signer))) = (listed, data_dir, members.first())
+        else {
+            return Ok(());
+        };
+        match crate::app_install::active_version(dir, signer, &handle.manifest.name) {
+            Ok(Some(active)) if active == *cid => Ok(()),
+            Ok(None) if !listed => Ok(()),
+            Ok(_) => Err(BundleRefusal::NotActiveVersion),
+            Err(error) => {
+                tracing::warn!(%error, "Could not read the installed apps");
+                Err(BundleRefusal::StartFailed(
+                    "installed app list unavailable".into(),
+                ))
+            }
+        }
+    }
+
+    /// Hold an app's turn, so a test can change the list under a waiting start.
+    #[cfg(test)]
+    pub(crate) fn app_turn_for_test(
+        &self,
+        handle: &CapsuleHandle,
+        principal: &str,
+        signer: &str,
+    ) -> LaunchTurn {
+        self.app_version_turn(handle, Some(principal), &[(String::new(), signer.into())])
+            .expect("a signed app has a turn")
     }
 
     fn recheck_launch_members(

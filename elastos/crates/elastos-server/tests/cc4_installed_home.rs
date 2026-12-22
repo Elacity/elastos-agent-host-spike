@@ -636,7 +636,19 @@ async fn launch_ok(origin: &str, dir: &Path, app: &str, cid: &str) -> Result<Str
     ensure!(status == 200, "launch {status} {body}");
     let id = body["capsule_id"].as_str().context("capsule id")?;
     ensure!(!id.is_empty(), "{body}");
-    ensure!(runtime_capsule(dir, cid, "running").await? == id, "{body}");
+    // The same version may be open twice, so look for this one by its id.
+    let start = Instant::now();
+    while !runtime_rows(dir)
+        .await?
+        .iter()
+        .any(|row| row["id"] == id && row["bundle_cid"] == cid && row["status"] == "running")
+    {
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "not running: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(id.to_string())
 }
 
@@ -649,10 +661,14 @@ async fn frame(origin: &str, dir: &Path, id: &str) -> Result<Value> {
 }
 
 async fn shows_text(origin: &str, dir: &Path, id: &str) -> Result<()> {
+    shows(origin, dir, id, "v2-resident!").await
+}
+
+async fn shows(origin: &str, dir: &Path, id: &str, text: &str) -> Result<()> {
     let start = Instant::now();
     loop {
         let body = frame(origin, dir, id).await?;
-        if body["nodes"].to_string().contains("v2-resident!") {
+        if body["nodes"].to_string().contains(text) {
             return Ok(());
         }
         ensure!(
@@ -834,6 +850,16 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
         "{published}"
     );
     let live = launch_ok(&origin, &lab.dir, "notes-app", &updated.active_cid).await?;
+    let (_, catalog) = owner(&origin, &lab.dir, "home", "/api/capsules/catalog", None).await?;
+    let shown = catalog["capsules"]
+        .as_array()
+        .and_then(|apps| apps.iter().find(|app| app["name"] == "notes-app"));
+    ensure!(
+        shown.is_some_and(|app| app["version"] == "0.2.0"
+            && app["active_cid"] == updated.active_cid.as_str()
+            && app["launchable"] == true),
+        "Home shows another version: {shown:?}"
+    );
     shows_text(&origin, &lab.dir, &live).await?;
     let rows = runtime_rows(&lab.dir).await?;
     let old = rows.iter().find(|row| row["id"] == id.as_str());
@@ -1014,7 +1040,15 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
         status == 200 && body["saved_state"] == "deleted",
         "{status} {body}"
     );
-    ensure!(check_draft(dir).is_err(), "the draft was not deleted");
+    let session = auth::load_active_session_grant(dir, "auth:notes-owner", auth::now_ts())?;
+    let person = auth::load_principal_for_proof_binding(dir, &session.proof_binding_id)?;
+    let draft = format!("{}/.AppData/notes-app/state.json", person.localhost_root);
+    let draft = elastos_common::localhost::rooted_localhost_fs_path(dir, &draft).context("path")?;
+    ensure!(
+        fs::symlink_metadata(&draft).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "the draft is still at {}",
+        draft.display()
+    );
     install_ok(&origin, dir, &wide).await?;
 
     // Withdrawing a pinned helper blocks the app that pins it. An older
@@ -1066,6 +1100,90 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
         status == 403 && body["error"] == "bundle_revoked",
         "{status} {body}"
     );
+    Ok(())
+}
+
+/// The version of the notes app that saves its note, or the one that shows it.
+fn saving_app(dir: &Path, version: &str, saves: bool) -> Result<PathBuf> {
+    let ask = json!({"asks":[{"resource":"localhost://Users/self/.AppData/notes-app/*",
+        "actions":["read","write"]}]});
+    let folder = app_folder(dir, "notes-app", version, ask)?;
+    let source = include_str!("../../../tests/fixtures/components/v2-notes.wat");
+    let shows = source.replace(
+        "(global $save i32 (i32.const 1))",
+        "(global $save i32 (i32.const 0))",
+    );
+    ensure!(shows != source, "the fixture was not patched");
+    let source = if saves { source } else { &shows };
+    fs::write(folder.join("app.component.wasm"), wat::parse_str(source)?)?;
+    Ok(folder)
+}
+
+/// Wait for the app's request in Inbox. Returns the action that allows it.
+async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
+    let start = Instant::now();
+    loop {
+        let (status, body) = owner(origin, dir, "inbox", "/api/apps/inbox/summary", None).await?;
+        ensure!(status == 200, "inbox {status} {body}");
+        let entries = body["notifications"]["entries"]
+            .as_array()
+            .context("Inbox entries")?;
+        let card = entries.iter().find(|entry| {
+            let text = entry["body"].as_str().unwrap_or_default();
+            text.contains(".AppData/notes-app/note.txt") && text.contains(action)
+        });
+        if let Some(id) = card.and_then(|card| card["action_ref"]["action_id"].as_str()) {
+            return Ok(id.to_string());
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "no {action} request: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn allow(origin: &str, dir: &Path, action: &str) -> Result<()> {
+    let id = app_request(origin, dir, action).await?;
+    let body = json!({"action_id": id});
+    let (status, body) = owner(origin, dir, "inbox", "/api/apps/inbox/actions", Some(body)).await?;
+    ensure!(status == 200, "allow {action}: {status} {body}");
+    Ok(())
+}
+
+/// The app itself saves a note, and its next version shows that note. Each
+/// version asks the owner in Inbox before it touches the note.
+#[tokio::test]
+async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
+    let lab = lab().await?;
+    let dir = &lab.dir;
+    let gateway = start_gateway(lab.consumer_home.path(), dir)?;
+    let origin = bind_url(&gateway);
+    let _check = save_protected_draft(&origin, dir).await?;
+    let first = lab.stage(&saving_app(&lab.remote, "0.4.0", true)?)?;
+    install_ok(&origin, dir, &first).await?;
+    let id = launch_ok(&origin, dir, "notes-app", &first).await?;
+    allow(&origin, dir, "write").await?;
+    shows(&origin, dir, &id, "saved").await?;
+
+    // The note sits in the owner's own folder and only they can open it.
+    let session = auth::load_active_session_grant(dir, "auth:notes-owner", auth::now_ts())?;
+    let person = auth::load_principal_for_proof_binding(dir, &session.proof_binding_id)?;
+    let uri = format!("{}/.AppData/notes-app/note.txt", person.localhost_root);
+    let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).context("note")?;
+    let sealed = fs::read(&path)?;
+    ensure!(!sealed.windows(10).any(|bytes| bytes == b"first note"));
+
+    let next = lab.publish(&saving_app(&lab.remote, "0.5.0", false)?)?;
+    lab.refresh(2)?;
+    ensure!(
+        lab.active()? == next,
+        "the update waits though it asks for nothing new"
+    );
+    let id = launch_ok(&origin, dir, "notes-app", &next).await?;
+    allow(&origin, dir, "read").await?;
+    shows(&origin, dir, &id, "first note").await?;
+    ensure!(fs::read(&path)? == sealed, "showing the note changed it");
     Ok(())
 }
 

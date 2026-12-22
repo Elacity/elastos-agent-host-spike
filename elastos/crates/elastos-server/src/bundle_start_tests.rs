@@ -2432,7 +2432,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let detached =
         "self.start_loaded(\n            component,\n            &mut handle,\n            \
                     Vec::new(),\n            Some(principal.into_bridge_principal_string()),\n            \
-                    None,\n            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf())),\n        )";
+                    None,\n            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),\n        )";
     assert_eq!(resident.matches(detached).count(), 1);
     // One capsule is loaded, from the walked bytes and the judged manifest:
     // sealed when that manifest has no asks on the bounded path, unsealed on
@@ -2446,6 +2446,11 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let name_gate = "if reserved_resident_name(name) || installed.contains(name)";
     assert!(resident.find("starts.manifest().name").unwrap() < resident.find(name_gate).unwrap());
     assert!(resident.find(name_gate).unwrap() < resident.find(".load_admitted(").unwrap());
+    // The installed list decides before the load, and its answer goes along
+    // with the start, which reads the list again under the app's turn.
+    let list_gate = "return Err(BundleRefusal::NotActiveVersion);";
+    assert_eq!(resident.matches(list_gate).count(), 1);
+    assert!(resident.find(list_gate).unwrap() < resident.find(".load_admitted(").unwrap());
     let load = "let (manifest, bytes) = starts.into_component();\n        \
                 let loaded = match manifest.asks.is_empty() {\n            \
                 true => component.load_admitted_sealed(bytes, manifest).await,\n            \
@@ -13688,6 +13693,10 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
         "(memory (export \"memory\") 1)",
         "(memory (export \"memory\") 2049)",
     );
+    let stops_early = resident.replace(
+        "(memory (export \"memory\") 1)",
+        "(memory (export \"memory\") 1) (func $boom unreachable) (start $boom)",
+    );
     let fits = resident.replace(
         "(memory (export \"memory\") 1)",
         "(memory (export \"memory\") 2000)",
@@ -13695,6 +13704,7 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
     for (version, source, opens) in [
         ("0.2.0", no_call, false),
         ("0.3.0", too_big, false),
+        ("0.3.5", stops_early, false),
         ("0.4.0", fits, true),
     ] {
         assert_ne!(source, resident, "{version} fixture was not patched");
@@ -13732,6 +13742,55 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
         let (running, _) = start(old.clone()).await?;
         wait_capsule_running(&home.runtime, running.id.as_str()).await;
         home.runtime.stop_capsule_by_id(running.id.as_str()).await?;
+    }
+    Ok(())
+}
+
+/// A start that was admitted before an update or a removal, and is still
+/// loading, reads the list again. It must not close the newer version or open
+/// an app that is gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<()> {
+    use crate::app_install::{install_or_update_staged_app, take_installed_app};
+    let publisher = key(164);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let did = did(&publisher.verifying_key());
+    let person = "person:local:notes";
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let new = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
+    install_or_update_staged_app(&home.runtime, &data, &old).await?;
+    let start = |cid: &str| {
+        let (runtime, data, cid) = (home.runtime.clone(), data.clone(), cid.to_owned());
+        async move {
+            let who = Some(crate::resource_bridge::BridgePrincipal::for_test(person));
+            runtime.start_resident_by_bundle(&data, &cid, who).await
+        }
+    };
+    let (first, _) = start(&old).await?;
+    home.runtime.stop_capsule_by_id(first.id.as_str()).await?;
+    let turn = home.runtime.app_turn_for_test(&first, person, &did);
+    for (cid, removed) in [(&old, false), (&new, true)] {
+        let held = turn.clone().lock_owned().await;
+        let waiting = Arc::strong_count(&turn);
+        let slow = tokio::spawn(start(cid));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while Arc::strong_count(&turn) == waiting {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        if removed {
+            take_installed_app(&data, &did, "notes-app")?;
+        } else {
+            install_or_update_staged_app(&home.runtime, &data, &new).await?;
+        }
+        drop(held);
+        let refused = slow.await?.unwrap_err();
+        assert_eq!(refused.code(), "bundle_not_active_version", "{refused}");
+        let rows = home.runtime.list_capsules().await;
+        assert!(rows.iter().all(|row| row.ended_at.is_some()), "{rows:?}");
     }
     Ok(())
 }

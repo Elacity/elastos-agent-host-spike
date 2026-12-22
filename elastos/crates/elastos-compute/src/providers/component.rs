@@ -2120,9 +2120,9 @@ impl ComponentProvider {
     }
 
     /// Whether the loader could open these Bus v2 bytes: they compile, link,
-    /// export the lifecycle call and fit the memory and table limits of a run.
-    /// The store has no fuel, so the first guest instruction ends the check
-    /// and none of the app's own code runs.
+    /// export the lifecycle call and finish opening within a run's memory,
+    /// table and fuel limits. The app's `run` is never called. A start function
+    /// it carries does run, as at every launch, but sealed: it reaches nothing.
     pub async fn check_v2_startable(bytes: Vec<u8>) -> Result<()> {
         if bytes.len() > COMPONENT_MAX_BYTES {
             return Err(ElastosError::Compute(format!(
@@ -2147,18 +2147,15 @@ impl ComponentProvider {
         state.sealed = true;
         let mut store = Store::new(&engine, state);
         store.limiter(|state| &mut state.guest_memory);
-        store.set_fuel(0).map_err(refused)?;
+        store
+            .set_fuel(super::fuel_bucket::V2_BUCKET_CAPACITY)
+            .map_err(refused)?;
         store.set_epoch_deadline(u64::from(u32::MAX));
-        match ready.instantiate_async(&mut store).await {
-            Ok(_) => Ok(()),
-            // Everything before the app's own start function was accepted.
-            Err(err)
-                if err.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(refused(err)),
-        }
+        ready
+            .instantiate_async(&mut store)
+            .await
+            .map(|_| ())
+            .map_err(refused)
     }
 
     fn instantiate_component(
