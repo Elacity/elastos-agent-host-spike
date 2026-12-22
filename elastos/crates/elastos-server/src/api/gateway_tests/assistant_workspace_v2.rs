@@ -324,7 +324,7 @@ mod component {
             // read (`home_lock_gateway::open_started_runtime`, called where
             // `runtime_control` starts the child). This process starts with an
             // empty vault, so open the parent with the fixture passphrase.
-            crate::HomeKeyVault::unlock_for_test(&parent).unwrap();
+            crate::auth::archive_custody::unlock_fixture(&parent);
             let child = crate::runtime_control::managed_home_child_data_dir(&parent);
             let ctx = bridge(&child, &principal);
             let initial = invoke(&ctx, "get", json!({})).await;

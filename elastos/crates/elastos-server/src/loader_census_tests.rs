@@ -2144,10 +2144,10 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     for bind in &binds {
         check_bind(&index, sources, bind);
     }
-    let signer = choose(&index, "run_signer", "elastos-server/src/runtime.rs").expect("run_signer");
+    let signer = choose(&index, "load_signer", "elastos-server/src/runtime.rs").expect("load_signer");
     assert!(
         !signer.contains("admit_closure_member("),
-        "run_signer now admits a pinned member; bind the row to that call"
+        "load_signer now admits a pinned member; bind the row to that call"
     );
 }
 
