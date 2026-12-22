@@ -44,6 +44,10 @@ class WorkerInstall(unittest.TestCase):
             self.assertEqual(child.returncode, expected, error + output)
             return error if expected else output
 
+    def test_a_command_that_hangs_is_ended_at_its_deadline(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.command("/bin/sleep", "2", timeout=1)
+
     def setup_cli(self, manifest, *args):
         return self.command(TARGET / "release/elastos", "setup", *args,
                             ELASTOS_COMPONENTS_MANIFEST=str(manifest))

@@ -328,22 +328,29 @@ async fn worker_refuses_empty_or_oversized_components_before_launch() {
     }
 }
 
+/// The live processes this one started, and those it has not reaped. One that is
+/// already ending (state E) is left out: `ps` lists a test helper of this
+/// program for a moment after it was waited for.
 pub(crate) fn children() -> std::collections::HashSet<u32> {
     let mut ps = Command::new("ps");
-    ps.args(["-axo", "pid=,ppid="])
+    ps.args(["-axo", "pid=,ppid=,stat="])
         .stdout(std::process::Stdio::piped());
     let probe = ps.spawn().unwrap();
     let id = probe.id();
     let output = probe.wait_with_output().unwrap();
     assert!(output.status.success());
-    let rows = String::from_utf8(output.stdout).unwrap();
-    rows.lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace().map(|s| s.parse::<u32>().unwrap());
-            let pid = fields.next()?;
-            (pid != id && fields.next()? == std::process::id()).then_some(pid)
-        })
-        .collect()
+    let mut found = std::collections::HashSet::new();
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [pid, parent, state] = fields[..] else {
+            panic!("a process line of three fields: {line:?}");
+        };
+        let (pid, parent): (u32, u32) = (pid.parse().unwrap(), parent.parse().unwrap());
+        if pid != id && parent == std::process::id() && !state.contains('E') {
+            found.insert(pid);
+        }
+    }
+    found
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -525,4 +532,72 @@ async fn an_app_that_needs_an_interface_the_worker_lacks_is_refused_by_name() {
     manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
     let error = provider.load_admitted(app, manifest).await.unwrap_err();
     assert!(error.to_string().contains(name), "{error}");
+}
+
+/// A signed Home starts the worker its release names, and no other. Each part
+/// of the release that is missing or not the publisher's refuses it. Only a
+/// development Home without any release goes on without one.
+#[tokio::test]
+async fn a_signed_home_refuses_the_worker_when_its_release_is_not_whole() {
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    admit(&data).unwrap();
+    let config = data.join("config.toml");
+    // This Home has no settings of its own, so it is not a development Home.
+    assert!(!config.exists());
+    for dev_mode in [false, true] {
+        if dev_mode {
+            fs::write(&config, "dev_mode = true\n").unwrap();
+        }
+        for path in [
+            publisher_release_head_path(&data),
+            publisher_release_manifest_path(&data),
+        ] {
+            let saved = fs::read(&path).unwrap();
+            let mut foreign: Value = serde_json::from_slice(&saved).unwrap();
+            foreign["signature"] = json!("0".repeat(128));
+            for damaged in [None, Some(b"{}".to_vec()), Some(foreign.to_string().into())] {
+                match &damaged {
+                    Some(bytes) => fs::write(&path, bytes).unwrap(),
+                    None => fs::remove_file(&path).unwrap(),
+                }
+                assert!(
+                    admit(&data).is_err(),
+                    "dev_mode {dev_mode}, {path:?}: {damaged:?}"
+                );
+            }
+            fs::write(&path, saved).unwrap();
+            admit(&data).unwrap();
+        }
+    }
+    fs::remove_file(&config).unwrap();
+    // A whole release of the same publisher that does not name the worker.
+    let components = data.join("components.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&components).unwrap()).unwrap();
+    manifest["external"] = json!({});
+    let manifest = manifest.to_string();
+    fs::write(&components, &manifest).unwrap();
+    let publisher = SigningKey::from_bytes(&[0x71; 32]);
+    let records =
+        crate::capsule_record::records_matching_components(manifest.as_bytes(), &publisher);
+    crate::installed_release::tests::sign_recorded_test_install(&data, Some(records));
+    assert!(admit(&data).is_err());
+}
+
+/// Home admits this app, and no compiler takes it: its one function returns
+/// nothing where it promised a number. The launch says so. It is not reported
+/// as started, and no row of it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_that_cannot_be_compiled_is_not_launched() {
+    let text = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+    let next = "(func $next (result i32)";
+    let broken = text.replacen(next, &format!("(func (result i32)) {next}"), 1);
+    assert_ne!(broken, text);
+    let bytes = wat::parse_str(&broken).unwrap();
+    let (runtime, _home, folder) = installed(true, bytes, worker_binary()).await;
+    let error = start(&runtime, &folder).await.unwrap_err().to_string();
+    assert!(error.contains("the app did not start"), "{error}");
+    assert!(error.contains("could not be compiled"), "{error}");
+    assert!(runtime.list_capsules().await.is_empty());
 }

@@ -1786,6 +1786,12 @@ impl ComponentProvider {
         Ok(bytes)
     }
 
+    /// Whether apps run in processes of their own. Then an app compiles when it
+    /// starts and not when it loads.
+    pub fn compiles_at_start(&self) -> bool {
+        self.worker_launcher.get().is_some()
+    }
+
     /// Compiles the bytes the caller already checked. The Runtime passes the
     /// same buffer its signature and import checks read, so a file replaced
     /// after those checks cannot change what runs.
@@ -3644,9 +3650,10 @@ impl ResidentLifecycle for ComponentProvider {
                 return Ok(activation);
             }
             return Err(ElastosError::Compute(match activation.ended().await {
-                ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message) => {
-                    message
+                ActivationOutcome::Trapped(_) => {
+                    "its program could not be compiled, or failed while it started".into()
                 }
+                ActivationOutcome::Limited(message) => message,
                 ActivationOutcome::Driver(cause) => cause.to_string(),
                 _ if is_v2 => STOPPED_DURING_START.into(),
                 _ => STOPPED_BEFORE_RUN.into(),
