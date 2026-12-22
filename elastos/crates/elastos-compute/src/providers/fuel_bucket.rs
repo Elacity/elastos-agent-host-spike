@@ -3,6 +3,8 @@
 //! 128 MiB of guest bytes copied into the host) is a separate budget: this
 //! bucket does not bound host allocation.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wasmtime::{ResourceLimiter, Result};
@@ -150,6 +152,26 @@ impl FuelBucket {
         self.open = false;
     }
 
+    /// Take fuel for one app part out of this balance. The app keeps at least
+    /// half, so a part it started cannot end the app itself. The caller has
+    /// just settled, and writes the smaller [`Self::lent`] to the store.
+    pub(crate) fn lend_part(&mut self, most: u64) -> u64 {
+        let part = (self.balance / 2).min(most);
+        self.balance -= part;
+        self.lent = self.balance;
+        part
+    }
+
+    /// Give back what a part did not burn. The app's next settle lends it.
+    pub(crate) fn return_part(&mut self, unspent: u64) {
+        self.balance = self.balance.saturating_add(unspent).min(self.capacity);
+    }
+
+    /// Charge host work that has no store at hand. The next settle lowers the loan.
+    pub(crate) fn charge_host(&mut self, units: u64) {
+        self.balance = self.balance.saturating_sub(units);
+    }
+
     #[cfg(test)]
     pub(crate) fn park(&mut self) {
         self.parked = true;
@@ -215,6 +237,21 @@ pub(crate) fn refill(elapsed: Duration, remainder: &mut u64) -> u64 {
 #[derive(Default)]
 pub(crate) struct GuestMemory {
     used: usize,
+    /// Memory held by this guest's running app parts. It comes out of the
+    /// same total and is returned when a part's store is gone.
+    parts: Arc<AtomicUsize>,
+}
+
+/// One running part's share of its app's memory. Dropping it returns the share.
+pub(crate) struct PartMemory {
+    parts: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for PartMemory {
+    fn drop(&mut self) {
+        self.parts.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 impl ResourceLimiter for GuestMemory {
@@ -247,11 +284,24 @@ impl GuestMemory {
         let Some(next) = self.used.checked_add(bytes) else {
             return Ok(false);
         };
-        if next > V2_GUEST_MEMORY {
+        if next > V2_GUEST_MEMORY.saturating_sub(self.parts.load(Ordering::Acquire)) {
             return Ok(false);
         }
         self.used = next;
         Ok(true)
+    }
+
+    /// Only the guest's own thread grows or reserves; other threads only return.
+    pub(crate) fn reserve_part(&mut self, bytes: usize) -> Option<PartMemory> {
+        let held = self.parts.load(Ordering::Acquire).checked_add(bytes)?;
+        if held.checked_add(self.used)? > V2_GUEST_MEMORY {
+            return None;
+        }
+        self.parts.fetch_add(bytes, Ordering::AcqRel);
+        Some(PartMemory {
+            parts: self.parts.clone(),
+            bytes,
+        })
     }
 }
 

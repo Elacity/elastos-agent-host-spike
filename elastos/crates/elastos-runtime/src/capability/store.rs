@@ -712,13 +712,14 @@ mod tests {
             fs::metadata(path.join("epoch")).unwrap().mode() & 0o777,
             0o600
         );
-        // A short hold by another writer is waited out.
+        // Another writer that holds the folder is waited for: nothing is saved until it is done.
         let held = open_store_dir(path).unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(held);
-        });
-        assert_eq!(first.advance_epoch().unwrap(), 3);
-        release.join().unwrap();
+        let writer = std::thread::spawn(move || first.advance_epoch());
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!writer.is_finished(), "the epoch was saved past the lock");
+        assert_eq!(open().await.unwrap().current_epoch(), 2);
+        drop(held);
+        assert_eq!(writer.join().unwrap().unwrap(), 3);
+        assert_eq!(open().await.unwrap().current_epoch(), 3);
     }
 }

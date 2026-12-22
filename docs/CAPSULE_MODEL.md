@@ -18,7 +18,7 @@ limits Home to delegation. See `elastos/crates/elastos-server/src/api/`,
 
 Runtime runs Components in-process with Wasmtime memory and fuel limits.
 The separate key-free worker can run Bus v1 and v2 guests. Home still uses
-Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1610,1814,3158`
+Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1635,1844,3201`
 and `elastos/crates/elastos-component-worker/src/resident.rs:57-66`.
 The [wiring table](V3_WIRING_STATUS.md) distinguishes the worker executable
 from the code that Home calls.
@@ -141,9 +141,11 @@ combinations belong to [Capsule authoring](CAPSULE_AUTHORING.md).
 
 A Component uses the Bus contract in its manifest to request effects.
 Runtime supports `elastos:bus@v1` during migration and `elastos:bus@2.0.0`.
-The common manifest parser checks modular interface pins, but the current
-loader refuses modular imports (`elastos/crates/elastos-common/src/manifest.rs:1312`
-and `elastos/crates/elastos-server/src/component.rs:191-204`).
+The common manifest parser checks modular interface pins, and admission checks
+the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1312`
+and `elastos/crates/elastos-server/src/component.rs:190`). Loading such a
+Component is still refused
+(`elastos/crates/elastos-compute/src/providers/component.rs:2117`).
 
 Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
 `elastos/crates/elastos-common/src/manifest.rs:555`). Until that UTC day, Runtime

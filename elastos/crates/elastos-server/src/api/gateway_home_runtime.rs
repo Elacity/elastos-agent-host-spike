@@ -3393,7 +3393,7 @@ mod tests {
         assert_eq!(ids[0], ids[1]);
         let ended = wait_v2_status(&runtime, &ids[0], false).await;
         let report = ended.cause.unwrap();
-        assert!(report.contains(&format!("{expected:?}")), "{report}");
+        assert!(report.ends_with(&format!("denied: {expected}")), "{report}");
     }
 
     #[cfg(unix)]

@@ -29,6 +29,10 @@ pub const DOMAIN: &str = "elastos.module.v1";
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 /// Most dependencies a record may pin.
 pub const MAX_DEPENDENCIES: usize = 32;
+/// Largest dependency a Runtime loads. Builders refuse a larger one.
+pub const MAX_DEPENDENCY_BYTES: usize = 2 * 1024 * 1024;
+/// Most dependency bytes one module may bring, summed.
+pub const MAX_DEPENDENCIES_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 128;
 const MAX_JSON_DEPTH: u32 = 8;
 const DID_KEY_PREFIX: &str = "did:key:z";
@@ -442,7 +446,7 @@ pub fn load_signed_wasm_dependencies(
 
     let mut verified = BTreeMap::new();
     for (name, bytes) in supplied {
-        check_name(&name).map_err(ModuleLoadError::Record)?;
+        check_dependency_name(&name).map_err(ModuleLoadError::Record)?;
         let Some(pin) = authenticated
             .dependencies
             .iter()
@@ -573,7 +577,7 @@ fn prepare_dependencies<'a>(
     let mut seen = BTreeSet::new();
     let mut hashed = Vec::with_capacity(dependencies.len());
     for dependency in dependencies {
-        check_name(dependency.name)?;
+        check_dependency_name(dependency.name)?;
         if !seen.insert(dependency.name) {
             return Err(ModuleRecordError::DuplicateDependency);
         }
@@ -612,7 +616,7 @@ fn validate_fields(
     dependencies: &[DependencyPin<'_>],
     signature: Option<&str>,
 ) -> Result<(), ModuleRecordError> {
-    check_name(name)?;
+    check_dependency_name(name)?;
     canonical_verifying_key(creator_did, ModuleRecordError::NoncanonicalDid)?;
     decode_lower_hex::<32>(module_sha256)?;
     if dependencies.len() > MAX_DEPENDENCIES {
@@ -620,7 +624,7 @@ fn validate_fields(
     }
     let mut seen = BTreeSet::new();
     for dependency in dependencies {
-        check_name(dependency.name)?;
+        check_dependency_name(dependency.name)?;
         if !seen.insert(dependency.name) {
             return Err(ModuleRecordError::DuplicateDependency);
         }
@@ -789,7 +793,8 @@ fn check_shape(raw: &OwnedRecord) -> Result<CheckedRecord, ModuleRecordError> {
     })
 }
 
-fn check_name(name: &str) -> Result<(), ModuleRecordError> {
+/// Whether a record can hold this name for a module or one of its parts.
+pub fn check_dependency_name(name: &str) -> Result<(), ModuleRecordError> {
     let letters = name
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-');

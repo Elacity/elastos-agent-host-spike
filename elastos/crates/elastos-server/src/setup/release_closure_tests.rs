@@ -6429,6 +6429,106 @@ async fn a_pinned_archive_component_strips_the_pin_and_refuses_a_grantless_launc
     );
 }
 
+/// A release app too large for the folder walk starts from its archive. Its
+/// parts come out of the same verified archive, and a part that is not the one
+/// its publisher pinned is refused by name. Leaving the parts folder out of the
+/// archive read ends the first row in "is missing" instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_archive_app_runs_its_signed_part_and_refuses_a_wrong_one() {
+    use crate::bundle_start_tests::app_parts::{caller, part};
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
+    let helper = part("a");
+    let wasm = caller(&helper, &key);
+    let large = vec![b'x'; 33 * 1024 * 1024];
+    let changed = part("b");
+    let name = "large-component";
+    for (label, brought, sidecar, refusal) in [
+        ("signed", Some(&helper), None, None),
+        (
+            "other record",
+            Some(&helper),
+            Some(b"{}".as_slice()),
+            Some("the app has its signed record inside; remove record.json and sign again"),
+        ),
+        (
+            "changed",
+            Some(&changed),
+            None,
+            Some("the app's part \"helper\" was changed after the app was signed"),
+        ),
+        (
+            "missing",
+            None,
+            None,
+            Some("the app's part \"helper\" is missing"),
+        ),
+    ] {
+        let text = crate::bundle_start_tests::v2_manifest(name, serde_json::Value::Null);
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(&text).unwrap();
+        let hash = elastos_runtime::signature::hash_content(&wasm);
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash).unwrap();
+        let mut files = vec![
+            (manifest.entrypoint.as_str(), wasm.as_slice()),
+            ("large-a", large.as_slice()),
+            ("large-b", large.as_slice()),
+        ];
+        // Before the program in the archive, so the read cannot rely on order.
+        if let Some(bytes) = brought {
+            files.insert(0, ("modules/helper.wasm", bytes.as_slice()));
+        }
+        if let Some(bytes) = sidecar {
+            files.push(("record.json", bytes));
+        }
+        let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
+        let archive_cid = catalog_head_cid(&archive).unwrap();
+        let (home, admission, _) = signed_closure_with_paths(
+            &[(name.into(), archive.clone())],
+            &[],
+            &[],
+            Some([93; 32]),
+            &[],
+            &[(name, &archive_cid)],
+            ClosureExtras {
+                archive_cids: &[(name, &archive_cid)],
+                ..ClosureExtras::default()
+            },
+        );
+        install_row(&home, &admission, name, &archive, true).await;
+        let storage = elastos_storage::providers::LocalFSProvider::new(home.data.clone());
+        let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
+            std::sync::Arc::new(storage.await.unwrap()),
+            Vec::new(),
+            Some(std::sync::Arc::new(
+                elastos_compute::providers::ComponentProvider::new(),
+            )),
+        ));
+        let trusted = [hex::encode(key.verifying_key().to_bytes())];
+        let admitted = runtime.configure_capsule_admission(&home.data, &trusted, false);
+        admitted.await.unwrap();
+        let dest = home.data.join("capsules").join(name);
+        let started = runtime.run_local(&dest, Vec::new()).await;
+        if let Some(sentence) = refusal {
+            let said = started.unwrap_err().to_string();
+            assert!(said.ends_with(sentence), "{label}: {said}");
+            assert!(runtime.list_capsules().await.is_empty(), "{label}");
+            continue;
+        }
+        let id = started.unwrap().id.0;
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match runtime.get_capsule(&id).await {
+                    Some(app) if app.ended_at.is_some() => break app,
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        });
+        let app = ended.await.expect("the app ends after its one call");
+        assert_ne!(app.status, "failed", "{label}: {:?}", app.cause);
+    }
+}
+
 /// The normal apply must finish the same support that the new binary repairs,
 /// including when a bootstrap install has no Home document yet.
 #[tokio::test]
