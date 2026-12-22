@@ -181,6 +181,8 @@ pub mod provider_claims;
 
 #[cfg(test)]
 pub mod provider_claims_tests;
+#[cfg(test)]
+mod wire_u15_messaging_tests;
 
 pub mod config_file;
 

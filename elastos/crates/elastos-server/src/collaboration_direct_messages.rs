@@ -7,7 +7,7 @@
 //! independently.
 
 use crate::provider_claims::register_builtin;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +36,8 @@ use crate::collaboration_protocol::{
     verify_collaboration_message, VerifiedCollaborationMessage,
 };
 use crate::crypto::domain_separated_sign;
+
+pub(crate) mod app_inbox;
 
 pub(crate) const DIRECT_MESSAGE_PROVIDER_SCHEME: &str = "collaboration-direct";
 pub(crate) const DIRECT_MESSAGE_PROVIDER_OP: &str = "deliver";
@@ -98,6 +100,8 @@ struct DirectServiceInner {
     retry_offsets: Mutex<BTreeMap<String, usize>>,
     failure_warning: Mutex<Option<std::time::Instant>>,
     delivery_issues: Mutex<BTreeMap<String, DirectDeliveryIssue>>,
+    /// App messages waiting for an app, by the receiving Profile.
+    app_inboxes: Mutex<BTreeMap<String, VecDeque<serde_json::Value>>>,
 }
 
 #[derive(Clone)]
@@ -848,6 +852,7 @@ impl CollaborationDirectMessageService {
             retry_offsets: Mutex::new(BTreeMap::new()),
             failure_warning: Mutex::new(None),
             delivery_issues: Mutex::new(BTreeMap::new()),
+            app_inboxes: Mutex::new(BTreeMap::new()),
         });
         let provider: Arc<dyn Provider> = Arc::new(CollaborationDirectMessageProvider {
             inner: inner.clone(),
@@ -1770,6 +1775,15 @@ impl Provider for CollaborationDirectMessageProvider {
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        let service = CollaborationDirectMessageService {
+            inner: self.inner.clone(),
+        };
+        if matches!(
+            request["op"].as_str(),
+            Some(app_inbox::APP_SEND_OP | app_inbox::APP_NEXT_EVENT_OP)
+        ) {
+            return service.handle_app_call(request).await;
+        }
         let mut request = request.clone();
         let object = request.as_object_mut().ok_or_else(|| {
             ProviderError::Provider("invalid direct message provider request".to_string())
@@ -1781,6 +1795,9 @@ impl Provider for CollaborationDirectMessageProvider {
             ProviderError::Provider("invalid direct message provider invocation".to_string())
         })?;
         object.remove("_runtime_invocation");
+        if object.get("op").and_then(serde_json::Value::as_str) == Some(app_inbox::APP_DELIVER_OP) {
+            return Ok(service.receive_app_message(request, &source_endpoint_did));
+        }
         let request: DirectDeliveryRequest = serde_json::from_value(request).map_err(|_| {
             ProviderError::Provider("invalid direct message provider request".to_string())
         })?;
@@ -1794,9 +1811,6 @@ impl Provider for CollaborationDirectMessageProvider {
                 "invalid direct message provider request".to_string(),
             ));
         }
-        let service = CollaborationDirectMessageService {
-            inner: self.inner.clone(),
-        };
         let bytes = decode(&request.message, "direct message").map_err(|_| {
             ProviderError::Provider("invalid direct message provider request".to_string())
         })?;
@@ -1834,10 +1848,14 @@ fn validate_direct_runtime_invocation(value: Option<&serde_json::Value>) -> anyh
     let runtime = value
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| anyhow::anyhow!("direct message provider invocation is missing"))?;
-    // Two ops share this plane; the capability must match the invoked op
+    // Three ops share this plane; the capability must match the invoked op
     // exactly — a deliver grant is not a revoke grant.
     let op = match runtime.get("op").and_then(serde_json::Value::as_str) {
-        Some(op @ (DIRECT_MESSAGE_PROVIDER_OP | DIRECT_REVOCATION_PROVIDER_OP)) => op,
+        Some(
+            op @ (DIRECT_MESSAGE_PROVIDER_OP
+            | DIRECT_REVOCATION_PROVIDER_OP
+            | app_inbox::APP_DELIVER_OP),
+        ) => op,
         _ => anyhow::bail!("direct message provider invocation is invalid"),
     };
     let capability = format!("provider:{0}->{0}:{1}", DIRECT_MESSAGE_PROVIDER_SCHEME, op);

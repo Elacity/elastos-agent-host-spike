@@ -1,0 +1,5 @@
+package elastos:bus@2.0.0;
+
+world messaging-host {
+  import elastos:messaging/inbox@0.1.0;
+}
