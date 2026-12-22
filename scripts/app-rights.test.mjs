@@ -19,7 +19,7 @@ function panel(replies) {
   const load = bindAppRights(document, async (path, init) => {
     assert.equal(init.headers["x-elastos-home-token"], "system");
     calls.push([path, init.method ?? "GET", init.body && JSON.parse(init.body)]);
-    const reply = replies.shift();
+    const reply = await replies.shift();
     if (reply.status) throw Object.assign(new Error(), reply);
     return reply;
   }, extra => ({ ...extra, "x-elastos-home-token": "system" }));
@@ -68,4 +68,24 @@ test("the part stays hidden when Home cannot answer", async () => {
   const view = panel([{ status: 501 }]);
   await view.load();
   assert.equal(view.section.hidden, true);
+});
+
+test("an answer that comes late does not bring a withdrawn right back", async () => {
+  const waiting = [];
+  const view = panel({ shift: () => new Promise(done => waiting.push(done)) });
+  const first = view.load();
+  waiting.shift()(open([right]));
+  await first;
+  const before = view.load();
+  const withdrawal = view.buttons()[0].onclick();
+  await view.load();
+  await view.buttons()[0].onclick();
+  assert.equal(view.calls.length, 3);
+  const [late, done] = waiting;
+  done(open([]));
+  await withdrawal;
+  late(open([right]));
+  await before;
+  assert.equal(view.buttons().length, 0);
+  assert.equal(view.status.textContent, "Chat no longer has that right.");
 });

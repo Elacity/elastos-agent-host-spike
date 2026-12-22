@@ -4,6 +4,10 @@ export function bindAppRights(document, fetchJson, shellHeaders) {
   const section = document.querySelector("#app-rights");
   const list = section.querySelector("#app-rights-list");
   const status = section.querySelector("[role=status]");
+  // Only the newest answer is shown. A list that was asked for before or
+  // during a withdrawal can still hold the right that is gone.
+  let newest = 0;
+  let withdrawing = false;
 
   function show({ apps }) {
     list.replaceChildren(...apps.map(({ launch, app, rights }) => {
@@ -37,7 +41,9 @@ export function bindAppRights(document, fetchJson, shellHeaders) {
     button.textContent = "Withdraw";
     button.setAttribute("aria-label", `Withdraw: ${right.sentence}`);
     button.onclick = async () => {
-      button.disabled = true;
+      if (withdrawing) return;
+      withdrawing = button.disabled = true;
+      newest += 1;
       status.textContent = "";
       try {
         show(await fetchJson(`${PATH}/withdraw`, {
@@ -46,7 +52,9 @@ export function bindAppRights(document, fetchJson, shellHeaders) {
           body: JSON.stringify({ launch, right: right.id }),
         }));
         status.textContent = `${app} no longer has that right.`;
+        withdrawing = false;
       } catch (error) {
+        withdrawing = false;
         await load();
         status.textContent = error.status === 404
           ? "This app no longer has that right."
@@ -60,12 +68,18 @@ export function bindAppRights(document, fetchJson, shellHeaders) {
   }
 
   async function load() {
+    if (withdrawing) return;
+    const mine = newest += 1;
+    let answer = null;
     try {
-      show(await fetchJson(PATH, { headers: shellHeaders() }));
-      status.textContent = "";
+      answer = await fetchJson(PATH, { headers: shellHeaders() });
     } catch {
-      section.hidden = true;
+      // Home gives no list, so there is nothing to show.
     }
+    if (mine !== newest) return;
+    status.textContent = "";
+    if (answer) show(answer);
+    else section.hidden = true;
   }
   return load;
 }

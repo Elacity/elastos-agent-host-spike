@@ -220,8 +220,6 @@ const backgroundImage = createHomeBackgroundImage({
 
 const loadWebAccess = bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyStepUp);
 const loadAppRights = bindAppRights(document, fetchJson, shellHeaders);
-document.querySelector('.settings-sidebar-item[data-settings="security"]')
-  ?.addEventListener("click", () => loadAppRights());
 let loadAgents = () => {};
 configureUpdateNotice();
 boot().catch((error) => {
@@ -395,6 +393,7 @@ function activateSettingsTab(settings, focus) {
   if (tab === "models" && focus === "www") loadWebAccess(true);
   else document.querySelector("#www").hidden = true;
   if (tab === "agents") loadAgents();
+  if (tab === "security") loadAppRights();
   syncSearchHit(tab);
 }
 
