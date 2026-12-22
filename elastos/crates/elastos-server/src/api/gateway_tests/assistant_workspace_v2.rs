@@ -183,7 +183,7 @@ mod component {
         );
         let line = json!({"id": 1, "request": {
             "type": "resource_invoke", "uri": uri, "operation": op,
-            "token": token.to_base64().unwrap(), "body": body,
+            "token": crate::app_grant_id::id_for_app(&token).unwrap(), "body": body,
         }});
         handle_component_resource_request(&line.to_string(), ctx.clone())
             .await
@@ -195,17 +195,14 @@ mod component {
     // serialized request unchanged, including the token the bridge verifies.
     async fn guest_put(ctx: &BridgeContext, auth: &std::path::Path, body: Value) -> String {
         use elastos_compute::{providers::ComponentProvider, ComputeProvider, ResidentLifecycle};
-        let token = ctx
-            .capability_manager
-            .grant(
-                &ctx.capsule_id,
-                ResourceId::new(URI),
-                Action::Write,
-                TokenConstraints::default(),
-                None,
-            )
-            .to_base64()
-            .unwrap();
+        let token = crate::app_grant_id::id_for_app(&ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new(URI),
+            Action::Write,
+            TokenConstraints::default(),
+            None,
+        ))
+        .unwrap();
         let json = body.to_string();
         let source =
             include_str!("../../../../../tests/fixtures/components/v2-provider-invoke.wat")

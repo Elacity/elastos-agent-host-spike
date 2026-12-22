@@ -48,21 +48,18 @@ pub(crate) fn id_for_app(token: &CapabilityToken) -> Result<String, String> {
     Ok(BASE64.encode([nonce, sealed.as_slice()].concat()))
 }
 
-/// The grant behind an id from an app. A session of the HTTP interface holds
-/// its grants as they are; those name nobody, so one that does is no id.
+/// The grant behind an id from an app. Nothing else is taken: not a bare
+/// grant, also when it names nobody, and no id from before a restart.
 pub(crate) fn grant_behind(id: &str) -> Result<CapabilityToken, String> {
-    let sealed = BASE64.decode(id).map_err(|error| error.to_string())?;
-    if let Some((nonce, sealed)) = sealed.split_at_checked(NONCE_BYTES) {
-        if let Ok(open) = seal().decrypt(Nonce::from_slice(nonce), sealed) {
-            let (length, rest) = open.split_at_checked(4).ok_or("the grant is cut off")?;
-            let length = u32::from_be_bytes(length.try_into().expect("four bytes")) as usize;
-            return CapabilityToken::from_bytes(rest.get(..length).ok_or("the grant is cut off")?);
-        }
-    }
-    CapabilityToken::from_base64(id).and_then(|token| match token.principal_did() {
-        None => Ok(token),
-        Some(_) => Err("this is not an id that an app was given".to_string()),
-    })
+    const NO_ID: &str = "this is not an id that an app was given";
+    let sealed = BASE64.decode(id).map_err(|_| NO_ID)?;
+    let (nonce, sealed) = sealed.split_at_checked(NONCE_BYTES).ok_or(NO_ID)?;
+    let open = seal()
+        .decrypt(Nonce::from_slice(nonce), sealed)
+        .map_err(|_| NO_ID)?;
+    let (length, rest) = open.split_at_checked(4).ok_or(NO_ID)?;
+    let length = u32::from_be_bytes(length.try_into().expect("four bytes")) as usize;
+    CapabilityToken::from_bytes(rest.get(..length).ok_or(NO_ID)?)
 }
 
 #[cfg(test)]
@@ -116,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_id_and_a_bare_grant_that_names_somebody_are_refused() {
+    fn a_changed_id_and_a_bare_grant_are_refused() {
         let id = id_for_app(&grant(Some(PERSON))).unwrap();
         let mut bytes = BASE64.decode(&id).unwrap();
         for at in [0, NONCE_BYTES, bytes.len() - 1] {
@@ -124,8 +121,9 @@ mod tests {
             assert!(grant_behind(&BASE64.encode(&bytes)).is_err(), "byte {at}");
             bytes[at] ^= 1;
         }
-        assert!(grant_behind(&grant(Some(PERSON)).to_base64().unwrap()).is_err());
-        assert!(grant_behind(&grant(None).to_base64().unwrap()).is_ok());
+        for bare in [Some(PERSON), None] {
+            assert!(grant_behind(&grant(bare).to_base64().unwrap()).is_err());
+        }
         assert!(grant_behind("").is_err());
     }
 }
