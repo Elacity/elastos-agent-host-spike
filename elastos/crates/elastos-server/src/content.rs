@@ -4461,6 +4461,10 @@ impl ContentProvider {
                         ));
                     }
                 };
+                if let (Some("file"), Some(id)) = (kind, request["copy_id"].as_str()) {
+                    ipfs_request["filename"] = json!(id);
+                    ipfs_request["wrap"] = json!(true);
+                }
                 if include_file_cids {
                     if kind != Some("directory") {
                         return Ok(provider_error(
@@ -4666,6 +4670,9 @@ impl ContentProvider {
             "repair_task": repair_task,
             "receipt": receipt,
         });
+        if let Some(root) = ipfs_response["data"].get("stored_root") {
+            data["stored_root"] = root.clone();
+        }
         if let Some(file_cids) = file_cids {
             data["file_cids"] = file_cids;
         }
@@ -5054,6 +5061,14 @@ impl ContentProvider {
                 provider_response_ok(&ipfs_response, "content unpublish")?;
             }
         }
+        self.record_withdrawal(request, cid)
+    }
+
+    pub(crate) fn record_withdrawal(
+        &self,
+        request: &Value,
+        cid: &str,
+    ) -> Result<Value, ProviderError> {
         let previous_receipt = self.latest_receipt_for_cid(cid).transpose()?;
         let outcome = AvailabilityOutcome {
             provider: "ipfs-provider".to_string(),

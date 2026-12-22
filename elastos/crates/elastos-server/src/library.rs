@@ -185,6 +185,9 @@ struct LibraryPublishRecord {
     /// This publication's owner id in Content, stable across rename and move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_id: Option<String>,
+    /// Private one-file directory, unique to this publication. Older pins have no owner proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored_root: Option<String>,
     /// The size of the published bytes (plain publications).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size_bytes: Option<u64>,
@@ -3030,6 +3033,7 @@ async fn publish_plain_locked(
         "op": "publish",
         "kind": "file",
         "filename": name,
+        "copy_id": publication_id,
         "mime": mime_for_name(&name),
         "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
         "pin": true,
@@ -3089,6 +3093,7 @@ async fn publish_plain_locked(
         listing_uri: None,
         revision: Some(revision),
         publication_id: Some(publication_id.clone()),
+        stored_root: data["stored_root"].as_str().map(str::to_owned),
         size_bytes: Some(size_bytes),
     };
     write_publish_record_in_context(data_dir, context, &record)?;
@@ -3349,6 +3354,7 @@ fn runtime_custody_publish_record(
         listing_uri: facts.listing_uri.clone(),
         revision: None,
         publication_id: None,
+        stored_root: None,
         size_bytes: None,
     }
 }
@@ -3627,10 +3633,8 @@ async fn library_unpublish_in_context(
     }
     // Sharing follows the record: once it is withdrawn (and out of the
     // published-CID index), peers are no longer served this CID from here.
-    // The pin is only local storage, which other publications, received
-    // files or models may share, so a plain Unpublish leaves it in place;
-    // removing pins no publication needs is a later cleanup. A protected
-    // publication keeps its existing withdrawal, which unpins.
+    // Protected content keeps its existing withdrawal. For ordinary files,
+    // commit the withdrawal before releasing this publication's own storage.
     let data = if record_is_runtime_custody(&record) {
         let response = registry
             .send_raw(
@@ -3659,7 +3663,7 @@ async fn library_unpublish_in_context(
         json!({
             "availability": {
                 "status": "withdrawn",
-                "note": "No longer shared from this Home. Copies others downloaded stay with them.",
+                "note": "Home could not confirm deletion of the stored copy.",
             },
         })
     };
@@ -3674,6 +3678,11 @@ async fn library_unpublish_in_context(
         .cloned()
         .unwrap_or_else(|| json!({"status": "local_unpinned"}));
     write_publish_record_in_context(data_dir, context, &record)?;
+    if !record_is_runtime_custody(&record) {
+        let note = stored_copy_result(data_dir, &registry, context, &record).await;
+        record.availability["note"] = json!(note);
+        write_publish_record_in_context(data_dir, context, &record)?;
+    }
     let object = library_object_in_context(data_dir, context, &target.uri)?;
     append_library_event_in_context(
         data_dir,
@@ -3696,6 +3705,43 @@ async fn library_unpublish_in_context(
     }))
 }
 
+/// Each publication pins its own directory. Other Library directories, received
+/// files, models, apps and replicas retain their own pins. Kubo checks reachability
+/// at block removal, including pins outside this Home's publication index.
+async fn stored_copy_result(
+    data_dir: &Path,
+    registry: &Arc<ProviderRegistry>,
+    context: &LibraryContext<'_>,
+    record: &LibraryPublishRecord,
+) -> &'static str {
+    const SHARED: &str = "Home kept the stored copy because another item uses it.";
+    const UNKNOWN: &str = "Home could not confirm deletion of the stored copy.";
+    let Ok(active) = published_cids(data_dir) else {
+        return UNKNOWN;
+    };
+    let shared = active.contains(&record.cid);
+    let legacy = "Home kept the stored copy because it could not verify who needs it.";
+    let (Some(root), Some(id)) = (&record.stored_root, &record.publication_id) else {
+        return if shared { SHARED } else { legacy };
+    };
+    let cid = &record.cid;
+    match registry.remove_stored_copy(root, cid, id, shared).await {
+        Ok(true) => {
+            let content =
+                crate::content::ContentProvider::new(data_dir.to_owned(), Arc::downgrade(registry));
+            let owner = context.principal_id();
+            let request = json!({"object_did": record.object_uri, "publisher_did": owner});
+            if let Err(error) = content.record_withdrawal(&request, cid) {
+                tracing::warn!(%error, "stored copy deleted but receipt unavailable");
+            }
+            "Home deleted the stored copy."
+        }
+        Ok(false) => SHARED,
+        Err(_) if shared => SHARED,
+        Err(_) => UNKNOWN,
+    }
+}
+
 /// Admitted like `library_publish_in_context`.
 async fn library_repair_in_context(
     data_dir: &Path,
@@ -3708,9 +3754,15 @@ async fn library_repair_in_context(
     let target = library_target_in_context(data_dir, context, uri)?;
     let mut record = read_publish_record_in_context(data_dir, context, &target.uri)
         .context("library repair requires a published object")?;
+    if record.stored_root.is_some() && !record_is_published(&record) {
+        let revision = record.revision.as_deref();
+        let published =
+            publish_plain_locked(data_dir, &registry, context, &target, revision, None).await?;
+        return Ok(published.data);
+    }
     let mut request = json!({
         "op": "repair",
-        "cid": record.cid,
+        "cid": record.stored_root.as_ref().unwrap_or(&record.cid),
         "object_did": target.uri,
         "publisher_did": context.principal_id(),
     });
@@ -13415,6 +13467,7 @@ pub(crate) mod publish_tests {
         requests: Mutex<Vec<Value>>,
         down: AtomicBool,
         remote_cover: Mutex<Option<String>>,
+        copy_home: Mutex<Option<(PathBuf, &'static str, String)>>,
     }
 
     #[cfg(unix)]
@@ -13451,6 +13504,13 @@ pub(crate) mod publish_tests {
             if self.down.load(Ordering::SeqCst) {
                 return Err(ProviderError::Provider("content is down".into()));
             }
+            if request["op"] == "runtime_remove_stored_copy" {
+                let (dir, owner, uri) = self.copy_home.lock().unwrap().clone().unwrap();
+                let saved = read_publish_record(&dir, owner, &uri).unwrap();
+                assert!(saved.unpublished_at.is_some());
+                assert!(!cid_is_published_here(&dir, &saved.cid));
+                return Ok(json!({"status":"ok","data":request["shared"] == false}));
+            }
             let cid = match request["op"].as_str() {
                 Some("publish") => {
                     let digest = Sha256::digest(request["data"].as_str().unwrap_or_default());
@@ -13465,6 +13525,7 @@ pub(crate) mod publish_tests {
             };
             Ok(json!({ "status": "ok", "data": {
                 "cid": cid,
+                "stored_root": (self.copy_home.lock().unwrap().is_some() && request["copy_id"].is_string()).then_some("fixture-root"),
                 "availability": { "status": status },
                 "receipt": { "status": status },
             }}))
@@ -13701,7 +13762,11 @@ pub(crate) mod publish_tests {
         assert_eq!(unpublish["status"], "ok", "{unpublish}");
         assert!(
             home.requests("unpublish").is_empty(),
-            "withdrawal never unpins"
+            "a legacy publication keeps its original pin"
+        );
+        assert_eq!(
+            unpublish["data"]["availability"]["note"],
+            "Home kept the stored copy because it could not verify who needs it."
         );
         assert!(home.stat("Documents/notes.txt").await["publication"].is_null());
 
@@ -13746,6 +13811,7 @@ pub(crate) mod publish_tests {
                 listing_uri: Some("elastos://bafylisting".to_string()),
                 revision: None,
                 publication_id: None,
+                stored_root: None,
                 size_bytes: None,
             },
         )
@@ -13819,6 +13885,7 @@ pub(crate) mod publish_tests {
                 listing_uri: Some(format!("elastos://{LISTING_CID}")),
                 revision: None,
                 publication_id: None,
+                stored_root: None,
                 size_bytes: None,
             },
         )
@@ -14084,8 +14151,49 @@ pub(crate) mod publish_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn unpublish_releases_only_the_recorded_copy_after_withdrawal() {
+        let home = home("did:key:z6MkStoredCopy").await;
+        let path = "Documents/a.txt";
+        let uri = home.uri(path);
+        let fixture = (home.dir.path().to_owned(), home.principal, uri.clone());
+        *home.content.copy_home.lock().unwrap() = Some(fixture);
+        home.registry
+            .register_sub_provider("ipfs", home.content.clone())
+            .await
+            .unwrap();
+        home.write(path, b"stored bytes").await;
+        let published = home.publish(path).await;
+        let cid = published["data"]["cid"].as_str().unwrap();
+        let record = read_publish_record(home.dir.path(), home.principal, &uri).unwrap();
+        let forged = home
+            .call("unpublish", json!({"uri":uri, "root":"another"}))
+            .await;
+        assert_refused(&forged, "invalid_request");
+        assert!(home.requests("runtime_remove_stored_copy").is_empty());
+        let result = home.call("unpublish", json!({"uri":uri})).await;
+        let calls = home.requests("runtime_remove_stored_copy");
+        assert_eq!(calls.len(), 1, "{result}");
+        assert_eq!(calls[0]["cid"], cid);
+        assert_eq!(calls[0]["id"], record.publication_id.unwrap());
+        assert_eq!(calls[0]["root"], "fixture-root");
+        assert_eq!(calls[0]["shared"], false);
+        assert_eq!(
+            result["data"]["availability"]["note"],
+            "Home deleted the stored copy."
+        );
+        assert!(home.path(path).is_file());
+        let repair = home.call("repair", json!({"uri":uri})).await;
+        assert_eq!(repair["data"]["cid"], cid);
+        assert_eq!(home.requests("publish").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn withdrawing_one_of_two_publications_of_the_same_bytes_keeps_the_other_served() {
         let home = home("did:key:z6MkPublishSameBytes").await;
+        let uri = home.uri("Documents/a.txt");
+        *home.content.copy_home.lock().unwrap() =
+            Some((home.dir.path().to_owned(), home.principal, uri));
         home.write("Documents/a.txt", b"same bytes").await;
         home.write("Pictures/b.txt", b"same bytes").await;
         let a = home.publish("Documents/a.txt").await;
@@ -14099,6 +14207,10 @@ pub(crate) mod publish_tests {
             .await;
         assert_eq!(first["status"], "ok", "{first}");
         assert_eq!(first["data"]["availability"]["status"], "withdrawn");
+        assert_eq!(
+            first["data"]["availability"]["note"],
+            "Home kept the stored copy because another item uses it."
+        );
         assert!(home.stat("Documents/a.txt").await["publication"].is_null());
         assert!(
             cid_is_published_here(home.dir.path(), &cid),
@@ -14110,7 +14222,11 @@ pub(crate) mod publish_tests {
             .await;
         assert_eq!(last["status"], "ok", "{last}");
         assert!(!cid_is_published_here(home.dir.path(), &cid));
-        // Withdrawal never unpins: the pin is only local storage.
+        assert_eq!(
+            last["data"]["availability"]["note"],
+            "Home could not confirm deletion of the stored copy."
+        );
+        // A plain withdrawal never asks Content to unpin a shared file directly.
         assert!(home.requests("unpublish").is_empty());
     }
 
@@ -14152,6 +14268,9 @@ pub(crate) mod publish_tests {
         let bruno = as_bruno("publish", json!({ "uri": bruno_uri })).await;
         assert_eq!(bruno["data"]["cid"], cid.as_str());
 
+        let other = alma.uri("Documents/same.txt");
+        let refused = as_bruno("unpublish", json!({ "uri": other })).await;
+        assert_eq!(refused["status"], "error");
         let record_path = rooted_localhost_fs_path(
             alma.dir.path(),
             &publish_record_uri(&alma.root, &alma.uri("Documents/same.txt")),
@@ -14160,6 +14279,10 @@ pub(crate) mod publish_tests {
         std::fs::write(&record_path, b"unreadable").unwrap();
 
         let unpublish = as_bruno("unpublish", json!({ "uri": bruno_uri })).await;
+        assert_eq!(
+            unpublish["data"]["availability"]["note"],
+            "Home kept the stored copy because another item uses it."
+        );
         assert_eq!(unpublish["status"], "ok", "{unpublish}");
         assert!(
             cid_is_published_here(alma.dir.path(), &cid),

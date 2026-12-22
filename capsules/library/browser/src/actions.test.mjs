@@ -888,3 +888,24 @@ test("Library access queries read legacy and v1 launch payloads with strict vers
     }] : []);
   }
 });
+
+test("Unpublish explains a kept stored copy after refresh for one file and a selection", async () => {
+  const file = { name: "Road map: 🌙", uri: "localhost://Documents/map", revision: "v1",
+    published: true, capabilities: ["unpublish"] };
+  const note = "Home kept the stored copy because another item uses it.";
+  let status;
+  const actions = makeActions({
+    selectedObjects: () => [file],
+    setStatus: text => { status = text; },
+    loadCurrentFolder: async () => { status = "Ready."; },
+    async providerApi(op, body) {
+      assert.equal(op, "unpublish");
+      assert.deepEqual(body, { uri: file.uri, if_revision: "v1" });
+      return { availability: { note } };
+    },
+  });
+  await actions.unpublishObject(file);
+  assert.equal(status, "Stopped sharing Road map: 🌙. " + note);
+  await actions.unpublishSelectedObjects();
+  assert.equal(status, "Stopped sharing 1 item. " + note);
+});

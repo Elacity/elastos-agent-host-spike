@@ -28,6 +28,7 @@ fn private_storage_operation(op: &str) -> bool {
             | "runtime_check_capacity"
             | "runtime_add_local_object"
             | "runtime_export_car"
+            | "runtime_remove_stored_copy"
             | "runtime_public_import_car"
             | "runtime_public_pin"
             | "runtime_public_provide"
@@ -1979,6 +1980,20 @@ impl ProviderRegistry {
             LocalIpfsResult::Ok { data: None } => Ok(()),
             _ => Err(private_ipfs_unavailable()),
         }
+    }
+
+    /// Release one recorded local wrapper. A false answer means another pin holds the file.
+    pub async fn remove_stored_copy(
+        &self,
+        root: &str,
+        cid: &str,
+        id: &str,
+        shared: bool,
+    ) -> Result<bool, ProviderError> {
+        let LocalIpfsResult::Ok { data } = self.send_local_ipfs_preparation(
+            &serde_json::json!({"op":"runtime_remove_stored_copy","root":root,"cid":cid,"id":id,"shared":shared})
+        ).await?;
+        data.ok_or_else(private_ipfs_unavailable)
     }
 
     /// Hash an exact private staged closure. Runtime must compare the computed CID
@@ -4558,6 +4573,7 @@ mod tests {
             "runtime_hash_staged_directory",
             "runtime_check_capacity",
             "runtime_add_local_object",
+            "runtime_remove_stored_copy",
         ] {
             let request = serde_json::json!({"op":op,"directory":{"root":"/private/fixture"}, "config":{"base_path":"/private/fixture", "extra":{"runtime_host_role":"gateway"}}});
             assert!(registry.send_raw("ipfs", &request).await.is_err());
