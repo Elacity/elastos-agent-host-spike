@@ -370,6 +370,17 @@ def person_half(case, home, done, bundle, look):
     _, before, after, _ = open_probe(other, bundle, "asks", "approve")
     look("an app there learns the same person", (before["identity"], after["identity"]), ("none", person))
     look("and the other computer's identity", after["device"], theirs)
+
+    # Their Profile is damaged there. Home and System still open, so that they can bring it back.
+    records = list((other.data / "Users").rglob("profile-authority.json"))
+    assert records, "the other Home has no Profile to damage"
+    for record in records:
+        record.write_bytes(b"not a Profile")
+    opened = other.ok("/api/apps/home/launch", {"target": "system"})
+    token = re.search(r"home_token=([^&]+)", opened["route"]).group(1)
+    look("with a damaged Profile, Home and System still open",
+         (other.get("/api/apps/home/summary").status, opened.get("launch_status") == "failed",
+          other.app("/api/auth/recovery/status", token=token).status), (200, False, 200))
     other.stop()
     return computer, person
 
