@@ -1,4 +1,5 @@
 //! WalletConnect transport consent. Wallet proofs and signing authority stay in wallet-provider.
+#[cfg(unix)]
 use super::gateway_browser::provider_response_data;
 use super::*;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -769,6 +770,7 @@ fn relay_url(value: &str, project: &str) -> anyhow::Result<url::Url> {
     anyhow::ensure!(ids == [project], "WalletConnect relay project has changed");
     Ok(url)
 }
+#[cfg(any(unix, test))]
 fn check_liveness(pong: Duration, activity: Duration) -> anyhow::Result<()> {
     anyhow::ensure!(
         pong < Duration::from_secs(45),

@@ -139,13 +139,6 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-runtime/src/capability/manager.rs",
-        "load_or_generate",
-        "SigningKey::generate",
-        4,
-        mark("runtime-own", "capability signing key", "Runtime", "Runtime loads or generates its capability signing key"),
-    ),
-    row(
-        "elastos-runtime/src/capability/manager.rs",
         "new",
         "SigningKey::generate",
         1,

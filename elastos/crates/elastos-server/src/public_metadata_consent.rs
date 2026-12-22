@@ -50,6 +50,7 @@ const PUBLIC_IPFS_DIR: &str = "public-ipfs";
 const CONSENT_FILE: &str = "consent.json";
 const WITHDRAWAL_MARKER_FILE: &str = "withdraw-requested";
 const STATE_LOCK_FILE: &str = "state.lock";
+#[cfg(unix)]
 const MAX_RECORD_BYTES: usize = 4096;
 const MAX_STOP_PENDING_CHARS: usize = 512;
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -220,7 +221,7 @@ fn state_lock_path(data_dir: &Path) -> PathBuf {
 }
 
 fn now_secs() -> u64 {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(now) = test_seams::fixed_now() {
         return now;
     }
@@ -476,7 +477,7 @@ pub(crate) const PUBLIC_METADATA_OFF: &str = "public_metadata_off";
 /// two reads never offers what neither snapshot offers.
 pub(crate) fn public_metadata_not_offered(data_dir: &Path) -> Option<&'static str> {
     let config = crate::protected_content_runtime::read_home_config(data_dir);
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     test_seams::after_offering_read(data_dir);
     if !crate::protected_content_runtime::protected_content_enabled_in(config.as_ref()) {
         return Some(NOT_OFFERED_PROTECTED_CONTENT_OFF);
@@ -514,7 +515,7 @@ pub(crate) fn phase_allowed(data_dir: &Path) -> Result<(), PublicMetadataError> 
         return Err(PublicMetadataError::disabled(NOT_OFFERED_SHARING));
     }
     let before = enabled_consent(data_dir)?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     test_seams::between_admission_reads(data_dir, test_seams::AdmissionStage::AfterConsent);
     match read_withdrawal_marker(data_dir) {
         Ok(None) => {}
@@ -530,7 +531,7 @@ pub(crate) fn phase_allowed(data_dir: &Path) -> Result<(), PublicMetadataError> 
             ))
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     test_seams::between_admission_reads(data_dir, test_seams::AdmissionStage::AfterMarker);
     if enabled_consent(data_dir)?.generation != before.generation {
         return Err(PublicMetadataError::disabled(
@@ -718,18 +719,25 @@ fn replace_owner_only(_path: &Path, _bytes: &[u8]) -> anyhow::Result<()> {
 /// Make a directory's entries durable. Tests may substitute this barrier for
 /// one directory to pause or fail it; production always syncs.
 fn sync_dir(dir: &Path) -> anyhow::Result<()> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(hook) = test_seams::sync_hook(dir) {
         return hook(dir).map_err(Into::into);
     }
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    {
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        anyhow::bail!("the public IPFS store is unsupported on this platform")
+    }
 }
 
 /// Test-only interleaving points, keyed by path so parallel tests never see
 /// each other's hooks. Nothing here is compiled into the Runtime.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod test_seams {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
