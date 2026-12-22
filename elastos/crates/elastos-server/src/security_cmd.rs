@@ -393,5 +393,10 @@ fn emergency_refuses_before_creating_a_key() {
     )
     .unwrap_err();
     assert_eq!(error.to_string(), expected);
-    assert!(!data.is_dir());
+    if cfg!(all(unix, not(elastos_unsupported_os_check))) {
+        assert_eq!(std::fs::read(&data).unwrap(), b"existing file");
+    } else {
+        assert!(!data.join("signing_key").try_exists().unwrap());
+        assert!(!data.try_exists().unwrap());
+    }
 }
