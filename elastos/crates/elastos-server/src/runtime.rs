@@ -514,6 +514,16 @@ pub(crate) enum LaunchInput {
     Selector(LaunchSelector),
 }
 
+/// The running apps that came as signed bundles, by capsule id. Each has its
+/// own folder for saved data, and its calls are held to it. A program of the
+/// release and an agent are not here.
+type BundleApps = Arc<StdRwLock<HashMap<String, crate::app_data::AppData>>>;
+
+fn forget_bundle_app(apps: &BundleApps, id: &elastos_common::CapsuleId) {
+    let mut apps = apps.write().unwrap_or_else(|err| err.into_inner());
+    apps.remove(&id.0);
+}
+
 /// Whether a start waits for the activation to end.
 enum LaunchMode {
     /// Wait for the guest's `run` to end: a CLI run, a bundle start, a test.
@@ -523,8 +533,8 @@ enum LaunchMode {
     Detached,
     /// The activation's stop owns these identities until the watcher ends it.
     /// The last field is the installation Home listed when this start was
-    /// admitted, or `None` for a bundle it did not list. A folder start has no
-    /// such field, because it is not checked against the list.
+    /// admitted, or `None` for a bundle it did not list. A start of files that
+    /// were never staged has no such field.
     DetachedBundle(BundleMembers, Option<PathBuf>, Option<Option<u64>>),
 }
 
@@ -778,6 +788,7 @@ pub struct Runtime {
     host_state: Arc<elastos_compute::providers::HostState>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
     bridge_manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
+    bundle_apps: BundleApps,
     /// Model-token ceiling for an admitted agent, by capsule id. A missing
     /// entry is not an admitted agent. Present, including 0, is the ceiling
     /// admission recorded and passed into the start. The manifest is not
@@ -1408,9 +1419,6 @@ struct ActivationStop {
     /// The installation this copy runs from. A removal stops only copies of the
     /// installation it takes away, and none that was installed after it.
     install_number: OnceLock<u64>,
-    /// The app from a signed bundle, with its own folder for saved data. A
-    /// program of the release and an agent have none.
-    app: OnceLock<crate::app_data::AppData>,
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     order: Arc<elastos_compute::providers::ActivationOrder>,
@@ -1432,7 +1440,6 @@ impl ActivationStop {
         Self {
             members: Arc::default(),
             install_number: OnceLock::new(),
-            app: OnceLock::new(),
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
             calls: StdMutex::new(StopCalls {
                 cause: None,
@@ -2035,6 +2042,26 @@ impl AgentLiveRuns {
 }
 
 /// One agent's start and its end share this turn. Different agents do not.
+/// The number of the installation this bundle opens, or `None` when no version
+/// of the app is installed. An installed app opens in its active version only.
+fn listed_installation(
+    dir: &Path,
+    signer: &str,
+    name: &str,
+    cid: &str,
+) -> std::result::Result<Option<u64>, BundleRefusal> {
+    match crate::app_install::active_app(dir, signer, name) {
+        Ok(Some((active, _))) if active != cid => Err(BundleRefusal::NotActiveVersion),
+        Ok(active) => Ok(active.map(|(_, number)| number)),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the installed apps");
+            Err(BundleRefusal::StartFailed(
+                "installed app list unavailable".into(),
+            ))
+        }
+    }
+}
+
 /// Who asks for a permission, for the card in Inbox. Unknown parts are empty.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AskingApp {
@@ -2085,6 +2112,7 @@ enum OwedEnd {
 /// cause, and the registry entry records the status, cause and end. Nothing
 /// here starts the activation again.
 struct ActivationContextHeld {
+    bundle_apps: BundleApps,
     id: elastos_common::CapsuleId,
     handle: CapsuleHandle,
     component: Arc<ComponentProvider>,
@@ -2158,6 +2186,7 @@ impl ActivationContextHeld {
             component,
             registry: runtime.running_capsules.clone(),
             retention: ENDED_CAPSULE_RETENTION,
+            bundle_apps: runtime.bundle_apps.clone(),
             manifest_capabilities: runtime.bridge_manifest_capabilities.clone(),
             model_token_ceilings: runtime.bridge_model_token_ceilings.clone(),
             activation_stops: runtime.activation_stops.clone(),
@@ -2254,6 +2283,7 @@ impl ActivationContextHeld {
             &self.id.0,
         );
         self.component.forget_instance(&self.id).await;
+        forget_bundle_app(&self.bundle_apps, &self.id);
         if let Ok(mut bounds) = self.manifest_capabilities.write() {
             bounds.remove(&self.id.0);
         }
@@ -2473,6 +2503,7 @@ impl ActivationContextHeld {
             component: self.component.clone(),
             registry: self.registry.clone(),
             retention: self.retention,
+            bundle_apps: self.bundle_apps.clone(),
             manifest_capabilities: self.manifest_capabilities.clone(),
             model_token_ceilings: self.model_token_ceilings.clone(),
             activation_stops: self.activation_stops.clone(),
@@ -2676,11 +2707,10 @@ pub(crate) struct BridgeTables {
 /// and drops the locks before the bridge runs.
 impl ComponentBridgeTables {
     fn app(&self, capsule_id: &str) -> Option<crate::app_data::AppData> {
-        let stops = self
-            .activation_stops
-            .read()
-            .unwrap_or_else(|it| it.into_inner());
-        stops.get(capsule_id)?.app.get().cloned()
+        let apps = self.bundle_apps.read();
+        apps.unwrap_or_else(|it| it.into_inner())
+            .get(capsule_id)
+            .cloned()
     }
 
     /// An app's limits, led to its own data folder.
@@ -2693,6 +2723,7 @@ impl ComponentBridgeTables {
 }
 
 struct ComponentBridgeTables {
+    bundle_apps: BundleApps,
     registry: Arc<ProviderRegistry>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
@@ -2743,6 +2774,7 @@ impl Runtime {
             component_provider: None,
             host_state: Arc::new(elastos_compute::providers::HostState::new()),
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
+            bundle_apps: Default::default(),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2786,6 +2818,7 @@ impl Runtime {
                 .unwrap_or_default(),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
+            bundle_apps: Default::default(),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2997,6 +3030,7 @@ impl Runtime {
                 capability_manager: capability_manager.clone(),
                 pending_store: pending_store.clone(),
                 data_dir: data_dir.clone(),
+                bundle_apps: self.bundle_apps.clone(),
                 manifest_capabilities: self.bridge_manifest_capabilities.clone(),
                 model_token_ceilings: self.bridge_model_token_ceilings.clone(),
                 model_budget: self.model_budget.clone(),
@@ -5403,13 +5437,23 @@ impl Runtime {
                 members.insert(0, (cid.clone(), did.clone()));
             }
         }
+        // The files came from a staged bundle: this is its publisher's app, held
+        // to its own folder and to the installed list like any other start.
+        let (mut listed, mut app_publisher) = (None, None);
         if let (Some(slot_signer), Some(cid)) = (slot_signer, bundle_cid.as_ref()) {
-            if !members
-                .iter()
-                .any(|(id, member)| id == cid && member == &slot_signer)
-            {
-                members.push((cid.clone(), slot_signer));
+            if admitted_model.is_none() {
+                if let Some(dir) = &folder_data_dir {
+                    let shared = shared_home_bundle_and_trust_dir(dir);
+                    let name = &handle.manifest.name;
+                    let number = listed_installation(&shared, &slot_signer, name, cid)
+                        .map_err(|refusal| ElastosError::InvalidManifest(refusal.to_string()))?;
+                    listed = Some(number);
+                }
+                app_publisher = Some(slot_signer.clone());
             }
+            let member = (cid.clone(), slot_signer);
+            members.retain(|other| *other != member);
+            members.insert(0, member);
         }
         if resident {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
@@ -5427,10 +5471,13 @@ impl Runtime {
         let mode = if members.is_empty() || !handle.manifest.is_component_capsule() {
             mode
         } else if detached {
-            LaunchMode::DetachedBundle(members.into(), folder_data_dir, None)
+            LaunchMode::DetachedBundle(members.into(), folder_data_dir, listed)
         } else {
             LaunchMode::Bounded(members.into(), folder_data_dir)
         };
+        if let Some(publisher) = &app_publisher {
+            self.hold_bundle_app(&handle, publisher);
+        }
         self.start_loaded(
             provider,
             &mut handle,
@@ -5439,7 +5486,8 @@ impl Runtime {
             admitted_model.map(|ceiling| (ceiling, live_run)),
             mode,
         )
-        .await?;
+        .await
+        .inspect_err(|_| forget_bundle_app(&self.bundle_apps, &handle.id))?;
         Ok((handle, signer))
     }
 
@@ -5956,6 +6004,7 @@ impl Runtime {
         let held = launch
             .clone()
             .map(|launch| LaunchHeld::new(&self.launch_contents, &handle.id.0, launch));
+        self.hold_bundle_app(&handle, &accepted.signer_did);
         let started = self.start_loaded(
             component,
             &mut handle,
@@ -5965,6 +6014,7 @@ impl Runtime {
             LaunchMode::Bounded(members, Some(data_dir.to_path_buf())),
         );
         let started = started.await;
+        forget_bundle_app(&self.bundle_apps, &handle.id);
         drop(held);
         started?;
         Ok(crate::page_launch::Started {
@@ -6075,6 +6125,7 @@ impl Runtime {
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;
+        self.hold_bundle_app(&handle, &accepted.signer_did);
         let started = self.start_loaded(
             component,
             &mut handle,
@@ -6083,7 +6134,10 @@ impl Runtime {
             None,
             LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),
         );
-        started.await?;
+        if let Err(failure) = started.await {
+            forget_bundle_app(&self.bundle_apps, &handle.id);
+            return Err(failure.into());
+        }
         Ok((handle, accepted))
     }
 
@@ -6802,10 +6856,6 @@ impl Runtime {
                 Arc::clone(&members),
             )
         });
-        if let (Some(held), Some(_), Some((_, signer))) = (&held, listed, members.first()) {
-            let app = crate::app_data::AppData::new(signer, &handle.manifest.name);
-            let _ = held.stop.app.set(app);
-        }
         drop(live_run);
         drop(carried);
         self.hold_launch_context(handle, principal_id.clone(), model_admission)
@@ -6967,11 +7017,11 @@ impl Runtime {
     /// asks for if that is in its own folder.
     pub(crate) async fn asking_app(&self, session_id: &str, resource: &str) -> AskingApp {
         let app = self
-            .activation_stops
+            .bundle_apps
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .get(session_id)
-            .and_then(|stop| stop.app.get().cloned());
+            .cloned();
         match app {
             Some(app) => AskingApp {
                 publisher_did: app.publisher_did.clone(),
@@ -7008,6 +7058,14 @@ impl Runtime {
     ) -> std::result::Result<(), BundleRefusal> {
         let dir = self.revocation_trust_dir(data_dir)?;
         check_members(members, &load_revocations(&dir)?)
+    }
+
+    /// From here on this activation is the app of this publisher.
+    fn hold_bundle_app(&self, handle: &CapsuleHandle, publisher_did: &str) {
+        let app = crate::app_data::AppData::new(publisher_did, &handle.manifest.name);
+        let apps = self.bundle_apps.write();
+        apps.unwrap_or_else(|err| err.into_inner())
+            .insert(handle.id.0.clone(), app);
     }
 
     /// The ceiling and, for a component, the principal the bridge holds this
@@ -7056,6 +7114,7 @@ impl Runtime {
         if let Some(component) = &self.component_provider {
             component.clear_bridge_principal(id).await;
         }
+        forget_bundle_app(&self.bundle_apps, id);
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
             bounds.remove(&id.0);
         }

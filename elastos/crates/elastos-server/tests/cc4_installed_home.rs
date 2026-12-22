@@ -1125,7 +1125,14 @@ fn saving_app(dir: &Path, version: &str, saves: bool) -> Result<PathBuf> {
 }
 
 /// Wait for the app's request in Inbox. Returns the action that allows it.
-async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
+async fn app_request(origin: &str, lab: &Lab, action: &str) -> Result<String> {
+    let dir = &lab.dir;
+    // The key of the publisher that signed the app, from that publisher's Home.
+    let signer = open_publisher_key(&lab.remote)?;
+    let expected = format!(
+        "\"notes-app\" (publisher key {}) asks to {action} \"note.txt\" in its own folder.",
+        signer.fingerprint()
+    );
     let start = Instant::now();
     loop {
         let (status, body) = owner(origin, dir, "inbox", "/api/apps/inbox/summary", None).await?;
@@ -1133,11 +1140,9 @@ async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
         let entries = body["notifications"]["entries"]
             .as_array()
             .context("Inbox entries")?;
-        let card = entries.iter().find(|entry| {
-            let text = entry["body"].as_str().unwrap_or_default();
-            let asks = format!(") asks to {action} \"note.txt\" in its own folder.");
-            text.starts_with("notes-app (publisher key ") && text.ends_with(&asks)
-        });
+        let card = entries
+            .iter()
+            .find(|entry| entry["body"] == expected.as_str());
         if let Some(id) = card.and_then(|card| card["action_ref"]["action_id"].as_str()) {
             return Ok(id.to_string());
         }
@@ -1149,8 +1154,9 @@ async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
     }
 }
 
-async fn allow(origin: &str, dir: &Path, action: &str) -> Result<()> {
-    let id = app_request(origin, dir, action).await?;
+async fn allow(origin: &str, lab: &Lab, action: &str) -> Result<()> {
+    let dir = &lab.dir;
+    let id = app_request(origin, lab, action).await?;
     let body = json!({"action_id": id});
     let (status, body) = owner(origin, dir, "inbox", "/api/apps/inbox/actions", Some(body)).await?;
     ensure!(status == 200, "allow {action}: {status} {body}");
@@ -1169,7 +1175,7 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     let first = lab.stage(&saving_app(&lab.remote, "0.4.0", true)?)?;
     install_ok(&origin, dir, &first).await?;
     let id = launch_ok(&origin, dir, "notes-app", &first).await?;
-    allow(&origin, dir, "write").await?;
+    allow(&origin, &lab, "write").await?;
     shows(&origin, dir, &id, "saved").await?;
 
     // The note sits in the owner's own files, in the folder of this publisher's
@@ -1201,9 +1207,23 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
         "the update waits though it asks for nothing new"
     );
     let id = launch_ok(&origin, dir, "notes-app", &next).await?;
-    allow(&origin, dir, "read").await?;
+    allow(&origin, &lab, "read").await?;
     shows(&origin, dir, &id, "first note").await?;
     ensure!(fs::read(path)? == sealed, "showing the note changed it");
+
+    // The owner removes the app. The note stays where it is, and the same app
+    // installed again shows it.
+    let app = list_installed_apps(dir)?.remove(0);
+    let body = json!({"publisher_did": lab.did, "app_name": "notes-app",
+        "install_number": app.install_number});
+    let (status, body) = owner(&origin, dir, "home", "/api/home/apps/remove", Some(body)).await?;
+    ensure!(status == 200, "{status} {body}");
+    ensure!(list_installed_apps(dir)?.is_empty());
+    ensure!(fs::read(path)? == sealed, "the removal touched the note");
+    install_ok(&origin, dir, &next).await?;
+    let id = launch_ok(&origin, dir, "notes-app", &next).await?;
+    allow(&origin, &lab, "read").await?;
+    shows(&origin, dir, &id, "first note").await?;
     Ok(())
 }
 

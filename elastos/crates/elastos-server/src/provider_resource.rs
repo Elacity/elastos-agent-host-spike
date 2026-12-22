@@ -574,6 +574,14 @@ pub(crate) fn folds_to_segment(segment: &str, target: &str) -> bool {
     segment.to_uppercase().to_lowercase() == target
 }
 
+#[cfg(test)]
+pub(crate) fn localhost_operation_inputs() -> impl Iterator<Item = &'static str> {
+    LOCALHOST_OPERATIONS
+        .iter()
+        .flat_map(|row| row.inputs)
+        .copied()
+}
+
 /// Agent Host journals live under `.AppData/Agents/` in a person's root. The
 /// data directory may sit on a filesystem that folds case and Unicode (APFS)
 /// and drops empty and `.` segments, so the area is found that way: under

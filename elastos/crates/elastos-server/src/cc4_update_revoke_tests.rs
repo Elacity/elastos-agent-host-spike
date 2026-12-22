@@ -66,7 +66,13 @@ async fn runtime(data: &Path) -> Result<Arc<Runtime>> {
 fn state(data: &Path, write: bool) -> Result<()> {
     let user = &auth::load_auth_state(data)?.sessions[0].grant.principal_id;
     let root = auth::principal_localhost_root(user);
-    let uri = format!("{root}/.AppData/notes-app/state.json");
+    // Where the running app of this publisher finds it.
+    let config: toml::Table = fs::read_to_string(data.join("config.toml"))?.parse()?;
+    let did = config["trusted_publishers"][0]["did"].as_str().unwrap();
+    let written = format!("{root}/.AppData/notes-app/state.json");
+    let app = crate::app_data::AppData::new(did, "notes-app");
+    let uri = app.own_address(&written).unwrap();
+    assert_ne!(uri, written);
     let path = rooted_localhost_fs_path(data, &uri).unwrap();
     let bytes = br#"{"draft":"first note"}"#;
     if write {
@@ -739,6 +745,44 @@ async fn a_removal_takes_away_only_what_it_was_approved_for() -> Result<()> {
         assert!(open_removals(data)?.is_empty());
     }
 
+    // Two removals wait, and the first one fails. The second one still ends.
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    for name in ["notes-app", "tasks-app"] {
+        let mut text: Value = serde_json::from_slice(&fs::read(&list)?)?;
+        let open = json!({"publisher_did": "did:key:zA", "app_name": name, "install_number": 1});
+        let open_removals = text.as_object_mut().unwrap().entry("open_removals");
+        let waiting = open_removals.or_insert_with(|| json!([]));
+        waiting.as_array_mut().unwrap().push(open);
+        fs::write(&list, text.to_string())?;
+    }
+    let fail_next_write = || {
+        let hook: crate::auth_state_files::AuthStateWriteHook =
+            Box::new(|_| anyhow::bail!("the disk was busy"));
+        let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+        hooks.lock().unwrap().insert(list.clone(), hook);
+    };
+    fail_next_write();
+    let left = crate::api::gateway::end_open_removals(data)
+        .await
+        .unwrap_err();
+    let left = left.to_string();
+    assert!(
+        left.contains("notes-app: ") && !left.contains("tasks-app"),
+        "{left}"
+    );
+    crate::api::gateway::end_open_removals(data).await?;
+    assert!(open_removals(data)?.is_empty());
+
+    // Saving the list reported an error after the list was in place. The app
+    // is off the list, so this counts as removed.
+    install_or_update_staged_app(&rt, data, cid).await?;
+    let third = current()?;
+    fail_next_write();
+    begin_removal(data, &third)?;
+    assert!(list_installed_apps(data)?.is_empty());
+    assert_eq!(open_removals(data)?, std::slice::from_ref(&third));
+    end_removal(data, &third)?;
+
     // An approval to install names the list it was given for. It works once.
     let number = list_number(data)?;
     install_approved_app(&rt, data, cid, Some(number)).await?;
@@ -746,6 +790,89 @@ async fn a_removal_takes_away_only_what_it_was_approved_for() -> Result<()> {
     let again = install_approved_app(&rt, data, cid, Some(number)).await;
     assert_eq!(again.unwrap_err().to_string(), APPS_CHANGED);
     assert!(list_installed_apps(data)?.is_empty());
+    Ok(())
+}
+
+/// A list from an earlier test version is read. One that cannot be read leaves
+/// Home working, and Inbox says what is wrong.
+#[tokio::test]
+async fn an_older_list_is_read_and_a_broken_one_is_told() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, _key, _, _) = homes(publisher.path(), data).await?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    let mut text: Value = serde_json::from_slice(&fs::read(&list)?)?;
+    text["kept_data"] = json!([{"publisher_did": "did:key:zA", "app_name": "notes-app"}]);
+    text["kept_data_incomplete"] = json!(false);
+    fs::write(&list, text.to_string())?;
+    let app = list_installed_apps(data)?.remove(0);
+    assert_eq!(app.active_cid, old.bundle_cid);
+    let grant = auth::load_auth_state(data)?.sessions.remove(0).grant;
+    let cards = async || {
+        let binding = Some(grant.proof_binding_id.as_str());
+        let human = auth::PrincipalKind::Human;
+        inbox_request_entries_for_test(data, &grant.principal_id, binding, human).await
+    };
+    let told = |cards: &[(String, String, String)]| {
+        cards
+            .iter()
+            .any(|(id, _, _)| id == "installed-apps-unreadable")
+    };
+    assert!(!told(&cards().await));
+    fs::write(&list, "{")?;
+    assert!(list_installed_apps(data).is_err());
+    assert!(told(&cards().await));
+    Ok(())
+}
+
+/// A start from the folder of a staged bundle is the start of that app: the
+/// installed list decides, and Home knows whose app it is.
+#[tokio::test]
+async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let rt = runtime(dir).await?;
+    let key = open_publisher_key(dir)?;
+    // A folder start asks for a signature inside the manifest. Somebody else
+    // gave that one here. The app is its publisher's all the same.
+    let signer = crate::bundle_admission::tests::key(143);
+    let keys = [key.signing_key(), &signer].map(|k| hex::encode(k.verifying_key().to_bytes()));
+    rt.configure_capsule_admission(dir, &keys, false).await?;
+    let stage = async |version: &str, inside: bool| -> Result<String> {
+        publish(dir, version, false)?;
+        let folder = dir.join(version);
+        if inside {
+            let path = folder.join("capsule.json");
+            let mut app = serde_json::from_slice(&fs::read(&path)?)?;
+            let wasm = fs::read(folder.join("app.component.wasm"))?;
+            sign_capsule(&signer, &mut app, &hash_content(&wasm))?;
+            fs::write(path, serde_json::to_vec(&app)?)?;
+        }
+        let sig = crate::publisher_key::sign_bundle(dir, &folder, None)?;
+        let staged = stage_bundle(&rt, dir, &folder, &sig.signature_file).await?;
+        Ok(staged.cid)
+    };
+    let start = async |cid: &str| {
+        let slot = dir.join("capsules/by-cid").join(cid);
+        let who = Some(BridgePrincipal::for_test("person:local:notes"));
+        rt.start_local_with_signer(&slot, vec![], who, None, None)
+            .await
+    };
+    let first = stage("0.1.0", true).await?;
+    let (handle, _) = start(&first).await?;
+    let asking = rt.asking_app(handle.id.as_str(), "elastos://x/y").await;
+    assert_eq!(asking.publisher_did, key.did());
+    assert_eq!(asking.app, "notes-app");
+    rt.stop_capsule_by_id(handle.id.as_str()).await?;
+
+    let second = stage("0.2.0", false).await?;
+    install_or_update_staged_app(&rt, dir, &second).await?;
+    let refused = start(&first).await.unwrap_err().to_string();
+    assert!(refused.contains("bundle_not_active_version"), "{refused}");
     Ok(())
 }
 

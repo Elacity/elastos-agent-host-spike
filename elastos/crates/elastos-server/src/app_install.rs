@@ -27,6 +27,11 @@ struct Ledger {
     /// what still runs of these apps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     open_removals: Vec<Removal>,
+    /// Earlier test versions wrote these two. They are read and forgotten.
+    #[serde(default, skip_serializing, rename = "kept_data")]
+    _kept_data: serde::de::IgnoredAny,
+    #[serde(default, skip_serializing, rename = "kept_data_incomplete")]
+    _kept_data_incomplete: serde::de::IgnoredAny,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +170,8 @@ fn read_ledger(dir: &Path) -> Result<Ledger> {
                 apps: Vec::new(),
                 number: 0,
                 open_removals: Vec::new(),
+                _kept_data: Default::default(),
+                _kept_data_incomplete: Default::default(),
             })
         }
         Err(e) => return Err(e.into()),
@@ -390,7 +397,7 @@ fn commit(
         if request == Request::Refresh {
             return Ok(app);
         }
-        // On some systems both would share one folder for their saved data.
+        // A person could not tell the two apart.
         ensure!(
             !ledger.apps.iter().any(|old| {
                 old.app_name != app.app_name && old.app_name.eq_ignore_ascii_case(&app.app_name)
@@ -459,8 +466,8 @@ pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was
 pub(crate) const SAME_NAME: &str =
     "An installed app has the same name, with other capital letters. Remove that one first.";
 
-/// One installation that the owner removes. Its saved data always stays: the
-/// folder is named after the app alone, so other apps may use it too.
+/// One installation that the owner removes. Its saved data always stays, in the
+/// folder of this publisher's app.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Removal {

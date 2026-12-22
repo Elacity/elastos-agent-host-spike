@@ -5150,6 +5150,10 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
     if crate::provider_resource::in_agent_signing_custody(&uri) {
         return Err(AgentSigningCustodyRefusal.into());
     }
+    // An app's saved data belongs to that app. Library reaches no app's folder.
+    if crate::app_data::in_an_apps_folder(&uri) {
+        bail!(crate::app_data::NOT_ITS_FOLDER);
+    }
     Ok(uri)
 }
 
@@ -13071,6 +13075,87 @@ mod tests {
             rooted_localhost_fs_path(dir.path(), doc.strip_prefix("localhost://").unwrap())
                 .unwrap();
         assert!(doc_path.exists(), "the document stays where it was");
+    }
+
+    /// An app's saved data is not a Library object, for anybody and in any
+    /// spelling. No call lists, reads, changes or takes it, and no archive
+    /// unpacks into it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_folders_of_apps_are_not_library_objects() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let principal_id = "did:key:z6MkAppFoldersLibrary";
+        crate::auth::store_test_human_principal(dir.path(), principal_id);
+        let root = crate::auth::principal_localhost_root(principal_id);
+        crate::auth::store_test_principal_root_protection_for(dir.path(), principal_id, &root);
+        let app = crate::app_data::AppData::new("did:key:zA", "notes");
+        let note = format!("{root}/.AppData/notes/note.txt");
+        let note = app.own_address(&note).unwrap();
+        let folder = note.strip_suffix("/note.txt").unwrap();
+        let inside = folder.strip_prefix(&format!("{root}/")).unwrap();
+        let path = rooted_localhost_fs_path(dir.path(), &note).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"the note").unwrap();
+
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let entry = format!("{inside}/note.txt");
+        writer.start_file(&entry, options).unwrap();
+        writer.write_all(b"planted").unwrap();
+        let archive = writer.finish().unwrap().into_inner();
+        let call = |mut request: Value| {
+            request["principal_id"] = json!(principal_id);
+            let (dir, registry) = (dir.path().to_path_buf(), Arc::clone(&registry));
+            async move { handle_object_provider_runtime_request(&dir, registry, &request).await }
+        };
+        let documents = format!("{root}/Documents");
+        let (doc, zip) = (format!("{documents}/x.txt"), format!("{documents}/x.zip"));
+        for (uri, bytes) in [(&doc, &b"mine"[..]), (&zip, &archive)] {
+            let wrote = call(json!({"op": "write", "uri": uri, "data": encode(bytes)})).await;
+            assert_eq!(wrote["status"], "ok", "{wrote}");
+        }
+        let odd = folder
+            .replace(".AppData", ".APPDATA")
+            .replace("/notes.", "//NOTES.");
+        for place in [folder, &odd] {
+            let file = format!("{place}/note.txt");
+            for request in [
+                json!({"op": "list", "uri": place}),
+                json!({"op": "stat", "uri": file}),
+                json!({"op": "read", "uri": file}),
+                json!({"op": "download", "uri": file}),
+                json!({"op": "write", "uri": file, "data": encode(b"forged")}),
+                json!({"op": "mkdir", "parent_uri": place, "name": "more"}),
+                json!({"op": "rename", "uri": file, "name": "other.txt"}),
+                json!({"op": "move", "uri": file, "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": file, "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": place, "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": format!("{root}/.AppData"), "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": doc, "target_parent_uri": place}),
+                json!({"op": "move", "uri": doc, "target_parent_uri": place}),
+                json!({"op": "trash", "uri": file}),
+                json!({"op": "delete_permanently", "uri": file}),
+                json!({"op": "publish", "uri": file}),
+                json!({"op": "archive_extract_entries", "uri": zip, "destination_uri": place,
+                    "entries": [entry]}),
+                json!({"op": "archive_extract_entries", "uri": zip, "destination_uri": root,
+                    "entries": [entry], "conflict_policy": "replace"}),
+            ] {
+                let answer = call(request.clone()).await;
+                assert_eq!(answer["status"], "error", "{request} -> {answer}");
+                assert!(
+                    !answer.to_string().contains(&encode(b"the note")),
+                    "{answer}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"the note");
+        let there = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(there, 1, "something was put beside the note");
     }
 
     /// The path resolver trims surrounding whitespace, so "Agents \t/" names

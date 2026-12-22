@@ -1973,6 +1973,17 @@ pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Er
     serde_json::from_value(unpinned)
 }
 
+const APP_NAME_RULE: &str = "an app's name may hold only letters, digits, dots, dashes and \
+     underscores, starts with a letter or digit, and is at most 64 characters long";
+
+fn plain_app_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// Decide, from the walked bytes alone, whether a start by CID takes this
 /// bundle's manifest. The order: every key as written is on
 /// [`BUNDLE_MANIFEST_KEYS`] or the provider-only extension, before typed parsing; the
@@ -2029,6 +2040,10 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         ));
     }
     manifest.validate().map_err(invalid)?;
+    // Home puts an app's name into its own sentences, and people choose by it.
+    if manifest.role == CapsuleRole::App && !plain_app_name(&manifest.name) {
+        return Err(invalid(APP_NAME_RULE.into()));
+    }
     // An ask names something under its scheme. One that, read as the bridge
     // reads a pattern, covers two different names directly under the scheme
     // covers the scheme: that is no ceiling, and this start refuses it. (A

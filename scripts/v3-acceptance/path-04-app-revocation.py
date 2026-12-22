@@ -1,4 +1,5 @@
 """Path 4: app updates, app revocation and live stop (CC-4)."""
+import hashlib
 import json
 import shutil
 import subprocess
@@ -144,6 +145,27 @@ def sign(home, bundle):
     return json.loads(home.run("sign-bundle", bundle, "--out", seal).splitlines()[-1]), seal
 
 
+def fingerprint(did):
+    """The short form of a publisher's key, worked out from the publisher's identity and not asked from Home."""
+    number = 0
+    for letter in did.removeprefix("did:key:z"):
+        number = number * 58 + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(letter)
+    digest = hashlib.sha256(number.to_bytes(34, "big")[2:]).hexdigest()
+    return "-".join(digest[at:at + 4] for at in range(0, 16, 4))
+
+
+def asks_in_inbox(home, did, action):
+    """Inbox names the app that asks, the key of its publisher, and the note in the app's own folder."""
+    token, expected = home.open_app("inbox"), \
+        f'"{APP}" (publisher key {fingerprint(did)}) asks to {action} "note.txt" in its own folder.'
+
+    def cards():
+        entries = home.app("/api/apps/inbox/summary", token=token).json["notifications"]["entries"]
+        return [entry["body"] for entry in entries if entry["kind"] == "capability_request"]
+
+    assert home.until(lambda: expected in cards(), 30), f"Inbox does not say: {expected} It says: {cards()}"
+
+
 def refresh(home, did, sequence):
     seen = json.loads(home.run("catalog", "refresh", "--publisher", did).splitlines()[-1])
     assert seen["sequence"] == sequence, f"the refresh reached {seen}, not {sequence}"
@@ -204,6 +226,7 @@ with Case("CC-4") as case:
         other, _ = install(home, other_bundle, other)
         assert listed(home) == (first, "0.1.0"), f"Home lists {listed(home)}"
         old = home.open_from_launcher(APP, first)
+        asks_in_inbox(home, did, "write")
         saved = home.settle(old, ("0.1.0 ",))
         assert saved.startswith("0.1.0 write ok"), f"the app could not save its note: {saved}"
         beside = home.open_from_launcher(OTHER, other)
@@ -240,6 +263,7 @@ with Case("CC-4") as case:
         assert accepted, f"the other publisher's app was refused: {cid}"
         opened = home.launch(cid)
         assert opened.status == 200, f"the other publisher's app does not open: {opened}"
+        asks_in_inbox(home, signed["signer_did"], "read")
         seen = home.settle(opened.json["id"], ("0.2.0 ",))
         # The owner allowed this read. It ran, and in this app's own folder there is no note.
         assert seen.startswith("0.2.0 call refused") and "failed to read" in seen, \
