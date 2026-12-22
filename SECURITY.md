@@ -270,16 +270,6 @@ capsule capability token. Runtime owns admission for this trusted provider
 class. Manifests and audit output must show this boundary. The envelope does
 not grant capsule authority.
 
-### I/O bridge line reads are not bounded while reading
-
-**Files:** `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`
-**Status:** Open
-
-The I/O bridge rejects complete lines above 1 MiB, but its line readers
-allocate before that check. Size checks after reading do not bound memory use
-or an incomplete frame's lifetime. Add bounds while reading, with oversized
-and slow-frame tests.
-
 ### Contact requests by DID
 
 **Severity:** Low
@@ -318,8 +308,43 @@ still handle complete objects.
 **Status:** Fixed (2026-03-28)
 
 The I/O bridge rejects complete request lines above 1 MiB before parsing. The
-old `carrier_bridge.rs` has been removed. This resolved parse-size check does
-not close the read-time framing gap above.
+old `carrier_bridge.rs` has been removed.
+
+### I/O bridge line reads are bounded while reading
+
+**Files:** `elastos/crates/elastos-server/src/resource_bridge.rs`, `elastos/crates/elastos-server/src/carrier_service.rs`, `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`
+**Status:** Fixed
+
+Each of these readers uses one `FramePolicy` from `elastos_common::bounded_line`.
+The owned 8 KiB buffer stamps the instant of the OS read that produced each
+chunk. A follow-on frame keeps that chunk time, including bytes first seen
+during a later refill. A complete frame already in the buffer is accepted
+even when handling the previous request took longer than the frame timeout.
+A read that finishes after the deadline is refused.
+
+The microVM resource bridge (`WireIncludingNewline`, `WaitWithoutDeadline`,
+`DrainToNewline`, 60 seconds, 1 MiB of wire bytes including the newline)
+drops an oversized frame up to its newline and answers it. A frame must be
+complete within 60 seconds of the moment the bridge first sees one of its
+bytes, whether it sees it while reading, while handling the previous request
+or while writing that request's reply; if not, the bridge answers and
+closes. Only a guest with nothing buffered between frames is left to wait
+without a deadline; the bridge then holds its 8 KiB read buffer but no frame
+buffer.
+
+An incomplete host-process service reply (`WireIncludingNewline`,
+`UseFrameDeadline`, `FailImmediately`, 15 seconds, 1 MiB of wire bytes)
+times out after 15 seconds, and Runtime then kills and reaps that child.
+Stdin writes use the same 15 second bound. That service runs only on macOS
+and Linux; other platforms refuse it.
+
+The runtime-control I/O bridge (`CapsuleIoBridge`) is built only in tests
+today (`PayloadExcludingCrlf`, `WaitWithoutDeadline`, `FailImmediately`,
+15 seconds, 1 MiB of payload). Its sync and async readers wait without a
+deadline until the first byte of a frame, then time out an incomplete frame
+after 15 seconds. Async reply writes stop after 15 seconds. A follow-on
+frame already buffered with the previous request keeps that first
+observation time.
 
 ### Carrier and operator peer reads
 
