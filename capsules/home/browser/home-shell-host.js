@@ -292,11 +292,13 @@ let refreshV2Frame = null;
 const homeV2Frame = document.getElementById("home-v2-frame");
 const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
-// The page counts what a person opens in the panel. A launch answer is used
-// only while nothing was opened after it. Home gets the launches one after the
-// other, so the last one asked for is also the last one it starts.
+// The page counts what a person opens and closes in the panel. A launch answer
+// is used only while neither happened after it. Home gets the launches one
+// after the other, so the last one asked for is also the last one it starts.
+// None holds up the next for longer than the desktop itself waits.
 let v2Openings = 0;
 let v2LaunchTurn = Promise.resolve();
+const V2_LAUNCH_DEADLINE_MS = 30_000;
 
 // `opening` is the id of the running app that this launch opened. The frame of
 // that one app is all the panel ever shows.
@@ -305,6 +307,7 @@ function showV2App(id, opening = "") {
   const changed = next !== shownV2App ||
     (next !== "" && opening !== (homeV2Frame?.dataset.opening || ""));
   shownV2App = next;
+  if (!next) v2Openings += 1;
   if (!homeV2Frame) return;
   if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   if (shownV2App) {
@@ -402,6 +405,8 @@ function clearLaunchedAppContexts() {
   homeExternalLinkPrompt.clear();
   retireReview();
   showV2App("");
+  // Another person or shell does not wait behind these.
+  v2LaunchTurn = Promise.resolve();
 }
 
 function cancelFrameRenewal(context) {
@@ -726,20 +731,21 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
   };
   const readBackgroundImage = [HOME_GUI_SHELL_ID, SYSTEM_APP_ID].includes(target)
     ? createHomeBackgroundImageReader() : null;
-  const send = () => fetchJson("/api/apps/home/launch", {
+  const send = (signal) => fetchJson("/api/apps/home/launch", {
     method: "POST",
+    ...(signal ? { signal } : {}),
     ...(renewHomeToken ? { headers: { "x-elastos-browser-renew-token": renewHomeToken } } : {}),
     body: JSON.stringify(body),
   });
   // Only what is known to open elsewhere is no opening in the panel: a window,
-  // the renewal of one, and the desktop itself.
-  const panel = !renewHomeToken && query.shell_mode !== "root" &&
+  // the renewal of one, and Home's own shells.
+  const panel = !renewHomeToken && ![HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID].includes(target) &&
     targetById(shellState.currentSummary, target)?.attach_kind !== "iframe";
   const number = panel ? ++v2Openings : 0;
   if (panel) {
     v2LaunchTurn = v2LaunchTurn.catch(() => {}).then(() => {
       if (!authorityCurrent()) throw new Error("Home session changed");
-      return send();
+      return send(AbortSignal.timeout(V2_LAUNCH_DEADLINE_MS));
     });
   }
   const launched = await (panel ? v2LaunchTurn : send());
