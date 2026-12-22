@@ -87,6 +87,32 @@ impl Drop for StagedFiles {
     }
 }
 
+/// A new temporary store, named after this process. It first removes the stores
+/// of previews whose process is gone: a crash leaves one behind.
+fn preview_store(root: &std::path::Path) -> std::io::Result<tempfile::TempDir> {
+    const PREFIX: &str = "elastos-preview-";
+    #[cfg(unix)]
+    for entry in std::fs::read_dir(root)?.flatten() {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        use std::os::unix::fs::MetadataExt;
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(PREFIX)?.split_once('-')?.0.parse().ok())
+            .filter(|pid: &i32| *pid > 0);
+        // The entry itself, not what a link points to.
+        let mine = entry
+            .metadata()
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == nix::unistd::getuid().as_raw());
+        if mine && owner.is_some_and(|pid| kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH)) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    tempfile::Builder::new()
+        .prefix(&format!("{PREFIX}{}-", std::process::id()))
+        .tempdir_in(root)
+}
+
 impl DevHost {
     pub async fn start(config: DevHostConfig) -> anyhow::Result<Self> {
         let port = config.port;
@@ -113,7 +139,7 @@ impl DevHost {
         loader: Result<dev_loader::EmbeddedLoaderReceipt, String>,
     ) -> anyhow::Result<Self> {
         let loader = loader.map_err(anyhow::Error::msg)?;
-        let store = tempfile::tempdir()?;
+        let store = preview_store(&std::env::temp_dir())?;
         let dir = store.path();
         anyhow::ensure!(
             runtime::shared_home_bundle_and_trust_dir(dir) == dir,
@@ -355,6 +381,31 @@ mod tests {
             trusted_verifying_key_hex,
             port: 0,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_preview_removes_only_the_stores_of_ended_previews() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let gone = root
+            .path()
+            .join(format!("elastos-preview-{}-x", ended.id()));
+        let live = preview_store(root.path()).unwrap();
+        let other = root.path().join("elastos-preview-notes-1");
+        let linked = root
+            .path()
+            .join(format!("elastos-preview-{}-y", ended.id()));
+        for folder in [&gone, &other] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("kept"), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(&other, &linked).unwrap();
+        let next = preview_store(root.path()).unwrap();
+        assert!(!gone.exists());
+        assert!(live.path().is_dir() && next.path().is_dir());
+        assert!(other.join("kept").is_file() && linked.exists());
     }
 
     #[test]

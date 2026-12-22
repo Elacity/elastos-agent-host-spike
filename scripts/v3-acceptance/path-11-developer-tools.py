@@ -1,4 +1,5 @@
-"""Path 11: developer tools (CC-1, CC-2, KIT-1)."""
+"""Path 11: developer tools (CC-1, CC-2, KIT-1). The shared runner of the installed-program table starts this file and
+brings `v3home`, the installed Home; app_journey.py beside it runs on its own."""
 import json
 import time
 
@@ -33,6 +34,7 @@ with Case("CC-1", "CC-2", "KIT-1") as case:
         screen = home.frame(launched.json["id"], "Starter")
         home.press(launched.json["id"], "increment", screen["revision"])
         home.frame(launched.json["id"], "Presses: 1")
+        app_journey.crash(program, project)
         app_journey.change(program, project)
         took = time.monotonic() - began
         assert took < 600, f"the journey took {took:.0f} s; the limit is 10 minutes"

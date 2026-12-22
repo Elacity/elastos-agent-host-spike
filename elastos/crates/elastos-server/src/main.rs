@@ -1891,12 +1891,12 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 json,
                 replace,
             }) => {
-                let build = if replace {
-                    build_cmd::run_replacing
-                } else {
-                    build_cmd::run_with_options
-                };
-                build(build_cmd::BuildOptions { dir, out, json })?;
+                build_cmd::run_with_options(build_cmd::BuildOptions {
+                    dir,
+                    out,
+                    json,
+                    replace,
+                })?;
             }
             Some(CapsuleSubcommand::Sign { folder, out, json }) => {
                 dev_cmd::run_sign(folder, out, json)?;
