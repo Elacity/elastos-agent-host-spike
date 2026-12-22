@@ -2962,11 +2962,12 @@ jobs:
 
   # The released Linux binaries are static musl; the engine they start is not.
   # This builds that shape with the shipped release profile and proves the box on
-  # both chip families. The cold build is long, so it runs only after a merge.
+  # both chip families, with the engines the two jobs above it build and pin. The
+  # cold build is long, so it runs after a merge and on a manual run of a branch.
   engine-box-static:
     name: engine-box-static (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     timeout-minutes: 200
     needs: [engine-llama-amd64, engine-llama-arm64]
     strategy:
@@ -3272,6 +3273,7 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
           SPARK_PULL_REQUEST: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/') }}
           POST_MERGE: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+          STATIC_BOX_EVENT: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
           PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
           CUSTODY_EVENT: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')) }}
         run: |
@@ -3287,7 +3289,9 @@ jobs:
           if os.environ["PULL_REQUEST"] != "true":
               may_skip.add("pr-substance")
           if os.environ["POST_MERGE"] != "true":
-              may_skip.update(("source-home-macos", "engine-box-static"))
+              may_skip.add("source-home-macos")
+          if os.environ["STATIC_BOX_EVENT"] != "true":
+              may_skip.add("engine-box-static")
           if os.environ["CUSTODY_EVENT"] != "true":
               may_skip.add("custody-harness-smoke")
           if needs.get("release-upstream-paths", {}).get("outputs", {}).get("run") != "true":

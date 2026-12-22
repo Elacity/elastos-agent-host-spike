@@ -72,7 +72,11 @@ INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-ho
                       "musl-check-linux", "musl-check-linux-arm64"}
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
-POST_MERGE_JOBS = {"source-home-macos", "engine-box-static"}
+POST_MERGE_JOBS = {"source-home-macos"}
+# The static engine box also runs on a manual run, so a branch can be proved before it merges.
+STATIC_BOX_JOBS = {"engine-box-static"}
+STATIC_BOX_GUARD = ("${{ github.event_name == 'push' || github.event_name == 'schedule' || "
+                    "github.event_name == 'workflow_dispatch' }}")
 # Jobs that run only on a pull request.
 PR_ONLY_JOBS = {"pr-substance"}
 POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'schedule' }}"
@@ -1812,7 +1816,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertTrue(upstream_assets_run(SOURCE, context, ""), job)
             elif job in INSTALLED_APP_JOBS:
                 self.assertTrue(installed_app_runs(SOURCE, job, context, ""), job)
-            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS:
+            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS | STATIC_BOX_JOBS:
                 self.assertFalse(evaluate(guard[1], context), job)
             elif guard:
                 self.assertTrue(evaluate(guard[1], context), job)
@@ -1844,6 +1848,8 @@ class ReleasePolicyTests(unittest.TestCase):
         only_spark = "${{ " + SPARK_SKIP + " }}"
         for job in POST_MERGE_JOBS:
             self.assertEqual(job_level_if(job), POST_MERGE_GUARD, job)
+        for job in STATIC_BOX_JOBS:
+            self.assertEqual(job_level_if(job), STATIC_BOX_GUARD, job)
         for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), only_spark, job)
         for job in INSTALLED_APP_JOBS:
@@ -1884,6 +1890,11 @@ class ReleasePolicyTests(unittest.TestCase):
             for context in (spike_push, nightly, develop, side_push, tag):
                 self.assertTrue(job_runs(job, context), (job, context["github.event_name"], context["github.ref"]))
             for context in (spark, nested, ordinary, batch, bare, sparked, merge, manual):
+                self.assertFalse(job_runs(job, context), (job, context["github.event_name"], context["github.head_ref"]))
+        for job in STATIC_BOX_JOBS:
+            for context in (spike_push, nightly, develop, side_push, tag, manual):
+                self.assertTrue(job_runs(job, context), (job, context["github.event_name"], context["github.ref"]))
+            for context in (spark, nested, ordinary, batch, bare, sparked, merge):
                 self.assertFalse(job_runs(job, context), (job, context["github.event_name"], context["github.head_ref"]))
         for job in always:
             self.assertFalse(job_runs(job, spark), job)
@@ -3371,7 +3382,7 @@ class ReleasePolicyTests(unittest.TestCase):
         archive is the archive-viewer-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
-               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT")}
+               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "STATIC_BOX_EVENT", "PULL_REQUEST", "CUSTODY_EVENT")}
         needs = {job: {"result": "success", "outputs": {}} for job in REQUIRED_NEEDS}
         needs["release-upstream-paths"]["outputs"]["run"] = upstream
         if installed is not None:
@@ -3418,6 +3429,10 @@ class ReleasePolicyTests(unittest.TestCase):
             ("static engine box skipped on a PR", pr, {**mac, **assets, "engine-box-static": "skipped"}, "false", 0),
             ("static engine box skipped after merge", push,
              {**assets, "pr-substance": "skipped", "engine-box-static": "skipped"}, "false", 1),
+            ("static engine box skipped on a manual run", event_context("workflow_dispatch", "refs/heads/v-work"),
+             {**mac, **assets, "pr-substance": "skipped", "engine-box-static": "skipped"}, "false", 1),
+            ("manual run with the static engine box", event_context("workflow_dispatch", "refs/heads/v-work"),
+             {**mac, **assets, "pr-substance": "skipped"}, "false", 0),
             ("upstream assets skipped though their inputs changed", pr, {**mac, **assets}, "true", 1),
             ("a cancelled job", pr, {**mac, **assets, "lint": "cancelled"}, "false", 1),
             ("custody skipped on a PR", pr, {**mac, **assets, "custody-harness-smoke": "skipped"}, "false", 1),
