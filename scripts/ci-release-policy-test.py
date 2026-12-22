@@ -1061,6 +1061,27 @@ def validate_release_builds_are_hermetic(source):
 
 
 class PlaywrightDependenciesTests(unittest.TestCase):
+    def test_installed_home_tests_reach_their_gates(self):
+        # Let Bash expand the actual suite arguments without running the suites recursively.
+        stubs = r"""
+            function exec { "$@"; }
+            bash() { :; }
+            python3() { :; }
+            node() {
+              if [[ $1 == -p ]]; then
+                if [[ $2 == *playwright-core* ]]; then echo 1.59.1; else echo 1.60.0; fi
+              elif [[ $1 == scripts/run-node-tests.mjs ]]; then printf '%s\n' "$@"; fi
+            }
+            source "$0" "$@"
+        """
+        run = runpy.run_path(str(REPO / "scripts/fixture-subprocess-timeout.py"))["run_subprocess"]
+        for command, suites in [(["scripts/test-source-gate.sh", "release"], ["launch", "failure"]),
+                                (["scripts/test-behaviour.sh"], ["navigation", "launch", "failure"])]:
+            files = run(["/bin/bash", "-c", stubs, *command], cwd=REPO, text=True,
+                        stdout=subprocess.PIPE, check=True, timeout=10).stdout.splitlines()
+            for suite in suites:
+                self.assertEqual(files.count(f"scripts/ci-installed-home-{suite}.test.mjs"), 1, (command, suite))
+
     def test_hosted_install_and_rootless_parity(self):
         for job in ("test-behaviour", "test-elastos", "test-capsules"):
             job_steps = steps(job)
