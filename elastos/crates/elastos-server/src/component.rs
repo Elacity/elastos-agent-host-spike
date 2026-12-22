@@ -2115,6 +2115,30 @@ mod tests {
             ))
         };
         assert_eq!(builtin("[export]elastos:core/lifecycle@0.1.0"), Ok(()));
+        for near in [
+            "[export]elastos:core/lifecycle@0.1.1",
+            "[export]elastos:core/lifecycle@0.2.0",
+            "[export]elastos:core/lifecycle",
+            "[export]elastos:core/anything-else@0.1.0",
+            "[export]elastos:core/runtime@0.1.0",
+            "elastos:core/lifecycle@0.1.0",
+            "[Export]elastos:core/lifecycle@0.1.0",
+            "[export]elastos:Core/lifecycle@0.1.0",
+            "[export]elastos:core/Lifecycle@0.1.0",
+            "[export]elastos:core/wasi:cli/environment@0.1.0",
+            "[export]elastos:core/lifecycle@0.1.0/wasi:sockets",
+            "[export]wasi:core/lifecycle@0.1.0",
+        ] {
+            assert!(builtin(near).unwrap_err().contains(near), "{near}");
+        }
+        // The new name does not open the older contract either.
+        let renamed = r#"(component (core module
+            (import "[export]elastos:core/lifecycle@0.1.0" "[task-return]run" (func))))"#;
+        let bytes = wat::parse_str(renamed).unwrap();
+        let refusal = validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT);
+        assert!(refusal
+            .unwrap_err()
+            .contains("[export]elastos:core/lifecycle@0.1.0"));
         let legacy = "[export]elastos:bus/lifecycle@2.0.0";
         assert!(builtin(legacy).unwrap_err().contains(legacy));
         let generated = r#"(import "import-func-run" (func))"#;
