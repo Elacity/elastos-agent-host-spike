@@ -581,6 +581,8 @@ pub async fn passkey_revoke(
     };
     match passkey_revoke_scoped_inner(&state, &headers, proof_binding_id, input).await {
         Ok((response, clear_current_cookie)) => {
+            #[cfg(unix)]
+            super::home_door::retire_ended(&state.data_dir);
             let mut http_response = Json(response).into_response();
             if clear_current_cookie {
                 let secure = super::gateway::request_uses_tls(&headers);
@@ -1036,7 +1038,11 @@ pub async fn owner_recovery_complete(
     Json(input): Json<OwnerRecoveryCompleteRequest>,
 ) -> Response {
     match owner_recovery_complete_inner(&state, &headers, input).await {
-        Ok(response) => passkey_verified_response(&state.data_dir, &headers, response),
+        Ok(response) => {
+            #[cfg(unix)]
+            super::home_door::retire_all(&state.data_dir);
+            passkey_verified_response(&state.data_dir, &headers, response)
+        }
         Err(err) => auth_error_response(err),
     }
 }
@@ -1150,6 +1156,8 @@ pub async fn revoke_session(
             }
             #[cfg(unix)]
             crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
+            #[cfg(unix)]
+            super::home_door::retire_ended(&state.data_dir);
             let _ = crate::auth::append_audit_event(
                 &auth_data_dir,
                 audit_event(AuditEventInput {
@@ -1181,6 +1189,8 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     let secure = super::gateway::request_uses_tls(&headers);
     let mut http_response = match sign_out_session_inner(&state, &headers) {
         Ok((response, principal)) => {
+            #[cfg(unix)]
+            super::home_door::retire_ended(&state.data_dir);
             super::gateway::drop_frame_shells_for(&principal).await;
             match super::gateway::retire_inactive_walletconnect_attempts(&state).await {
                 Ok(()) => Json(response).into_response(),

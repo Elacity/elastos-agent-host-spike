@@ -15,7 +15,7 @@ pub(crate) const REMOVED_PROFILE_CONTACT: &str = "recipient Profile contact was 
 pub(crate) const UNACCEPTED_PROFILE_CONTACT: &str = "recipient Profile contact is not accepted";
 const UNSUPPORTED_DID_METHOD: &str = "the DID method is not supported";
 const PROFILE_DEVICE_UNVERIFIED: &str = "the Profile does not authorize one verified device";
-const CONTACT_STORE_UNAVAILABLE: &str = "the Profile contact store is unavailable";
+pub(crate) const CONTACT_STORE_UNAVAILABLE: &str = "the Profile contact store is unavailable";
 const LOCAL_PROFILE_UNAVAILABLE: &str = "the local Profile could not be verified";
 const INVALID_DEVICE_DID: &str = "the device DID is not a canonical Ed25519 key";
 

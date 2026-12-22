@@ -14,7 +14,7 @@ use elastos_runtime::{bootstrap, session};
 
 #[rustfmt::skip]
 fn refuse_bounded_v2(manifest: &elastos_common::CapsuleManifest) -> anyhow::Result<()> {
-    if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) { anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL); } Ok(())
+    if manifest.uses_bounded_bus() { anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL); } Ok(())
 }
 
 pub async fn run_serve(
@@ -38,6 +38,10 @@ pub async fn run_serve(
         .ok()
         .as_deref()
         == Some("1");
+    if subordinate_host {
+        #[cfg(unix)]
+        elastos_server::api::home_door::enter_from_home()?;
+    }
     // The managed runtime does not take this lock and does not heal.
     let _host_guard = if subordinate_host {
         None

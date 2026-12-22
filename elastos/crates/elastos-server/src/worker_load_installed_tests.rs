@@ -424,6 +424,7 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
             .register_worker(
                 manifest.clone(),
                 false,
+                [0; 32],
                 move |ready, stop, order, bus| async move {
                     let request = crate::worker_resident::Resident {
                         manifest,
@@ -525,4 +526,33 @@ async fn an_app_that_needs_an_interface_the_worker_lacks_is_refused_by_name() {
     manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
     let error = provider.load_admitted(app, manifest).await.unwrap_err();
     assert!(error.to_string().contains(name), "{error}");
+}
+
+/// An app that pins its interfaces one by one runs in its own process too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_app_runs_in_its_own_process() {
+    let name = "worker_load_installed_tests::a_pinned_app_runs_in_its_own_process";
+    if !crate::binaries::run_isolated(name) {
+        return;
+    }
+    let guest = include_str!("../../../tests/fixtures/components/v2-resident.wat")
+        .replace("elastos:bus/", "elastos:core/")
+        .replace("@2.0.0", "@0.1.0");
+    let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let provider = worker_load_home::app_provider(&home.path().canonicalize().unwrap());
+    let mut manifest: CapsuleManifest =
+        serde_json::from_str(&tests::component_manifest_json("pinned")).unwrap();
+    let core = "elastos:core@0.1";
+    let digest = elastos_common::wit_interface_sha256(core).unwrap();
+    manifest.bus_contract = None;
+    manifest.wit_interfaces.insert(core.into(), digest);
+    let before = children();
+    let app = provider
+        .load_admitted(wat::parse_str(guest).unwrap(), manifest)
+        .await
+        .unwrap();
+    provider.start(&app).await.unwrap();
+    assert_eq!(children().difference(&before).count(), 1);
+    provider.stop(&app).await.unwrap();
+    assert_eq!(children(), before);
 }

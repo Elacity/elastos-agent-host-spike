@@ -306,6 +306,9 @@ async fn is_component_bundle(capsule_dir: &Path) -> anyhow::Result<bool> {
         serde_json::from_slice(&elastos_common::capsule_manifest_file::read(&manifest)?)?;
     if value.get("bus_contract").and_then(|item| item.as_str())
         == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        || value["wit_interfaces"]
+            .as_object()
+            .is_some_and(|pins| !pins.is_empty())
     {
         anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL);
     }
@@ -697,5 +700,8 @@ mod tests {
         )
         .unwrap();
         assert!(is_component_bundle(dir.path()).await.unwrap());
+        crate::build_cmd::pin_core(dir.path());
+        let err = is_component_bundle(dir.path()).await.unwrap_err();
+        assert_eq!(err.to_string(), crate::runtime::BOUNDED_V2_REFUSAL);
     }
 }

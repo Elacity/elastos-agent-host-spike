@@ -1652,7 +1652,7 @@ mod recovery;
 mod remote_engine;
 mod remote_model;
 #[cfg(unix)]
-mod resident_launch;
+pub(in crate::api) mod resident_launch;
 mod room;
 mod s5_fences;
 #[cfg(test)]

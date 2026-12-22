@@ -29,6 +29,9 @@ pub struct Context {
     pub device: Option<String>,
     pub cid: Option<String>,
     pub sealed: bool,
+    /// The interface packages this app pins, one by one. None is an app of a
+    /// whole bus contract. Home has checked the app's imports against them.
+    pub pins: Option<Vec<String>>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

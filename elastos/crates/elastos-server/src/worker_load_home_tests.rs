@@ -1067,6 +1067,7 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
         .register_worker(
             run.manifest.clone(),
             false,
+            [0; 32],
             move |ready, stop, order, _| async move {
                 run.ready = ready;
                 run.stop = stop;

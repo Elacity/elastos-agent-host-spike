@@ -186,6 +186,11 @@ impl AppPort {
         state.port = Some(self.clone());
     }
 
+    /// The interface packages this guest pins, if it is of that kind.
+    pub(super) fn pins(&self) -> Option<&[String]> {
+        self.context.pins.as_deref()
+    }
+
     /// The guest's events, once, and the sender Stop closes them with.
     pub(super) fn events(&self) -> Option<EventPipe> {
         let receiver = self.receiver.lock().expect("app events").take()?;
@@ -418,6 +423,7 @@ pub type HomeJob = Pin<Box<dyn Future<Output = HomeReply> + Send>>;
 /// Home's end of one app's bus.
 pub struct WorkerBus {
     state: Arc<Mutex<ComponentState>>,
+    pins: Option<Vec<String>>,
     events: mpsc::UnboundedReceiver<Event>,
     revoked_all: watch::Receiver<u64>,
     last: u64,
@@ -430,11 +436,14 @@ type Finished = (Answer, Vec<u8>, Option<ReadHold>);
 impl WorkerBus {
     pub(super) fn new(
         state: ComponentState,
+        manifest: &CapsuleManifest,
         events: mpsc::UnboundedReceiver<Event>,
         revoked_all: watch::Receiver<u64>,
     ) -> Self {
+        let pins = manifest.wit_interfaces.keys().cloned().collect();
         Self {
             state: Arc::new(Mutex::new(state)),
+            pins: manifest.is_modular_bus().then_some(pins),
             events,
             revoked_all,
             last: 0,
@@ -452,6 +461,7 @@ impl WorkerBus {
             device: state.launch.device.clone(),
             cid: state.launch.cid.clone(),
             sealed: state.sealed,
+            pins: self.pins.clone(),
         };
         pack(&FromHome::Start(context), &[])
     }

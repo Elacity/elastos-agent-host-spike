@@ -15,7 +15,7 @@ async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
     })
     .unwrap();
     let stop = Arc::new(WorkerStop::default());
-    let v2 = job.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+    let v2 = job.manifest.uses_bounded_bus();
     let (ready, bytes) = (job.ready, job.bytes);
     let mut guest = tokio::task::spawn_blocking({
         let (port, stop) = (port.clone(), stop.clone());
@@ -241,7 +241,7 @@ async fn a_v1_guest_uses_home_across_the_two_ends() {
 fn home(state: ComponentState) -> (WorkerBus, mpsc::UnboundedSender<Event>, watch::Sender<u64>) {
     let (sender, receiver) = mpsc::unbounded_channel();
     let revoked = watch::Sender::new(0);
-    let bus = WorkerBus::new(state, receiver, revoked.subscribe());
+    let bus = WorkerBus::new(state, &manifest(true), receiver, revoked.subscribe());
     (bus, sender, revoked)
 }
 
