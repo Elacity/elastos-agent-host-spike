@@ -743,7 +743,7 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
   // the renewal of one, and Home's own shells.
   const panel = !renewHomeToken && ![HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID].includes(target) &&
     targetById(shellState.currentSummary, target)?.attach_kind !== "iframe";
-  const number = panel ? ++v2Openings : 0;
+  const number = panel ? ++v2Openings : v2Openings;
   const closings = v2Closings;
   if (panel) {
     const deadline = AbortSignal.timeout(V2_LAUNCH_DEADLINE_MS);
@@ -776,7 +776,8 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     launched?.attach_kind === "component" &&
     capsuleId &&
     !renewHomeToken &&
-    (!panel || (number === v2Openings && closings === v2Closings)) &&
+    number === v2Openings &&
+    closings === v2Closings &&
     authorityCurrent() &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
