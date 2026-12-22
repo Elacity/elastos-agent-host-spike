@@ -74,10 +74,11 @@ def changed_file(path):
     else:
         new = kept[:-1] + bytes([kept[-1] ^ 1])
 
-    def write(content):
-        path.chmod(mode | 0o600)
-        path.write_bytes(content)
-        path.chmod(mode)
+    def write(content):  # as a new file, like an update: Linux writes nothing into a program that still runs
+        fresh = path.with_name(path.name + ".new")
+        fresh.write_bytes(content)
+        fresh.chmod(mode)
+        os.replace(fresh, path)
     write(new)
     return lambda: write(kept)
 
