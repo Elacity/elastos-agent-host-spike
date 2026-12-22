@@ -679,12 +679,18 @@ fn messaging_rejects_unlisted_items() {
 fn layer_1_interfaces_and_operations_closed() {
     let wit = bus_v2_wit();
     let imports = world_imports(&wit).expect("world product-capsule-v2 imports");
-    let expected = closed_list("wit");
+    let mut expected = closed_list("wit");
     assert!(!imports.contains("credentials"));
     assert!(!expected.contains_key("credentials"));
     assert!(!tokens(&wit)
         .iter()
         .any(|token| token.value == "credentials"));
+    // KIT-2 unit 1 adds the world interface `modules` with two operations.
+    // `inputs` returns the admitted bundle bytes: root, dependencies, and
+    // trusted creators. `instantiate` takes one child-module name, its bytes,
+    // and an input. The closed inventory names `inputs` and `instantiate`.
+    // The host answers only for an app whose signed parts it admitted. This row
+    // records that interface.
     let mut messaging = messaging_interfaces(&messaging_wit()).expect("messaging WIT");
     let messaging_imports: BTreeSet<_> = messaging.keys().cloned().collect();
     assert_eq!(
@@ -694,6 +700,9 @@ fn layer_1_interfaces_and_operations_closed() {
     let mut callable = imports.clone();
     callable.extend(messaging.keys().cloned());
     assert_eq!(callable, expected.keys().cloned().collect());
+    // Only the Bus interfaces belong to the product-capsule-v2 world.
+    expected.remove("elastos:messaging/inbox@0.1.0");
+    assert_eq!(imports, expected.keys().cloned().collect());
     let mut actual = wit_operations(&wit).expect("wit operations");
     actual.extend(messaging);
     assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");

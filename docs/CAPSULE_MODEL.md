@@ -18,7 +18,7 @@ limits Home to delegation. See `elastos/crates/elastos-server/src/api/`,
 
 Runtime runs Components in-process with Wasmtime memory and fuel limits.
 The separate key-free worker can run Bus v1 and v2 guests. Home still uses
-Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1611,1815,3159`
+Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1635,1844,3195`
 and `elastos/crates/elastos-component-worker/src/resident.rs:57-66`.
 The [wiring table](V3_WIRING_STATUS.md) distinguishes the worker executable
 from the code that Home calls.
@@ -30,13 +30,13 @@ to the launch path. The following launch sites are in
 - Wallet and DID use confined starts (`server_infra.rs:525,1542`). macOS uses
   Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
   (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1522`).
-- The localhost, object and chain providers run in the same kind of box, with
-  path allow-lists (`server_infra.rs:584,916,1409,1828,2161`).
-- Runtime confines the model provider (`server_infra.rs:1998,2012`) and starts
+- The localhost, object and chain providers use path allow-lists in the same
+  kind of box (`server_infra.rs:584,916,1409,1828,2160`).
+- Runtime confines the model provider (`server_infra.rs:1997,2011`) and starts
   `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585`).
   Both use Seatbelt on macOS and Landlock and seccomp on Linux.
 - Other paths, including the block graph, IPFS and WebSpace providers
-  (`server_infra.rs:1786,1878`), still use ordinary host processes with the
+  (`server_infra.rs:1786,1877`), still use ordinary host processes with the
   Runtime user's rights. So does the trusted shell helper. See the
   [isolation boundary](../SECURITY.md#current-isolation-and-target-boundary).
 
@@ -141,9 +141,11 @@ combinations belong to [Capsule authoring](CAPSULE_AUTHORING.md).
 
 A Component uses the Bus contract in its manifest to request effects.
 Runtime supports `elastos:bus@v1` during migration and `elastos:bus@2.0.0`.
-The common manifest parser checks modular interface pins, but the current
-loader refuses modular imports (`elastos/crates/elastos-common/src/manifest.rs:1312`
-and `elastos/crates/elastos-server/src/component.rs:191-204`).
+The common manifest parser checks modular interface pins, and admission checks
+the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1312`
+and `elastos/crates/elastos-server/src/component.rs:190`). Loading such a
+Component is still refused
+(`elastos/crates/elastos-compute/src/providers/component.rs:2117`).
 
 Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
 `elastos/crates/elastos-common/src/manifest.rs:555`). Until that UTC day, Runtime

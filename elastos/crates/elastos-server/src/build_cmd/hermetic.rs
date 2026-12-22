@@ -92,6 +92,7 @@ pub(super) fn run_hermetic_cargo(
     _: &Path,
     _: Option<&Path>,
     image: BuilderImage,
+    _: &super::Modules,
 ) -> Result<Vec<u8>> {
     let library = image.wasm_std.map_or_else(String::new, |pin| {
         format!(" and the Rust {} library {}", pin.channel, pin.tree_sha256)
@@ -447,6 +448,7 @@ directory = "/vendor"
         root: &Path,
         vendor: Option<&Path>,
         image: BuilderImage,
+        modules: &build::Modules,
     ) -> Result<Vec<u8>> {
         let workspace = root.join("workspace");
         let name = cdylib(&workspace)?;
@@ -493,6 +495,7 @@ directory = "/vendor"
                 dest
             }
         };
+        build::modules::check_paths(modules, &forbidden)?;
         ensure!(
             vendor.is_dir(),
             "hermetic builds require --vendor <DIR> or a vendor directory in the capsule"
