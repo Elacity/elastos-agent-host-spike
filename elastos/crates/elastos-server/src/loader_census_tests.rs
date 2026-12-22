@@ -2348,7 +2348,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     // and the programs a provider starts add 1 to the original 43.
     assert_eq!(
         binds.len(),
-        98,
+        99,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
