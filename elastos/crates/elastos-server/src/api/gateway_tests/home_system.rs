@@ -3113,6 +3113,27 @@ async fn signing_out_ends_a_first_frame_read_in_the_app_runtime() {
         let (status, body) = read.await.unwrap();
         assert_eq!(body.contains("private words"), !leaves, "{name}: {body}");
         assert_eq!(status == StatusCode::OK, !leaves, "{name}: {status} {body}");
+        if !leaves {
+            // Handed another document, the app still holds the first one's
+            // frame. The page asks for a frame other than the one it showed.
+            let next = {
+                let (app, token) = (app.clone(), owner.home_token.clone());
+                let query = "app=documents&after=1";
+                tokio::spawn(async move { frame_body(&app, &token, query).await })
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!next.is_finished(), "the earlier document was answered");
+            provider.testing_store_v2_frame(
+                handle.id.as_str(),
+                Some(principal),
+                vec![Block::Paragraph {
+                    spans: vec![Span::Plain("next document".into())],
+                }],
+            );
+            let (status, body) = next.await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("next document"), "{body}");
+        }
         ComputeProvider::stop(provider.as_ref(), &handle)
             .await
             .unwrap();

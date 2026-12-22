@@ -41,8 +41,7 @@ function control(tag) {
   };
 }
 
-function host() {
-  const frame = control("section");
+function host(frame = control("section")) {
   frame.hidden = true;
   const close = control("button");
   close.type = "button";
@@ -154,4 +153,79 @@ test("Escape on the Documents frame calls showV2App(\"\")", () => {
   assert.equal(vm.runInContext("shownV2App", opened.context), "");
   assert.equal(opened.frame.hidden, true);
   assert.equal(opened.frame.dataset.app, undefined);
+});
+
+// The real host functions drive the real renderer.
+test("neither a closed document nor its late answer shows when the next one opens", async () => {
+  const { startHomeFrame } = await import("../capsules/home/browser/home-frame.js");
+  const doc = { body: {}, activeElement: null, createElement: (tag) => node(tag) };
+  function node(tag) {
+    const made = control(tag);
+    return Object.assign(made, {
+      ownerDocument: doc,
+      style: {},
+      setAttribute(name, value) { if (name === "hidden") made.hidden = true; else made[name] = value; },
+      removeAttribute(name) { if (name === "hidden") made.hidden = false; else delete made[name]; },
+      getAttribute: (name) => made[name] ?? null,
+      replaceChildren(...next) { made.children = next; },
+      remove() {},
+      append(...next) { made.children.push(...next); },
+      insertBefore(child) { made.children.unshift(child); },
+      contains: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      removeEventListener() {},
+    });
+  }
+  const panel = node("section");
+  const { context } = host(panel);
+  const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
+  const visible = () => (panel.hidden ? "" : words(panel));
+  const asked = [];
+  const timer = startHomeFrame(panel, (_signal, after) => {
+    if (!panel.dataset.app) return Promise.resolve({ revision: 0, nodes: [] });
+    return new Promise((answer) => asked.push({ after, answer }));
+  }, 60000, {
+    deadlineMs: 60000,
+    onRefresh: (repoll) => { context.repoll = repoll; vm.runInContext("refreshV2Frame = repoll", context); },
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const page = (revision, text) => ({ revision, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text }] }] });
+  try {
+    await settle();
+    context.showV2App("documents", true);
+    await settle();
+    asked[0].answer(page(3, "first document"));
+    await settle();
+    assert.match(visible(), /first document/);
+
+    // Closed: gone at once, not on the next poll.
+    context.showV2App("");
+    assert.doesNotMatch(words(panel), /first document/);
+    await settle();
+    context.showV2App("documents", true);
+    assert.doesNotMatch(words(panel), /first document/);
+    await settle();
+    assert.equal(asked[1].after, 3, "the app still holds the first document's frame");
+
+    // Another document while it shows and a read is out.
+    context.showV2App("documents", true);
+    await settle();
+    assert.equal(asked.length, 3);
+    asked[1].answer(page(4, "second document"));
+    await settle();
+    assert.doesNotMatch(words(panel), /second document/);
+    asked[2].answer(page(5, "third document"));
+    await settle();
+    assert.match(visible(), /third document/);
+
+    // Clicking the same app again hands it nothing new: what it shows stays.
+    context.showV2App("documents");
+    assert.match(visible(), /third document/);
+    await settle();
+    assert.equal(asked[3].after, 0);
+  } finally {
+    for (const { answer } of asked) answer(page(6, ""));
+    clearInterval(timer);
+  }
 });

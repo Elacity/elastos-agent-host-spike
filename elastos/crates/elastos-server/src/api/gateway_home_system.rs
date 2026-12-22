@@ -1412,6 +1412,9 @@ fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
 #[derive(Deserialize)]
 pub(super) struct HomeFrameQuery {
     app: Option<String>,
+    /// See `ResidentFrameQuery::after`.
+    #[serde(default)]
+    after: u64,
 }
 
 pub(super) async fn home_v2_frame(
@@ -1438,7 +1441,7 @@ pub(super) async fn home_v2_frame(
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &token, &app).await
+        managed_frame_nodes(&state.data_dir, &context, &token, (&app, query.after)).await
     };
     // The app Runtime may hold a first read for a second and does not hear of
     // a sign-out here. Whoever signed out or was removed meanwhile gets none.
@@ -2031,7 +2034,7 @@ async fn ask_resident_frame(
     api_url: &str,
     shell: &str,
     principal: &str,
-    app: &str,
+    (app, after): (&str, u64),
 ) -> FrameAnswer {
     let Ok(response) = client
         .get(format!(
@@ -2040,6 +2043,7 @@ async fn ask_resident_frame(
         ))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
         .query(&[("app", app), ("principal", principal)])
+        .query(&[("after", after)])
         .send()
         .await
     else {
@@ -2064,7 +2068,7 @@ async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     home_token: &str,
-    app: &str,
+    app: (&str, u64),
 ) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
         return (0, Vec::new());
