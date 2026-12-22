@@ -38,17 +38,35 @@ class CrossOS(unittest.TestCase):
             subprocess.run(["git", "-C", self.root, *args], env=env, check=True)
         return subprocess.check_output(["git", "-C", self.root, "rev-parse", "HEAD"], env=env, text=True).strip()
 
+    def function(self, name, **known):
+        """One function of the check, with the names it uses."""
+        source = CHECK.read_text()
+        start = source.index(f"def {name}(")
+        exec(source[start:source.index("\n\n\n", start)], known)
+        return known[name]
+
+    def test_short_home_checkout_and_cargo_folders_are_always_scanned(self):
+        folders = self.function("machine_folders", REPO=Path("/repo"), os=os, Path=Path)
+        env = {"HOME": "/root", "CARGO_HOME": "/cc2-cargo", "RUSTUP_HOME": "/cc2-rustup",
+               "ANY_TOOL_HOME": str(self.root), "PREFIX": "/usr", "SLASH": "/", "GONE": "/cc2/not/here", "EMPTY": ""}
+        with mock.patch.dict(os.environ, env, clear=True):
+            found = folders(Path("/cc2-temp"))
+        for name in ("/repo", "/root", "/cc2-cargo", "/cc2-rustup", "/cc2-temp", str(self.root)):
+            self.assertIn(name, found)
+        for name in ("/usr", "/", "", "/cc2/not/here"):
+            self.assertNotIn(name, found)
+        # Unset or empty, these two name nothing: an empty value must not become the current folder.
+        with mock.patch.dict(os.environ, {"HOME": "/root", "CARGO_HOME": "", "PWD": "/"}, clear=True):
+            self.assertEqual(set(folders(Path("/cc2-temp"))), {"/repo", "/root", "/cc2-temp"})
+
     def test_the_callers_repository_is_never_touched_or_read(self):
         with tempfile.TemporaryDirectory() as directory:
             victim, hostile = fixture_git.victim_repo(directory)
             before = fixture_git.repo_state(victim)
             with mock.patch.dict(os.environ, hostile):
                 head = self.commit_fixture()
-                source = CHECK.read_text()
-                start = source.index("def checkout_commit():")
-                names = {"REPO": self.root, "os": os, "subprocess": subprocess}
-                exec(source[start:source.index("\n\n\n", start)], names)
-                self.assertEqual(names["checkout_commit"](), head)
+                checkout_commit = self.function("checkout_commit", REPO=self.root, os=os, subprocess=subprocess)
+                self.assertEqual(checkout_commit(), head)
             self.assertEqual(fixture_git.repo_state(victim), before)
             self.assertNotEqual(head, before[0])
 
@@ -127,7 +145,11 @@ root = Path(__file__).parent
 mode = (root / "mode").read_text()
 cid = "bafybei" + "a" * 52
 other = "bafybei" + "b" * 51 + "a"
+def move_head():
+    subprocess.run(["git", "-C", root, "commit", "-q", "--allow-empty", "-m", "moved"], check=True)
 if sys.argv[1] == "--version":
+    if mode == "moves-early":
+        move_head()
     print((root / "version").read_text())
 elif sys.argv[1] == "stage-bundle":
     staged = (Path(sys.argv[2]) / "guest.component.wasm").read_text()[:59]
@@ -179,7 +201,7 @@ else:
         component += {"host-path": str(src), "host-path-cargo": os.environ["CARGO_HOME"],
                       "host-path-scratch": os.environ["TMPDIR"], "host-path-other": os.environ["ANY_TOOL_HOME"]}[mode]
     if mode == "moves":
-        subprocess.run(["git", "-C", root, "commit", "-q", "--allow-empty", "-m", "moved"], check=True)
+        move_head()
     if mode == "empty-folder":
         (out / "src").mkdir()
     (out / "capsule.json").write_text(json.dumps({"entrypoint": "guest.component.wasm"}))
@@ -207,7 +229,8 @@ else:
         host_path = "the component names a folder of this machine"
         causes = {"stage": "stage-bundle: ", "constant": "one-byte mutation kept", "drift": "bundle_cid differs",
                   "empty-folder": "unexpected bundle contents", "host-path": host_path, "host-path-cargo": host_path,
-                  "host-path-scratch": host_path, "host-path-other": host_path, "moves": "the checkout moved away from commit"}
+                  "host-path-scratch": host_path, "host-path-other": host_path, "moves": "the checkout moved away from commit",
+                  "moves-early": "the checkout moved away from commit"}
         for mode in (*causes, *faults, "success"):
             output.write_text("receipt of an older run")
             (self.root / "mode").write_text(mode)
@@ -218,7 +241,7 @@ else:
             self.assertEqual(result.returncode == 0, mode == "success", (mode, result.stderr))
             # Each fault must be caught by its own guard, not by another one before it.
             self.assertIn(causes.get(mode, ""), result.stderr, mode)
-            if mode == "moves":
+            if mode.startswith("moves"):
                 head = subprocess.check_output(["git", "-C", self.root, "rev-parse", "HEAD"], env=env, text=True).strip()
             self.assertEqual(output.exists(), mode == "success")
         receipt = json.loads(output.read_text())
