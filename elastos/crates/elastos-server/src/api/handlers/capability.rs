@@ -172,7 +172,7 @@ pub async fn request_capability(
     }
 
     // This session is not a person's app.
-    if let Some(reason) = crate::principal_did::why_it_cannot_ask(&input.resource, None) {
+    if let Some(reason) = crate::principal_did::why_it_cannot_ask(&input.resource, action, None) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".to_string(),
             request_id: None,
@@ -1135,30 +1135,52 @@ mod tests {
     #[tokio::test]
     async fn this_call_cannot_ask_who_the_person_is() {
         let nobody = "this app runs for nobody with a public identity";
-        let exact = "a right that is only about the person is asked by its exact name";
-        let spellings = [
-            ("localhost://people/self/identity", nobody),
-            ("elastos://people/self/identity", nobody),
-        ]
-        .into_iter()
-        .chain(crate::principal_did::ODD_SPELLINGS.map(|odd| (odd, exact)));
-        for (resource, reason) in spellings {
+        let exact = "a right that is only about the person is asked by its exact name and action";
+        let mut asked = vec![
+            (
+                "localhost://people/self/identity".to_string(),
+                "read",
+                nobody,
+            ),
+            ("elastos://people/self/identity".to_string(), "read", nobody),
+            (
+                "localhost://people/self/identity".to_string(),
+                "write",
+                exact,
+            ),
+        ];
+        asked.extend(
+            crate::principal_did::odd_spellings()
+                .into_iter()
+                .map(|odd| (odd, "read", exact)),
+        );
+        for (resource, action, reason) in asked {
             let state = test_state();
             let answer = request_capability(
                 State(state.clone()),
                 Extension(Session::new_capsule("test-app".into())),
                 Json(RequestCapabilityInput {
-                    resource: resource.into(),
-                    action: "read".into(),
+                    resource: resource.clone(),
+                    action: action.into(),
                     reason: "fixture".into(),
                 }),
             )
-            .await
-            .unwrap()
-            .0;
-            assert_eq!(answer.status, "denied", "{resource}");
-            assert_eq!(answer.reason.as_deref(), Some(reason), "{resource}");
-            assert!(answer.request_id.is_none() && answer.token.is_none());
+            .await;
+            match answer {
+                Ok(Json(answer)) => {
+                    assert_eq!(answer.status, "denied", "{resource}");
+                    assert_eq!(answer.reason.as_deref(), Some(reason), "{resource}");
+                    assert!(answer.request_id.is_none() && answer.token.is_none());
+                }
+                // A star over everything also covers people's folders.
+                Err((status, why)) => {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{resource}");
+                    assert!(
+                        why.contains("localhost user area root"),
+                        "{resource}: {why}"
+                    );
+                }
+            }
             assert!(state.pending_store.list_pending().await.is_empty());
         }
     }

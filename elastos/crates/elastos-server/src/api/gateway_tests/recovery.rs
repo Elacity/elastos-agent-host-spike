@@ -735,7 +735,15 @@ async fn home_and_its_apps_open_with_a_damaged_profile_and_discovery_on() {
         home["identity"]["profile_readiness"]["status"],
         "unavailable"
     );
-    for target in ["home-gui", "people", "inbox", "system"] {
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let _runtime = start_fake_runtime(dir, bus, "damaged-profile").await;
+    let mut opened = std::collections::BTreeMap::new();
+    // Inbox is a page of Home itself. The other two start a program.
+    for (target, reads, started) in [
+        ("people", "/api/apps/people/summary", json!("launched")),
+        ("inbox", "/api/apps/inbox/summary", Value::Null),
+        ("system", "/api/auth/recovery/status", json!("launched")),
+    ] {
         let (status, launched) = home_test_post_json(
             &app,
             "/api/apps/home/launch",
@@ -745,28 +753,23 @@ async fn home_and_its_apps_open_with_a_damaged_profile_and_discovery_on() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{target}: {launched}");
-        let route = launched["route"].as_str().unwrap_or_default();
-        if let Some(token) = route.split("home_token=").nth(1) {
-            let token = token.split('&').next().unwrap();
-            let payload = decode_home_launch_token_payload_for_test(token);
-            assert!(payload["principal_did"].is_null(), "{target}: {payload}");
-        }
-    }
-    let inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &owner);
-    for (path, token) in [
-        ("/api/apps/inbox/summary", &inbox),
-        ("/api/apps/people/summary", &owner.people_token),
-        ("/api/auth/recovery/status", &owner.system_token),
-    ] {
-        let (status, shown) = home_test_get_json(&app, path, token, "null").await;
-        assert_eq!(status, StatusCode::OK, "{path}: {shown}");
-        assert!(shown["profile_id"].is_null(), "{path}: {shown}");
+        assert_eq!(launched["launch_status"], started, "{target}: {launched}");
+        let route = launched["route"].as_str().unwrap();
+        assert!(!route.is_empty(), "{target}: {launched}");
+        let token = test_launch_token_from_route(route);
+        let payload = decode_home_launch_token_payload_for_test(&token);
+        assert!(payload["principal_did"].is_null(), "{target}: {payload}");
+        // The page works with exactly what this launch gave it.
+        let (status, shown) = home_test_get_json(&app, reads, &token, "null").await;
+        assert_eq!(status, StatusCode::OK, "{target}: {shown}");
+        assert!(shown["profile_id"].is_null(), "{target}: {shown}");
+        opened.insert(target, token);
     }
     // An answer in Inbox does not need the Profile either.
     let (status, answer) = home_test_post_json(
         &app,
         "/api/apps/inbox/actions",
-        &inbox,
+        &opened["inbox"],
         "null",
         json!({ "action_id": "notification-dismiss:none" }),
     )
