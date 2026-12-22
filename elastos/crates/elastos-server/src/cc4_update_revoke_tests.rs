@@ -611,6 +611,21 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
     assert!(!folder("notes-app").exists());
     assert_eq!(fs::read(folder("ElastOS").join("mine"))?, b"kept");
 
+    // The removal finishes, and deletes what was asked, when the caller leaves.
+    install_or_update_staged_app(&rt, data, &next).await?;
+    fs::create_dir_all(folder("notes-app"))?;
+    tokio::select! {
+        biased;
+        done = remove(data, did, true) => panic!("not interrupted: {done:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while folder("notes-app").exists() || !list_installed_apps(data).unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
     // A withdrawal outlives the removal.
     install_or_update_staged_app(&rt, data, &next).await?;
     publish_catalog_revocation(remote, &next, "Withdrawn")?;
@@ -630,6 +645,42 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
     Ok(())
 }
 
+/// A withdrawal that arrives while Home still checks an update wins. The
+/// version that works stays.
+#[tokio::test]
+async fn withdrawal_during_an_install_keeps_the_working_version() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _, source) = homes(remote, data).await?;
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &old).await?;
+    let new = publish(remote, "0.2.0", false)?;
+    let sig = data.join("signature-2.json");
+    fs::write(&sig, &new.bundle_signature_json)?;
+    stage_bundle(&rt, data, &remote.join("0.2.0"), &sig).await?;
+    let checked = rt.admit_app_install(data, &new.bundle_cid).await?;
+    publish_catalog_revocation(remote, &new.bundle_cid, "Withdrawn")?;
+    let did = key.did();
+    let refresh = refresh_publisher_catalog(&rt, data, did, &source);
+    CATALOG_LOOPBACK.scope(remote.into(), refresh).await?;
+    let refused = install_admitted(
+        data,
+        &new.bundle_cid,
+        checked,
+        crate::app_install::Request::Owner,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(refused.downcast_ref(), Some(BundleRefusal::Revoked { .. })),
+        "{refused:#}"
+    );
+    assert_eq!(list_installed_apps(data)?[0].active_cid, old.bundle_cid);
+    Ok(())
+}
+
 #[tokio::test]
 async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
     let publisher = tempfile::tempdir()?;
@@ -643,6 +694,11 @@ async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
         .grant
         .principal_id
         .clone();
+    // What the install command shows before anyone approves.
+    let told = describe_staged_app(data, &old.bundle_cid)?;
+    assert!(told.starts_with("notes-app 0.1.0 "), "{told}");
+    let absent = describe_staged_app(&data.join("empty"), &old.bundle_cid);
+    assert!(absent.unwrap_err().to_string().contains("stage-bundle"));
     let folder = |app: &str| saved_state_folder(data, &user, did, app);
     assert!(folder("notes-app")?.ends_with(".AppData/notes-app"));
     for name in [
@@ -663,6 +719,17 @@ async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
         let refused = folder(name).unwrap_err();
         assert_eq!(refused.to_string(), SHARED_DATA, "{name}");
     }
+    // A link in place of the folder is not followed.
+    state(data, true)?;
+    let path = folder("notes-app")?;
+    let elsewhere = data.join("elsewhere");
+    fs::rename(&path, &elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, &path)?;
+    assert_eq!(remove(data, did, true).await?.0, 409);
+    assert!(elsewhere.join("state.json").exists());
+    assert_eq!(list_installed_apps(data)?.len(), 1);
+    fs::remove_file(&path)?;
+    fs::rename(&elsewhere, &path)?;
     // Another publisher's app of the same name keeps its data in that folder.
     let mut twin = list_installed_apps(data)?.remove(0);
     twin.publisher_did = other.did().into();
@@ -683,15 +750,32 @@ async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
     let late = delete_saved_state_folder(data, &user, did, "notes-app").unwrap_err();
     assert_eq!(late.to_string(), SHARED_DATA);
     state(data, false)?;
-    // A link in place of the folder is not followed.
-    take_installed_app(data, other.did(), "notes-app")?;
-    let path = folder("notes-app")?;
-    let elsewhere = data.join("elsewhere");
-    fs::rename(&path, &elsewhere)?;
-    std::os::unix::fs::symlink(&elsewhere, &path)?;
+    // The other publisher's app was removed and its data kept. That data still
+    // is not this app's to delete, before the removal or after it.
+    let twin = take_installed_app(data, other.did(), "notes-app")?;
     assert_eq!(remove(data, did, true).await?.0, 409);
-    assert!(elsewhere.join("state.json").exists());
-    assert_eq!(list_installed_apps(data)?.len(), 1);
+    let app = take_installed_app(data, did, "notes-app")?;
+    let late = delete_saved_state_folder(data, &user, did, "notes-app").unwrap_err();
+    assert_eq!(late.to_string(), SHARED_DATA);
+    state(data, false)?;
+    // Installed again while its own removal was still running: the data stays.
+    let alone = tempfile::tempdir()?;
+    let dir = alone.path();
+    restore_installed_app(dir, app.clone())?;
+    let own = saved_state_folder(dir, &user, did, "notes-app")?;
+    fs::create_dir_all(&own)?;
+    take_installed_app(dir, did, "notes-app")?;
+    restore_installed_app(dir, app.clone())?;
+    assert!(delete_saved_state_folder(dir, &user, did, "notes-app").is_err());
+    assert!(own.exists(), "a removal deleted the data of a new install");
+    // Once this person's copy is deleted, the next app of that name is free,
+    // for this person only.
+    take_installed_app(dir, did, "notes-app")?;
+    assert!(delete_saved_state_folder(dir, &user, did, "notes-app")?);
+    restore_installed_app(dir, twin)?;
+    saved_state_folder(dir, &user, other.did(), "notes-app")?;
+    let someone = saved_state_folder(dir, "person:local:else", other.did(), "notes-app");
+    assert_eq!(someone.unwrap_err().to_string(), SHARED_DATA);
     Ok(())
 }
 

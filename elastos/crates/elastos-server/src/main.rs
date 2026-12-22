@@ -2,6 +2,7 @@
 
 use elastos_server::binaries::checked_native_provider;
 
+mod app_cmd;
 mod build_cmd;
 mod capsule_cmd;
 mod capsule_publish_cmd;
@@ -762,6 +763,26 @@ enum CapsuleSubcommand {
         /// Print bundle_cid, bundle_dir and component_sha256 as JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Install a staged app in the running Home, or update to it
+    Install {
+        /// The content ID that stage-bundle printed
+        cid: String,
+    },
+
+    /// Remove an installed app from the running Home and keep its saved data
+    Remove {
+        /// Name of the installed app
+        name: String,
+
+        /// Its publisher, when two installed apps have the same name
+        #[arg(long)]
+        publisher: Option<String>,
+
+        /// Delete your saved data in this app too
+        #[arg(long)]
+        delete_saved_data: bool,
     },
 }
 
@@ -1889,6 +1910,12 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(CapsuleSubcommand::Build { dir, out, json }) => {
                 build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
             }
+            Some(CapsuleSubcommand::Install { cid }) => app_cmd::install(&cid).await?,
+            Some(CapsuleSubcommand::Remove {
+                name,
+                publisher,
+                delete_saved_data,
+            }) => app_cmd::remove(&name, publisher, delete_saved_data).await?,
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
                 return capsule_cmd::run_capsule(name, config, lifecycle, interactive).await;
@@ -3057,6 +3084,16 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "install"]).is_err());
+        for app in [["install", "some-cid"], ["remove", "notes"]] {
+            let command = parsed(&["elastos", "capsule", app[0], app[1]])
+                .unwrap()
+                .command;
+            let Some(super::Commands::Capsule { command, name, .. }) = command else {
+                panic!("{app:?} is not a capsule command");
+            };
+            assert!(command.is_some() && name.is_none(), "{app:?}");
+        }
         assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
     }
 

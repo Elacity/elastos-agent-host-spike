@@ -1,5 +1,5 @@
 //! The Home owns the active version. Staged slots and principal data stay in place.
-use crate::runtime::{shared_home_bundle_and_trust_dir, Runtime};
+use crate::runtime::{check_members, shared_home_bundle_and_trust_dir, BundleMembers, Runtime};
 use crate::update::compare_release_versions;
 use anyhow::{ensure, Result};
 use elastos_bundle_identity::LabCid;
@@ -9,6 +9,7 @@ use std::{cmp::Ordering, collections::BTreeSet, fs, io, path::Path};
 
 const SCHEMA: &str = "elastos.apps.installed-ledger/v1";
 const MAX_INSTALLED_APPS: usize = 128;
+const MAX_KEPT_DATA: usize = 256;
 const MAX_LEDGER_BYTES: usize = 256 * 1024;
 const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
 
@@ -17,6 +18,21 @@ const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
 struct Ledger {
     schema: String,
     apps: Vec<InstalledAppRecord>,
+    /// Removed apps whose saved data may still be here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kept_data: Vec<KeptData>,
+}
+
+/// A data folder is named after the app alone, so another publisher's app of
+/// that name uses the same one. This remembers whose data is in it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptData {
+    publisher_did: String,
+    app_name: String,
+    /// The people who had their own copy deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted_for: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +88,10 @@ impl Ledger {
         ensure!(
             self.apps.len() <= MAX_INSTALLED_APPS,
             "Too many installed apps"
+        );
+        ensure!(
+            self.kept_data.len() <= MAX_KEPT_DATA,
+            "Too many removed apps"
         );
         let mut keys = BTreeSet::new();
         for app in &self.apps {
@@ -146,6 +166,7 @@ fn read_ledger(dir: &Path) -> Result<Ledger> {
             return Ok(Ledger {
                 schema: SCHEMA.into(),
                 apps: Vec::new(),
+                kept_data: Vec::new(),
             })
         }
         Err(e) => return Err(e.into()),
@@ -225,7 +246,42 @@ pub(crate) fn unshared_services(dir: &Path, app: &InstalledAppRecord) -> Result<
 
 /// Who moves an app to a bundle, which decides what the ledger may do with it.
 #[derive(Clone, Copy, PartialEq)]
-enum Request {
+pub(crate) enum Request {
+    /// The owner asks for this bundle, even one declined before.
+    Owner,
+    /// A catalog refresh offers it. A bundle the owner declined stays declined.
+    Refresh,
+    /// The owner approves the permissions of the pending bundle.
+    Approve,
+}
+
+/// What a staged app is and asks for, to read before installing it.
+pub fn describe_staged_app(data_dir: &Path, cid: &str) -> Result<String> {
+    use crate::bundle_admission::{admit_bundle_manifest, bundle_slot};
+    let dir = shared_home_bundle_and_trust_dir(data_dir);
+    let slot = bundle_slot(&dir, &cid.parse()?);
+    ensure!(
+        slot.try_exists()?,
+        "This app is not here yet. Run stage-bundle first."
+    );
+    let app = admit_bundle_manifest(&crate::stage_cmd::staged_bundle(&slot)?)?.manifest;
+    let mut text = format!("{} {}", app.name, app.version);
+    if app.asks.is_empty() {
+        text.push_str(" asks for no permissions.");
+    } else {
+        text.push_str(" may ask you for these permissions:");
+    }
+    for ask in &app.asks {
+        let actions = ask.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>();
+        let resource = ask.resource.escape_debug();
+        text.push_str(&format!("\n  {} on {resource}", actions.join(", ")));
+    }
+    Ok(text)
+}
+
+/// Who moves an app to a bundle, which decides what the ledger may do with it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Request {
     /// The owner asks for this bundle, even one declined before.
     Owner,
     /// A catalog refresh offers it. A bundle the owner declined stays declined.
@@ -267,10 +323,24 @@ async fn install(
     cid: &str,
     request: Request,
 ) -> Result<InstalledAppRecord> {
-    let (publisher_did, manifest) = runtime.admit_app_install(data_dir, cid).await?;
+    let admitted = runtime.admit_app_install(data_dir, cid).await?;
+    install_admitted(data_dir, cid, admitted, request).await
+}
+
+/// Checking an app takes time. A withdrawal that arrived meanwhile decides, so
+/// it never takes the place of a version that works.
+pub(crate) async fn install_admitted(
+    data_dir: &Path,
+    cid: &str,
+    (members, manifest): (BundleMembers, CapsuleManifest),
+    request: Request,
+) -> Result<InstalledAppRecord> {
     let dir = shared_home_bundle_and_trust_dir(data_dir);
+    let (_, publisher_did) = members
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("The app has no publisher"))?;
     let app = InstalledAppRecord {
-        publisher_did,
+        publisher_did: publisher_did.clone(),
         app_name: manifest.name,
         active_cid: cid.into(),
         active_version: manifest.version,
@@ -280,14 +350,19 @@ async fn install(
         declined_cid: None,
         updated_at: crate::auth::now_ts(),
     };
-    tokio::task::spawn_blocking(move || commit(&dir, app, request)).await?
+    tokio::task::spawn_blocking(move || commit(&dir, app, &members, request)).await?
 }
 
 #[cfg(unix)]
 static INSTALLED_APP_LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
 
 #[cfg(unix)]
-fn commit(dir: &Path, mut app: InstalledAppRecord, request: Request) -> Result<InstalledAppRecord> {
+fn commit(
+    dir: &Path,
+    mut app: InstalledAppRecord,
+    members: &BundleMembers,
+    request: Request,
+) -> Result<InstalledAppRecord> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
     let approve = request == Request::Approve;
     let _guard = custody::home_mutex(&INSTALLED_APP_LOCKS, dir)
@@ -298,6 +373,7 @@ fn commit(dir: &Path, mut app: InstalledAppRecord, request: Request) -> Result<I
     let lock =
         custody::open_regular_lock_file(&path.with_extension("json.lock"), "installed apps")?;
     let _lock = FileLock::exclusive(lock)?;
+    check_members(members, &crate::bundle_revocation::load_revocations(dir)?)?;
     let mut ledger = read_ledger(dir)?;
     let current = ledger
         .apps
@@ -415,6 +491,17 @@ pub(crate) fn take_installed_app(
         else {
             anyhow::bail!(NOT_INSTALLED);
         };
+        ledger
+            .kept_data
+            .retain(|kept| kept.publisher_did != publisher_did || kept.app_name != app_name);
+        // With a full list Home cannot tell, and deletes nobody's data.
+        if ledger.kept_data.len() < MAX_KEPT_DATA {
+            ledger.kept_data.push(KeptData {
+                publisher_did: publisher_did.into(),
+                app_name: app_name.into(),
+                deleted_for: Vec::new(),
+            });
+        }
         Ok(ledger.apps.remove(at))
     })
 }
@@ -436,22 +523,38 @@ pub(crate) fn restore_installed_app(dir: &Path, app: InstalledAppRecord) -> Resu
 pub(crate) const NOT_INSTALLED: &str = "This app is not installed";
 pub(crate) const SHARED_DATA: &str = "This app shares its data folder";
 
-/// Delete one person's saved data for an app. The list stays locked from the
-/// check to the end, so no other publisher's app of that name can arrive in
-/// between and lose its data.
+/// Delete one person's saved data for a removed app. The list stays locked from
+/// the check to the end, so no app of that name can arrive in between and lose
+/// its data. An app that was installed again meanwhile keeps it.
 pub(crate) fn delete_saved_state_folder(
     dir: &Path,
     principal_id: &str,
     publisher_did: &str,
     app_name: &str,
 ) -> Result<bool> {
-    edit_ledger(dir, |_| {
+    edit_ledger(dir, |ledger| {
         let folder = saved_state_folder(dir, principal_id, publisher_did, app_name)?;
-        match fs::remove_dir_all(folder) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
+        ensure!(
+            !ledger
+                .apps
+                .iter()
+                .any(|app| app.publisher_did == publisher_did && app.app_name == app_name),
+            "This app was installed again"
+        );
+        let deleted = match fs::remove_dir_all(folder) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let mut kept = ledger.kept_data.iter_mut();
+        if let Some(kept) =
+            kept.find(|kept| kept.publisher_did == publisher_did && kept.app_name == app_name)
+        {
+            if !kept.deleted_for.iter().any(|person| person == principal_id) {
+                kept.deleted_for.push(principal_id.into());
+            }
         }
+        Ok(deleted)
     })
 }
 
@@ -470,11 +573,18 @@ pub(crate) fn saved_state_folder(
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     let own = crate::api::capsule_inventory::installed_external_component_names(dir)
         .ok_or_else(|| anyhow::anyhow!("installed component inventory unavailable"))?;
+    let ledger = read_ledger(&shared_home_bundle_and_trust_dir(dir))?;
     let shared = matches!(app_name, "elastos" | "localhost" | "agents")
         || crate::runtime::reserved_resident_name(app_name)
         || own.iter().any(|name| name.eq_ignore_ascii_case(app_name))
-        || list_installed_apps(dir)?.iter().any(|app| {
+        || ledger.kept_data.len() >= MAX_KEPT_DATA
+        || ledger.apps.iter().any(|app| {
             app.app_name.eq_ignore_ascii_case(app_name) && app.publisher_did != publisher_did
+        })
+        || ledger.kept_data.iter().any(|kept| {
+            kept.app_name.eq_ignore_ascii_case(app_name)
+                && kept.publisher_did != publisher_did
+                && !kept.deleted_for.iter().any(|person| person == principal_id)
         });
     ensure!(plain && !shared, SHARED_DATA);
     let root =
@@ -489,6 +599,11 @@ pub(crate) fn saved_state_folder(
 }
 
 #[cfg(not(unix))]
-fn commit(_: &Path, _: InstalledAppRecord, _: Request) -> Result<InstalledAppRecord> {
+fn commit(
+    _: &Path,
+    _: InstalledAppRecord,
+    _: &BundleMembers,
+    _: Request,
+) -> Result<InstalledAppRecord> {
     anyhow::bail!("Installed app storage unsupported")
 }
