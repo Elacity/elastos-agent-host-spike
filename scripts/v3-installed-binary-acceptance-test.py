@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The installed-program table must never turn a missing, silent, broken or hanging test into a PASS, nor
 give a PASS that the installed program did not earn."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -373,15 +374,17 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         spec = importlib.util.spec_from_file_location("run", self.run_py)
         run = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(run)
-        numbers = {check: number for number, (_, checks) in run.PATHS.items() for check in checks}
+        numbers = dict({check: number for number, (_, checks) in run.PATHS.items() for check in checks}, **{"PERF-1": 0})
         paths = []
         for number, (platform, states, changes, *row) in enumerate(results):
+            rows = [dict({"check": check, "path": numbers[check], "state": states.get(check) or "NOT CONNECTED",
+                          "ran": states.get(check) is not None, "test": "branch", "test_file": "path",
+                          "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
-                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "rows": [
-                    dict({"check": check, "path": numbers[check], "state": state or "NOT CONNECTED",
-                          "ran": state is not None, "test": "branch", "test_file": "path", "test_sha256": "a"}, **(row[0] if row else {}))
-                    for check, state in states.items()]}, **changes)))
+                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform,
+                "program_sha256": "e" * 64, "rows": rows,
+                "passed": sorted(row["check"] for row in rows if row["state"] == "PASS")}, **changes)))
         done = subprocess.run([sys.executable, str(self.run_py.with_name("combine.py")), *map(str, paths), "--out",
                                str(self.root / "both.json"), *options], capture_output=True, text=True)
         rows = {row["check"]: row["state"] for row in json.loads((self.root / "both.json").read_text())["rows"]} \
@@ -405,6 +408,56 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                                       options=["--require-all"])[0].returncode, 1)
         self.assertEqual(self.combine(("Darwin-arm64", {}, {}), ("Linux-x86_64", {}, {}),
                                       options=["--require-all"])[0].returncode, 1)
+
+    def test_a_result_that_contradicts_itself_is_refused(self):
+        one, row = {"CC-4": "PASS"}, {"check": "CC-4", "path": 4, "state": "PASS", "ran": True}
+        for name, result in {
+                "no program": ("Linux-x86_64", one, {"program_sha256": None}),
+                "not counted by its runner": ("Linux-x86_64", one, {"passed": []}),
+                "counted without a PASS": ("Linux-x86_64", {}, {"passed": ["CC-4"]}),
+                "passed without a run": ("Linux-x86_64", one, {}, {"ran": False}),
+                "a word nobody knows": ("Linux-x86_64", one, {}, {"state": "FINE"}),
+                "in another path": ("Linux-x86_64", one, {}, {"path": 5}),
+                "rows missing": ("Linux-x86_64", one, {"rows": [row]}),
+                "another system": ("Windows-x86_64", one, {})}.items():
+            with self.subTest(name):
+                self.assertIn("refused", self.combine(("Darwin-arm64", one, {}), result)[0].stderr)
+
+    def test_path_2_needs_the_owners_no_and_the_app_itself(self):
+        """The helpers of the CORE-1 test, with a stand-in for the command and for Home."""
+        helpers = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
+        (self.root / "elastos").write_text("""#!/bin/sh
+case "$1$V3_KIND" in
+  version*) ;;
+  *silent) echo bafy ;;
+  *) while [ ! -e "$HOME/no" ]; do sleep 0.1; done; [ "$V3_KIND" = stubborn ] || { echo "Error: declined" >&2; exit 1; } ;;
+esac
+""")
+        for kind, shown, state in (("asks", [], "PASS"), ("silent", [], "FAIL"), ("stubborn", [], "FAIL"),
+                                   ("asks", [{"target": "app"}], "FAIL")):
+            with self.subTest(f"{kind} {shown}"):
+                self.assertEqual(self.one(helpers + CHECK + f"""home = install(c); home.port = 1
+  type(home).env = property(lambda self: dict(os.environ, HOME=str(self.folder), V3_KIND="{kind}"))
+  def ok(path, body=None):
+      if path.endswith("cancel"): (home.folder / "no").touch()
+      if path.endswith("summary"): return dict(targets={shown})
+      return dict(requests=[dict(request_id="r")] if "{kind}" != "silent" else [])
+  home.ok, home.post = ok, lambda *_: type("Reply", (), dict(status=404))
+  declined(home, "app", "bafy")
+  proven("no means no")
+""", seconds=30)[0], state)
+        for title, counts, state in (("The app", True, "PASS"), ("Could not start The app", True, "FAIL"),
+                                     ("The app", False, "NO RESULT")):
+            with self.subTest(f"{title} {counts}"):
+                self.assertEqual(self.one(helpers + RAN + f"""home, pressed = c.homes[0], []
+  def frame(app, want):
+      if want == "Presses: 1" and not (pressed and {counts}): raise NoResult("it never counted")
+      return dict(revision=1, nodes=[dict(kind="heading", spans=[dict(text="{title}")]),
+                                     dict(kind="paragraph", spans=[dict(text="The app Presses: 0")])])
+  home.frame, home.press = frame, lambda *_: pressed.append(1)
+  works(home, "app-1", "The app")
+  proven("it works")
+""")[0], state)
 
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
@@ -431,8 +484,10 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.git("init", "-q", "-b", "main", tree=tree)
         self.save(tree)
 
-        def both(main="main", **changes):
-            _, _, result = self.table({}, "--path", "4", extra={"V3_TREE": str(tree)})
+        def both(main="main", again=True, **changes):
+            if again:
+                self.table({}, "--path", "4", extra={"V3_TREE": str(tree)})
+            result = json.loads((self.root / "out/v3-acceptance.json").read_text())
             paths = []
             for system in ("Darwin-arm64", "Linux-aarch64"):
                 paths.append(self.root / f"{system}.json")
@@ -459,6 +514,24 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertRegex(both().stdout, r"CC-4 +passes on both")
         self.git("checkout", "-q", "main", tree=tree)
         self.assertRegex(both().stdout, r"CC-4 +closed")
+        # Main asks more today, or has another runner: this result, made before that, closes nothing any more.
+        (tree / "later").write_text("")
+        self.save(tree)
+        self.assertRegex(both(again=False).stdout, r"CC-4 +closed")
+        test.write_text(RAN + 'proven("best")\n')
+        self.save(tree)
+        self.assertRegex(both(again=False).stdout, r"CC-4 +passes on both")
+        self.assertRegex(both().stdout, r"CC-4 +closed")
+        with (self.run_py.parent / "v3home.py").open("a") as file:
+            file.write("# a runner that main does not have\n")
+        self.git("commit", "-qam", "another runner", tree=tree)
+        self.git("branch", "-q", "old-main", "HEAD~1", tree=tree)
+        self.assertRegex(both().stdout, r"CC-4 +closed")
+        self.git("update-ref", "refs/heads/old-main", "HEAD", tree=tree)
+        self.git("checkout", "-q", "HEAD~1", "--", "scripts/v3-acceptance/v3home.py", tree=tree)
+        self.git("commit", "-qm", "the runner of before", tree=tree)
+        self.git("checkout", "-q", "old-main", tree=tree)
+        self.assertIn("this runner is not the one on main", both().stdout)
 
     def test_perf_1_needs_its_measurement_on_three_systems(self):
         tree, mib = self.root / "harness", 1024 * 1024
@@ -466,15 +539,20 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         (tree / "elastos/perf-budgets.json").write_text(json.dumps({
             "standard_app_package_mib": 2, "first_app_open_ms": 500, "app_helper_memory_mib": 24,
             "home_idle_memory_mib": 250}))
+        gate = tree / "scripts/perf-gate.py"
+        gate.write_text("# the gate\n")
         self.git("init", "-q", "-b", "main", tree=tree)
         commit = self.save(tree)
+        source = {"commit": commit, "clean": True, "tree": self.git("rev-parse", "HEAD^{tree}", tree=tree)}
+        measured_by = hashlib.sha256(gate.read_bytes()).hexdigest()
         limits = {"package": 2 * mib, "open": 500, "helper": 24 * mib, "idle": 250 * mib}
         systems = ("Darwin arm64", "Linux x86_64", "Linux aarch64")
 
         def state(change=None, on="Linux aarch64", machines=systems):
             paths = []
             for machine in machines:
-                receipt = {"source": {"commit": commit, "clean": True, "tree": "t"}, "machine": f"{machine}, 8 cores",
+                receipt = {"source": dict(source), "machine": f"{machine}, 8 cores", "gate_sha256": measured_by,
+                           "runtime_sha256": "sha256:" + "e" * 64,
                            "helper_basis": "started by Home, running Documents", "not_running": [], "results": {
                                name: {"values": [9] * 5, "counted": 9, "limit": limit} for name, limit in limits.items()}}
                 if change and machine == on:
@@ -489,8 +567,13 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertEqual(state(machines=()), ("NO RESULT", False))
         self.assertEqual(state(machines=systems[:2]), ("NO RESULT", False))
         for name, change, wanted in (
-                ("too slow", lambda r: r["results"]["open"].update(counted=501), "FAIL"),
-                ("no reading", lambda r: r["results"]["helper"].update(counted=None), "FAIL"),
+                ("too slow", lambda r: r["results"]["open"].update(values=[9, 9, 501, 501, 501]), "FAIL"),
+                ("too large once", lambda r: r["results"]["idle"].update(values=[9, 9, 9, 9, 251 * mib]), "FAIL"),
+                ("no reading", lambda r: r["results"]["helper"].update(values=[]), "FAIL"),
+                ("another tree", lambda r: r["source"].update(tree="d" * 40), "NO RESULT"),
+                ("no program", lambda r: r.update(runtime_sha256=None), "NO RESULT"),
+                ("another gate", lambda r: r.update(gate_sha256="d" * 64), "NO RESULT"),
+                ("a gate that does not say", lambda r: r.pop("gate_sha256"), "NO RESULT"),
                 ("Home not whole", lambda r: r.update(not_running=["shell"]), "FAIL"),
                 ("helper alone", lambda r: r.update(helper_basis="the program alone"), "NOT CONNECTED"),
                 ("one round", lambda r: r["results"]["open"].update(values=[9]), "NO RESULT"),
@@ -500,6 +583,9 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             for machine in systems:
                 with self.subTest(f"{name} on {machine}"):
                     self.assertEqual(state(change, machine), (wanted, False))
+        gate.write_text("# a gate that asks more\n")
+        self.save(tree)
+        self.assertEqual(state(), ("PASS", False))
 
     def test_a_result_of_an_older_shared_test_is_refused(self):
         name = next(SOURCE.glob("path-04-*.py")).name
