@@ -37,6 +37,36 @@ class Gate(unittest.TestCase):
         self.assertFalse(rows["idle"]["holds"])
         self.assertTrue(rows["open"]["holds"])
 
+    def test_a_changed_script_or_limit_is_another_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder)
+            names = (GATE["GATE"], *GATE["PARTS"])
+            for name in names:
+                (copy / name).parent.mkdir(exist_ok=True)
+                shutil.copy(GATE["ROOT"] / name, copy / name)
+            self.assertEqual(GATE["version"](copy), GATE["version"]())
+            script = (GATE["ROOT"] / "scripts/perf-gate.py").read_bytes()
+            self.assertEqual(GATE["version"]()["gate_sha256"], hashlib.sha256(script).hexdigest())
+            for name in names:
+                before = (copy / name).read_bytes()
+                (copy / name).write_bytes(before + b" ")
+                self.assertNotEqual(GATE["version"](copy), GATE["version"](), name)
+                (copy / name).write_bytes(before)
+
+    def test_idle_memory_of_a_home_that_is_not_whole_never_holds(self):
+        at = {name: [1] for name in LIMITS}
+        rows = GATE["judge"](at, LIMITS, ["round 4: localhost-provider"])
+        self.assertEqual([name for name, row in rows.items() if not row["holds"]], ["idle"])
+
+    def test_each_start_of_the_app_runtime_is_counted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "home.log"
+            log.write_text("Runtime started (pid 7). Log: x\nReusing it\nRuntime started (pid 9). Log: x\n")
+            self.assertEqual(GATE["runtime_starts"](log), 2)
+
+    def test_the_processor_has_a_name(self):
+        self.assertGreater(len(GATE["processor"]()), 4)
+
     def test_only_component_apps_are_weighed_with_every_file(self):
         with tempfile.TemporaryDirectory() as folder:
             data = Path(folder)

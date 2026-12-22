@@ -23,6 +23,7 @@ async function openHome(credentials) {
     hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
   } });
   for (const credential of credentials) await cdp.send("WebAuthn.addCredential", { authenticatorId, credential });
+  const ensured = page.waitForResponse(r => r.url().endsWith("/api/apps/home/runtime/ensure"), { timeout: 180000 });
   assert((await page.goto(`${base}/home/`)).ok(), "Home answers");
   if (credentials.length) {
     await page.locator("#home-unlock-person").click({ timeout: 60000 });
@@ -34,15 +35,11 @@ async function openHome(credentials) {
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
-  // Home starts its app Runtime after sign-in. Going on sooner would time that
-  // start as an app's, and closing sooner would cancel it.
-  for (let waited = 0; !await page.evaluate(async () => {
-    const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
-    return (await fetchJson("/api/apps/home/summary")).runtime?.running;
-  }); waited++) {
-    assert(waited < 120, "Home's app Runtime runs within two minutes");
-    await page.waitForTimeout(1000);
-  }
+  // Home starts its app Runtime after sign-in, for as long as this request of
+  // its page lasts. Going on sooner would time that start as an app's, and
+  // closing sooner would end it.
+  const started = await ensured;
+  assert((await started.json()).running, "Home's app Runtime runs");
   return { context, page, shell, credentials: async () => (await cdp.send("WebAuthn.getCredentials", { authenticatorId })).credentials };
 }
 
