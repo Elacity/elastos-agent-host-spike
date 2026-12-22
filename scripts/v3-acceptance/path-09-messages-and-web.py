@@ -434,6 +434,14 @@ async fn answer(command: &str) -> String {
             Ok(id) => format!("sent|{id}"),
             Err(error) => refusal(error),
         },
+        (Some("send large"), Some(to), _) => match send(to.to_string(), "x".repeat(32 * 1024 + 1), Vec::new()).await {
+            Ok(id) => format!("sent|{id}"),
+            Err(error) => refusal(error),
+        },
+        (Some("attach"), Some(to), Some(object)) => match send(to.to_string(), "see this".to_string(), vec![object.to_string()]).await {
+            Ok(id) => format!("sent|{id}"),
+            Err(error) => refusal(error),
+        },
         (Some("next"), _, _) => match next_event().await {
             Ok(InboxEvent::Received((id, from, body, _))) => format!("received|{id}|{from}|{body}"),
             Ok(InboxEvent::Delivered(id)) => format!("delivered|{id}"),
@@ -690,6 +698,14 @@ def messages_to_people(case):
     assert set(answers.values()) == {"refused|rejected|this person is not one of your verified contacts"}, \
         f"not every unknown name gets the one same refusal: {answers}"
 
+    # A message has a size limit, and an app attaches only what it may read itself.
+    reply = sender.type(f"send large|{bob_did}")
+    assert reply.startswith("refused|payload-too-large|"), f"a message over 32 KiB was not refused for its size: {reply}"
+    reply = sender.type(f"attach|{bob_did}|localhost://WebSpaces/../escape")
+    assert reply == "refused|rejected|an attachment is not a WebSpace reference", f"a path that leaves the WebSpaces was attached: {reply}"
+    reply = sender.type(f"attach|{bob_did}|localhost://WebSpaces/Photos/private.png")
+    assert reply == "refused|no-capability|this app may not read an attachment", f"an app attached what it may not read: {reply}"
+
     # The same program in an app whose manifest does not ask for messaging.
     silent = Messenger(alice, install(alice, variant(bundle, "silent-chat", asks=None), "silent-chat"))
     reply = silent.type("ask|send")
@@ -707,7 +723,8 @@ def messages_to_people(case):
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
     return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered and taken, also when that app was closed at first; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
-            "did not declare or did not pin messaging is refused, and so is one that opens its own connection")
+            "did not declare or did not pin messaging is refused, and so are one that opens its own connection, a message that is too "
+            "large, and an attachment the app may not read")
 
 
 with Case("BUS-2", "WEB-1", "CARRIER-1") as case:

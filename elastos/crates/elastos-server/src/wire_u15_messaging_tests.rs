@@ -1060,15 +1060,8 @@ mod live_two_homes {
 
     fn sign_capsule_for_home(cap_dir: &Path, data_dir: &Path) {
         let key = ed25519_dalek::SigningKey::from_bytes(&[73; 32]);
-        let mut report = elastos_bundle_identity::WalkReport::default();
-        let checked = elastos_bundle_identity::checked_bundle_within_reported(
-            cap_dir,
-            crate::bundle_admission::BUNDLE_WALK_BUDGET,
-            &mut report,
-        )
-        .unwrap();
-        let cid = checked.cid();
-        let cid_str = cid.to_string();
+        let cid_str = crate::stage_cmd::bundle_cid(cap_dir).unwrap();
+        let cid = cid_str.parse().unwrap();
         let (signature, signer_did) = crate::crypto::domain_separated_sign(
             &key,
             crate::bundle_admission::BUNDLE_SIGNATURE_DOMAIN,

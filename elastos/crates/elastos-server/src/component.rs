@@ -25,6 +25,7 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:bus/modules@2.0.0",
     "elastos:messaging/types@0.1.0",
     "elastos:messaging/inbox@0.1.0",
 ];
@@ -255,20 +256,6 @@ fn check_imports(
 ) -> std::result::Result<(), String> {
     let mut depth = 0usize;
     let mut lifecycle = false;
-    // A pinned app has the same builtins under its own lifecycle's name.
-    let builtins: Vec<(&str, &str)> = match (v2, modular) {
-        (false, _) => Vec::new(),
-        (true, false) => ALLOWED_V2_CORE_BUILTINS.to_vec(),
-        (true, true) => ALLOWED_V2_CORE_BUILTINS
-            .iter()
-            .map(|&(module, name)| match module {
-                "[export]elastos:bus/lifecycle@2.0.0" => {
-                    ("[export]elastos:core/lifecycle@0.1.0", name)
-                }
-                _ => (module, name),
-            })
-            .collect(),
-    };
     let mut saw_root_header = false;
     let mut functions: u32 = 0;
     let mut canonical_functions: u32 = 0;
@@ -374,7 +361,8 @@ fn check_imports(
                     let import = import.map_err(|err| {
                         format!("failed to parse component core import section: {err}")
                     })?;
-                    validate_core_import(import.module, import.name, allowed, &builtins)?;
+                    let builtins = if v2 { ALLOWED_V2_CORE_BUILTINS } else { &[] };
+                    validate_core_import(import.module, import.name, allowed, builtins, modular)?;
                 }
             }
             Payload::CustomSection(section) if section.name() == MODULE_RECORD_SECTION => {
@@ -404,6 +392,7 @@ fn validate_core_import(
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
+    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -415,10 +404,13 @@ fn validate_core_import(
         ));
     }
 
-    if builtins
-        .iter()
-        .any(|(builtin_module, builtin_name)| *builtin_module == module && *builtin_name == name)
-    {
+    if builtins.iter().any(|&(builtin, function)| {
+        let expected = match (modular, builtin) {
+            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
+            _ => builtin,
+        };
+        expected == module && function == name
+    }) {
         return Ok(());
     }
     if allowed.contains(&module) {
@@ -1324,6 +1316,19 @@ mod tests {
         wat::parse_str(format!("(component {imports})")).unwrap()
     }
 
+    /// KIT-2 unit 1: Bus v2 admits the `modules` host interface instance.
+    /// Fails by assertion until `ALLOWED_BUS_V2_IMPORTS` lists
+    /// `elastos:bus/modules@2.0.0`.
+    #[test]
+    fn v2_admits_the_modules_host_interface() {
+        let bytes = component_with_imports(&[(
+            "elastos:bus/modules@2.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT)
+            .expect("Bus v2 must admit elastos:bus/modules@2.0.0");
+    }
+
     #[test]
     fn v2_admits_messaging_inbox_import() {
         let bytes = wat_imports(&[
@@ -1377,6 +1382,7 @@ mod tests {
             "elastos:bus/clock@2.0.0",
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
+            "elastos:bus/modules@2.0.0",
             "elastos:messaging/types@0.1.0",
             "elastos:messaging/inbox@0.1.0",
         ];
@@ -2146,6 +2152,30 @@ mod tests {
             ))
         };
         assert_eq!(builtin("[export]elastos:core/lifecycle@0.1.0"), Ok(()));
+        for near in [
+            "[export]elastos:core/lifecycle@0.1.1",
+            "[export]elastos:core/lifecycle@0.2.0",
+            "[export]elastos:core/lifecycle",
+            "[export]elastos:core/anything-else@0.1.0",
+            "[export]elastos:core/runtime@0.1.0",
+            "elastos:core/lifecycle@0.1.0",
+            "[Export]elastos:core/lifecycle@0.1.0",
+            "[export]elastos:Core/lifecycle@0.1.0",
+            "[export]elastos:core/Lifecycle@0.1.0",
+            "[export]elastos:core/wasi:cli/environment@0.1.0",
+            "[export]elastos:core/lifecycle@0.1.0/wasi:sockets",
+            "[export]wasi:core/lifecycle@0.1.0",
+        ] {
+            assert!(builtin(near).unwrap_err().contains(near), "{near}");
+        }
+        // The new name does not open the older contract either.
+        let renamed = r#"(component (core module
+            (import "[export]elastos:core/lifecycle@0.1.0" "[task-return]run" (func))))"#;
+        let bytes = wat::parse_str(renamed).unwrap();
+        let refusal = validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT);
+        assert!(refusal
+            .unwrap_err()
+            .contains("[export]elastos:core/lifecycle@0.1.0"));
         let legacy = "[export]elastos:bus/lifecycle@2.0.0";
         assert!(builtin(legacy).unwrap_err().contains(legacy));
         let generated = r#"(import "import-func-run" (func))"#;

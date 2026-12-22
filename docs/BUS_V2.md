@@ -118,6 +118,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
+| wit | internal | Module loader; inputs returns the app's admitted bytes and instantiate runs one part the app's signature names, both local, not a transport | modules | - | inputs instantiate |
 | wit | carrier | Messaging service for a person | elastos:messaging/inbox@0.1.0 | - | send next-event |
 | mapped | carrier | Messaging service for a person; the Runtime names the sender and picks the verified device | messaging | Message | send next_event |
 | mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |

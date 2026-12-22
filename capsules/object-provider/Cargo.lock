@@ -1503,10 +1503,12 @@ dependencies = [
  "elastos-common",
  "elastos-frame-rules",
  "elastos-guest",
+ "elastos-module-record",
  "serde_json",
  "tokio",
  "tracing",
  "uuid",
+ "wasmparser 0.254.2",
  "wasmtime",
 ]
 
@@ -1793,6 +1795,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wasm-encoder 0.254.2",
  "wasmparser 0.254.2",
  "webpki-roots 1.0.10",
  "wit-component 0.247.0",
