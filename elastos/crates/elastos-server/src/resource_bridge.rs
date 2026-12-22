@@ -4645,6 +4645,9 @@ async fn handle_request_with_launch(
                 }
                 let resource = match canonical_resource_name(resource) {
                     Ok(resource) => resource,
+                    Err(_) if target == RequestTarget::Launch => {
+                        return Ok(bridge_error_envelope(id, "not_found", NO_LAUNCH));
+                    }
                     Err(why) => return Ok(bridge_error_envelope(id, "unsupported_resource", why)),
                 };
                 let resource = resource.as_ref();
@@ -6459,7 +6462,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             serde_json::json!({
-                "path": name,
+                "path": "localhost://launch/content/notes/abc.txt",
                 "size": 3,
                 "algorithm": "sha256",
                 "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

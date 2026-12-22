@@ -11186,7 +11186,7 @@ pub(crate) mod tests {
         })
         .await
         .expect("a request inside the asks reaches the shell");
-        assert_eq!(pending.resource.as_str(), probe);
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, elastos_runtime::capability::Action::Read);
         assert!(provider.requests.lock().await.is_empty(), "no grant yet");
         let capsule_id = pending.session_id.as_str().to_string();
@@ -11224,8 +11224,9 @@ pub(crate) mod tests {
         .expect("the launch task does not panic")
         .expect_err("the request for the read is refused");
         assert_eq!(refused.code(), "bundle_start_failed");
-        let sentence = format!("capsule manifest does not declare authority to read {probe}");
-        assert!(refused.to_string().contains(&sentence), "{refused}");
+        let sentence =
+            "capsule manifest does not declare authority to read localhost://test/bus/probe";
+        assert!(refused.to_string().contains(sentence), "{refused}");
         assert!(
             pending_store.list_pending().await.is_empty(),
             "no prompt was made"
@@ -11653,7 +11654,7 @@ pub(crate) mod tests {
         })
         .await
         .expect("a request inside the asks reaches the shell");
-        assert_eq!(pending.resource.as_str(), probe);
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, elastos_runtime::capability::Action::Read);
         let token = capability_manager.grant(
             pending.session_id.as_str(),
@@ -11683,8 +11684,9 @@ pub(crate) mod tests {
         .expect("the launch task does not panic")
         .expect_err("the request for the probe is refused");
         assert_eq!(refused.code(), "bundle_start_failed");
-        let sentence = format!("capsule manifest does not declare authority to read {probe}");
-        assert!(refused.to_string().contains(&sentence), "{refused}");
+        let sentence =
+            "capsule manifest does not declare authority to read localhost://test/bus/probe";
+        assert!(refused.to_string().contains(sentence), "{refused}");
         assert!(
             pending_store.list_pending().await.is_empty(),
             "no prompt was made"
@@ -11765,7 +11767,7 @@ pub(crate) mod tests {
         .await
         .expect("component must create a pending capability request");
 
-        assert_eq!(pending.resource.as_str(), "elastos://test/bus/probe");
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, elastos_runtime::capability::Action::Read);
         assert_eq!(pending.reason, "verify the Component-to-Bus authority path");
         assert!(pending.session_id.as_str().starts_with("component-"));
@@ -11799,7 +11801,7 @@ pub(crate) mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             AuditEvent::CapabilityRequested { resource, .. }
-                if resource == "elastos://test/bus/probe"
+                if resource == "localhost://test/bus/probe"
         )));
         assert!(events.iter().any(|event| matches!(
             event,
