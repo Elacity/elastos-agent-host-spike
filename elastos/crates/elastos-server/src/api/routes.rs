@@ -5186,8 +5186,9 @@ pub(crate) mod tests {
             panic!("two agents");
         };
         let peer = point_at_peer(&home, a, b);
-        // The replacement of the saved list cannot be renamed over a folder.
-        std::fs::create_dir(home.tokens_dir().join("revoked_tokens")).unwrap();
+        // Block the store's temp write path so revoke saves fail while the saved
+        // list stays loadable on restart.
+        std::fs::create_dir(home.tokens_dir().join("revoked_tokens.tmp")).unwrap();
 
         let run_a = home.launch(a).await.unwrap().0;
         let run_b = home.launch(b).await.unwrap().0;

@@ -16024,7 +16024,7 @@ fn main() {
             .await
             .unwrap();
         let store_dir = settle::capability_store_dir(data_dir.path());
-        fs::create_dir(store_dir.join("revoked_tokens")).unwrap();
+        fs::create_dir(store_dir.join("revoked_tokens.tmp")).unwrap();
         let settled = settle::settle_and_revoke(
             &pending,
             &manager,
