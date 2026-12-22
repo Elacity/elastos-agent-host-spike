@@ -3110,8 +3110,8 @@ pub fn refuse_browser_home_port_in_use(data_dir: &Path, port: u16) -> Result<()>
         return Ok(());
     }
     let in_use = [
-        std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
         std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+        std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
     ]
     .into_iter()
     .any(|ip| {
@@ -3121,13 +3121,14 @@ pub fn refuse_browser_home_port_in_use(data_dir: &Path, port: u16) -> Result<()>
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
         )
     });
-    anyhow::ensure!(!in_use, port_in_use_message(port));
+    anyhow::ensure!(!in_use, port_in_use_error(port));
     Ok(())
 }
 
-fn port_in_use_message(port: u16) -> String {
-    format!(
-        "Home cannot start because another program is using port {port}; run `lsof -i :{port}` to see which one."
+pub(crate) fn port_in_use_error(port: u16) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!("Port {port} is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address."),
     )
 }
 

@@ -360,6 +360,9 @@ pub async fn start_gateway(
         cache_dir: input.cache_dir,
     };
     let resp = state.supervisor.handle_request(req).await;
+    if resp.status == "addr_in_use" {
+        return Err((StatusCode::CONFLICT, resp.error.unwrap_or_default()));
+    }
     if resp.status != "ok" {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -372,6 +375,30 @@ pub async fn start_gateway(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_refuses_a_busy_gateway_before_reporting_success() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = serde_json::from_str(r#"{"external":{},"profiles":{}}"#).unwrap();
+        let mut supervisor = Supervisor::new(root.path().to_owned(), manifest);
+        supervisor
+            .set_provider_registry(Arc::new(elastos_runtime::provider::ProviderRegistry::new()));
+        let state = SupervisorState {
+            supervisor: Arc::new(supervisor),
+            data_dir: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let input = StartGatewayInput {
+            addr: listener.local_addr().unwrap().to_string(),
+            cache_dir: None,
+        };
+        let (status, message) = start_gateway(State(state), Json(input)).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(message, format!("Port {port} is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address."));
+        assert!(!root.path().join("gateway-cache").exists());
+    }
 
     fn launch_input(value: serde_json::Value) -> LaunchCapsuleInput {
         serde_json::from_value(value).expect("launch input should parse")

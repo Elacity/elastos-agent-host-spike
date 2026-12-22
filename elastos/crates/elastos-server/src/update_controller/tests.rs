@@ -1602,7 +1602,7 @@ fn browser_home_refuses_a_port_another_program_holds_on_either_loopback() {
     let data = tempfile::tempdir().unwrap();
     let expected = |port: u16| {
         format!(
-            "Home cannot start because another program is using port {port}; run `lsof -i :{port}` to see which one."
+            "Port {port} is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address."
         )
     };
 
@@ -1612,6 +1612,10 @@ fn browser_home_refuses_a_port_another_program_holds_on_either_loopback() {
         let port = address.port();
         let error = refuse_browser_home_port_in_use(data.path(), port).unwrap_err();
         assert_eq!(error.to_string(), expected(port), "held {address}");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
         drop(listener);
         // Port 0 lets the real bind probe choose and hold a free port itself.
         // Reusing the released number would race another test's listener.

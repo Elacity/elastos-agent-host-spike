@@ -468,6 +468,15 @@ impl Supervisor {
             SupervisorRequest::StartGateway { addr, cache_dir } => {
                 match self.start_gateway(&addr, cache_dir).await {
                     Ok(listen_addr) => SupervisorResponse::ok_with_path(listen_addr),
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) =>
+                    {
+                        SupervisorResponse {
+                            status: "addr_in_use".into(),
+                            ..SupervisorResponse::err(e.to_string())
+                        }
+                    }
                     Err(e) => SupervisorResponse::err(format!("start_gateway failed: {e}")),
                 }
             }
@@ -1491,7 +1500,10 @@ impl Supervisor {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("provider registry unavailable"))?;
 
-        let listen_addr = addr.to_string();
+        // Own the sockets before reporting success to the tunnel or shell.
+        // Resolve and bind outside the supervisor's gateway lock.
+        let bound = crate::api::gateway::bind_gateway(addr).await?;
+        let listen_addr = bound.addr.clone();
         let cache_path = cache_dir
             .map(PathBuf::from)
             .unwrap_or_else(|| self.data_dir.join("gateway-cache"));
@@ -1505,12 +1517,10 @@ impl Supervisor {
         let shutdown = crate::api::gateway::shutdown_signal()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn({
-            let listen_addr = listen_addr.clone();
-            let cache_path = cache_path.clone();
             let data_dir = self.data_dir.clone();
             async move {
-                crate::api::gateway::start_gateway_server_with_shutdown(
-                    &listen_addr,
+                crate::api::gateway::serve_gateway(
+                    bound,
                     Some(registry),
                     crate::api::gateway::GatewayCollaborationContext {
                         capability_manager,

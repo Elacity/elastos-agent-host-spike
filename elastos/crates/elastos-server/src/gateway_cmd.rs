@@ -362,6 +362,8 @@ where
             handles.push(handle);
         }
 
+        // A busy port can still refuse this start after the tunnel capsules launch.
+        teardown = Some((sup.clone(), handles));
         let shutdown = api::gateway::shutdown_signal()?;
         let gateway_resp = supervisor_require_ok(
             &sup,
@@ -372,7 +374,6 @@ where
         )
         .await?;
         let effective_addr = gateway_resp.path.unwrap_or(bind_addr);
-        teardown = Some((sup, handles));
 
         println!("Gateway: http://{}", effective_addr);
 
