@@ -937,6 +937,19 @@ def messages_to_people(case):
     got = receiver.type("next")
     assert got == f"received|{reply[5:]}|{alice_did}|{back}", f"Bob's app got something else after his Home started again: {got}"
 
+    # Bob's computer starts again and nobody sent anything meanwhile. Alice's Home still remembers the connection from
+    # before, and her next message arrives all the same.
+    bob.stop()
+    bob.start(env=DIRECT)
+    assert person(bob) == bob_did, "Bob is somebody else after his Home started again"
+    receiver = Messenger(bob, program)
+    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
+    back = "you were quick " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{back}")
+    assert reply.startswith("sent|"), f"the next message after Bob's Home started again was not sent: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{reply[5:]}|{alice_did}|{back}", f"Bob's app got something else after his Home started again: {got}"
+
     # Bob removes Alice, so Alice is no longer a verified person for Bob.
     row = contacts_of(bob)[0]
     removed = bob.app("/api/apps/people/contacts/remove", {"contact_id": row["contact_id"]}, token=bob.open_app("people"))
