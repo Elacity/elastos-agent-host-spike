@@ -1248,6 +1248,7 @@ mod on {
             .proof_binding_id;
         let now = now_ts();
         let grant = AuthSessionGrantV1 {
+            principal_did: None,
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", uuid_like_token()),
             session_id: format!("auth:{}", uuid_like_token()),
@@ -1797,6 +1798,7 @@ mod on {
             .proof_binding_id;
         let now = now_ts();
         let grant = AuthSessionGrantV1 {
+            principal_did: None,
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", uuid_like_token()),
             session_id: format!("auth:{}", uuid_like_token()),

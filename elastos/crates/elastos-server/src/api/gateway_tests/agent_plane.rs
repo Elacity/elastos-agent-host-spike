@@ -1211,6 +1211,7 @@ async fn an_approved_plan_is_found_by_dispatch_in_this_process() {
         )),
         capsule_id: "capsule:s1".to_string(),
         session_id: "session:s1".to_string(),
+        principal_did: None,
         principal_id: Some("agent:s1".to_string()),
         manifest_capabilities: Vec::new(),
         data_dir: Some(home.data.clone()),
@@ -1662,6 +1663,7 @@ async fn a_stopped_plan_is_not_minted() {
         )),
         capsule_id: "capsule:stopped".to_string(),
         session_id: "session:stopped".to_string(),
+        principal_did: None,
         principal_id: Some("agent:stopped".to_string()),
         manifest_capabilities: Vec::new(),
         data_dir: Some(home.data.clone()),
@@ -1787,6 +1789,7 @@ fn inbox_token(data: &Path, principal: &str, proof: &str) -> String {
         schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", super::uuid_like_token()),
         session_id: format!("auth:{}", super::uuid_like_token()),
+        principal_did: None,
         principal_id: principal.to_string(),
         proof_binding_id: proof.to_string(),
         issued_at: now,
@@ -2011,8 +2014,9 @@ async fn plant_pending(home: &Home, session: &str, agent_id: &str) -> String {
         .localhost_root;
     let (store, _, _) = runtime.instance_authority_plane().unwrap();
     let request = store
-        .create_request_with_reason(
+        .create_request_with_context(
             elastos_runtime::session::SessionId::from_string(session),
+            crate::agents::agent_did_for_principal(&home.data, agent_id).unwrap(),
             elastos_runtime::capability::ResourceId::new(format!("{root}/.AppData/journal")),
             elastos_runtime::capability::Action::Write,
             "write the journal".to_string(),
@@ -2147,6 +2151,20 @@ async fn two_inbox_approvals_mint_one_grant() {
     assert!(
         usable_grant(&home.data, &request_id).await,
         "the one grant is not usable"
+    );
+    let did = crate::agents::agent_did_for_principal(&home.data, &agent)
+        .unwrap()
+        .unwrap();
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    assert_eq!(
+        runtime.bridge_principal_did(&session).as_deref(),
+        Some(did.as_str())
+    );
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    let granted = store.get_request(&request_id).await.unwrap();
+    assert_eq!(
+        granted.granted_token().unwrap().principal_did(),
+        Some(did.as_str())
     );
     assert_eq!(
         rows.iter().filter(|row| row.1 == "minted").count(),
