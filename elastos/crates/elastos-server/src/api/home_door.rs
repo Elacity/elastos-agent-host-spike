@@ -51,8 +51,6 @@ const IDENTITY_READS_PER_MINUTE: usize = 60;
 const MINUTE: Duration = Duration::from_secs(60);
 /// Over the 25 s wait of `next_event`, inside the app's own 30 s deadline.
 const NEXT_EVENT_TIMEOUT: Duration = Duration::from_secs(28);
-/// How long Home waits to hear that the app has its event.
-const TOOK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Over the 7 s of `send`, inside the app's own 10 s deadline.
 const SEND_TIMEOUT: Duration = Duration::from_secs(9);
 const MESSAGING: &str = "elastos://messaging/";
@@ -89,14 +87,15 @@ impl HomeCall {
     fn right(&self) -> Option<(&'static str, &'static str)> {
         match self {
             HomeCall::Message(AppCall::Send(_)) => Some((SEND_RESOURCE, "message")),
-            HomeCall::Message(AppCall::NextEvent {}) => Some((NEXT_EVENT_RESOURCE, "message")),
+            HomeCall::Message(AppCall::NextEvent(_)) => Some((NEXT_EVENT_RESOURCE, "message")),
             HomeCall::HomeIdentity {} => None,
         }
     }
 
-    /// Counts the call against its launch, or refuses it.
+    /// Counts the call `id` against its launch, or refuses it.
     fn within_limits(
         &self,
+        id: u64,
         launch: &mut Launch,
         persons_sends: &mut VecDeque<Instant>,
     ) -> Result<(), Value> {
@@ -118,10 +117,11 @@ impl HomeCall {
                 launch.sends.push_back(Instant::now());
                 persons_sends.push_back(Instant::now());
             }
-            HomeCall::Message(AppCall::NextEvent {}) => {
-                if std::mem::replace(&mut launch.waiting, true) {
+            HomeCall::Message(AppCall::NextEvent(_)) => {
+                if launch.waiting.is_some() {
                     return Err(refused("busy", "this app already waits for a message"));
                 }
+                launch.waiting = Some(id);
             }
             HomeCall::HomeIdentity {} => {
                 if !has_room(&mut launch.identity_reads, IDENTITY_READS_PER_MINUTE) {
@@ -143,22 +143,10 @@ impl HomeCall {
         }
     }
 
-    /// Once the answer was handed to the app, or was not.
-    async fn settle(&self, admitted: &Admitted, launch: &str, answer: Value, handed_over: bool) {
-        match self {
-            HomeCall::Message(AppCall::NextEvent {}) => {
-                let person = Some(admitted.principal_id.as_str());
-                app_inbox::settle_event(&admitted.registry, person, launch, answer, handed_over)
-                    .await;
-            }
-            HomeCall::Message(AppCall::Send(_)) | HomeCall::HomeIdentity {} => {}
-        }
-    }
-
     fn timeout(&self) -> Duration {
         match self {
             HomeCall::Message(AppCall::Send(_)) | HomeCall::HomeIdentity {} => SEND_TIMEOUT,
-            HomeCall::Message(AppCall::NextEvent {}) => NEXT_EVENT_TIMEOUT,
+            HomeCall::Message(AppCall::NextEvent(_)) => NEXT_EVENT_TIMEOUT,
         }
     }
 }
@@ -174,8 +162,6 @@ enum FromApps {
     },
     /// The app no longer waits for this call.
     Cancel { id: u64 },
-    /// The app has the event that answered this call.
-    Took { id: u64 },
     /// This launch has ended.
     Ended { launch: String },
 }
@@ -237,7 +223,8 @@ struct Launch {
     allowed: Vec<(String, String)>,
     sends: VecDeque<Instant>,
     identity_reads: VecDeque<Instant>,
-    waiting: bool,
+    /// The call that waits for this launch's next event.
+    waiting: Option<u64>,
     /// Raised once, when the record is retired. Open calls end on it.
     retired: Arc<AtomicBool>,
 }
@@ -252,6 +239,8 @@ pub(in crate::api) struct Card {
 
 struct Home {
     registry: Arc<ProviderRegistry>,
+    /// Launches that ended, on their way to give back the event they held.
+    ended: mpsc::UnboundedSender<String>,
     /// The child that holds the other end now, and which start it is.
     child: Option<u32>,
     start: u64,
@@ -282,6 +271,7 @@ impl Home {
             let ends = ends(id, launch);
             if ends {
                 launch.retired.store(true, Ordering::Release);
+                let _ = self.ended.send(id.clone());
             }
             !ends
         });
@@ -308,8 +298,16 @@ fn with_home<T>(data_dir: &Path, act: impl FnOnce(&mut Home) -> T) -> Option<T> 
 /// until the guard is dropped.
 pub(crate) fn host(data_dir: &Path, registry: Arc<ProviderRegistry>) -> HostedHome {
     let key = home_key(data_dir);
+    let (ended, mut waiting) = mpsc::unbounded_channel::<String>();
+    let lender = registry.clone();
+    tokio::spawn(async move {
+        while let Some(launch) = waiting.recv().await {
+            app_inbox::app_ended(&lender, &launch).await;
+        }
+    });
     let home = Home {
         registry,
+        ended,
         child: None,
         start: 0,
         serving: None,
@@ -387,15 +385,15 @@ impl Opening {
 }
 
 /// Reads calls until the child is gone or says something that is not on the
-/// closed list. A cancelled call finishes by itself, so a message it had
-/// already taken goes back to the queue.
+/// closed list. A cancelled call ends by itself. An event it had already got
+/// stays lent to its launch, which gets it again when it asks again.
 async fn answer_apps(data_dir: &Path, stream: UnixStream) {
     let (mut from, to) = stream.into_split();
     let frames = write_frames(to);
-    let mut open_calls: BTreeMap<u64, OpenHere> = BTreeMap::new();
+    let mut open_calls: BTreeMap<u64, Arc<AtomicBool>> = BTreeMap::new();
     while let Ok(message) = read_frame::<FromApps>(&mut from).await {
         // A finished call has dropped its own copy of the flag.
-        open_calls.retain(|_, open| Arc::strong_count(&open.cancelled) > 1);
+        open_calls.retain(|_, cancelled| Arc::strong_count(cancelled) > 1);
         match message {
             FromApps::Call { id, launch, call } => {
                 let frames = frames.clone();
@@ -403,26 +401,17 @@ async fn answer_apps(data_dir: &Path, stream: UnixStream) {
                     break;
                 }
                 let cancelled = Arc::new(AtomicBool::new(false));
-                let (took, taken) = oneshot::channel();
-                let open = OpenHere {
-                    cancelled: cancelled.clone(),
-                    took: Some(took),
-                };
-                open_calls.insert(id, open);
+                open_calls.insert(id, cancelled.clone());
                 let data_dir = data_dir.to_path_buf();
                 tokio::spawn(async move {
-                    let door = (id, frames, taken);
-                    answer_call(&data_dir, &launch, call, &cancelled, door).await;
+                    answer_call(&data_dir, &launch, call, &cancelled, (id, frames)).await;
                 });
             }
             FromApps::Cancel { id } => {
-                if let Some(open) = open_calls.remove(&id) {
-                    open.cancelled.store(true, Ordering::Release);
+                if let Some(cancelled) = open_calls.remove(&id) {
+                    cancelled.store(true, Ordering::Release);
+                    end_wait(data_dir, id);
                 }
-            }
-            FromApps::Took { id } => {
-                let took = open_calls.get_mut(&id).and_then(|open| open.took.take());
-                took.map(|took| took.send(()));
             }
             FromApps::Ended { launch } => {
                 with_home(data_dir, |home| {
@@ -435,16 +424,9 @@ async fn answer_apps(data_dir: &Path, stream: UnixStream) {
             }
         }
     }
-    for open in open_calls.into_values() {
-        open.cancelled.store(true, Ordering::Release);
+    for cancelled in open_calls.into_values() {
+        cancelled.store(true, Ordering::Release);
     }
-}
-
-/// A call that Home still answers. Dropping it tells the call that the app
-/// did not take its event.
-struct OpenHere {
-    cancelled: Arc<AtomicBool>,
-    took: Option<oneshot::Sender<()>>,
 }
 
 /// Home is asking the child to open an app. Until this is dropped, a request
@@ -452,6 +434,8 @@ struct OpenHere {
 pub(in crate::api) struct Launching(PathBuf);
 
 pub(in crate::api) fn launching(data_dir: &Path) -> Launching {
+    // An app whose session ran out holds no event back from the next one.
+    retire_ended(data_dir);
     with_home(data_dir, |home| home.launching += 1);
     Launching(data_dir.to_path_buf())
 }
@@ -516,7 +500,7 @@ pub(in crate::api) fn record_launch(
                 allowed: Vec::new(),
                 sends: VecDeque::new(),
                 identity_reads: VecDeque::new(),
-                waiting: false,
+                waiting: None,
                 retired: Arc::default(),
             },
         );
@@ -598,14 +582,29 @@ pub(in crate::api) fn take_card(data_dir: &Path, request_id: &str) -> Option<Car
 }
 
 /// The person approved this card. Its launch may do what the card named, and
-/// nothing else.
-pub(in crate::api) fn allow(data_dir: &Path, card: Card) {
+/// nothing else. `true` when that is new.
+pub(in crate::api) fn allow(data_dir: &Path, card: &Card) -> bool {
     with_home(data_dir, |home| {
-        if let Some(launch) = home.launches.get_mut(&card.launch) {
-            let right = (card.resource, card.action);
-            if !launch.allowed.contains(&right) {
+        let right = (card.resource.clone(), card.action.clone());
+        let launch = home.launches.get_mut(&card.launch);
+        launch.is_some_and(|launch| {
+            let new = !launch.allowed.contains(&right);
+            if new {
                 launch.allowed.push(right);
             }
+            new
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// The approval did not reach the app, so it does not count here either.
+pub(in crate::api) fn disallow(data_dir: &Path, card: &Card) {
+    with_home(data_dir, |home| {
+        if let Some(launch) = home.launches.get_mut(&card.launch) {
+            let named =
+                |(name, act): &(String, String)| *name == card.resource && *act == card.action;
+            launch.allowed.retain(|right| !named(right));
         }
     });
 }
@@ -679,13 +678,13 @@ fn standing(data_dir: &Path, id: &str, call: &HomeCall) -> Result<u64, Value> {
 }
 
 /// Lets a call in that may be made now and is inside its limits.
-fn admit(data_dir: &Path, id: &str, call: &HomeCall) -> Result<Admitted, Value> {
-    let session_ends = standing(data_dir, id, call)?;
+fn admit(data_dir: &Path, id: u64, launch: &str, call: &HomeCall) -> Result<Admitted, Value> {
+    let session_ends = standing(data_dir, launch, call)?;
     with_home(data_dir, |home| {
-        let launch = home.launches.get_mut(id)?;
+        let launch = home.launches.get_mut(launch)?;
         let person = launch.context.principal_id().to_string();
         let sends = home.sends.entry(person.clone()).or_default();
-        Some(call.within_limits(launch, sends).map(|()| Admitted {
+        Some(call.within_limits(id, launch, sends).map(|()| Admitted {
             data_dir: data_dir.to_path_buf(),
             registry: home.registry.clone(),
             principal_id: person,
@@ -697,74 +696,62 @@ fn admit(data_dir: &Path, id: &str, call: &HomeCall) -> Result<Admitted, Value> 
     .unwrap_or_else(|| Err(refused("denied", "this app was not opened from Home")))
 }
 
-/// Gives a launch its one waiting place back, also when the call is ended.
-struct Waiting<'a>(&'a Path, &'a str);
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        with_home(self.0, |home| {
-            if let Some(launch) = home.launches.get_mut(self.1) {
-                launch.waiting = false;
-            }
-        });
-    }
+/// The call `id` waits no longer, so its launch may wait again.
+fn end_wait(data_dir: &Path, id: u64) {
+    with_home(data_dir, |home| {
+        for launch in home.launches.values_mut() {
+            launch.waiting.take_if(|waiting| *waiting == id);
+        }
+    });
 }
-
-/// The call's number, where its answer goes, and the word that the app has it.
-type CallDoor = (u64, mpsc::Sender<Vec<u8>>, oneshot::Receiver<()>);
 
 async fn answer_call(
     data_dir: &Path,
     launch: &str,
     call: HomeCall,
     cancelled: &AtomicBool,
-    (id, frames, taken): CallDoor,
+    (id, frames): (u64, mpsc::Sender<Vec<u8>>),
 ) {
-    let say = async |answer: Value| match frame(&Answer { id, answer }) {
-        Some(frame) => frames.send(frame).await.is_ok(),
-        None => false,
+    let say = async |answer: Value| {
+        if let Some(frame) = frame(&Answer { id, answer }) {
+            let _ = frames.send(frame).await;
+        }
     };
     // The checks read files.
     let call = Arc::new(call);
     let checked = tokio::task::spawn_blocking({
         let (data_dir, launch, call) = (data_dir.to_path_buf(), launch.to_string(), call.clone());
-        move || admit(&data_dir, &launch, &call)
+        move || admit(&data_dir, id, &launch, &call)
     });
     let unavailable = |_| Err(refused("unavailable", "this is not available on this Home"));
     let admitted = match checked.await.unwrap_or_else(unavailable) {
         Ok(admitted) => admitted,
-        Err(refusal) => {
-            say(refusal).await;
-            return;
-        }
+        Err(refusal) => return say(refusal).await,
     };
-    let waits = matches!(*call, HomeCall::Message(AppCall::NextEvent {}));
-    let _waiting = waits.then(|| Waiting(data_dir, launch));
-    let over = || {
-        cancelled.load(Ordering::Acquire)
-            || admitted.retired.load(Ordering::Acquire)
-            || crate::auth::now_ts() >= admitted.session_ends
+    let ended = || {
+        admitted.retired.load(Ordering::Acquire) || crate::auth::now_ts() >= admitted.session_ends
     };
-    let answer = call.answer(&admitted, launch, over).await;
-    if !waits || answer["status"] != "ok" {
-        say(answer).await;
-        return;
+    let over = || cancelled.load(Ordering::Acquire) || ended();
+    let mut answer = call.answer(&admitted, launch, over).await;
+    if !matches!(*call, HomeCall::Message(AppCall::NextEvent(_))) {
+        return say(answer).await;
     }
-    // The event came after a wait. The app gets it only if all that let the
-    // call in is still true, and its sender hears `read` only once the app
-    // has it. Otherwise it is the next event again.
-    let still = tokio::task::spawn_blocking({
-        let (data_dir, launch, call) = (data_dir.to_path_buf(), launch.to_string(), call.clone());
-        move || standing(&data_dir, &launch, &call).is_ok()
-    });
-    let handed_over = if still.await.unwrap_or(false) && !over() {
-        let said = say(answer.clone()).await;
-        said && matches!(tokio::time::timeout(TOOK_TIMEOUT, taken).await, Ok(Ok(())))
-    } else {
-        say(refused("stopped", "this app may no longer read messages")).await;
-        false
-    };
-    call.settle(&admitted, launch, answer, handed_over).await;
+    if answer["status"] == "ok" {
+        // The event came after a wait. The app gets it only if all that let
+        // the call in is still true.
+        let still = tokio::task::spawn_blocking({
+            let (data_dir, launch, call) =
+                (data_dir.to_path_buf(), launch.to_string(), call.clone());
+            move || standing(&data_dir, &launch, &call).is_ok()
+        });
+        if !still.await.unwrap_or(false) || ended() {
+            app_inbox::app_ended(&admitted.registry, launch).await;
+            answer = refused("stopped", "this app may no longer read messages");
+        }
+    }
+    // Before the answer: the app may ask again as soon as it has it.
+    end_wait(data_dir, id);
+    say(answer).await;
 }
 
 // -- the second process -----------------------------------------------------
@@ -832,7 +819,6 @@ impl Entrance {
     /// `None` when Home is gone or gives no answer in time.
     async fn ask(&self, launch: &str, call: HomeCall) -> Option<Value> {
         let timeout = call.timeout();
-        let is_event = matches!(call, HomeCall::Message(AppCall::NextEvent {}));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
         lock(&self.calls).as_mut()?.insert(id, answer);
@@ -843,12 +829,7 @@ impl Entrance {
             call,
         })?;
         let answered = tokio::time::timeout(timeout, answered).await;
-        let answer = answered.ok()?.ok()?;
-        // An event is the app's from here on, and Home may say so.
-        if is_event && answer["status"] == "ok" {
-            self.say(&FromApps::Took { id })?;
-        }
-        Some(answer)
+        answered.ok()?.ok()
     }
 }
 
@@ -914,12 +895,12 @@ mod tests {
     use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
 
     /// Takes every message, gives the one event it has, and notes each call
-    /// and what became of the event.
+    /// and which app gave back what it held.
     #[derive(Default)]
     struct Messages {
         calls: Mutex<Vec<Value>>,
         event: Mutex<Option<Value>>,
-        done: Mutex<Vec<bool>>,
+        ended: Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -937,9 +918,9 @@ mod tests {
         }
 
         async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            if request["op"] == "app_event_done" {
-                let handed_over = request["handed_over"].as_bool().unwrap();
-                self.done.lock().unwrap().push(handed_over);
+            if request["op"] == "app_ended" {
+                let app = request["app"].as_str().unwrap().to_string();
+                self.ended.lock().unwrap().push(app);
                 return Ok(json!({"status": "ok"}));
             }
             self.calls.lock().unwrap().push(request.clone());
@@ -1013,7 +994,7 @@ mod tests {
                 let shown = self.show(person, &id, launch, (resource, action));
                 assert!(matches!(shown, Shown::Theirs(name) if name == "chat"));
             }
-            allow(self.dir(), take_card(self.dir(), &id).unwrap());
+            allow(self.dir(), &take_card(self.dir(), &id).unwrap());
         }
 
         /// An event arrives for the person's apps.
@@ -1022,15 +1003,18 @@ mod tests {
             *self.messages.event.lock().unwrap() = Some(event);
         }
 
-        /// What Home settled about the event: whether the app has it.
-        async fn settled(&self) -> bool {
+        /// Home takes back what `app-1` held.
+        async fn taken_back(&self) {
             for _ in 0..1000 {
-                if let Some(handed_over) = self.messages.done.lock().unwrap().pop() {
-                    return handed_over;
+                // Home may say it twice. The second time there is nothing left.
+                let ended = std::mem::take(&mut *self.messages.ended.lock().unwrap());
+                if !ended.is_empty() {
+                    assert!(ended.iter().all(|app| app == "app-1"), "{ended:?}");
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            panic!("the event was never settled")
+            panic!("the event was never taken back")
         }
 
         async fn send(&self, launch: &str) -> Value {
@@ -1059,7 +1043,7 @@ mod tests {
     }
 
     fn next_event() -> HomeCall {
-        HomeCall::Message(AppCall::NextEvent {})
+        HomeCall::Message(AppCall::NextEvent(Default::default()))
     }
 
     fn code(answer: &Value) -> &str {
@@ -1099,7 +1083,7 @@ mod tests {
         assert!(!hidden(home.show(owner, "r-1", "app-1", next)));
         assert!(hidden(home.show(owner, "r-1", "app-1", send)));
         assert!(hidden(home.show("person:b", "r-1", "app-1", next)));
-        allow(home.dir(), take_card(home.dir(), "r-1").unwrap());
+        allow(home.dir(), &take_card(home.dir(), "r-1").unwrap());
         assert_eq!(code(&home.send("app-1").await), "denied");
         assert!(take_card(home.dir(), "r-1").is_none(), "answered once");
         assert!(take_card(home.dir(), "never shown").is_none());
@@ -1117,8 +1101,11 @@ mod tests {
         home.show(home.owner.principal_id(), "r-1", "app-1", send);
         let card = take_card(home.dir(), "r-1").unwrap();
         keep_cards(home.dir(), &[]);
-        allow(home.dir(), card);
+        assert!(allow(home.dir(), &card));
+        assert!(!allow(home.dir(), &card), "allowed once");
         assert_eq!(home.send("app-1").await["status"], "ok");
+        disallow(home.dir(), &card);
+        assert_eq!(code(&home.send("app-1").await), "denied");
     }
 
     /// One card never stands for sending and reading together.
@@ -1302,56 +1289,46 @@ mod tests {
         assert_eq!(code(&second), "busy");
         wait.abort();
         let _ = wait.await;
-        for _ in 0..100 {
-            let free = with_home(home.dir(), |home| !home.launches["app-1"].waiting);
-            if free == Some(true) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         wait_in(&home).await.abort();
     }
 
-    /// `read` is said only once the app has the event.
+    /// The app may ask again as soon as it has an event, and it says which one
+    /// it had. Home takes the last one back only when the launch ends.
     #[tokio::test]
-    async fn an_event_counts_as_taken_only_when_the_app_says_so() {
+    async fn an_event_stays_with_its_launch_until_that_ends() {
         let home = Fixture::new().await;
         home.allow("app-1", NEXT_EVENT_RESOURCE, "message");
-        home.arrives();
-        let event = home.child.ask("app-1", next_event()).await.unwrap();
-        assert_eq!(event["data"]["message_id"], "m-7");
-        assert!(home.settled().await);
-
-        // A child that gets the frame and then ends, or never answers.
-        for ends in [true, false] {
-            let stream = childs_stream(home.dir(), 2);
-            stream.set_nonblocking(true).unwrap();
-            let (mut from, mut to) = UnixStream::from_std(stream).unwrap().into_split();
-            record_launch(home.dir(), "app-1", &home.cid, &home.owner);
-            home.allow("app-1", NEXT_EVENT_RESOURCE, "message");
+        for loan in 0..50 {
             home.arrives();
-            let call = FromApps::Call {
-                id: 1,
-                launch: "app-1".to_string(),
-                call: next_event(),
-            };
-            to.write_all(&frame(&call).unwrap()).await.unwrap();
-            let Answer { answer, .. } = read_frame(&mut from).await.unwrap();
-            assert_eq!(answer["data"]["message_id"], "m-7");
-            if ends {
-                drop((from, to));
-                assert!(!home.settled().await);
-            } else {
-                assert!(!home.settled().await);
-                drop((from, to));
-            }
+            let call = json!({"message": {"next_event": {"finished": loan}}});
+            let call = serde_json::from_value(call).unwrap();
+            let event = home.child.ask("app-1", call).await.unwrap();
+            assert_eq!(event["data"]["message_id"], "m-7");
+            let asked = home.messages.calls.lock().unwrap().pop().unwrap();
+            assert_eq!(asked["body"]["finished"], loan);
         }
+        assert!(home.messages.ended.lock().unwrap().is_empty());
+        home.child.say(&FromApps::Ended {
+            launch: "app-1".to_string(),
+        });
+        home.taken_back().await;
+    }
+
+    /// A child that is gone, and a new start of it, end every launch.
+    #[tokio::test]
+    async fn an_event_is_taken_back_when_the_child_is_gone() {
+        let home = Fixture::new().await;
+        let stream = childs_stream(home.dir(), 2);
+        home.taken_back().await;
+        record_launch(home.dir(), "app-1", &home.cid, &home.owner);
+        drop(stream);
+        home.taken_back().await;
     }
 
     /// A session that ended without a word to the door: the event that then
     /// arrives does not reach the app and stays for the next one.
     #[tokio::test]
-    async fn an_event_after_the_session_ended_is_given_back() {
+    async fn an_event_after_the_session_ended_is_taken_back() {
         let home = Fixture::new().await;
         home.allow("app-1", NEXT_EVENT_RESOURCE, "message");
         let wait = wait_in(&home).await;
@@ -1359,7 +1336,7 @@ mod tests {
         crate::auth::revoke_session_grant(home.dir(), home.owner.session_id(), now).unwrap();
         home.arrives();
         assert_eq!(code(&ended(wait).await.unwrap()), "stopped");
-        assert!(!home.settled().await);
+        home.taken_back().await;
     }
 
     /// Sign-out, a Home lock and the end of the app each end a wait and the

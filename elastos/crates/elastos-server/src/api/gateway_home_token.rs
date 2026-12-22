@@ -1161,6 +1161,7 @@ fn issue_short_home_projection_launch_token_with_context(
 
 /// When this sign-in session ends, or `None` once it is over: signed out,
 /// expired, or its passkey revoked.
+#[cfg(unix)]
 pub(in crate::api) fn home_session_expiry(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,

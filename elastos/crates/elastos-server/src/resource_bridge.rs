@@ -847,7 +847,7 @@ fn app_message_call(
     request.as_object_mut()?.remove("op");
     match dispatch.operation.as_str() {
         "send" => serde_json::from_value(request).ok().map(AppCall::Send),
-        "next_event" => Some(AppCall::NextEvent {}),
+        "next_event" => serde_json::from_value(request).ok().map(AppCall::NextEvent),
         _ => None,
     }
 }
@@ -8675,6 +8675,20 @@ pub(crate) mod tests {
         let expected = Some(serde_json::json!({"send": message}));
         assert_eq!(call(message), expected);
         assert_eq!(call(serde_json::json!({"to": "p", "body": "hi"})), None);
+        let request = |body| {
+            let request = serde_json::json!({
+                "uri": "elastos://messaging/inbox/next_event", "operation": "next_event",
+                "body": body,
+            });
+            let dispatch = resource_invoke_dispatch(&request, Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        for body in [serde_json::json!({}), serde_json::json!({"finished": 7})] {
+            let expected = Some(serde_json::json!({ "next_event": body }));
+            assert_eq!(request(body), expected);
+        }
+        assert_eq!(request(serde_json::json!({"principal_id": "b"})), None);
     }
 
     #[test]

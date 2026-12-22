@@ -26,8 +26,6 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
     "elastos:bus/modules@2.0.0",
-    "elastos:messaging/types@0.1.0",
-    "elastos:messaging/inbox@0.1.0",
 ];
 
 /// Exact core builtins for the generated Bus v2 async guest, by module and name.
@@ -1329,27 +1327,22 @@ mod tests {
             .expect("Bus v2 must admit elastos:bus/modules@2.0.0");
     }
 
+    /// Messages have an interface of their own. The Bus v2 contract does not
+    /// pin it, so it does not bring it.
     #[test]
-    fn v2_admits_messaging_inbox_import() {
-        let bytes = wat_imports(&[
-            "elastos:bus/types@2.0.0",
+    fn v2_refuses_what_it_does_not_pin() {
+        for name in [
             "elastos:messaging/types@0.1.0",
             "elastos:messaging/inbox@0.1.0",
-        ]);
-        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT).unwrap_or_else(
-            |err| {
-                panic!("Bus v2 must admit the messaging inbox import, got: {err}");
-            },
-        );
-        let err = validate_component_imports_for_contract(
-            &wat_imports(&["elastos:carrier/call@0.1.0"]),
-            ELASTOS_BUS_V2_CONTRACT,
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("elastos:carrier/call@0.1.0"),
-            "guests must not import the low-level call, got: {err}"
-        );
+            "elastos:carrier/call@0.1.0",
+        ] {
+            let err = validate_component_imports_for_contract(
+                &wat_imports(&["elastos:bus/types@2.0.0", name]),
+                ELASTOS_BUS_V2_CONTRACT,
+            )
+            .unwrap_err();
+            assert!(err.contains(name), "{name} was refused as: {err}");
+        }
     }
 
     #[test]
@@ -1383,8 +1376,6 @@ mod tests {
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
             "elastos:bus/modules@2.0.0",
-            "elastos:messaging/types@0.1.0",
-            "elastos:messaging/inbox@0.1.0",
         ];
         assert_eq!(ALLOWED_BUS_V2_IMPORTS, v2_imports);
         validate_component_imports_for_contract(&wat_imports(v2_imports), ELASTOS_BUS_V2_CONTRACT)

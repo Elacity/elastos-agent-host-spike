@@ -255,7 +255,8 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "elastos:core/lifecycle@0.1.0 is the only renamed core import"
     );
     // KIT-2 unit 1 adds the admission string `elastos:bus/modules@2.0.0`.
-    // Bus v2 admits 11 strings: eight world imports, `types` and two messaging interfaces.
+    // Bus v2 admits 9 strings: eight world imports and `types`. Messaging is not among them:
+    // an app gets it only with its own pin.
     // Bus v1 stays 5. Core builtins stay at 21 pairs (42 strings). Forbidden markers stay 15.
     // With `modules` an app can load its own checked parts and nothing else:
     // `child_admission`, `modules_require_a_bundle` and
@@ -268,25 +269,20 @@ fn admission_inventory() -> Vec<Vec<String>> {
             "1.0.0",
             &["types", "runtime", "identity", "capabilities", "providers"],
         ),
-        {
-            let mut v2 = expected_bus_imports(
-                "2.0.0",
-                &[
-                    "types",
-                    "runtime",
-                    "identity",
-                    "capabilities",
-                    "providers",
-                    "clock",
-                    "random",
-                    "ui",
-                    "modules",
-                ],
-            );
-            v2.push("elastos:messaging/types@0.1.0".to_string());
-            v2.push("elastos:messaging/inbox@0.1.0".to_string());
-            v2
-        },
+        expected_bus_imports(
+            "2.0.0",
+            &[
+                "types",
+                "runtime",
+                "identity",
+                "capabilities",
+                "providers",
+                "clock",
+                "random",
+                "ui",
+                "modules",
+            ],
+        ),
         expected_core_builtins(),
         expected_core_markers(),
     ];
@@ -296,7 +292,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 11, 42, 15];
+    let counts = [5, 9, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);
@@ -647,7 +643,7 @@ fn row_5_component_linker() {
             }
         }
     }
-    // The pinned interfaces first, then the two Bus worlds and messaging.
+    // The pinned interfaces first, then the two Bus worlds.
     let linked = [
         parts(&["bus::$module::", "add_to_", "linker_instance::<"]),
         parts(&["elastos::ui::ui::", "add_to_", "linker::<"]),
@@ -655,7 +651,6 @@ fn row_5_component_linker() {
         parts(&["messaging::inbox::", "add_to_", "linker::<"]),
         parts(&["ProductCapsuleV1::", "add_to_", "linker::<"]),
         parts(&["v2::ProductCapsuleV2::", "add_to_", "linker::<"]),
-        parts(&["v2_messaging::MessagingHost::", "add_to_", "linker::<"]),
     ];
     assert_eq!(
         calls.len(),

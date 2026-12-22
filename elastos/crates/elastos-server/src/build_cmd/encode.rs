@@ -17,8 +17,6 @@ const ALLOWED_BUS_V2_INTERFACES: &[&str] = &[
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
     "elastos:bus/modules@2.0.0",
-    "elastos:messaging/types@0.1.0",
-    "elastos:messaging/inbox@0.1.0",
 ];
 
 /// The one interface a product-capsule-v2 capsule must export.
@@ -245,24 +243,18 @@ mod tests {
     }
 
     #[test]
-    fn validate_bus_v2_accepts_messaging_inbox_import() {
+    fn validate_bus_v2_refuses_what_it_does_not_pin() {
         for name in [
             "elastos:messaging/types@0.1.0",
             "elastos:messaging/inbox@0.1.0",
+            "elastos:carrier/call@0.1.0",
         ] {
-            validate_bus_v2(&component_importing(name))
-                .unwrap_or_else(|err| panic!("encoder must admit {name}, got: {err}"));
+            let err = validate_bus_v2(&component_importing(name)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
+            );
         }
-    }
-
-    #[test]
-    fn validate_bus_v2_refuses_internal_call_import() {
-        let name = "elastos:carrier/call@0.1.0";
-        let err = validate_bus_v2(&component_importing(name)).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
-        );
     }
 
     #[test]

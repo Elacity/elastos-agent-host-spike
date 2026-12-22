@@ -692,7 +692,6 @@ fn layer_1_interfaces_and_operations_closed() {
     // The host returns unavailable until module loading is enabled. This row
     // records that interface.
     let mut messaging = messaging_interfaces(&messaging_wit()).expect("messaging WIT");
-    let messaging_imports: BTreeSet<_> = messaging.keys().cloned().collect();
     assert_eq!(
         messaging.remove("elastos:messaging/types@0.1.0"),
         Some(BTreeSet::new())
@@ -723,7 +722,6 @@ fn layer_1_interfaces_and_operations_closed() {
         .map(|name| format!("elastos:bus/{name}@2.0.0"))
         .collect();
     admitted.insert("elastos:bus/types@2.0.0".to_owned());
-    admitted.extend(messaging_imports);
     assert_eq!(quoted(enclosed(&source, open, "[", "]")), admitted);
 }
 

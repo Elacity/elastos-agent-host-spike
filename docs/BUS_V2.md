@@ -57,7 +57,8 @@ name each imported interface and function; `types` supplies data types only,
 and lifecycle is a guest export.
 
 The table uses the full interface ID for the separate `elastos:messaging@0.1.0`
-package. Its `types` interface supplies data only. The contract lets apps send
+package. An app gets it only by pinning it in `wit_interfaces`; the Bus v2
+contract does not bring it. Its `types` interface supplies data only. The contract lets apps send
 WebSpace references to a person and await inbox events. The `received` event
 contains the message ID, sender, body and list of WebSpace references, in that
 order. Runtime owns device selection.
@@ -67,11 +68,26 @@ to an accepted contact, at the one device that contact's signed Profile
 authorizes, and the receiving Home applies the same rule to the sender. Anything
 else is `rejected`. A Home queues up to 64 messages per person in memory, and one
 of that person's apps holding a `next_event` grant takes each one; a restart
-drops what no app has taken.
+of Home drops them.
+
+An event that an app gets is lent to it, and no other app gets it. Asking for
+the next event says that the app is finished with the last one, so an app does
+its work first and then asks again:
+
+```rust
+while let Ok(event) = next_event().await {
+    show_and_keep(event).await; // finished once next_event() is called again
+}
+```
+
+An app that ends before it asks again, or loses the right to read, leaves its
+last event as the next one, with the same message ID. So an app that takes one
+message and closes gets that message again when it is opened, and the sender
+does not hear `read`.
 
 The running app that sent a message, and no other app, gets a `delivered` event
 once the recipient's Home holds the message, and a `read` event once one of the
-recipient's apps took it. `read` does not mean that the person saw the message,
+recipient's apps is finished with it. `read` does not mean that the person saw the message,
 and no screen may say so because of it. The app needs its own `next_event` grant
 for both. A `read` event is believed only from the recipient's verified device.
 It is sent once: it is lost when the sender's Home cannot be reached at that

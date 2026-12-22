@@ -9,8 +9,13 @@
 //!
 //! The app that sent a message, and no other app, hears what became of it:
 //! `delivered` once the recipient's Home holds it, and `read` once an app of
-//! the recipient took it, which does not say that the person saw it. A `read`
-//! notice is sent once, so one that cannot reach the sender's Home is lost.
+//! the recipient is finished with it, which does not say that the person saw
+//! it. A `read` notice is sent once, so one that cannot reach the sender's
+//! Home is lost.
+//!
+//! An event handed to an app is lent to it. The app is finished with it when
+//! it asks for the next one. Until then no other app gets the event, and when
+//! the app ends, it is the next event again.
 
 use super::*;
 use crate::did_route_resolver::{
@@ -18,13 +23,14 @@ use crate::did_route_resolver::{
 };
 use elastos_common::localhost::is_webspace_object;
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::time::Duration;
 
 pub(super) const APP_DELIVER_OP: &str = "app_deliver";
 pub(super) const APP_READ_OP: &str = "app_read";
 pub(super) const APP_SEND_OP: &str = "app_send";
 pub(super) const APP_NEXT_EVENT_OP: &str = "app_next_event";
-pub(super) const APP_EVENT_DONE_OP: &str = "app_event_done";
+pub(super) const APP_ENDED_OP: &str = "app_ended";
 const APP_SOURCE: &str = "messaging-inbox";
 const LOCAL_TRANSPORT: &str = "runtime-local-provider-plane";
 
@@ -39,7 +45,9 @@ const MAX_NOTICES: usize = 256;
 const CONNECT_TIMEOUT_MS: u64 = 2_000;
 const REPLY_WAIT_MS: u64 = 5_000;
 /// Inside the worker's 30 s `next-event` deadline.
+#[cfg(unix)]
 const NEXT_EVENT_WAIT: Duration = Duration::from_secs(25);
+#[cfg(unix)]
 const NEXT_EVENT_POLL: Duration = Duration::from_millis(250);
 
 type Refusal = (&'static str, &'static str);
@@ -67,7 +75,16 @@ pub(crate) struct AppMessage {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AppCall {
     Send(AppMessage),
-    NextEvent {},
+    NextEvent(NextEvent),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NextEvent {
+    /// The loan that reached the app before this call. The app's Runtime says
+    /// it, not the app. Without it the app gets a lent event again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,9 +123,15 @@ pub(super) struct AppInbox {
     sent: VecDeque<SentMessage>,
     /// `(app, event)`, oldest first.
     notices: VecDeque<(String, Value)>,
-    /// Messages handed out and not settled yet. They keep their place, so one
-    /// that comes back always fits.
-    handed_out: usize,
+    /// The one event each app holds. A message keeps its place in the queue's
+    /// limit, so one that comes back always fits.
+    lent: BTreeMap<String, Loan>,
+    loans: u64,
+}
+
+struct Loan {
+    number: u64,
+    event: Value,
 }
 
 fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
@@ -156,9 +179,11 @@ impl AppInbox {
         self.sent.retain(|sent| sent.message_id != message_id);
     }
 
-    /// An event no app got: it is the next one again.
-    /// One notice that no longer fits is the oldest, and gives way.
-    fn give_back(&mut self, app: &str, event: Value) {
+    /// `app` has ended. The event it held is the next one again.
+    fn take_back(&mut self, app: &str) {
+        let Some(Loan { event, .. }) = self.lent.remove(app) else {
+            return;
+        };
         if event["kind"] == "received" {
             self.messages.push_front(event);
         } else if self.notices.len() < MAX_NOTICES {
@@ -166,30 +191,43 @@ impl AppInbox {
         }
     }
 
-    fn settled(&mut self, event: &Value) {
-        if event["kind"] == "received" {
-            self.handed_out = self.handed_out.saturating_sub(1);
-        }
-    }
-
     fn is_full(&self) -> bool {
-        self.messages.len() + self.handed_out >= MAX_QUEUED
+        let lent = self.lent.values();
+        let lent = lent.filter(|loan| loan.event["kind"] == "received");
+        self.messages.len() + lent.count() >= MAX_QUEUED
     }
 
-    /// The next event for `app`: its own notices first, then a message.
-    fn next(&mut self, app: &str) -> Option<Value> {
-        match self.notices.iter().position(|(owner, _)| owner == app) {
-            Some(index) => self.notices.remove(index).map(|(_, event)| event),
-            None => {
-                let message = self.messages.pop_front()?;
-                self.handed_out += 1;
-                Some(message)
-            }
+    /// The event that `app` is finished with, if that is the one it holds.
+    fn finish(&mut self, app: &str, finished: Option<u64>) -> Option<Value> {
+        let held = self.lent.get(app)?.number;
+        (finished == Some(held))
+            .then(|| self.lent.remove(app))
+            .flatten()
+            .map(|loan| loan.event)
+    }
+
+    /// The event that `app` holds, or else the next one, which it then holds:
+    /// its own notices first, then a message.
+    fn lend(&mut self, app: &str) -> Option<Value> {
+        if !self.lent.contains_key(app) {
+            let own = self.notices.iter().position(|(owner, _)| owner == app);
+            let event = match own {
+                Some(index) => self.notices.remove(index).map(|(_, event)| event),
+                None => self.messages.pop_front(),
+            }?;
+            self.loans += 1;
+            let number = self.loans;
+            self.lent.insert(app.to_string(), Loan { number, event });
         }
+        let loan = self.lent.get(app)?;
+        let mut event = loan.event.clone();
+        event["loan"] = json!(loan.number);
+        Some(event)
     }
 }
 
 /// The answer to a reference that names no WebSpace object.
+#[cfg(unix)]
 pub(crate) fn bad_attachment() -> Value {
     refused(BAD_ATTACHMENT)
 }
@@ -229,42 +267,55 @@ fn is_local_app_call(runtime: &Value) -> bool {
         && runtime["carrier"].is_null()
 }
 
+/// Apps of this process that may hold an event, and who lent it.
+#[cfg(unix)]
+static BORROWERS: Mutex<BTreeMap<String, Arc<ProviderRegistry>>> = Mutex::new(BTreeMap::new());
+
+#[cfg(unix)]
+fn borrowers() -> std::sync::MutexGuard<'static, BTreeMap<String, Arc<ProviderRegistry>>> {
+    BORROWERS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// One app call from an app in this process.
+#[cfg(unix)]
 pub(crate) async fn invoke_for_app(
-    registry: &ProviderRegistry,
+    registry: &Arc<ProviderRegistry>,
     principal_id: Option<&str>,
     app: &str,
     call: &AppCall,
     stopped: impl Fn() -> bool,
 ) -> Value {
-    let answer = ask(registry, principal_id, app, call, stopped).await;
-    if matches!(call, AppCall::NextEvent {}) {
-        settle_event(registry, principal_id, app, answer.clone(), true).await;
+    if matches!(call, AppCall::NextEvent(_)) && !stopped() {
+        borrowers().insert(app.to_string(), registry.clone());
+    }
+    let answer = ask(registry, principal_id, app, call, &stopped).await;
+    if stopped() {
+        app_ended_here(app).await;
     }
     answer
 }
 
-/// Says whether the event in `answer` was handed to the app. Then its sender
-/// hears `read`. Otherwise it goes back to the front of the queue.
-pub(crate) async fn settle_event(
-    registry: &ProviderRegistry,
-    principal_id: Option<&str>,
-    app: &str,
-    answer: Value,
-    handed_over: bool,
-) {
-    if answer["status"] != "ok" {
-        return;
-    }
-    let request = json!({
-        "op": APP_EVENT_DONE_OP, "principal_id": principal_id, "app": app,
-        "event": answer["data"], "handed_over": handed_over,
-    });
-    if let Err(error) = local_call(registry, APP_EVENT_DONE_OP, request).await {
-        tracing::debug!(%error, "an app's event was not settled");
+/// An app of this process has ended.
+#[cfg(unix)]
+pub(crate) async fn app_ended_here(app: &str) {
+    let lender = borrowers().remove(app);
+    if let Some(registry) = lender {
+        app_ended(&registry, app).await;
     }
 }
 
+/// `app` has ended, or may not read messages any more. What it held is the
+/// next event again. This needs no person: it is also true when their session
+/// or their passkey is gone.
+#[cfg(unix)]
+pub(crate) async fn app_ended(registry: &ProviderRegistry, app: &str) {
+    let request = json!({"op": APP_ENDED_OP, "app": app});
+    if let Err(error) = local_call(registry, APP_ENDED_OP, request).await {
+        tracing::debug!(%error, "an app's event was not taken back");
+    }
+}
+
+#[cfg(unix)]
 async fn local_call(
     registry: &ProviderRegistry,
     op: &str,
@@ -285,8 +336,9 @@ async fn local_call(
 }
 
 /// One app call, made as the person the app was launched for. `next_event`
-/// waits for an event until its deadline or until the app is stopped. The
-/// caller then settles the event.
+/// waits for an event until its deadline or until the app is stopped. The app
+/// then holds the event until it asks again or [`app_ended`] is called.
+#[cfg(unix)]
 pub(crate) async fn ask(
     registry: &ProviderRegistry,
     principal_id: Option<&str>,
@@ -294,11 +346,11 @@ pub(crate) async fn ask(
     call: &AppCall,
     stopped: impl Fn() -> bool,
 ) -> Value {
-    let (op, message) = match call {
+    let (op, body) = match call {
         AppCall::Send(message) => (APP_SEND_OP, json!(message)),
-        AppCall::NextEvent {} => (APP_NEXT_EVENT_OP, Value::Null),
+        AppCall::NextEvent(next) => (APP_NEXT_EVENT_OP, json!(next)),
     };
-    let request = json!({"op": op, "principal_id": principal_id, "app": app, "message": message});
+    let request = json!({"op": op, "principal_id": principal_id, "app": app, "body": body});
     let deadline = tokio::time::Instant::now() + NEXT_EVENT_WAIT;
     loop {
         if stopped() {
@@ -325,40 +377,38 @@ impl CollaborationDirectMessageService {
                 "invalid direct message provider invocation".to_string(),
             ));
         }
-        let Some(context) = self.context_for_principal(request["principal_id"].as_str()) else {
-            return Ok(refused(UNAVAILABLE));
-        };
         let Some(app) = request["app"].as_str().filter(|app| !app.is_empty()) else {
             return Ok(refused(UNAVAILABLE));
         };
+        if request["op"] == APP_ENDED_OP {
+            for inbox in self.app_inboxes().values_mut() {
+                inbox.take_back(app);
+            }
+            return Ok(json!({"status": "ok"}));
+        }
+        let Some(context) = self.context_for_principal(request["principal_id"].as_str()) else {
+            return Ok(refused(UNAVAILABLE));
+        };
+        let body = request["body"].clone();
         if request["op"] == APP_NEXT_EVENT_OP {
-            let event = self
-                .app_inboxes()
-                .get_mut(&context.profile.document().profile_did)
-                .and_then(|inbox| inbox.next(app));
-            return Ok(match event {
+            let Ok(NextEvent { finished }) = serde_json::from_value(body) else {
+                return Ok(refused(("rejected", "the request is not complete")));
+            };
+            let (done, next) = {
+                let mut inboxes = self.app_inboxes();
+                let person = context.profile.document().profile_did.clone();
+                let inbox = inboxes.entry(person).or_default();
+                (inbox.finish(app, finished), inbox.lend(app))
+            };
+            if let Some(event) = done {
+                self.say_read(&context, &event);
+            }
+            return Ok(match next {
                 Some(event) => json!({"status": "ok", "data": event}),
                 None => json!({"status": "empty"}),
             });
         }
-        if request["op"] == APP_EVENT_DONE_OP {
-            let event = request["event"].clone();
-            let handed_over = request["handed_over"] == true;
-            {
-                let mut inboxes = self.app_inboxes();
-                let person = context.profile.document().profile_did.clone();
-                let inbox = inboxes.entry(person).or_default();
-                inbox.settled(&event);
-                if !handed_over {
-                    inbox.give_back(app, event.clone());
-                }
-            }
-            if handed_over {
-                self.say_read(&context, &event);
-            }
-            return Ok(json!({"status": "ok"}));
-        }
-        let Ok(message) = serde_json::from_value::<AppMessage>(request["message"].clone()) else {
+        let Ok(message) = serde_json::from_value::<AppMessage>(body) else {
             return Ok(refused(("rejected", "the message is not complete")));
         };
         Ok(match self.send_app_message(&context, app, message).await {
@@ -463,8 +513,8 @@ impl CollaborationDirectMessageService {
             })
     }
 
-    /// Tells the sender's Home that an app took this message. The app that
-    /// reads does not wait for it. A sender who is no verified contact any
+    /// Tells the sender's Home that an app is finished with this message. That
+    /// app does not wait for it. A sender who is no verified contact any
     /// more is told nothing.
     fn say_read(&self, context: &DirectContext, event: &Value) {
         let (true, Some(sender), Some(message_id)) = (
@@ -601,7 +651,7 @@ mod tests {
         // The queue answers the person's own apps, and only them.
         let registry = &direct.inner.registry;
         let owner = Some(b.store.principal_id());
-        let next = AppCall::NextEvent {};
+        let next = AppCall::NextEvent(NextEvent::default());
         let event = invoke_for_app(registry, owner, "reader", &next, || false).await;
         assert_eq!(event["data"]["from"], alice);
         assert_eq!(event["data"]["body"], "hi");
@@ -609,8 +659,27 @@ mod tests {
             let other = invoke_for_app(registry, principal, "reader", &next, || false).await;
             assert_eq!(other["code"], "unavailable");
         }
-        let stopped = invoke_for_app(registry, owner, "reader", &next, || true).await;
+        // The event is lent. No other app gets it, and the same app gets the
+        // same one until it says that it has it.
+        let lent = event["data"]["loan"].as_u64();
+        let again = invoke_for_app(registry, owner, "reader", &next, || false).await;
+        assert_eq!(again, event);
+        let other = invoke_for_app(registry, owner, "other", &next, || false).await;
+        assert_ne!(other["data"]["loan"].as_u64(), lent);
+        let done = AppCall::NextEvent(NextEvent { finished: lent });
+        let following = invoke_for_app(registry, owner, "reader", &done, || false).await;
+        assert_ne!(following["data"]["loan"].as_u64(), lent);
+        // What an ended app held is free again, also without its person.
+        let waiting = |inbox: &AppInbox| inbox.messages.len();
+        let before = waiting(&direct.app_inboxes()[bob]);
+        let contexts = std::mem::take(&mut *direct.inner.contexts.lock().unwrap());
+        app_ended_here("reader").await;
+        app_ended_here("reader").await;
+        assert_eq!(waiting(&direct.app_inboxes()[bob]), before + 1);
+        *direct.inner.contexts.lock().unwrap() = contexts;
+        let stopped = invoke_for_app(registry, owner, "other", &next, || true).await;
         assert_eq!(stopped["code"], "stopped");
+        assert_eq!(waiting(&direct.app_inboxes()[bob]), before + 2);
 
         let now = now_ts();
         b.service
@@ -669,8 +738,15 @@ mod tests {
         }
         let mut inboxes = direct.app_inboxes();
         let inbox = inboxes.get_mut(bob).unwrap();
-        assert_eq!(inbox.next("reader"), None);
-        let heard: Vec<_> = std::iter::from_fn(|| inbox.next("writer"))
+        assert_eq!(inbox.lend("reader"), None);
+        let mut had = None;
+        let mut next = || {
+            inbox.finish("writer", had.take());
+            let event = inbox.lend("writer")?;
+            had = event["loan"].as_u64();
+            Some(event)
+        };
+        let heard: Vec<_> = std::iter::from_fn(&mut next)
             .map(|e| format!("{} {}", e["kind"], e["message_id"]).replace('"', ""))
             .collect();
         assert_eq!(
@@ -679,8 +755,9 @@ mod tests {
         );
     }
 
+    /// An app that ends with an event in its hands leaves it as the next one.
     #[test]
-    fn an_event_given_back_is_the_next_one() {
+    fn an_event_taken_back_is_the_next_one() {
         let mut inbox = AppInbox::default();
         for id in ["m-1", "m-2"] {
             let message = json!({"kind": "received", "message_id": id});
@@ -688,30 +765,34 @@ mod tests {
         }
         inbox.notice("writer", "read", "m-0");
         for app in ["writer", "reader"] {
-            let event = inbox.next(app).unwrap();
-            inbox.give_back(app, event.clone());
-            assert_eq!(inbox.next(app), Some(event));
+            let event = inbox.lend(app).unwrap();
+            inbox.take_back(app);
+            let again = inbox.lend(app).unwrap();
+            assert_eq!(again["message_id"], event["message_id"]);
+            // The loan that ended is not the one the app holds now.
+            assert_eq!(inbox.finish(app, event["loan"].as_u64()), None);
+            assert_eq!(inbox.finish(app, None), None);
+            assert_eq!(inbox.lend(app), Some(again));
         }
-        assert_eq!(inbox.next("reader").unwrap()["message_id"], "m-2");
+        assert_eq!(inbox.lend("other").unwrap()["message_id"], "m-2");
     }
 
-    /// A message that an app holds keeps its place until it is settled.
+    /// A message that an app holds keeps its place until the app is finished.
     #[test]
-    fn a_message_handed_out_keeps_its_place() {
+    fn a_lent_message_keeps_its_place() {
         let mut inbox = AppInbox::default();
         for id in 0..MAX_QUEUED {
             assert!(!inbox.is_full());
             let message = json!({"kind": "received", "message_id": id.to_string()});
             inbox.messages.push_back(message);
         }
-        let message = inbox.next("reader").unwrap();
+        inbox.lend("reader").unwrap();
         assert!(inbox.is_full());
-        inbox.settled(&message);
-        inbox.give_back("reader", message);
+        inbox.take_back("reader");
         assert!(inbox.is_full());
         assert_eq!(inbox.messages.len(), MAX_QUEUED);
-        let message = inbox.next("reader").unwrap();
-        inbox.settled(&message);
+        let loan = inbox.lend("reader").unwrap()["loan"].as_u64();
+        assert_eq!(inbox.finish("reader", loan).unwrap()["message_id"], "0");
         assert!(!inbox.is_full());
     }
 
@@ -723,7 +804,7 @@ mod tests {
             inbox.notice("writer", "read", &index.to_string());
         }
         assert_eq!(inbox.notices.len(), MAX_NOTICES);
-        assert_eq!(inbox.next("writer").unwrap()["message_id"], "1");
+        assert_eq!(inbox.lend("writer").unwrap()["message_id"], "1");
         assert!(inbox.messages.is_empty());
     }
 
@@ -737,7 +818,7 @@ mod tests {
             "carrier": {"source_endpoint_did": b.store.local_device_did()},
         });
         for stamp in [Value::Null, peer] {
-            for op in [APP_SEND_OP, APP_NEXT_EVENT_OP, APP_EVENT_DONE_OP] {
+            for op in [APP_SEND_OP, APP_NEXT_EVENT_OP, APP_ENDED_OP] {
                 let call = json!({
                     "op": op, "principal_id": b.store.principal_id(),
                     "_runtime_invocation": stamp,

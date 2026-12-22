@@ -573,6 +573,10 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    /// One wait for a message at a time, and the last loan the app received.
+    /// The next wait names it, and Home then knows the app is finished.
+    event_wait: Arc<AtomicBool>,
+    received_loan: Option<u64>,
     modular: Option<modular::PinnedPre<ComponentState>>,
     modules: Option<(Arc<ModuleBundle>, Arc<Semaphore>)>,
     /// A sealed activation's call to the bridge is refused here, before any
@@ -1880,6 +1884,8 @@ impl ComponentProvider {
         let exit_gate = instance.exit_gate.clone();
         let slot = self.compile_slot.clone();
         let state = ComponentState {
+            event_wait: Arc::default(),
+            received_loan: None,
             modular: instance.modular.clone(),
             modules: instance.bundle.clone().map(|b| (b, slot)),
             launch: instance.launch.clone(),
@@ -2330,8 +2336,6 @@ impl ComponentProvider {
         if state.modular.is_none() {
             v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
                 .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
-            v2_messaging::MessagingHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-                .map_err(|err| run_error("Failed to link v2 messaging imports", err))?;
         }
         let end = Self::run_v2_linked(
             engine,
@@ -3754,6 +3758,8 @@ impl ComponentState {
         principal_id: Option<String>,
     ) -> Self {
         Self {
+            event_wait: Arc::default(),
+            received_loan: None,
             modular: None,
             modules: None,
             sealed: false,
@@ -5470,16 +5476,27 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
     async fn next_event(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
     ) -> std::result::Result<V2InboxEvent, V2MessagingError> {
-        let (opened, bucket, pending) = accessor.with(|mut access| {
+        let (opened, bucket, pending, one_wait) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
-            let bucket = access.get().fuel_bucket.clone();
-            let pending = access.get().begin_messaging(
-                MESSAGING_NEXT_EVENT_URI,
-                "next_event",
-                serde_json::json!({}),
-            );
-            (opened, bucket, pending)
+            let state = access.get();
+            let bucket = state.fuel_bucket.clone();
+            let one_wait = EventWait::begin(&state.event_wait);
+            let pending = match (&one_wait, state.received_loan) {
+                (None, _) => Err(V2MessagingError::Busy(
+                    "this app already waits for a message".into(),
+                )),
+                (Some(_), finished) => state.begin_messaging(
+                    MESSAGING_NEXT_EVENT_URI,
+                    "next_event",
+                    match finished {
+                        Some(loan) => serde_json::json!({ "finished": loan }),
+                        None => serde_json::json!({}),
+                    },
+                ),
+            };
+            (opened, bucket, pending, one_wait)
         });
+        let _one_wait = one_wait;
         let _guard = arm_host_wait(opened, &bucket);
         let pending = match pending {
             Ok(pending) => pending,
@@ -5493,62 +5510,84 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
             release_access(&mut access);
             access.get().finish_messaging(pending, raw)
         })?;
-        match data.get("kind").and_then(|v| v.as_str()) {
-            Some("received") => {
-                let message_id = data
-                    .get("message_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let from = data
-                    .get("from")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let body = data
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let attachments = data
-                    .get("attachments")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| item.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if message_id.is_empty() || from.is_empty() {
-                    return Err(V2MessagingError::Rejected(
-                        "received message is missing required identity fields".into(),
-                    ));
-                }
-                Ok(V2InboxEvent::Received((
-                    message_id,
-                    from,
-                    body,
-                    attachments,
-                )))
+        let event = inbox_event(&data)?;
+        // The app has it from here on. Its next wait says so to Home.
+        let loan = data.get("loan").and_then(|v| v.as_u64());
+        accessor.with(|mut access| access.get().received_loan = loan);
+        Ok(event)
+    }
+}
+
+/// The app's one place to wait. Dropping it frees the place, also when the
+/// app gives up the wait.
+struct EventWait(Arc<AtomicBool>);
+
+impl EventWait {
+    fn begin(place: &Arc<AtomicBool>) -> Option<Self> {
+        (!place.swap(true, Ordering::AcqRel)).then(|| Self(place.clone()))
+    }
+}
+
+impl Drop for EventWait {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn inbox_event(data: &serde_json::Value) -> std::result::Result<V2InboxEvent, V2MessagingError> {
+    match data.get("kind").and_then(|v| v.as_str()) {
+        Some("received") => {
+            let message_id = data
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let from = data
+                .get("from")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let body = data
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let attachments = data
+                .get("attachments")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if message_id.is_empty() || from.is_empty() {
+                return Err(V2MessagingError::Rejected(
+                    "received message is missing required identity fields".into(),
+                ));
             }
-            Some("delivered") => data
-                .get("message_id")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.is_empty())
-                .map(|id| V2InboxEvent::Delivered(id.to_string()))
-                .ok_or_else(|| {
-                    V2MessagingError::Rejected("delivered event omitted message id".into())
-                }),
-            Some("read") => data
-                .get("message_id")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.is_empty())
-                .map(|id| V2InboxEvent::Read(id.to_string()))
-                .ok_or_else(|| V2MessagingError::Rejected("read event omitted message id".into())),
-            _ => Err(V2MessagingError::Rejected(
-                "messaging reply carried an unknown inbox event".into(),
-            )),
+            Ok(V2InboxEvent::Received((
+                message_id,
+                from,
+                body,
+                attachments,
+            )))
         }
+        Some("delivered") => data
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(|id| V2InboxEvent::Delivered(id.to_string()))
+            .ok_or_else(|| V2MessagingError::Rejected("delivered event omitted message id".into())),
+        Some("read") => data
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(|id| V2InboxEvent::Read(id.to_string()))
+            .ok_or_else(|| V2MessagingError::Rejected("read event omitted message id".into())),
+        _ => Err(V2MessagingError::Rejected(
+            "messaging reply carried an unknown inbox event".into(),
+        )),
     }
 }
 

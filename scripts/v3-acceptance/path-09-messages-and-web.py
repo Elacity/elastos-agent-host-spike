@@ -430,6 +430,11 @@ async fn answer(command: &str) -> String {
                 format!("elastos://messaging/inbox/{verb}"), vec!["message".to_string()], "messages".to_string()).await;
             match asked { Ok(_) => "granted".to_string(), Err(error) => format!("ask refused|{error:?}") }
         }
+        (Some("ask to read"), Some(object), _) => {
+            let asked = elastos::core::capabilities::request(object.to_string(), vec!["read".to_string()], "attachments".to_string()).await;
+            match asked { Ok(_) => "granted".to_string(), Err(error) => format!("ask refused|{error:?}") }
+        }
+        (Some("crash"), _, _) => panic!("the test asked for it"),
         (Some("send"), Some(to), Some(body)) => match send(to.to_string(), body.to_string(), Vec::new()).await {
             Ok(id) => format!("sent|{id}"),
             Err(error) => refusal(error),
@@ -455,7 +460,8 @@ async fn answer(command: &str) -> String {
             }
         }
         (Some("next"), _, _) => match next_event().await {
-            Ok(InboxEvent::Received((id, from, body, _))) => format!("received|{id}|{from}|{body}"),
+            Ok(InboxEvent::Received((id, from, body, objects))) if objects.is_empty() => format!("received|{id}|{from}|{body}"),
+            Ok(InboxEvent::Received((id, from, body, objects))) => format!("received|{id}|{from}|{body}|{}", objects.join(" ")),
             Ok(InboxEvent::Delivered(id)) => format!("delivered|{id}"),
             Ok(InboxEvent::Read(id)) => format!("read|{id}"),
             Err(error) => refusal(error),
@@ -490,6 +496,7 @@ impl exports::elastos::core::lifecycle::Guest for Capsule {
 export!(Capsule);
 '''
 INBOX = "elastos://messaging/inbox/"
+PHOTO = "localhost://WebSpaces/Photos/holiday.png"  # an object that the message app asks to read
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes find each other on this machine only
 STRANGER = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"  # a valid key that belongs to no contact
 
@@ -518,6 +525,12 @@ class Messenger:
     def finish(self):
         mark = f"#{self.count} "
         return self.home.settle(self.app, (mark,)).split(mark, 1)[1].removesuffix("Command").strip()
+
+    def crash(self):
+        """The app ends by a fault of its own, with whatever it holds."""
+        self.start("crash")
+        ended = lambda: self.home.get(f"/api/apps/home/frame?app={self.app}").status != 200
+        assert self.home.until(ended), "the app still runs after its fault"
 
 
 def people_home(case, name):
@@ -596,7 +609,8 @@ def message_app(home, name="people-chat"):
         (project / "wit" / name).mkdir()
         wit = shutil.copyfile(ROOT / "elastos/wit/packages" / name / "package.wit", project / "wit" / name / "package.wit")
         pins[f"elastos:{package}"] = sha(wit)
-    edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")])
+    edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")]
+                  + [{"resource": PHOTO, "actions": ["read"]}])
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -686,20 +700,38 @@ def messages_to_people(case):
 
     got = receiver.type("next")
     assert got == f"received|{early_id}|{alice_did}|{early}", f"Bob's app did not get the message sent while it was closed: {got}"
-    heard = [sender.type("next"), sender.type("next")]
-    assert heard == [f"delivered|{early_id}", f"read|{early_id}"], f"Alice's app was not told what became of it: {heard}"
+    reply = sender.type("next")
+    assert reply == f"delivered|{early_id}", f"Alice's app was not told that the message arrived: {reply}"
+    # Bob's app has the message and has not asked for another: nobody may say that it is read.
+    reply = sender.type("next")
+    assert reply.startswith("refused|timeout|"), f"Alice's app heard more than there is to say: {reply}"
 
-    # Bob's app is already waiting when Alice's app sends.
+    # Bob's app asks again, so it is finished with the first message. It waits when Alice's app sends.
     receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{early_id}", f"Alice's app was not told that Bob's app is finished: {reply}"
     body = f"from {STRANGER}: hello " + os.urandom(8).hex()
     reply = sender.type(f"send|{bob_did}|{body}")
     assert reply.startswith("sent|") and len(reply) > 5, f"the message to Bob was not sent: {reply}"
     got = receiver.finish()
     assert got == f"received|{reply[5:]}|{alice_did}|{body}", f"Bob's app did not get Alice's message under her name: {got}"
 
-    # The sending app hears what became of its message.
+    # Bob's app fails with this message in its hands. The message is not lost: the app gets it again when Bob opens it.
+    receiver.crash()
+    receiver = Messenger(bob, program)
+    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
+    again = receiver.type("next")
+    assert again == got, f"Bob's app did not get the message back that it held when it failed: {again}"
+    receiver.start("next")
     heard = [sender.type("next"), sender.type("next")]
     assert heard == [f"delivered|{reply[5:]}", f"read|{reply[5:]}"], f"Alice's app was not told what became of it: {heard}"
+
+    # An attachment that the app may read arrives as a reference.
+    assert sender.type(f"ask to read|{PHOTO}") == "granted", "the owner allowed the object, but the app did not get it"
+    reply = sender.type(f"attach|{bob_did}|{PHOTO}")
+    assert reply.startswith("sent|"), f"an attachment that the app may read was not sent: {reply}"
+    got = receiver.finish()
+    assert got == f"received|{reply[5:]}|{alice_did}|see this|{PHOTO}", f"Bob's app did not get the attachment: {got}"
 
     # Its own interface is the only way to messages, also for an app that may use them.
     for verb in ("send", "next_event"):
@@ -739,7 +771,7 @@ def messages_to_people(case):
     assert reply.startswith("refused|rejected|"), f"a removed person could still send: {reply}"
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
-    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered and taken, also when that app was closed at first; every name that "
+    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; an attachment the app may read arrives; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
             "large, and an attachment the app may not read")
