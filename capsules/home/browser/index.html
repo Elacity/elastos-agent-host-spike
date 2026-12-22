@@ -216,6 +216,16 @@
         <button class="home-prompt-button home-prompt-button-secondary" id="transaction-cancel" autofocus>Cancel</button>
         <button class="home-prompt-button" id="transaction-confirm">Confirm</button>
       </dialog>
+      <dialog id="home-web-access" class="home-prompt-card" aria-labelledby="home-web-access-title" aria-describedby="home-web-access-copy home-web-access-hosts home-web-access-note">
+        <h1 id="home-web-access-title">Allow web access?</h1>
+        <p id="home-web-access-copy"></p>
+        <ul id="home-web-access-hosts"></ul>
+        <p id="home-web-access-note">Your passkey confirms it. An owner can change this in System &gt; Models &gt; Web access.</p>
+        <div class="home-prompt-actions">
+          <button class="home-prompt-button home-prompt-button-secondary" id="home-web-access-cancel" type="button" autofocus>Cancel</button>
+          <button class="home-prompt-button" id="home-web-access-allow" type="button">Allow with passkey</button>
+        </div>
+      </dialog>
       <section
         id="home-link-prompt"
         class="home-prompt"

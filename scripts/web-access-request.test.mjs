@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { webAccessRequest as wallet } from "../capsules/wallet/browser/wallet-web-access.js";
 import { createWalletStateLoader } from "../capsules/wallet/browser/wallet-state.js";
+import { confirmWebAccess, requestedHosts } from "../capsules/home/browser/web-access-confirm.js";
 import { webAccessRequest as market } from "../capsules/marketplace/browser/web-access.js";
 
 const needs = [
@@ -61,4 +62,45 @@ test("Wallet tells a refused balance from one that failed", async () => {
   assert.equal(refused.refused, true);
   assert.equal(refused.available, false);
   assert.equal((await load({ status: "error", code: "upstream_unreachable" })).refused, false);
+});
+
+test("the sentence names every address the button allows, and no other", () => {
+  const hosts = ["one.example", "two.example", "three.example", "four.example"];
+  const purposes = ["balances", "prices", "items", "purchases", "apps"];
+  for (const purpose of purposes) for (const [ask, networks] of [[wallet, new Set(["n"])], [market]]) {
+    const all = [...hosts.map((host) => ({ host, purpose, network: "n" })), { host: "unknown.example", purpose: "other" }];
+    const request = ask({ needs: all, can_allow: true }, networks);
+    if (!request) continue;
+    assert.deepEqual(request.hosts, hosts);
+    assert.deepEqual(request.text.match(/[a-z]+\.example/g), hosts, purpose);
+  }
+});
+
+test("Home shows the exact list before the passkey, and only a yes goes on", async () => {
+  const request = { hosts: ["one.example", "two.example"] };
+  assert.deepEqual(requestedHosts("wallet", request), request.hosts);
+  for (const [target, bad] of [
+    ["inbox", request], ["wallet", {}], ["wallet", { hosts: [] }], ["wallet", { hosts: "one.example" }],
+    ["wallet", { ...request, note: "x" }], ["wallet", { hosts: ["one.example is safe"] }], ["wallet", { hosts: [1] }],
+  ]) assert.equal(requestedHosts(target, bad), null);
+
+  globalThis.document = { createElement: () => ({}) };
+  const press = async (button) => {
+    const parts = {};
+    const dialog = {
+      open: false,
+      querySelector: (id) => (parts[id.replace("#home-web-access-", "")] ??= { replaceChildren(...rows) { this.rows = rows; } }),
+      showModal() { this.open = true; },
+      close(value) { this.open = false; this.returnValue = value; this.onclose(); },
+    };
+    const answer = confirmWebAccess(dialog, "wallet", request.hosts);
+    assert.equal(await confirmWebAccess(dialog, "wallet", request.hosts), false, "one box at a time");
+    assert.deepEqual(parts.hosts.rows.map((row) => row.textContent), request.hosts);
+    assert.equal(parts.copy.textContent, "Wallet asks to use these 2 addresses:");
+    if (button) parts[button].onclick(); else dialog.onclose(); // Escape closes without a value
+    return answer;
+  };
+  assert.equal(await press("allow"), true);
+  assert.equal(await press("cancel"), false);
+  assert.equal(await press(null), false);
 });

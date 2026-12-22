@@ -29,6 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
+import { WEB_ACCESS_OPERATION, confirmWebAccess, requestedHosts } from "./web-access-confirm.js";
 import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-1";
 import {
   addAccountPasskey,
@@ -2274,7 +2275,19 @@ window.addEventListener("message", (event) => {
         console.error("home could not return passkey result", error);
       }
     };
-    requestPasskeyStepUp(context.homeToken, operation, request)
+    const hosts = operation === WEB_ACCESS_OPERATION ? requestedHosts(context.targetId, request) : [];
+    if (!hosts) {
+      console.warn("home ignored an unreadable web access request", context.targetId);
+      return;
+    }
+    const agreed = hosts.length
+      ? confirmWebAccess(document.querySelector("#home-web-access"), context.targetId, hosts)
+      : Promise.resolve(true);
+    agreed
+      .then((yes) => {
+        if (!yes) throw new Error("Web access was not allowed.");
+        return requestPasskeyStepUp(context.homeToken, operation, request);
+      })
       .then((stepUpToken) => reply({ stepUpToken }))
       .catch((error) => reply({
         error: error instanceof Error ? error.message : "Passkey verification failed.",
