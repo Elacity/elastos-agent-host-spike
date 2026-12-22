@@ -295,7 +295,7 @@ fn find_provenance_cid_for_subject(cid_str: &str) -> anyhow::Result<String> {
     );
 }
 
-fn load_signing_key_or_default(key: Option<PathBuf>) -> anyhow::Result<SigningKey> {
+pub(crate) fn load_signing_key_or_default(key: Option<PathBuf>) -> anyhow::Result<SigningKey> {
     match key {
         Some(key_path) => {
             let hex_str = std::fs::read_to_string(&key_path).map_err(|e| {

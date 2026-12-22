@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check CI release/cache decisions without builds, Docker, or publication."""
+import contextlib
 import base64
 import errno
 from datetime import date
@@ -29,7 +30,31 @@ fixture_git = importlib.util.module_from_spec(git_env_spec)
 git_env_spec.loader.exec_module(fixture_git)
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-SOURCE = WORKFLOW.read_text()
+ENGINE_WORKFLOW = WORKFLOW.with_name("engine-llama-amd64.yml")
+ENGINE_CALL = "    uses: ./.github/workflows/engine-llama-amd64.yml\n    with:\n"
+
+
+def with_called_engine(source, called):
+    """ci.yml with the engine job of the shared workflow in place of its call.
+
+    Every rule below reads that job as it runs, as if it stood in ci.yml."""
+    call = re.search(r"(?ms)^  engine-llama-amd64:\n    name: engine-llama-amd64\n(.*?)" + re.escape(ENGINE_CALL)
+                     + r"      ref: ([^\n]+)\n      use-cache: ([^\n]+)\n\n", source)
+    if not call or source.count(ENGINE_CALL) != 1:
+        raise AssertionError("ci.yml must call the shared engine workflow once, with its commit and cache rule")
+    if call[3] != re.search(r"(?m)^  CI_USE_CACHE: (.*)$", source)[1]:
+        raise AssertionError("the engine workflow must get ci.yml's own cache rule")
+    guard, needs = re.fullmatch(r"(?s)(.*?)(    needs: [^\n]+\n)", call[1]).groups()
+    head, job = called.split("\njobs:\n  engine-llama-amd64:\n", 1)
+    if re.findall(r"(?m)^  \w+:$", head.split("\non:\n", 1)[1].split("\n\n", 1)[0]) != ["  workflow_call:"]:
+        raise AssertionError("the engine workflow may only be called")
+    if re.search(r"(?m)^  [\w-]+:\n", job):
+        raise AssertionError("the engine workflow has one job")
+    job = job.replace("    timeout-minutes: 45\n", guard + "    timeout-minutes: 45\n" + needs, 1)
+    return source.replace(call[0], "  engine-llama-amd64:\n" + job.replace("${{ inputs.ref }}", call[2]) + "\n")
+
+
+SOURCE = with_called_engine(WORKFLOW.read_text(), ENGINE_WORKFLOW.read_text())
 # CI source-gate steps run sections of this script; it owns the command list.
 SOURCE_GATE = (WORKFLOW.parents[2] / "scripts/test-source-gate.sh").read_text()
 HOSTED_REDTEAM_STEP = (
@@ -50,7 +75,7 @@ HOSTED_REDTEAM_STEP = (
 
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
-UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
+UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-elastos-agents", "test-capsules"}
 SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
 # own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
@@ -61,7 +86,7 @@ ARM_FENCE = "musl-check-linux-arm64"
 COMPILE_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {ARM_FENCE}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
-    "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
+    "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-elastos-agents", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
     "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
     "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux", "cc2-repro-macos",
@@ -73,16 +98,23 @@ INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-ho
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
 POST_MERGE_JOBS = {"source-home-macos"}
+# The static engine box also runs on a manual run, so a branch can be proved before it merges.
+STATIC_BOX_JOBS = {"engine-box-static"}
+STATIC_BOX_GUARD = ("${{ github.event_name == 'push' || github.event_name == 'schedule' || "
+                    "github.event_name == 'workflow_dispatch' }}")
 # Jobs that run only on a pull request.
 PR_ONLY_JOBS = {"pr-substance"}
 POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'schedule' }}"
+# source-gate and its two parts that have a clock of their own.
+GATES = ("source-gate", "release-proofs", "production-callers")
 # Every job the required check sums up: all but itself and cancel-on-failure.
-REQUIRED_NEEDS = ("source-gate", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
+REQUIRED_NEEDS = ("source-gate", "release-proofs", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
-                  "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
+                  "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
-                  "cc2-macos-paths", "cc2-repro-macos")
+                  "cc2-macos-paths", "cc2-repro-macos",
+                  "engine-box-static")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -726,13 +758,17 @@ def validate_no_indirect_cache_writers(sources):
     """Only the guarded save sites can write the Actions cache, in any workflow."""
     for name, source in sources.items():
         workflow_jobs = jobs(source)
-        blocks = [step for job in workflow_jobs for step in steps(job, workflow_jobs)]
+        # A job without steps may only be the call of the shared engine job, which is read here as a file of its own.
+        blocks = [step for job, block in workflow_jobs.items() if ENGINE_CALL not in block for step in steps(job, workflow_jobs)]
         for action in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", source):
+            if action == "./.github/workflows/" + ENGINE_WORKFLOW.name:
+                continue  # read above, one job, checked as a part of ci.yml
             if action == LOCAL_CACHE_ACTION:
                 continue  # sccache on local disk; validate_cache_credential_scope forbids its GHA backend
             if action not in REVIEWED_ACTIONS:
                 raise AssertionError(f"{name} uses an unreviewed action implementation that may write the Actions cache: {action}")
-            if REVIEWED_ACTIONS[action] == GUARDED and name != "ci.yml":
+            # The shared engine job stands in SOURCE, where validate_cache_writers checks each of its saves.
+            if REVIEWED_ACTIONS[action] == GUARDED and name not in ("ci.yml", ENGINE_WORKFLOW.name):
                 raise AssertionError(f"{name} writes a cache outside ci.yml's guarded saves: {action}")
         for step in blocks:
             action = re.search(r"(?m)^\s*(?:- )?uses: (\S+)", step)
@@ -1645,6 +1681,41 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertIn(says, output)
                     self.assertNotIn(never, output)
 
+    def test_the_two_elastos_jobs_prepare_alike_and_share_no_suite(self):
+        """The suites with other features have a job of their own. Nothing else about them differs."""
+        main, agents = "test-elastos", "test-elastos-agents"
+        for key in ("runs-on", "if", "needs"):
+            self.assertEqual(field(JOBS[agents], key), field(JOBS[main], key), key)
+        self.assertEqual([field(JOBS[job], "timeout-minutes").split()[0] for job in (main, agents)], ["120", "120"])
+
+        def whole(job):
+            # Comments between steps, or above the next job, belong to no step.
+            return [re.sub(r"(?m)^(?:  |      )#[^\n]*\n", "", step).rstrip("\n") + "\n" for step in steps(job)]
+
+        def title(step):
+            return re.match(r"(?:name|uses): ([^\n]+)", step)[1]
+        first, second = whole(main), whole(agents)
+        own = ["allow confined engine tests", "cargo test with prototype-agents", "cargo test custody without product-bundle",
+               "Agent Host real guest and joined planner rows"]
+        self.assertEqual([title(step) for step in second if step not in first], own)
+        for name in own:
+            self.assertNotIn(name, [title(step) for step in first])
+        # A suite that is skipped, or may fail, would leave the job green.
+        suites = ["cargo test", "B4-R named localhost decision tests", "gateway content sandbox browser regression", *own[1:]]
+        for name in suites:
+            step, = [step for step in first + second if title(step) == name]
+            self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):", name)
+        # Both prepare in the same order, and the agents job ends as the other one does.
+        self.assertEqual(second[:6], first[:6])
+        self.assertEqual([title(step) for step in second[10:]],
+                         ["report Rust compile memory after every compile", "remove the lib-test swap",
+                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential"])
+        allow = second[6]
+        self.assertEqual(field(allow, "if"), "runner.environment == 'github-hosted'")
+        self.assertEqual(field(allow, "run"), "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
+        # The stock refusal is still proved once, before the main job turns the setting off.
+        self.assertEqual(sum("stock_ubuntu_apparmor_refuses_engine_start" in step for step in first + second), 1)
+
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
         # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
         # compile, the rustc test-elastos caps. Only x86 omits the daemon move.
@@ -1874,7 +1945,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertTrue(upstream_assets_run(SOURCE, context, ""), job)
             elif job in INSTALLED_APP_JOBS:
                 self.assertTrue(installed_app_runs(SOURCE, job, context, ""), job)
-            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS:
+            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS | STATIC_BOX_JOBS:
                 self.assertFalse(evaluate(guard[1], context), job)
             elif guard:
                 self.assertTrue(evaluate(guard[1], context), job)
@@ -1906,6 +1977,8 @@ class ReleasePolicyTests(unittest.TestCase):
         only_spark = "${{ " + SPARK_SKIP + " }}"
         for job in POST_MERGE_JOBS:
             self.assertEqual(job_level_if(job), POST_MERGE_GUARD, job)
+        for job in STATIC_BOX_JOBS:
+            self.assertEqual(job_level_if(job), STATIC_BOX_GUARD, job)
         for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets", "cc2-repro-macos"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), only_spark, job)
         for job in INSTALLED_APP_JOBS:
@@ -1922,7 +1995,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(
             job_level_if("cc2-repro-macos"),
             "(needs.cc2-macos-paths.outputs.run == 'true') && " + SPARK_SKIP)
-        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
+        for job in ("source-gate", "release-proofs", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertEqual(job_level_if(job), "", job)
         self.assertNotIn(SPARK_SKIP, job_level_if("cancel-on-failure"))
 
@@ -1950,6 +2023,11 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertTrue(job_runs(job, context), (job, context["github.event_name"], context["github.ref"]))
             for context in (spark, nested, ordinary, batch, bare, sparked, merge, manual):
                 self.assertFalse(job_runs(job, context), (job, context["github.event_name"], context["github.head_ref"]))
+        for job in STATIC_BOX_JOBS:
+            for context in (spike_push, nightly, develop, side_push, tag, manual):
+                self.assertTrue(job_runs(job, context), (job, context["github.event_name"], context["github.ref"]))
+            for context in (spark, nested, ordinary, batch, bare, sparked, merge):
+                self.assertFalse(job_runs(job, context), (job, context["github.event_name"], context["github.head_ref"]))
         for job in always:
             self.assertFalse(job_runs(job, spark), job)
             self.assertFalse(job_runs(job, nested), job)
@@ -1972,7 +2050,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertTrue(upstream_assets_run(SOURCE, manual, ""))
         self.assertFalse(upstream_assets_run(SOURCE, develop, ""))
         self.assertTrue(upstream_assets_run(SOURCE, develop, "true"))
-        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
+        for job in ("source-gate", "release-proofs", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertTrue(job_runs(job, spark), job)
         same_repo = event_context(
             "pull_request", "refs/pull/9/merge", "branch", "", "spark/lane",
@@ -2069,8 +2147,7 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_compile_free_source_gate_keeps_one_nested_installer_suite(self):
         source_gate = JOBS["source-gate"]
-        self.assertNotRegex(source_gate, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
-        self.assertIn("run: ./scripts/test-source-gate.sh release", source_gate)
+        self.assertNotRegex(source_gate + JOBS["release-proofs"], r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
         self.assertIn("run: ./scripts/test-source-gate.sh audit", source_gate)
         self.assertIn("run: ./scripts/test-source-gate.sh trusted", source_gate)
         self.assertIn("python3 -I scripts/audit-re-review.py", SOURCE_GATE)
@@ -2086,11 +2163,13 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_ci_actions_and_sccache_release_are_immutable(self):
         action = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
-        for path in (WORKFLOW, WORKFLOW.parent / "release-package.yml", action):
-            for uses in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", path.read_text()):
+        # SOURCE is ci.yml as it runs, with the shared engine job in place of its call.
+        for name, text in (("ci.yml", SOURCE), (ENGINE_WORKFLOW.name, ENGINE_WORKFLOW.read_text()), (action.name, action.read_text()),
+                           ("release-package.yml", (WORKFLOW.parent / "release-package.yml").read_text())):
+            for uses in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", text):
                 if uses == LOCAL_CACHE_ACTION:
                     continue
-                self.assertRegex(uses, r"^[\w./-]+@[0-9a-f]{40}$", str(path))
+                self.assertRegex(uses, r"^[\w./-]+@[0-9a-f]{40}$", name)
         setup_source = action.read_text()
         self.assertIn("sccache-v0.18.0-x86_64-unknown-linux-musl", setup_source)
         self.assertIn("45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89", setup_source)
@@ -2276,7 +2355,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(packages, host_packages(job, release_jobs, release_row))
 
     def test_sccache_jobs_keep_registry_caches_without_target_artifacts(self):
-        for job in ("source-gate", "lint", "test-elastos", "test-capsules", ARM_FENCE):
+        for job in ("source-gate", "release-proofs", "lint", "test-elastos", "test-elastos-agents", "test-capsules", ARM_FENCE):
             for step in steps(job):
                 if "Swatinem/rust-cache@" in step:
                     self.assertEqual(field(step, "cache-targets"), "false", job)
@@ -2615,7 +2694,7 @@ class ReleasePolicyTests(unittest.TestCase):
         validate_cache_guards(SOURCE)
         caches = [(job, step) for job in JOBS for step in steps(job)
                   if CACHE_RE.search(step)]
-        self.assertEqual(sum(job not in ("update-hop-linux-arm64", ARM_FENCE) for job, _ in caches), 37)
+        self.assertEqual(sum(job not in ("update-hop-linux-arm64", ARM_FENCE) for job, _ in caches), 39)
         self.assertEqual(sum(job == ARM_FENCE for job, _ in caches), 2)
         self.assertEqual(sum(job == "update-hop-linux-arm64" for job, _ in caches), 4)
         for event, ref, ref_type, override, cached in CASES:
@@ -2749,6 +2828,20 @@ class ReleasePolicyTests(unittest.TestCase):
                 groups.append(re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: str(evaluate(match[1], context)), group))
                 self.assertFalse(evaluate(field(concurrency, "cancel-in-progress"), context))
             self.assertEqual(len(set(groups)), 1 if shared else 3, (event, ref))
+
+    def test_a_run_of_the_installed_paths_on_the_branch_always_finishes(self):
+        source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
+        concurrency = source.split("\nconcurrency:\n", 1)[1].split("\njobs:\n", 1)[0]
+        for event, ref in (("pull_request", "refs/pull/9/merge"), ("push", "refs/heads/spike/agent-host"),
+                           ("schedule", "refs/heads/spike/agent-host"), ("workflow_dispatch", "refs/heads/spike/agent-host")):
+            groups = set()
+            for run_id in ("101", "102", "103"):
+                context = event_context(event, ref, **{"github.run_id": run_id})
+                groups.add(re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: str(evaluate(match[1], context)),
+                                  field(concurrency, "group")))
+                self.assertIs(evaluate(field(concurrency, "cancel-in-progress"), context), event == "pull_request")
+            # One shared group would also drop a run that still waits, not only one that has started.
+            self.assertEqual(len(groups), 1 if event == "pull_request" else 3, event)
 
     def test_jetson_package_exists_before_verification_on_every_event(self):
         validate_jetson_package_lifecycle(SOURCE)
@@ -2998,10 +3091,11 @@ class ReleasePolicyTests(unittest.TestCase):
                 validate_cache_writers(changed)
 
     def test_no_action_writes_the_cache_outside_the_guarded_saves(self):
-        sources = {path.name: path.read_text() for path in WORKFLOWS}
+        sources = {path.name: path.read_text() for path in WORKFLOWS} | {"ci.yml": SOURCE}
         self.assertEqual(
             set(sources),
-            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml", "v3-installed-paths.yml"},
+            {"canary-holder-linux.yml", "ci.yml", "engine-llama-amd64.yml", "examples-nightly.yml", "release-package.yml",
+             "v3-installed-paths.yml"},
         )
         validate_no_indirect_cache_writers(sources)
         node = "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4\n        with:\n"
@@ -3088,6 +3182,7 @@ class ReleasePolicyTests(unittest.TestCase):
         """Evaluate test-elastos runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
         runs_on = field(JOBS["test-elastos"], "runs-on")
         self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
+        self.assertEqual(field(JOBS["test-elastos-agents"], "runs-on"), runs_on)
         studio = ["self-hosted", "linux", "arm64", "elastos-mq"]
         fork, upstream = "Elacity/elastos-agent-host-spike", "elastos/elastos-runtime"
         queue = "refs/heads/gh-readonly-queue/spike/agent-host/pr-1-abc"
@@ -3110,7 +3205,7 @@ class ReleasePolicyTests(unittest.TestCase):
         # No other job in any workflow may ask for a self-hosted runner.
         for path in WORKFLOWS:
             for job, text in jobs(path.read_text()).items():
-                if path == WORKFLOW and job == "test-elastos":
+                if path == WORKFLOW and job in ("test-elastos", "test-elastos-agents"):
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
                 if path == WORKFLOW and job in LAB_MACOS_JOBS:
@@ -3279,6 +3374,7 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
+            "release-proofs": ("release-proofs", "ubuntu-24.04"),
             "production-callers": ("production-callers", "ubuntu-24.04"),
             "fork-gate": ("fork-gate", "ubuntu-24.04"),
             "pr-substance": ("pr-substance", "ubuntu-24.04"),
@@ -3286,8 +3382,10 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-arm64": ("engine-llama-arm64", "ubuntu-24.04-arm"),
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
+            "windows-check": ("windows-check", "windows-2025"),
             # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
             "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
+            "test-elastos-agents": ("test-elastos-agents", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
@@ -3308,6 +3406,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "update-hop-linux-arm64": ("update-hop-linux-arm64", "ubuntu-22.04-arm"),
             "musl-check-linux": ("musl-check-linux", "ubuntu-24.04"),
             "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
+            "engine-box-static": ("engine-box-static (${{ matrix.target }})", "${{ matrix.os }}"),
             # Anders decides whether this becomes a required check (#311 D2).
             "cargo-audit": ("cargo-audit", "ubuntu-24.04"),
             "lab-gates": ("lab-gates", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
@@ -3362,14 +3461,14 @@ class ReleasePolicyTests(unittest.TestCase):
             return result.returncode, cancels, len(polls) - len(list(queue.iterdir()))
 
     def test_compile_jobs_start_beside_the_source_gate(self):
-        # The whole job graph. Only these two wait for source-gate and its part with a clock of
-        # its own, production-callers: test-behaviour is not a compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
+        # The whole job graph. Only these two wait for source-gate and its parts with a clock of
+        # their own, release-proofs and production-callers: test-behaviour is not a compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
         # wait for fork-gate, which holds them only on a fork pull request.
         expected = {
-            "source-gate": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
-            "test-behaviour": "[source-gate, production-callers]",
-            "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
-            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
+            "source-gate": None, "release-proofs": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
+            "test-behaviour": "[source-gate, release-proofs, production-callers]",
+            "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate", "windows-check": "fork-gate",
+            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
             "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, cc2-repro-linux]",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
@@ -3377,30 +3476,53 @@ class ReleasePolicyTests(unittest.TestCase):
             "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
-            "source-home-macos": "[source-gate, production-callers]", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "source-home-macos": "[source-gate, release-proofs, production-callers]", "update-hop-linux": "[installed-app-paths, fork-gate]",
             "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
+            "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
-            "required": "[source-gate, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
-                        "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
+            "required": "[source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
+                        "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
-        # Neither has outputs to wait for, and a failure of either fails the run.
-        for job in ("source-gate", "production-callers"):
+        # None has outputs to wait for, and a failure of any fails the run.
+        for job in ("source-gate", "release-proofs", "production-callers"):
             self.assertNotRegex(JOBS[job], r"(?m)^    (?:outputs|if|continue-on-error):")
             self.assertNotIn(f"needs.{job}", SOURCE)
         checkout, callers = steps("production-callers")
         self.assertIn("actions/checkout@", checkout)
         self.assertNotRegex(callers, r"(?m)^        (?:if|continue-on-error):")
         self.assertIn("\n          ./scripts/test-source-gate.sh callers\n", callers)
+        # With the base commit's list beside it: without these lines the list of known cases could grow unseen.
+        self.assertEqual(field(callers, "CALLERS_BASE"),
+                         "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}")
+        self.assertIn('        run: |\n          [[ -z "$CALLERS_BASE" ]] || '
+                      'git fetch --no-tags --depth=1 origin "$CALLERS_BASE"\n', callers)
+        self.assertIn('scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}\n', SOURCE_GATE)
         self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
         self.assertNotIn("test-source-gate.sh callers", JOBS["source-gate"])
+        # The same commit, compiler and Node as source-gate, the packages of the lock file, and the whole section.
+        *setup, packages, proofs = steps("release-proofs")
+        self.assertIn("\n        run: cargo fetch --locked --manifest-path elastos/Cargo.toml", packages)
+        self.assertNotRegex(packages, r"(?m)^        (?:if|continue-on-error):")
+        same = steps("source-gate")[:3]
+        self.assertEqual([step.rstrip() for step in setup],
+                         [step.replace("        with:\n          components: rustfmt\n", "").rstrip() for step in same])
+        self.assertEqual(proofs.rstrip().splitlines()[:2], ["name: release artifact source proofs",
+                                                            "        run: ./scripts/test-source-gate.sh release"])
+        self.assertNotRegex(proofs, r"(?m)^        (?:if|continue-on-error):")
+        self.assertEqual(field(JOBS["release-proofs"], "timeout-minutes"), "15")
+        self.assertEqual(field(JOBS["source-gate"], "timeout-minutes"), "15")
+        self.assertEqual(re.findall(r"\./scripts/test-source-gate\.sh ([\w-]+)", "".join(
+            JOBS[job] for job in ("source-gate", "release-proofs", "production-callers"))),
+            ["audit", "product-data", "prepush", "product-ui", "redteam", "bus-wit", "trusted", "release", "callers"])
+        self.assertEqual(SOURCE.count("./scripts/test-source-gate.sh release"), 1)
 
-    def run_fork_gate(self, conclusions, attempts=(1, 1)):
-        """Run fork-gate's wait against successive conclusions of (source-gate, production-callers), None while
+    def run_fork_gate(self, conclusions, attempts=(1, 1, 1)):
+        """Run fork-gate's wait against successive conclusions of the three GATES, None while
         a job runs and "absent" before it appears; return (status, polls used). The stand-in for GitHub answers only
         the listing of the latest state of every job, whichever attempt it comes from."""
         step, = steps("fork-gate")
@@ -3410,10 +3532,10 @@ class ReleasePolicyTests(unittest.TestCase):
             shims, queue = root / "shims", root / "polls"
             shims.mkdir()
             queue.mkdir()
-            for index, pair in enumerate(conclusions):
+            for index, verdicts in enumerate(conclusions):
                 (queue / f"{index:03}").write_text(json.dumps({"jobs": [{"name": "lint", "conclusion": None}] + [
                     {"name": name, "conclusion": conclusion, "run_attempt": attempt}
-                    for name, conclusion, attempt in zip(("source-gate", "production-callers"), pair, attempts)
+                    for name, conclusion, attempt in zip(GATES, verdicts, attempts)
                     if conclusion != "absent"]}))
             (shims / "sleep").write_text("#!/bin/bash\n")
             (shims / "gh").write_text(textwrap.dedent("""\
@@ -3441,17 +3563,22 @@ class ReleasePolicyTests(unittest.TestCase):
                     "github.repository": "Elacity/elastos-runtime", "github.event.pull_request.head.repo.full_name": head})
                 self.assertEqual(evaluate(field(step, "if"), context), event == "pull_request" and head == "someone/fork",
                                  f"fork-gate waits only on a fork pull request ({event}, {head})")
-        good, still, absent = ("success", "success"), (None, None), ("absent", "absent")
-        # Both must succeed: one success beside a job that still runs, or is not listed yet, waits on.
-        for waiting in (absent, still, ("success", None), (None, "success"), ("success", "absent"), ("absent", "success")):
+        good, still = ("success",) * 3, (None,) * 3
+
+        def one(job, verdict, rest):
+            return tuple(verdict if name == job else rest for name in GATES)
+        # All must succeed: two successes beside a job that still runs, or is not listed yet, wait on.
+        for waiting in (("absent",) * 3, still, *(one(job, verdict, rest) for job in GATES for verdict, rest in (
+                (None, "success"), ("absent", "success"), ("success", None), ("success", "absent")))):
             self.assertEqual(self.run_fork_gate([still, waiting, good]), (0, 3), waiting)
         for conclusion in ("failure", "timed_out", "cancelled", "skipped"):
-            for pair in ((conclusion, None), (None, conclusion), (conclusion, "success"), ("success", conclusion)):
-                self.assertEqual(self.run_fork_gate([still, pair, good]), (1, 2),
-                                 f"{pair} must stop a fork pull request's compile jobs")
-        # "Re-run failed jobs": one passed in the first attempt and is not run again, the other passes in the second.
-        for attempts, waiting in (((1, 2), ("success", None)), ((2, 1), (None, "success"))):
-            self.assertEqual(self.run_fork_gate([waiting, good], attempts), (0, 2), attempts)
+            for verdicts in (one(job, conclusion, rest) for job in GATES for rest in (None, "success")):
+                self.assertEqual(self.run_fork_gate([still, verdicts, good]), (1, 2),
+                                 f"{verdicts} must stop a fork pull request's compile jobs")
+        # "Re-run failed jobs": two passed in the first attempt and are not run again, the third passes in the second.
+        for job in GATES:
+            attempts = one(job, 2, 1)
+            self.assertEqual(self.run_fork_gate([one(job, None, "success"), good], attempts), (0, 2), attempts)
 
     def run_required(self, context, results, upstream="false", installed="true", archive=None, cc2=None):
         """Run the required job's check as Actions would for this context; return its exit status.
@@ -3460,7 +3587,7 @@ class ReleasePolicyTests(unittest.TestCase):
         cc2 is the cc2-macos-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
-               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT")}
+               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "STATIC_BOX_EVENT", "PULL_REQUEST", "CUSTODY_EVENT")}
         needs = {job: {"result": "success", "outputs": {}} for job in REQUIRED_NEEDS}
         needs["release-upstream-paths"]["outputs"]["run"] = upstream
         if installed is not None:
@@ -3619,13 +3746,21 @@ class ReleasePolicyTests(unittest.TestCase):
             ("a comment-only PR", pr, {**mac, **assets, "pr-substance": "failure"}, "false", 1),
             ("pr-substance skipped on a PR", pr, {**mac, **assets, "pr-substance": "skipped"}, "false", 1),
             ("failed source-gate skips test-behaviour", pr, {**mac, **assets, "source-gate": "failure", "test-behaviour": "skipped"}, "false", 1),
-            ("failed production-callers", pr, {**mac, **assets, "production-callers": "failure"}, "false", 1),
-            ("timed out production-callers", pr, {**mac, **assets, "production-callers": "timed_out"}, "false", 1),
-            ("skipped production-callers", pr, {**mac, **assets, "production-callers": "skipped"}, "false", 1),
+            *((f"{part} {result}", pr, {**mac, **assets, part: result}, "false", 1)
+              for part in GATES[1:] for result in ("failure", "timed_out", "skipped")),
             ("fork PR whose gate failed", pr, {**mac, **assets, "source-gate": "failure", "fork-gate": "failure",
                                                **{job: "skipped" for job in FULL_PROOF_JOBS | {"lint", "lab-standin"}}}, "false", 1),
             ("a full proof skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos": "skipped"}, "false", 1),
+            ("the agents half skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos-agents": "skipped"}, "false", 1),
+            ("the agents half failed", pr, {**mac, **assets, "test-elastos-agents": "failure"}, "false", 1),
             ("macOS skipped after merge", push, {**mac, **assets}, "false", 1),
+            ("static engine box skipped on a PR", pr, {**mac, **assets, "engine-box-static": "skipped"}, "false", 0),
+            ("static engine box skipped after merge", push,
+             {**assets, "pr-substance": "skipped", "engine-box-static": "skipped"}, "false", 1),
+            ("static engine box skipped on a manual run", event_context("workflow_dispatch", "refs/heads/v-work"),
+             {**mac, **assets, "pr-substance": "skipped", "engine-box-static": "skipped"}, "false", 1),
+            ("manual run with the static engine box", event_context("workflow_dispatch", "refs/heads/v-work"),
+             {**mac, **assets, "pr-substance": "skipped"}, "false", 0),
             ("upstream assets skipped though their inputs changed", pr, {**mac, **assets}, "true", 1),
             ("a cancelled job", pr, {**mac, **assets, "lint": "cancelled"}, "false", 1),
             ("custody skipped on a PR", pr, {**mac, **assets, "custody-harness-smoke": "skipped"}, "false", 1),
@@ -3976,7 +4111,7 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 2))
         # A failed source-gate cancels the compile jobs that start beside it; a watcher that
         # ignored it would see them finish and exit after two quiet polls, cancelling nothing.
-        for name, conclusion in ((name, conclusion) for name in ("source-gate", "production-callers")
+        for name, conclusion in ((name, conclusion) for name in GATES
                                  for conclusion in ("failure", "timed_out")):
             gate_failed = (name, "completed", conclusion)
             finished = [watch, gate_failed, ("lint", "completed", "success")]
@@ -4358,6 +4493,65 @@ class ReleasePolicyTests(unittest.TestCase):
         if "checksum" in component:
             self.assertEqual(component["checksum"], "sha256:" + pin)
 
+    def test_the_shared_engine_job_is_read_as_a_part_of_ci(self):
+        source, called = WORKFLOW.read_text(), ENGINE_WORKFLOW.read_text()
+        self.assertNotIn("\n    uses:", JOBS["engine-llama-amd64"])
+        pins = {field(text, "CI_LLAMA_AMD64_SHA256") for text in (source, called)}
+        recipes = json.loads((WORKFLOW.parents[2] / "scripts/release-upstream-recipes.json").read_text())["recipes"]
+        pins |= {row["source"]["checksum"].removeprefix("sha256:") for row in recipes
+                 if (row["component"], row["platform"]) == ("llama-server", "linux-amd64")}
+        self.assertEqual(len(pins), 1)
+        job = called.split("\njobs:\n", 1)[1]
+        for name, changed_source, changed_called in (
+                ("no call", source.replace(ENGINE_CALL, "", 1), called),
+                ("another cache rule", source.replace("      use-cache: ${{ github.ref_type != 'tag'", "      use-cache: ${{ true", 1), called),
+                ("a trigger of its own", source, called.replace("  workflow_call:\n", "  push:\n  workflow_call:\n", 1)),
+                ("a second job", source, called + job.replace("  engine-llama-amd64:\n", "  other:\n", 1))):
+            with self.subTest(name=name):
+                self.assertNotEqual((changed_source, changed_called), (source, called))
+                with self.assertRaises(AssertionError):
+                    with_called_engine(changed_source, changed_called)
+        # A save in the shared file is held to the same writer rule as one in ci.yml.
+        widened = called.replace("github.event_name == 'push' && (github.ref", "(github.ref", 1)
+        self.assertNotEqual(widened, called)
+        with self.assertRaises(AssertionError):
+            validate_cache_writers(with_called_engine(source, widened))
+
+    def test_path_14_gets_its_engine_and_model_together_or_not_at_all(self):
+        source = (WORKFLOW.parent / "v3-installed-paths.yml").read_text()
+        workflow_jobs = jobs(source)
+        self.assertEqual(source.count("uses: ./.github/workflows/engine-llama-amd64.yml\n"), 1)
+        # A failed engine job must not take the other rows of the table with it.
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "engine-llama-amd64")
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "if"), "${{ !cancelled() }}")
+        all_steps = steps("v3-installed-paths", workflow_jobs)
+        download, = [step for step in all_steps if "actions/download-artifact@" in step]
+        check, = [step for step in all_steps if "V3_ENGINE_ARCHIVE=" in step]
+        install, = [step for step in all_steps if "scripts/v3-installed-binary-acceptance.sh --out" in step]
+        self.assertLess(all_steps.index(download), all_steps.index(check))
+        self.assertLess(all_steps.index(check), all_steps.index(install))
+        for step in (download, check):
+            self.assertEqual(field(step, "continue-on-error"), "true")
+        self.assertNotIn("V3_ENGINE", install)
+        script, repo = run_script(check), WORKFLOW.parents[2]
+        for engine, model, given in ((0, 0, True), (1, 0, False), (0, 1, False)):
+            with self.subTest(engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
+                root, env_file = Path(directory), Path(directory) / "env"
+                (root / "scripts/build").mkdir(parents=True)
+                shutil.copy2(repo / "scripts/release-upstream-recipes.json", root / "scripts")
+                (root / "scripts/build/build-llama-server-bundle.sh").write_text(
+                    f'[[ "$CI_LLAMA_AMD64_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || exit 9\nexit {engine}\n')
+                for path, status in ((root / "scripts/pinned-model-consumer-proof.sh", model), (root / "sudo", 0)):
+                    path.write_text(f"#!/bin/sh\nexit {status}\n")
+                    path.chmod(0o700)
+                env_file.write_text("")
+                done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True, timeout=30, env={
+                    **os.environ, "PATH": directory + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": directory,
+                    "GITHUB_ENV": str(env_file)})
+                self.assertEqual(done.returncode == 0, given, done.stderr)
+                names = [line.split("=")[0] for line in env_file.read_text().splitlines()]
+                self.assertEqual(names, ["V3_ENGINE_ARCHIVE", "V3_ENGINE_MODEL"] if given else [])
+
     def test_engine_archive_rejects_missing_malformed_and_wrong_ci_pins(self):
         builder = WORKFLOW.parents[2] / "scripts/build/build-llama-server-bundle.sh"
         with tempfile.TemporaryDirectory() as directory:
@@ -4706,15 +4900,19 @@ class InstalledJourneyTests(unittest.TestCase):
             (blocks / key[-3:-1] / f"{key}.data").write_bytes(b"package root")
 
     def execute(self, home, data, evidence, available=20 * 1024 ** 3, carrier=False, consumer_holds_root=False, memory_gib=0,
-                finite=None):
+                finite=None, box="passed", cleared=True, exited=None):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         child = mock.Mock(pid=12345)
-        child.poll.return_value = None
+        child.failure = None
+        child.poll.return_value = exited
         response = mock.MagicMock()
         response.__enter__.return_value.status = 200
         self.holder = mock.Mock(return_value=(mock.Mock(pid=23456), {"holder_did": "did:key:holder"}))
         self.finite = finite or mock.Mock()
         self.sign = mock.Mock()
+        self.box = mock.MagicMock()
+        self.box.return_value.result.return_value = {"status": box, **({} if box == "passed" else {"reason": "open box"})}
+        self.box.return_value.cleared.return_value = cleared
 
         def node_journey(*args, **kwargs):
             if args[0][1] == "scripts/ci-model-package.mjs":
@@ -4744,6 +4942,7 @@ class InstalledJourneyTests(unittest.TestCase):
                     "process_rows": lambda: {},
                     "cleanup_runtime": lambda *_, **__: {"status": "passed", "before": {}, "after": {}},
                     "start_holder": self.holder, "FiniteRuntime": self.finite,
+                    "BOX": {**journey["BOX"], "BoxObserver": self.box},
                     "sign_fixture_install": self.sign, "free_port": lambda *_: 14321}):
             try:
                 journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
@@ -4845,6 +5044,58 @@ class InstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(record["installed_model_provider_sha256"],
                                  hashlib.sha256((data / "bin/model-provider").read_bytes()).hexdigest())
                 self.assertNotIn("carrier_get", record["results"])
+
+    def test_journey_fails_without_a_closed_engine_box_or_a_clean_stop(self):
+        for box, cleared, reason in (("failed", True, "open box"), ("failed", False, "open box"),
+                                     ("passed", False, "Home left an engine folder or private copy after it stopped")):
+            with self.subTest(box=box, cleared=cleared), tempfile.TemporaryDirectory() as temp:
+                home, data, evidence, _ = self.fixture(Path(temp), "linux")
+                with self.assertRaisesRegex(RuntimeError, "engine box proof is incomplete"):
+                    self.execute(home, data, evidence, box=box, cleared=cleared)
+                record = json.loads((evidence / "installed-journeys.json").read_text())
+                self.assertEqual((record["results"]["engine_box"], record["engine_box"]["reason"]), ("failed", reason))
+
+    def test_only_the_ordinary_journey_is_told_to_send_longer_prompts(self):
+        for memory_gib in (0, 1):
+            with self.subTest(memory_gib=memory_gib), tempfile.TemporaryDirectory() as temp:
+                home, data, evidence, _ = self.fixture(Path(temp), "linux")
+                (home / "journey-runtime.private.log").write_text("")
+                owner = mock.Mock(outside=[], error=None, failure=None, known={}, control=home / "finite-control")
+                owner.start.return_value = mock.Mock(pid=12345, failure=None, poll=mock.Mock(return_value=None))
+                owner.finish.return_value = {"status": "passed"}
+                # The 1 GiB unit and its browser are stand-ins. That browser has already
+                # ended: the journey waits for it for as long as it runs.
+                with contextlib.suppress(RuntimeError):
+                    self.execute(home, data, evidence, memory_gib=memory_gib, finite=mock.Mock(return_value=owner),
+                                 exited=1 if memory_gib else None)
+                record = json.loads((evidence / "installed-journeys.json").read_text())
+                if memory_gib == 1:
+                    # No engine may start there, so a missing box is not a failure.
+                    self.box.assert_not_called()
+                    self.assertEqual(record["engine_box"]["status"], "not_applicable")
+                    self.assertNotIn("engine_box", record["results"])
+                else:
+                    done = self.box.call_args.kwargs["done"]
+                    self.assertEqual(self.node.call_args.kwargs["env"]["CI_ENGINE_BOX_DONE"], str(done))
+                    self.assertNotIn("CI_ENGINE_BOX_DONE", self.gateway.call_args.kwargs["env"])
+
+    def test_timing_evidence_is_the_greetings_alone(self):
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        line = "[model-provider] local timing stage={} elapsed_ms={}\n"
+        first = line.format("run_started", 1) + "other\n" + line.format("terminal_applied", 9)
+        with tempfile.TemporaryDirectory() as temp:
+            log, copy = Path(temp) / "log", Path(temp) / "copy"
+            for more in ("", line.format("run_started", 2) + line.format("terminal_applied", 8)):
+                log.write_text(first + more)
+                self.assertEqual(journey["greeting_log"](log, copy).read_text(), first)
+                self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+
+    def test_a_runtime_that_never_starts_keeps_its_own_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, data, evidence, _ = self.fixture(Path(temp), "linux")
+            with self.assertRaisesRegex(AssertionError, "did not become healthy"):
+                self.execute(home, data, evidence, exited=1)
+            self.box.assert_not_called()
 
     def test_carrier_get_places_the_package_only_on_a_separate_holder_home(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -5350,7 +5601,7 @@ class ModelRepairJourneyTests(unittest.TestCase):
     def test_model_repair_summary_requires_current_receipt_and_every_journey_result(self):
         names = ("model_stop_get_different", "model_interrupted_get_retry", "model_remaining_fetch")
         core = ("home_screenshots", "model_package_admission", "carrier_get", "installed_runtime_reply",
-                "model_timing_observer", "process_cleanup", "disk_reserve")
+                "engine_box", "model_timing_observer", "process_cleanup", "disk_reserve")
         failures = (None, "missing", "failed_result", "candidate", "source_tree", "installed_runtime_sha256",
                     "installed_model_provider_sha256", "source_components_sha256", "installed_engine", *names, *core)
         for failure in failures:
@@ -7623,7 +7874,7 @@ class InstalledModelTimingTests(unittest.TestCase):
                               "source_components_sha256": journey["digest"](data / "components.json")}
                 row = {**identities, "candidate": "c" * 40, "source_tree": "d" * 40, "installed_engine": journey["engine_receipt"](data),
                        "installed_runtime_sha256": hashlib.sha256(runtime.read_bytes()).hexdigest(),
-                       "results": {name: "passed" for name in ["home_screenshots", "model_package_admission", "installed_runtime_reply", "model_timing_observer", "process_cleanup", "disk_reserve"]},
+                       "results": {name: "passed" for name in ["home_screenshots", "model_package_admission", "installed_runtime_reply", "engine_box", "model_timing_observer", "process_cleanup", "disk_reserve"]},
                        "model_timing": {"durations": self.timing["run_metrics"](*self.timing_fixture())}}
                 for index in range(1, 4):
                     if failure == "missing" and index == 3:
@@ -7681,7 +7932,7 @@ class InstalledModelTimingTests(unittest.TestCase):
                               "installed_model_provider_sha256": journey["digest"](data / "bin/model-provider"),
                               "source_components_sha256": journey["digest"](data / "components.json")}
                 results = {name: "passed" for name in ("home_screenshots", "model_package_admission", "installed_runtime_reply",
-                                                       "model_timing_observer", "process_cleanup", "disk_reserve")}
+                                                       "engine_box", "model_timing_observer", "process_cleanup", "disk_reserve")}
                 if carrier_get:
                     results["carrier_get"] = carrier_get
                 (root / "installed-journeys.json").write_text(json.dumps({
@@ -7815,6 +8066,7 @@ SOURCE_HOME_JOURNEY_SHARDS = {
     "installed Documents typed frame and removed web paths": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
+    "local AI engine box on an installed Home": "core",
     "installed Marketplace Get and Assistant reply": "core",
     "installed model Stop, switch and interrupted Get recovery": "core",
     "installed two-Home Community and direct messages": "two-home",
@@ -7830,6 +8082,7 @@ MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
 ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
                      "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+                     "local AI engine box on an installed Home",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
 SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
 QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")

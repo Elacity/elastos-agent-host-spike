@@ -1,11 +1,14 @@
 """Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2)."""
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 
-from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said
+import app_parts
+from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said, sha
 
 PACKAGES = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2"}
 
@@ -59,6 +62,191 @@ def add(home, bundle, cid):
     before = home.passkey.count
     home.add_app(bundle, cid)
     assert home.passkey.count == before + 1, "an app was added to Home without the owner's passkey"
+
+
+def changed_file(path):
+    """Change an installed file a little: a function that puts it back. A manifest stays valid JSON with one other
+    letter, so that only comparing it with the signed release can refuse it."""
+    kept, mode = path.read_bytes(), path.stat().st_mode
+    if path.suffix == ".json":
+        word = json.loads(kept)["description"].encode()
+        new = kept.replace(word, word[:-1] + (b"y" if word.endswith(b"x") else b"x"), 1)
+        assert json.loads(new) != json.loads(kept), "the test did not change the manifest"
+    else:
+        new = kept[:-1] + bytes([kept[-1] ^ 1])
+
+    def write(content):
+        path.chmod(mode | 0o600)
+        path.write_bytes(content)
+        path.chmod(mode)
+    write(new)
+    return lambda: write(kept)
+
+
+# Home's own words, and where the product says them. A test of the runner compares both, so that new words are noticed
+# at once.
+# Two more come with CC-4 and CORE-1 and are not on main yet: "could not start the installed app"
+# (gateway_home_runtime.rs) and "{name} was refused: {error}" (checked_executable.rs).
+CHECKSUM = "failed checksum verification against"
+RECORD = "bundle_cid_mismatch: installed folder differs from the signed capsule record bundle CID for"
+EXECUTABLE = "provider executable differs from verified release checksum"
+SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
+SERVER = "elastos/crates/elastos-server/src/"
+SAID_IN = {CHECKSUM: SERVER + "setup.rs", RECORD.split(": ", 1)[1]: SERVER + "bundle_admission.rs",
+           EXECUTABLE: "elastos/crates/elastos-runtime/src/provider/checked_executable.rs",
+           **{words + " {}": SERVER + "server_infra.rs" for words in SECOND.values()},
+           **{f"Skipping {name}: {{}}": SERVER + "server_infra.rs" for name in SECOND}}
+
+
+def refusal(name, file):
+    """The words of Home's own check for this changed file. Any other way to end, such as a crash, is no refusal."""
+    return rf"installed component '{name}' at .* {CHECKSUM}" if file.startswith("bin/") else rf"{RECORD} {name}:"
+
+
+def stand_in_kubo(home, label):
+    """A kubo that writes down each call and does just enough for ipfs-provider to start its daemon."""
+    return f"""#!/bin/sh
+echo "{label} kubo $*" >> '{home.folder / "kubo-ran"}'
+case "$1" in
+init) mkdir -p "$IPFS_PATH" && echo '{{}}' > "$IPFS_PATH/config" ;;
+daemon) exec sleep 60 ;;
+esac
+"""
+
+
+def with_kubo(home):
+    """Put a stand-in kubo into the release, in the shape of the shipped one."""
+    program = stand_in_kubo(home, "signed")
+    capsule, binary, key = home.data / "capsules/kubo", home.data / "bin/kubo", home.platform_key()
+    capsule.mkdir(parents=True)
+    (capsule / "ipfs").write_text(program)
+    (capsule / "capsule.json").write_text(json.dumps({
+        "schema": "elastos.capsule/v1", "name": "kubo", "version": "0.1.0", "role": "content", "type": "data",
+        "projections": ["content"], "entrypoint": "ipfs", "requires": []}))
+    binary.write_text(program)
+    binary.chmod(0o755)
+    row = {"release_path": "kubo.tar.gz", "extract_path": "kubo/ipfs", "install_path": "bin/kubo",
+           "checksum": "sha256:" + sha(binary)}
+    manifest = json.loads((home.data / "components.json").read_text())
+    manifest["external"]["kubo"] = {"platforms": {key: row}, "capsule_metadata": {
+        "role": "content", "type": "data", "install_path": "capsules/kubo",
+        "platforms": {key: dict(row, extract_path="kubo", install_path="capsules/kubo")}}}
+    (home.data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+
+
+def family(pid):
+    """This process and everything it started, also what runs in a process group of its own."""
+    parents = {}
+    for line in subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True).splitlines():
+        child, parent = map(int, line.split())
+        parents.setdefault(parent, []).append(child)
+    found = [pid]
+    for one in found:
+        found += parents.get(one, [])
+    return found
+
+
+def kubo_that_ran(home):
+    """Start ipfs-provider, which starts kubo itself, while the environment names another kubo:
+    (what the kubo that ran wrote down, how the command ended or None, all it said)."""
+    ran, planted = home.folder / "kubo-ran", home.folder / "planted-kubo"
+    ran.write_text("")
+    planted.write_text(stand_in_kubo(home, "planted"))
+    planted.chmod(0o755)
+    program = home.installed()
+    with (home.folder / "provider.log").open("w") as log:
+        provider = subprocess.Popen([str(home.elastos), "run", "ipfs-provider"], stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=log, env=dict(home.env, ELASTOS_IPFS_KUBO_PATH=str(planted)),
+                                    cwd=home.folder, start_new_session=True)
+        with open(os.path.join(os.environ["V3_WORK"], "sessions"), "a") as sessions:  # what the runner must stop
+            sessions.write(f"{provider.pid}\n")
+        try:
+            if not home.until(lambda: "kubo daemon" in ran.read_text() or provider.poll() is not None, 120):
+                words = said((home.folder / "provider.log").read_text(errors="replace"))
+                raise NoResult(f"ipfs-provider neither started kubo's daemon nor ended: {ran.read_text()!r}; {words}")
+        finally:
+            ended = provider.poll()
+            # A provider that is left over would hold the lock that the next one waits for.
+            for one in reversed(family(provider.pid)):
+                try:
+                    os.kill(one, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            provider.wait(30)
+    home.record(program, "command run ipfs-provider")
+    return ran.read_text(), ended, (home.folder / "provider.log").read_text(errors="replace")
+
+
+KUBO_REFUSALS = {
+    "bin/kubo": f"kubo was refused: {EXECUTABLE}",
+    "capsules/kubo/ipfs": rf"kubo was refused: .*{refusal('kubo', 'capsules/')}",
+    "bin/ipfs-provider": refusal("ipfs-provider", "bin/")}
+
+
+def programs_of_providers(home):
+    """A program that a provider starts itself is the signed one, also when the environment names another."""
+    def signed_one_runs(when):
+        ran, _, log = kubo_that_ran(home)
+        assert "signed kubo daemon" in ran and "planted" not in ran, \
+            f"{when} ipfs-provider did not start the signed kubo: {ran or said(log)}"
+    signed_one_runs("with the files of the release")
+    for file, words in KUBO_REFUSALS.items():
+        put_back = changed_file(home.data / file)
+        try:
+            ran, ended, log = kubo_that_ran(home)
+        finally:
+            put_back()
+        assert not ran, f"with a changed {file} a kubo ran: {ran}"
+        assert ended == 1 and "panicked at" not in log and re.search(words, log), \
+            f"with a changed {file} the command ended with {ended}, but not with Home's refusal: {said(log)}"
+    signed_one_runs("after the files were put back")
+
+
+def second_process(home, app):
+    """Start Home and open an app from its launcher: (which of the two providers started in the Runtime process that
+    runs apps, by its own log; whether the app opened; that log; what Home's log says since this start)."""
+    log = home.data / "logs/runtime.log"
+    home.stop()
+    log.write_text("")
+    before = home.log.stat().st_size
+    home.start()
+    launched = home.post("/api/apps/home/launch", {"target": app, "query": {"home_origin": home.origin}})
+    opened = launched.status == 200 and bool(launched.json.get("capsule_id"))
+
+    def decided():
+        text = log.read_text(errors="replace")
+        return all(line in text or f"Skipping {name}" in text for name, line in SECOND.items())
+    # Home checks some programs before it starts that process. Then the app does not open, and Home's log says why.
+    if opened and not home.until(decided):
+        raise NoResult("the process that runs apps never said which providers it started")
+    runtime = log.read_text(errors="replace")
+    with home.log.open("rb") as own:
+        own.seek(before)
+        return {name for name, line in SECOND.items() if line in runtime}, opened, runtime, \
+            own.read().decode(errors="replace")
+
+
+def providers_of_the_second_process(home, app):
+    def both_start(when):
+        started, opened, runtime, own = second_process(home, app)
+        assert opened and started == set(SECOND), \
+            f"{when} only {sorted(started)} started where apps run: {said(runtime)}; {said(own)}"
+    both_start("with the files of the release")
+    for name in SECOND:
+        for file in (f"bin/{name}", f"capsules/{name}/capsule.json"):
+            put_back = changed_file(home.data / file)
+            try:
+                started, opened, runtime, own = second_process(home, app)
+            finally:
+                put_back()
+            assert name not in started, f"{name} started although {file} was changed"
+            assert "panicked at" not in runtime + own, f"with a changed {file} a program crashed: {said(runtime + own)}"
+            # The refusal must come from the process that runs apps, or from Home when it did not start that process.
+            told = re.search(rf"Skipping {name}: {refusal(name, file)}", runtime) if opened else \
+                re.search(rf"could not start the installed app.*{refusal(name, file)}", own)
+            assert told, f"{name} did not start, but not because {file} was refused: {said(runtime)}; {said(own)}"
+            assert not opened or started == set(SECOND) - {name}, f"a changed {file} also stopped the other provider"
+    both_start("after the files were put back")
 
 
 def app_that_needs(home, bundle, name, part):
@@ -122,7 +310,7 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     _, bundle = home.new_app(title="The first app")
     signed, signature = home.sign(bundle)
 
-    with case.check("CORE-1"):
+    with case.check("CORE-1") as proven:
         home.refused(bundle, signature, "bundle_signature_not_accepted", "bundle_trust_set_empty")
         home.trust_publisher(signed)
         changed = copy(bundle, "changed")
@@ -161,11 +349,16 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         add(home, folder, whole)
         for name, content, title in (("notes-demo", cid, "The first app"), ("needs-part", whole, "The second app")):
             works(home, home.open_from_launcher(name, content), title)
-        # CORE-1 also promises this, and nothing above looks at it: a program that a provider starts itself is the
-        # signed one; the Runtime process that runs apps starts did-provider and wallet-provider, and refuses each when
-        # its file was changed; and an approved publisher cannot take the name of a release app.
-        raise NotConnected("everything tested here works, but the test is incomplete and cannot close CORE-1: programs "
-                           "started by providers, the providers of the second process, and release names are missing")
+        # An approved publisher cannot take the name of an app of the release.
+        named = copy(bundle, "release-name")
+        edit_manifest(named, name="inbox")
+        home.refused(named, home.sign(named)[1], "bundle_not_release_row")
+        programs_of_providers(case.home("providers").install(edit=with_kubo))
+        providers_of_the_second_process(home, "notes-demo")
+        proven("only a signed, unchanged app of an approved publisher installs, not under a release app's name; a "
+               "person can add it to Home only with the owner's yes and open it from the launcher; the parts it needs "
+               "must be there under their exact content and name; and the kubo that ipfs-provider starts, and the "
+               "did-provider and wallet-provider where apps run, are the signed ones")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")
@@ -201,9 +394,5 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
             f"the app got no identity from the service by its localhost:// name: {screen}"
         raise NotConnected("the call works; the NS-1 owner adds the old names and the refusals here")
 
-    with case.check("KIT-2"):
-        if not (bundle / "record.json").exists() and b"elastos.module.v1" not in \
-                (bundle / "notes-demo.component.wasm").read_bytes():
-            raise NotConnected("the built and signed app carries no module record, so Home has none to check")
-        raise NotConnected("the app carries a module record; the KIT-2 owner adds a good one that installs and one "
-                           "whose signature is wrong and is refused for exactly that")
+    with case.check("KIT-2") as proven:
+        app_parts.prove(home, proven)

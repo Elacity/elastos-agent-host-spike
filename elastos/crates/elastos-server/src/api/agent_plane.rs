@@ -1469,6 +1469,7 @@ pub(crate) fn ended_guests(data_dir: &Path) -> Vec<EndedGuest> {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
 fn remember_ended_guests(data_dir: &Path, ended: &[EndedGuest]) {
     ended_guest_memory()
         .lock()
@@ -1486,6 +1487,7 @@ fn clear_ended_guests(data_dir: &Path) {
 /// The listener task ended in a panic, or Stop met `TASK_ENDED`. Stop every
 /// live guest on the in-process plane runtime. The sessions stay remembered
 /// until this plane is dropped, so a later Stop can report them.
+#[cfg(unix)]
 pub(crate) async fn end_plane_guests_after_task_panic(data_dir: &Path) -> Vec<EndedGuest> {
     let Some(runtime) = plane_runtime(data_dir) else {
         return ended_guests(data_dir);

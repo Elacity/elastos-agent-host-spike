@@ -1125,6 +1125,7 @@ where
 
 /// The listener task panicked. Owe each live session, end it, and sign the
 /// stop. A later Stop sees the same sessions and does not sign them again.
+#[cfg(unix)]
 pub(in crate::api) async fn finish_task_ended(data_dir: &std::path::Path) {
     let data = data_dir.to_path_buf();
     if let Err(error) = finish_live_stop(

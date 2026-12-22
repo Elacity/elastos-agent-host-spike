@@ -18,6 +18,7 @@ use base64::Engine as _;
 use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
 
 pub const STAGED_CONTENT_PUBLISH_OP: &str = "runtime_publish_staged_content";
+pub(super) const CHAIN_ROUTES_REFUSED: &str = "www_chain_routes_refused";
 
 fn private_storage_operation(op: &str) -> bool {
     matches!(
@@ -28,6 +29,7 @@ fn private_storage_operation(op: &str) -> bool {
             | "runtime_check_capacity"
             | "runtime_add_local_object"
             | "runtime_export_car"
+            | "runtime_remove_stored_copy"
             | "runtime_public_import_car"
             | "runtime_public_pin"
             | "runtime_public_provide"
@@ -1284,7 +1286,7 @@ impl ProviderRegistry {
                 key
             )));
         }
-        self.unregister_provider_target(&key).await
+        self.unregister_provider_target(&key, None).await
     }
 
     /// Unregister and settle a Runtime-only provider target.
@@ -1299,10 +1301,14 @@ impl ProviderRegistry {
                 key
             )));
         }
-        self.unregister_provider_target(&key).await
+        self.unregister_provider_target(&key, None).await
     }
 
-    async fn unregister_provider_target(&self, name: &str) -> Result<(), ProviderError> {
+    async fn unregister_provider_target(
+        &self,
+        name: &str,
+        expected: Option<&Arc<dyn Provider>>,
+    ) -> Result<(), ProviderError> {
         let key = name.to_lowercase();
         let _model_slot = if key == "model" {
             Some(self.model_slot.write().await)
@@ -1314,6 +1320,10 @@ impl ProviderRegistry {
             let Some(entry) = sub_providers.get_mut(&key) else {
                 return Ok(());
             };
+            let stale = |old| entry.ready_provider().is_none_or(|p| !Arc::ptr_eq(&p, old));
+            if expected.is_some_and(stale) {
+                return Ok(());
+            }
             match entry {
                 SubProviderRegistration::Ready {
                     provider,
@@ -1712,7 +1722,14 @@ impl ProviderRegistry {
         let response =
             tokio::time::timeout(super::bridge::REQUEST_TIMEOUT, provider.send_raw(&request))
                 .await
-                .map_err(|_| ProviderError::Provider("chain configuration timed out".into()))??;
+                .map_err(|_| ProviderError::Provider("chain configuration timed out".into()))?;
+        if matches!(&response, Err(ProviderError::Provider(code)) if code == CHAIN_ROUTES_REFUSED) {
+            let retire = self.unregister_provider_target("chain", Some(&provider));
+            if let Err(error) = retire.await {
+                tracing::warn!(%error, "Chain provider shutdown failed after route refusal");
+            }
+        }
+        let response = response?;
         if response["status"] != "ok" {
             return Err(ProviderError::Provider(format!(
                 "chain configuration refused: {}",
@@ -1979,6 +1996,20 @@ impl ProviderRegistry {
             LocalIpfsResult::Ok { data: None } => Ok(()),
             _ => Err(private_ipfs_unavailable()),
         }
+    }
+
+    /// Release one recorded local wrapper. A false answer means another pin holds the file.
+    pub async fn remove_stored_copy(
+        &self,
+        root: &str,
+        cid: &str,
+        id: &str,
+        shared: bool,
+    ) -> Result<bool, ProviderError> {
+        let LocalIpfsResult::Ok { data } = self.send_local_ipfs_preparation(
+            &serde_json::json!({"op":"runtime_remove_stored_copy","root":root,"cid":cid,"id":id,"shared":shared})
+        ).await?;
+        data.ok_or_else(private_ipfs_unavailable)
     }
 
     /// Hash an exact private staged closure. Runtime must compare the computed CID
@@ -3730,6 +3761,7 @@ mod tests {
                 return Ok(response);
             }
             Ok(match request["op"].as_str().unwrap() {
+                "init" => return Err(ProviderError::Provider(CHAIN_ROUTES_REFUSED.into())),
                 "runtime_prepare_backend" => serde_json::json!({"status":"ok"}),
                 "runtime_hash_staged_directory" => {
                     serde_json::json!({"status":"ok","data":{"cid":"bafybeihgnsjhpoktqbyspaqv6moblyny3txs5nkjdxfx7wm346odxkhlrm"}})
@@ -4540,6 +4572,27 @@ mod tests {
             matches!(&refused, Err(ProviderError::Provider(detail)) if detail.contains("invalid_config")),
             "{refused:?}"
         );
+        assert!(registry.get_sub_provider("chain").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn chain_late_refusal_preserves_the_replacement() {
+        let reg = ProviderRegistry::new();
+        let old = Arc::new(PrivateIpfsMock::default());
+        old.hold.store(true, Ordering::Release);
+        let install = |p| reg.register_sub_provider("chain", p);
+        install(old.clone()).await.unwrap();
+        let next = Arc::new(PrivateIpfsMock::default());
+        let config = Default::default();
+        let (result, ()) = tokio::join!(reg.refresh_chain_configuration(&config), async {
+            old.entered.notified().await;
+            reg.unregister_sub_provider("chain").await.unwrap();
+            install(next.clone()).await.unwrap();
+            old.release.notify_one();
+        });
+        assert!(matches!(result, Err(ProviderError::Provider(s)) if s == CHAIN_ROUTES_REFUSED));
+        assert!(!next.stopped.load(Ordering::Acquire));
+        assert!(reg.get_sub_provider("chain").await.is_some());
     }
 
     #[tokio::test]
@@ -4558,6 +4611,7 @@ mod tests {
             "runtime_hash_staged_directory",
             "runtime_check_capacity",
             "runtime_add_local_object",
+            "runtime_remove_stored_copy",
         ] {
             let request = serde_json::json!({"op":op,"directory":{"root":"/private/fixture"}, "config":{"base_path":"/private/fixture", "extra":{"runtime_host_role":"gateway"}}});
             assert!(registry.send_raw("ipfs", &request).await.is_err());

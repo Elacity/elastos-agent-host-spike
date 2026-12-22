@@ -13,7 +13,23 @@ fn loader_digest(name: &str, path: &str) {
     );
 }
 
+/// The debug programs of this crate have grown past the 128 MiB that one ARM64
+/// branch can reach. GNU ld adds the stubs for longer jumps too late for some
+/// of them ("relocation truncated to fit"), unless it adds them more often.
+/// Release programs are far smaller and link as before.
+fn let_arm_linux_debug_programs_link() {
+    let is = |key: &str, want: &str| env::var(key).as_deref() == Ok(want);
+    if is("CARGO_CFG_TARGET_ARCH", "aarch64")
+        && is("CARGO_CFG_TARGET_OS", "linux")
+        && is("CARGO_CFG_TARGET_ENV", "gnu")
+        && is("PROFILE", "debug")
+    {
+        println!("cargo:rustc-link-arg=-Wl,--stub-group-size=33554432");
+    }
+}
+
 fn main() {
+    let_arm_linux_debug_programs_link();
     loader_digest("HOME_FRAME", "../../../capsules/home/browser/home-frame.js");
     loader_digest("DEV_SHELL", "src/dev_loader/dev-shell.js");
     println!("cargo:rerun-if-env-changed=ELASTOS_RELEASE_RELAY_URL");

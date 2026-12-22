@@ -29,7 +29,8 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-picker-media-3";
+import { WEB_ACCESS_OPERATION, confirmWebAccess, requestedHosts } from "./web-access-confirm.js";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-picker-media-4";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -131,7 +132,7 @@ const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["documents"]),
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
-const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
+const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", "marketplace", SYSTEM_APP_ID, "wallet"]);
 const launchedAppContexts = new Map();
 // Archive is launchable but not in the Home summary, so the GUI may launch it
 // only for the exact open its owner app (Library) just asked for.
@@ -723,6 +724,10 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     method: "POST",
     ...(renewHomeToken ? { headers: { "x-elastos-browser-renew-token": renewHomeToken } } : {}),
     body: JSON.stringify(body),
+  }).catch(error => {
+    // A lost response or incomplete JSON can follow a successful launch.
+    if (!error.status) error.launchUnconfirmed = true;
+    throw error;
   });
   const capsuleId = typeof launched?.capsule_id === "string" ? launched.capsule_id : "";
   if (launched?.attach_kind === "iframe") {
@@ -1132,6 +1137,7 @@ function replyToShellRequest(event, requestId, result, error = null) {
     result,
     error: error ? (error.message || String(error)) : undefined,
     status: Number(error?.status || 0),
+    ...(error?.launchUnconfirmed === true ? { launchUnconfirmed: true } : {}),
   }, OPAQUE_FRAME_TARGET);
 }
 
@@ -2282,7 +2288,20 @@ window.addEventListener("message", (event) => {
         console.error("home could not return passkey result", error);
       }
     };
-    requestPasskeyStepUp(context.homeToken, operation, request)
+    const hosts = operation === WEB_ACCESS_OPERATION ? requestedHosts(context.targetId, request) : [];
+    if (!hosts) {
+      console.warn("home ignored an unreadable web access request", context.targetId);
+      reply({ error: "Web access was not allowed." });
+      return;
+    }
+    const agreed = hosts.length
+      ? confirmWebAccess(document.querySelector("#home-web-access"), context.targetId, hosts)
+      : Promise.resolve(true);
+    agreed
+      .then((yes) => {
+        if (!yes) throw new Error("Web access was not allowed.");
+        return requestPasskeyStepUp(context.homeToken, operation, request);
+      })
       .then((stepUpToken) => reply({ stepUpToken }))
       .catch((error) => reply({
         error: error instanceof Error ? error.message : "Passkey verification failed.",

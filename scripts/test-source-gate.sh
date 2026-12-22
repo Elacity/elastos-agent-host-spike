@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The fast source checks: CI source-gate and the local pre-push gate both run
-# this file, so a failure shows locally before it shows in CI.
+# The fast source checks: CI (source-gate, release-proofs, production-callers) and
+# the local pre-push gate both run this file, so a failure shows locally before it
+# shows in CI.
 #   test-source-gate.sh           runs every section
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,
@@ -69,9 +70,11 @@ product_ui() {
   node scripts/home-shell-regression-smoke.mjs
   node scripts/home-shell-bridge-smoke.mjs
   node scripts/home-shell-recovery-smoke.mjs
+  node scripts/home-shell-auth-gate-smoke.mjs
   node scripts/home-agent-shell-smoke.mjs
   node scripts/people-discovery-smoke.mjs
   node scripts/run-node-tests.mjs scripts/walletconnect-capsule.test.mjs
+  node scripts/run-node-tests.mjs scripts/web-access-request.test.mjs
   node scripts/home-clipboard-source-gate.mjs
   node scripts/run-node-tests.mjs scripts/home-clipboard-source-gate.test.mjs
   node scripts/run-node-tests.mjs scripts/chat-summary-smoke-client.test.mjs
@@ -126,7 +129,7 @@ bus_wit() {
 release() {
   bash scripts/managed-install-marker.test.sh
   # test-behaviour.sh runs ci-installed-home-navigation.test.mjs with Chromium.
-  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-home-launch.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs
+  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-home-launch.test.mjs scripts/ci-installed-home-model-stop.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs
   python3 scripts/holder-canary-fixture-test.py
   # Bounded-cargo fence: every cargo has a deadline; --self-test must run here.
   bash scripts/musl-helper-fence.sh --self-test
@@ -135,6 +138,7 @@ release() {
   python3 scripts/ci-archive-viewer-paths-test.py
   python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
+  python3 -I scripts/installed-engine-box-test.py
   python3 scripts/ci-download-cache-test.py
   python3 scripts/components-release-integrity-check.py --self-test
   python3 scripts/publish-platform-artifacts-test.py

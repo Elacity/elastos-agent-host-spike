@@ -1,0 +1,2 @@
+delta = 8
+reason = "SEC-AUD-U1 r8 refuses blank revocation records and maps unreadable epoch metadata to InvalidData"

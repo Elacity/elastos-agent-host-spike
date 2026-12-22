@@ -348,6 +348,25 @@ button {
   letter-spacing: 0;
 }
 
+.store-web-access {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--el-lift-strong);
+}
+
+.store-web-access p {
+  flex: 1 1 240px;
+  min-width: 0;
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .app-icon {
   display: flex;
   align-items: center;

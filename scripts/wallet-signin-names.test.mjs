@@ -66,11 +66,11 @@ test('Home and System load the current sign-in module graph after an update',asy
   const homePage=await readFile(new URL('index.html',home),'utf8');
   const host=await readFile(new URL('home-shell-host.js',home),'utf8');
   const systemPage=await readFile(new URL('../capsules/system/browser/index.html',import.meta.url),'utf8');
-  const frameVersion = 'home-frame-press-documents-submit-choice-picker-media-3';
+  const frameVersion = 'home-frame-press-documents-submit-choice-picker-media-4';
   const loadsFrame = (page, shell) =>
     page.includes(`./home-shell-host.js?v=${frameVersion}"`) &&
     shell.includes(`./home-frame.js?v=${frameVersion}"`);
-  const stale = (source) => source.replaceAll(frameVersion, 'home-frame-press-documents-submit-choice-picker-media-2');
+  const stale = (source) => source.replaceAll(frameVersion, 'home-frame-press-documents-submit-choice-picker-media-3');
   assert.equal(loadsFrame(homePage, host), true);
   assert.equal(loadsFrame(stale(homePage), host), false);
   assert.equal(loadsFrame(homePage, stale(host)), false);

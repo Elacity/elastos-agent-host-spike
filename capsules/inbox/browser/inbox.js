@@ -156,6 +156,7 @@
         || entry.kind === "service_access_grant"
         || entry.kind === "hosted_route_decision"
         || entry.kind === "carrier_www_refusal"
+        || entry.kind === "web_access_notice"
         || entry.kind === "hosted_route_history"
         || entry.kind === "agent_plan"
         || entry.kind === "capability_request";
@@ -932,6 +933,12 @@
       }
       if (entry.kind === "carrier_www_refusal") {
         actions.appendChild(createButton("Open System", () => openSource("system", { settings: "models", focus: "www" })));
+        return;
+      }
+      if (entry.kind === "web_access_notice") {
+        actions.appendChild(createButton("Open Wallet", () => openSource("wallet")));
+        actions.appendChild(createButton("Open Marketplace", () => openSource("marketplace")));
+        actions.appendChild(createActionButton("Dismiss", "notification-dismiss:" + entry.id));
         return;
       }
       if (entry.kind === "home_update_available") {

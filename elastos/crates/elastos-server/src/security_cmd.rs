@@ -1,4 +1,6 @@
 use clap::Subcommand;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use elastos_runtime::{capability, primitives};
@@ -18,6 +20,9 @@ pub enum EmergencyCommand {
         /// Reason for the emergency rotation
         #[arg(long, default_value = "key compromise")]
         reason: String,
+        /// Rotate even when Home cannot add this to its audit record
+        #[arg(long)]
+        without_record: bool,
     },
 }
 
@@ -47,15 +52,267 @@ pub enum SecurityCommand {
     Lock,
     /// Wrap the recovery key and retain the object provider's copy
     WrapKeys,
+    /// Check this Home's signed audit record, or a signed review of the program's source
+    ///
+    /// Without a file, it checks the record this Home keeps of sign-ins, approvals and other
+    /// security events. It only reads, so Home may be running. A changed, removed or reordered
+    /// record is refused.
+    ///
+    /// With a file, it checks a signed security review against a source folder.
+    VerifyAudit {
+        /// Signed review record to check against a source folder
+        #[arg(requires = "custodians")]
+        file: Option<PathBuf>,
+        /// Source folder that the review covers
+        #[arg(long, value_name = "DIR", default_value = ".", requires = "file")]
+        repo: PathBuf,
+        /// Public key of the person who signs reviews (repeat for more than one)
+        #[arg(long = "custodian", value_name = "KEY", requires = "file")]
+        custodians: Vec<String>,
+    },
+    /// Read a finished security review and sign it with your own key
+    ///
+    /// It shows what you are about to sign and waits for your answer. Nothing is signed when
+    /// the review does not match the source folder.
+    SignReview {
+        /// Review record to sign
+        record: PathBuf,
+        /// Source folder that the review covers
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        repo: PathBuf,
+        /// File with your signing key
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// Signed review file to write
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+}
+
+enum HomeLockCommand {
+    Status,
+    Unlock,
+    Lock,
+    WrapKeys,
+}
+
+pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+    match cmd {
+        SecurityCommand::Status => run_home_lock_security(HomeLockCommand::Status).await,
+        SecurityCommand::Unlock => run_home_lock_security(HomeLockCommand::Unlock).await,
+        SecurityCommand::Lock => run_home_lock_security(HomeLockCommand::Lock).await,
+        SecurityCommand::WrapKeys => run_home_lock_security(HomeLockCommand::WrapKeys).await,
+        SecurityCommand::VerifyAudit {
+            file,
+            repo,
+            custodians,
+        } => match file {
+            Some(file) => run_verify_audit(&file, &repo, &custodians),
+            None => run_verify_home_audit(),
+        },
+        SecurityCommand::SignReview {
+            record,
+            repo,
+            key,
+            out,
+        } => run_sign_review(&record, &repo, key, &out),
+    }
+}
+
+fn run_verify_home_audit() -> anyhow::Result<()> {
+    let dir = elastos_server::sources::default_data_dir();
+    let record = elastos_server::home_audit::check_home_audit(&dir)
+        .map_err(|error| anyhow::anyhow!("This Home's audit record is not intact. {error}"))?;
+    println!(
+        "This Home's audit record is intact: no kept record was changed, removed or reordered.\n\
+         \x20 Records:      {} to {}\n\
+         \x20 Last record:  {}, {}\n\
+         \x20 Check value:  {}\n\
+         \x20 Signing key:  {}\n\
+         Write down the last record number and the check value. If a later check shows a lower number, older files were put back.",
+        record.first,
+        record.last,
+        record.last_type,
+        record.last_at,
+        record.check_value,
+        record
+            .signer
+            .strip_prefix("did:key:")
+            .unwrap_or(&record.signer),
+    );
+    Ok(())
+}
+
+fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| anyhow::anyhow!("Cannot open audit envelope '{}': {err}", path.display()))?;
+    let meta = file.metadata().map_err(|err| {
+        anyhow::anyhow!("Cannot inspect audit envelope '{}': {err}", path.display())
+    })?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "Audit envelope '{}' must be a regular file",
+        path.display()
+    );
+    let max_bytes = elastos_server::signature_envelope::MAX_ENVELOPE_BYTES;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| anyhow::anyhow!("Cannot read audit envelope '{}': {err}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= max_bytes,
+        "Audit envelope exceeds {max_bytes} bytes"
+    );
+    Ok(bytes)
+}
+
+/// The review in plain words, as the person who signs it reads it.
+fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "You are about to sign the internal security review of ElastOS.\n\n\
+         Reviewed commit: {}\n\nReports, each with the verdict PASS:\n",
+        record.commit
+    );
+    for r in &record.reviewers {
+        let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
+    }
+    text.push_str("\nAreas of the source:\n");
+    for s in &record.surfaces {
+        let _ = writeln!(text, "  {}: {} files", s.name, s.files.len());
+    }
+    let (open, fixed): (Vec<_>, Vec<_>) = record
+        .findings
+        .iter()
+        .partition(|f| f.status == "AcceptedFollowUp");
+    let _ = writeln!(text, "\nFindings that stay open ({}):", open.len());
+    for f in open {
+        let issue = f.tracking_issue.as_deref().unwrap_or("-");
+        let _ = writeln!(text, "  {}: {} (followed up in {issue})", f.severity, f.id);
+    }
+    let _ = writeln!(text, "\nFindings that are fixed ({}):", fixed.len());
+    for f in fixed {
+        let test = f.regression_test.as_deref().unwrap_or("-");
+        let _ = writeln!(text, "  {}: {} (test {test})", f.severity, f.id);
+    }
+    let _ = write!(
+        text,
+        "\nYour signature says: I read the four reports, and I accept every finding that stays open.\n\
+         This is an internal review by four AI families. It is not an outside audit.\n\
+         Signing key: {}\n",
+        record.human_signoff.custodian_did
+    );
+    text
+}
+
+fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow::Result<()> {
+    use elastos_server::audit_record::{
+        check_audit_record, sign_audit_record, verify_signed_audit_record,
+    };
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "Only a person can sign a review. Run this command yourself in a terminal window."
+    );
+    let payload = read_envelope_file(file)?;
+    let draft: serde_json::Value = serde_json::from_slice(&payload)?;
+    let signer = draft["human_signoff"]["custodian_did"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let record = check_audit_record(&payload, &signer, repo)
+        .map_err(|error| anyhow::anyhow!("Nothing was signed. {error}."))?;
+    print!(
+        "{}\nType SIGN to sign it. Anything else stops: ",
+        review_summary(&record)
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().take(64).read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "SIGN", "Nothing was signed.");
+    let key = crate::trust_cmd::load_signing_key_or_default(Some(key))?;
+    anyhow::ensure!(
+        elastos_identity::encode_signing_key_did(&key) == signer,
+        "Nothing was signed. This key is not the one that the review names."
+    );
+    let signed = sign_audit_record(&key, &record)?;
+    // The same check that everyone else runs, on the bytes that are written.
+    verify_signed_audit_record(&signed, &[&signer], repo)
+        .map_err(|error| anyhow::anyhow!("Nothing was written. {error}."))?;
+    // The file appears complete or not at all, and never replaces another one.
+    let folder = match out.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let write = || -> std::io::Result<()> {
+        let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+        staged.write_all(&signed)?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(out)?;
+        Ok(())
+    };
+    write().map_err(|err| anyhow::anyhow!("Cannot create '{}': {err}", out.display()))?;
+    println!("Signed. The signed review is in {}.", out.display());
+    Ok(())
+}
+
+fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::Result<()> {
+    let repo_meta = std::fs::metadata(repo).map_err(|err| {
+        anyhow::anyhow!(
+            "Cannot open repository directory '{}': {err}",
+            repo.display()
+        )
+    })?;
+    anyhow::ensure!(
+        repo_meta.is_dir(),
+        "Repository path '{}' must be a directory",
+        repo.display()
+    );
+    let bytes = read_envelope_file(file)?;
+    let pins: Vec<&str> = custodians.iter().map(String::as_str).collect();
+    let record = elastos_server::audit_record::verify_signed_audit_record(&bytes, &pins, repo)?;
+    let surfaces = record
+        .surfaces
+        .each_ref()
+        .map(|s| s.name.as_str())
+        .join(", ");
+    let reviewers = record
+        .reviewers
+        .each_ref()
+        .map(|r| r.family.as_str())
+        .join(", ");
+    println!(
+        "Verified: Custodian-signed internal four-family AI security review\n\
+         \x20 Schema:    {}\n\
+         \x20 Custodian: {}\n\
+         \x20 Surfaces:  {} ({surfaces})\n\
+         \x20 Reviewers: {} ({reviewers})\n\
+         \x20 Findings:  {} recorded (all closed or accepted follow-ups)",
+        record.schema,
+        record.human_signoff.custodian_did,
+        record.surfaces.len(),
+        record.reviewers.len(),
+        record.findings.len(),
+    );
+    Ok(())
 }
 
 #[cfg(not(unix))]
-pub async fn run_security(_: SecurityCommand) -> anyhow::Result<()> {
+async fn run_home_lock_security(_: HomeLockCommand) -> anyhow::Result<()> {
     anyhow::bail!("Home key custody is unavailable on this platform")
 }
 
 #[cfg(unix)]
-pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
     use elastos_server::{
         api::{gateway, home_lock_gateway::HomeLockStatus},
         local_http::LoopbackHttpBaseUrl,
@@ -73,13 +330,13 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let action = match cmd {
-        SecurityCommand::Status => "lock-status",
-        SecurityCommand::Lock => "lock",
-        SecurityCommand::Unlock => "unlock",
-        SecurityCommand::WrapKeys => "wrap-keys",
+        HomeLockCommand::Status => "lock-status",
+        HomeLockCommand::Lock => "lock",
+        HomeLockCommand::Unlock => "unlock",
+        HomeLockCommand::WrapKeys => "wrap-keys",
     };
     let url = base.join(&format!("/api/auth/home/{action}"))?;
-    let request = if matches!(cmd, SecurityCommand::Status) {
+    let request = if matches!(cmd, HomeLockCommand::Status) {
         client
             .get(url.clone())
             .header("origin", url.origin().ascii_serialization())
@@ -87,7 +344,7 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
         // Use the same fresh passkey approval as home --cli-launch-token.
         let token = gateway::request_security_grant(base.as_str()).await?;
         let request = client.post(url).header("x-elastos-home-token", token);
-        if matches!(cmd, SecurityCommand::Lock) {
+        if matches!(cmd, HomeLockCommand::Lock) {
             request
         } else {
             #[derive(serde::Serialize)]
@@ -339,28 +596,163 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     Ok(line)
 }
 
-pub fn run_emergency(cmd: EmergencyCommand) -> anyhow::Result<()> {
+pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
-        EmergencyCommand::Rotate { reason } => {
-            let data_dir = elastos_server::sources::default_data_dir();
-            let _ = std::fs::create_dir_all(&data_dir);
-
-            let store = Arc::new(capability::CapabilityStore::new());
-            let audit_log = Arc::new(primitives::audit::AuditLog::new());
-            let metrics = Arc::new(primitives::metrics::MetricsManager::new());
-            let mut mgr = capability::CapabilityManager::load_or_generate(
-                &data_dir, store, audit_log, metrics,
+        EmergencyCommand::Rotate {
+            reason,
+            without_record,
+        } => {
+            use anyhow::Context;
+            // Refuse before load_or_generate can create an initial key.
+            anyhow::ensure!(
+                cfg!(all(unix, not(elastos_unsupported_os_check))),
+                "This platform cannot safely rotate the capability signing key."
             );
-
-            let new_pub = mgr.rotate_signing_key(&data_dir, &reason);
+            use elastos_server::home_audit::{record_key_rotation, KeyRotation, REASON_LIMIT};
+            anyhow::ensure!(
+                reason.len() <= REASON_LIMIT,
+                "Give a shorter reason: at most {REASON_LIMIT} bytes."
+            );
+            // A linked data folder is the folder it names.
+            let data_dir = &data_dir
+                .canonicalize()
+                .and_then(|dir| std::fs::read_dir(&dir).map(|_| dir))
+                .context("Home could not open its data directory.")?;
+            const FAILED: &str = "Key rotation failed. Check the Home data directory and capability store before retrying.";
+            // The Runtimes that run this Home's apps have keys of their own.
+            let mut keys = vec![("Home", data_dir.clone())];
+            for (name, dir) in elastos_server::runtime_control::managed_runtime_data_dirs(data_dir)
+            {
+                match dir.join("signing_key").symlink_metadata() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    found => {
+                        found.context(FAILED)?;
+                        keys.push((name, dir));
+                    }
+                }
+            }
+            // This only reads. Until every key and every store is known to be in
+            // order, nothing on the disk changes.
+            use elastos_server::api::handlers::settle;
+            for (_, dir) in &keys {
+                capability::CapabilityManager::check_rotation(dir).context(FAILED)?;
+                settle::check_pending_list(dir).context(FAILED)?;
+            }
+            // Each key is rotated in the store that the next start opens.
+            let rotate = async |dir: &Path| -> anyhow::Result<[u8; 32]> {
+                let mut manager = capability::CapabilityManager::load_or_generate(
+                    dir,
+                    Arc::new(settle::open_capability_store(dir).await?),
+                    Arc::new(primitives::audit::AuditLog::new()),
+                    Arc::new(primitives::metrics::MetricsManager::new()),
+                )?;
+                Ok(manager.rotate_signing_key(dir, &reason)?)
+            };
+            // A rotated key ends earlier permissions, so one failure stops no other rotation.
+            let mut done = KeyRotation {
+                reason: &reason,
+                new_public_key: None,
+                rotated: Vec::new(),
+                not_rotated: Vec::new(),
+            };
+            // No key changes before the record says so, unless the owner decides it.
+            let announced = record_key_rotation(data_dir, &done, true);
+            let unrecorded = announced.is_err();
+            if !without_record {
+                announced.context(
+                    "The key rotation did not start, because Home could not add it to its audit record. Run elastos security verify-audit: it names what to repair. If you need new keys before that, add --without-record. The record will then not show this rotation.",
+                )?;
+            }
+            let mut failure = None;
+            for (name, dir) in keys {
+                match rotate(&dir).await {
+                    Ok(public) => {
+                        done.rotated.push(name);
+                        if name == "Home" {
+                            done.new_public_key = Some(hex::encode(public));
+                        }
+                    }
+                    Err(error) => {
+                        done.not_rotated.push(name);
+                        failure = Some(error);
+                    }
+                }
+            }
+            let recorded = if unrecorded {
+                Ok(false)
+            } else {
+                record_key_rotation(data_dir, &done, false)
+            };
+            if done.rotated.is_empty() {
+                return Err(failure.expect("one key is always tried")).context(FAILED);
+            }
+            if let Some(error) = failure {
+                let record = match recorded {
+                    _ if unrecorded => "Home's audit record does not show this rotation.",
+                    Ok(true) => "This is in Home's audit record.",
+                    Ok(false) => "This Home has no audit record yet.",
+                    Err(_) => "Home could not add this to its audit record.",
+                };
+                return Err(error).with_context(|| {
+                    format!(
+                        "Key rotation is not complete. Rotated: {}. Not rotated: {}. {record} Check the folder of each key that is not rotated, then run this command again.",
+                        done.rotated.join(", "),
+                        done.not_rotated.join(", ")
+                    )
+                });
+            }
             println!("Signing key rotated.");
-            println!("  New public key: {}", hex::encode(new_pub));
+            println!(
+                "  New public key: {}",
+                done.new_public_key.as_deref().unwrap_or("-")
+            );
             println!("  Epoch advanced: all prior tokens invalidated.");
+            println!(
+                "  Keys of the Runtimes that run apps, also rotated: {}",
+                done.rotated.len() - 1
+            );
             println!("  Reason: {}", reason);
+            let recorded = recorded.context(
+                "The key was rotated, but Home could not add the outcome to its audit record. The record shows the start of this rotation. Run elastos security verify-audit.",
+            )?;
+            if recorded {
+                println!("  Added to this Home's audit record.");
+            }
+            if unrecorded {
+                println!("  Home's audit record does not show this rotation, because it could not be written.");
+            }
             println!();
             println!("Restart the runtime to apply the new key.");
         }
     }
 
     Ok(())
+}
+
+#[tokio::test]
+async fn emergency_refuses_before_creating_a_key() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("Home");
+    let expected = if cfg!(all(unix, not(elastos_unsupported_os_check))) {
+        std::fs::write(&data, b"existing file").unwrap();
+        "Home could not open its data directory."
+    } else {
+        "This platform cannot safely rotate the capability signing key."
+    };
+    let error = run_emergency(
+        EmergencyCommand::Rotate {
+            reason: "test".into(),
+            without_record: false,
+        },
+        &data,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    if cfg!(all(unix, not(elastos_unsupported_os_check))) {
+        assert_eq!(std::fs::read(&data).unwrap(), b"existing file");
+    } else {
+        assert!(!data.join("signing_key").try_exists().unwrap());
+        assert!(!data.try_exists().unwrap());
+    }
 }

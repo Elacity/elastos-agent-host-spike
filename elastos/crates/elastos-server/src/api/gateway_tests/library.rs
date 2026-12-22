@@ -7270,6 +7270,122 @@ async fn test_library_provider_publish_uses_content_provider() {
     assert_eq!(status["data"]["published"]["cid"], TEST_CIDV1);
 }
 
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn gateway_record_changes_wait_for_the_writer_with_a_confined_object_provider() {
+    use crate::confine_helper_tests::{helper_data_root, provider_binary, spawn_object};
+    use std::time::Duration;
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let state = library_external_provider_test_state(&data).await;
+    let authority = passkey_authority_with_name(&data, Some("admin"));
+    let token = app_token_for_authority(&data, LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::store_test_principal_root_protection(&data, &authority.principal_id)
+        .localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    let helper = spawn_object(
+        &heavy,
+        &hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
+    let registry = state.provider_registry.as_ref().unwrap();
+    registry.unregister_sub_provider("object").await.unwrap();
+    registry
+        .register_sub_provider(
+            "object",
+            crate::library::installed_object_provider(helper.bridge().clone()),
+        )
+        .await
+        .unwrap();
+    let app = gateway_router(state);
+    let uri = format!("{root}/Documents/report.txt");
+    let renamed = format!("{root}/Documents/new.txt");
+    let moved = format!("{root}/new.txt");
+    let trash = format!("{root}/.Trash/new.txt");
+    let (_, wrote) = post_library(
+        app.clone(),
+        &token,
+        "write",
+        json!({"uri":uri,"data":"YWJj"}),
+    )
+    .await;
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    {
+        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        for op in ["publish", "unpublish"] {
+            let (_, reply) = post_library(app.clone(), &token, op, json!({"uri":uri})).await;
+            assert_eq!(reply["status"], "ok", "{op}: {reply}");
+            assert_eq!(
+                crate::library::cid_is_published_here(&data, TEST_CIDV1),
+                op == "publish"
+            );
+        }
+    }
+    // A rejected dispatch must release the writer without moving the file.
+    let denied =
+        elastos_runtime::provider::dispatch::DispatchFence::new(|| Err("cancelled".into()));
+    let (_, refused) = denied
+        .scope(post_library(
+            app.clone(),
+            &token,
+            "trash",
+            json!({"uri":uri}),
+        ))
+        .await;
+    assert_eq!(refused["code"], "provider_error");
+    assert_eq!(
+        refused["message"],
+        "provider error: provider dispatch refused: cancelled"
+    );
+    for (op, body) in [
+        ("share", json!({"uri":uri})),
+        ("rename", json!({"uri":uri,"name":"new.txt"})),
+        ("move", json!({"uri":renamed,"target_parent_uri":root})),
+        ("trash", json!({"uri":moved})),
+        ("restore", json!({"uri":trash})),
+        ("trash", json!({"uri":moved})),
+        ("delete_permanently", json!({"uri":trash})),
+        ("empty_trash", json!({})),
+    ] {
+        let writer = crate::library::publish_tests::hold_writer().await;
+        let request = post_library(app.clone(), &token, op, body);
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err(),
+            "{op} bypassed the publication writer"
+        );
+        drop(writer);
+        let (status, reply) = tokio::time::timeout(Duration::from_secs(45), request)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{op}: {reply}");
+        if op == "share" {
+            assert_eq!(
+                reply["message"],
+                "library share requires an actively published object"
+            );
+            assert!(!crate::library::cid_is_published_here(&data, TEST_CIDV1));
+        } else {
+            assert_eq!(reply["status"], "ok", "{op}: {reply}");
+        }
+    }
+    helper.bridge().shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_library_gateway_coordinates_content_for_external_provider() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
@@ -18293,6 +18409,29 @@ async fn test_library_provider_runtime_custody_publish_gates_on_content_type() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn protect_and_list_checks_the_previous_publication_before_minting() {
+    use sha2::Digest as _;
+    let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
+    let app = gateway_router(library_test_state_without_content(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let owner = &authority.principal_id;
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    crate::auth::store_test_principal_root_protection(dir.path(), owner);
+    let root = crate::auth::principal_localhost_root(owner);
+    let uri = format!("{root}/Documents/clip.mp4");
+    write_library_bytes(&app, &token, &uri, b"source").await;
+    let records = library_publish_records_dir(dir.path(), owner);
+    std::fs::create_dir_all(&records).unwrap();
+    let key = hex::encode(sha2::Sha256::digest(uri.as_bytes()));
+    let saved = records.join(format!("{key}.json"));
+    std::fs::write(&saved, b"unreadable").unwrap();
+    let (_, payload) = publish_runtime_custody(&app, &token, &uri).await;
+    assert_eq!(payload["code"], "copy_record_unreadable", "{payload}");
+    assert_eq!(std::fs::read(saved).unwrap(), b"unreadable");
 }
 
 #[tokio::test]

@@ -20,6 +20,7 @@ on:
       - elastos/crates/elastos-runtime/src/provider/registry.rs
       - elastos/crates/elastos-server/src/ipfs.rs
       - elastos/crates/elastos-server/src/carrier.rs
+      - elastos/crates/elastos-server/src/library.rs
       - elastos/crates/elastos-server/src/content.rs
       - elastos/crates/elastos-server/src/server_infra.rs
       - elastos/crates/elastos-server/src/gateway_entry.rs
@@ -75,12 +76,11 @@ jobs:
           if ldd "$build"/* | grep 'not found'; then exit 1; fi
           echo "HOLDER_BUILD=$build" >> "$GITHUB_ENV"
           echo "HOLDER_OUTPUT=$RUNNER_TEMP/holder-output" >> "$GITHUB_ENV"
-      - name: test the IPFS provider and the gateway role
+      - name: test the gateway role and private IPFS dispatch
         timeout-minutes: 30
         run: |
           set -euo pipefail
           python3 -I scripts/holder-idle-ci-test.py
-          cargo test --locked --manifest-path capsules/ipfs-provider/Cargo.toml
           for filter in runtime_host_role_init browser_home_public_mode_refuses_before_provider_setup public_gateway_ipfs_refresh; do
             cargo test --locked --manifest-path elastos/Cargo.toml -p elastos-server --lib "$filter"
           done
@@ -90,6 +90,11 @@ jobs:
           set -euo pipefail
           # Issue #217 owns replacing this accepted build-time prerequisite.
           scripts/seed-kubo-cache.sh "$RUNNER_TEMP/holder-kubo-cache" "$HOLDER_BUILD/kubo-input" linux-amd64
+      - name: test the IPFS provider with real Kubo
+        timeout-minutes: 10
+        run: |
+          export ELASTOS_TEST_KUBO="$HOLDER_BUILD/kubo-input/bin/kubo"
+          cargo test --locked --manifest-path capsules/ipfs-provider/Cargo.toml --features kubo-integration
       - name: prove repeated watcher stops and uncached gateway and Carrier recovery
         timeout-minutes: 20
         run: |

@@ -302,7 +302,7 @@ directory = "/vendor"
         files(root, &mut found)?;
         let mut names = found
             .iter()
-            .map(|path| Ok((build::path_text(path.strip_prefix(root)?)?, path)))
+            .map(|path| Ok((build::modules::path_text(path.strip_prefix(root)?)?, path)))
             .collect::<Result<Vec<_>>>()?;
         names.sort();
         let mut tree = Sha256::new();
@@ -473,15 +473,15 @@ directory = "/vendor"
             build::path_text(&Path::new("/workspace").join(krate))?.trim_end_matches('/')
         );
         let mut forbidden = vec![
-            build::path_text(dir)?,
-            build::path_text(root)?,
+            build::modules::path_text(dir)?,
+            build::modules::path_text(root)?,
             build::source_root()?,
             build::home_folder()?,
         ];
         for key in ["CARGO_HOME", "RUSTUP_HOME", "TMPDIR"] {
             if let Some(path) = std::env::var_os(key).filter(|p| !p.is_empty()) {
                 let resolved = canonical_host_path(Path::new(&path))?;
-                forbidden.push(build::path_text(&resolved)?);
+                forbidden.push(build::modules::path_text(&resolved)?);
             }
         }
         // Each crate of the project has its own build folders.
@@ -497,7 +497,7 @@ directory = "/vendor"
                     !root.starts_with(&path),
                     "vendor directory contains the build directory"
                 );
-                forbidden.push(build::path_text(&path)?);
+                forbidden.push(build::modules::path_text(&path)?);
                 stage(source, &dest, None, BUNDLE_WALK_BUDGET.max_total_bytes)
                     .context("cannot stage --vendor directory")?;
                 dest
@@ -580,7 +580,7 @@ directory = "/vendor"
         .into_iter()
         .chain(wasm_std)
         {
-            let path = build::path_text(&path)?;
+            let path = build::modules::path_text(&path)?;
             ensure!(!path.contains(':'), "container mount path contains a colon");
             command.arg("-v").arg(format!("{path}:{mount}"));
         }

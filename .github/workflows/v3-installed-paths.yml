@@ -27,13 +27,25 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request stops the older run. Every other run has a
+# group of its own and finishes, so each commit of the branch above gets its result.
 concurrency:
-  group: v3-installed-paths-${{ github.event_name == 'pull_request' && github.ref || github.event_name }}
-  cancel-in-progress: true
+  group: v3-installed-paths-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Path 14 needs the pinned AI engine. ci.yml builds it with this same workflow.
+  engine-llama-amd64:
+    name: engine-llama-amd64
+    uses: ./.github/workflows/engine-llama-amd64.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      use-cache: true
   v3-installed-paths:
     name: v3-installed-paths
+    needs: engine-llama-amd64
+    # Without the engine one row says NO RESULT. The other rows still get theirs.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -53,6 +65,30 @@ jobs:
         # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
         continue-on-error: true
         run: docker pull --platform=linux/amd64 "$(jq -er .builder_image tools/capsule-builder/builder-pin.json)"
+      - name: download the pinned AI engine for path 14
+        continue-on-error: true
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: llama-amd64-bundle
+          path: ${{ runner.temp }}/llama-amd64-bundle
+      - name: check the engine and fetch the pinned stand-in model for path 14
+        # Path 14 fetches nothing itself and knows both files by their SHA-256. Without both SEC-CON-1 is NO RESULT.
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          CI_LLAMA_AMD64_SHA256="$(jq -er '.recipes[] | select(.component == "llama-server" and .platform == "linux-amd64")
+            | .source.checksum | ltrimstr("sha256:")' scripts/release-upstream-recipes.json)"
+          export CI_LLAMA_AMD64_SHA256
+          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
+          scripts/pinned-model-consumer-proof.sh "$RUNNER_TEMP/model-inputs" --fetch --check-inputs
+          # Ubuntu's documented setting for unprivileged namespaces. The engine refuses to start without them:
+          # https://documentation.ubuntu.com/release-notes/24.04/
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          {
+            echo "V3_ENGINE_ARCHIVE=$RUNNER_TEMP/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            echo "V3_ENGINE_MODEL=$RUNNER_TEMP/model-inputs/inputs/SmolLM2-135M-Instruct-Q8_0.gguf"
+          } >> "$GITHUB_ENV"
       - name: install the program and try the 15 paths
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"

@@ -16,7 +16,7 @@
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
     <script src="./elastos-theme.js"></script>
     <link rel="stylesheet" href="./elastos-ui.css" />
-    <link rel="stylesheet" href="./style.css?v=home-app-panel-20261222a" />
+    <link rel="stylesheet" href="./style.css?v=home-app-panel-20261223a" />
     <link rel="stylesheet" href="./wallet-signin.css?v=wallet-signin-2" />
     <link rel="stylesheet" href="./wallet-signin-connection.css" />
   </head>
@@ -216,6 +216,16 @@
         <button class="home-prompt-button home-prompt-button-secondary" id="transaction-cancel" autofocus>Cancel</button>
         <button class="home-prompt-button" id="transaction-confirm">Confirm</button>
       </dialog>
+      <dialog id="home-web-access" class="home-prompt-card" aria-labelledby="home-web-access-title" aria-describedby="home-web-access-copy home-web-access-hosts home-web-access-note">
+        <h1 id="home-web-access-title">Allow web access?</h1>
+        <p id="home-web-access-copy"></p>
+        <ul id="home-web-access-hosts"></ul>
+        <p id="home-web-access-note">Your passkey confirms it. An owner can change this in System &gt; Models &gt; Web access.</p>
+        <div class="home-prompt-actions">
+          <button class="home-prompt-button home-prompt-button-secondary" id="home-web-access-cancel" type="button" autofocus>Cancel</button>
+          <button class="home-prompt-button" id="home-web-access-allow" type="button">Allow with passkey</button>
+        </div>
+      </dialog>
       <section
         id="home-link-prompt"
         class="home-prompt"
@@ -266,6 +276,6 @@
       <p id="home-v2-frame-status" role="status"></p>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-frame-press-documents-submit-choice-picker-media-3"></script>
+    <script type="module" src="./home-shell-host.js?v=home-frame-press-documents-submit-choice-picker-media-4"></script>
   </body>
 </html>
