@@ -533,7 +533,7 @@ async fn start_object(root: &Path, identity: &AdmittedIdentity, registry: &Provi
 mod tests {
     use super::*;
     use crate::server_infra::managed_tests::{sign_probe_as, start_install, HOME, LIMIT, RUNTIME};
-    use elastos_server::host_lock::active_host_process;
+    use elastos_server::{host_lock::active_host_process, local_apps};
     use std::num::NonZeroU64;
 
     fn pair() -> (Links, Links) {
