@@ -139,7 +139,7 @@
    "fn": "build_component"
   },
   {
-   "check": "CC-2",
+   "check": "CC-1",
    "file": "elastos/crates/elastos-server/src/dev_loader.rs",
    "fn": "dev_loader_router"
   },

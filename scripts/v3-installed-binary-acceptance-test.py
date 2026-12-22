@@ -66,7 +66,7 @@ class TableTest(unittest.TestCase):
         self.assertEqual(len({row["path"] for row in rows.values()}), 12)
         self.assertEqual({(row["state"], row["ran"], row["test"]) for row in rows.values()},
                          {("NOT CONNECTED", False, "none")})
-        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["passed"], [])
         self.assertIn("0 of the 0 checks tried", done.stdout)
         self.assertIn("no acceptance test is plugged in", self.private.read_text())
         self.assertEqual(self.table({}, "--require-all")[0].returncode, 1)
@@ -78,8 +78,9 @@ class TableTest(unittest.TestCase):
             "path-06-a.py": USE + 'with Case("ID-1") as c:\n with c.check("ID-1"): assert False, "wrong name"\n'})
         self.assertEqual({check: rows[check]["state"] for check in ("CC-4", "PAID-1", "ID-1")},
                          {"CC-4": "PASS", "PAID-1": "NOT CONNECTED", "ID-1": "FAIL"}, self.private.read_text())
-        self.assertEqual((result["closed"], result["commit"]), (["CC-4"], "c" * 40))
+        self.assertEqual((result["passed"], result["commit"]), (["CC-4"], "c" * 40))
         self.assertIn("1 of the 3 checks tried", done.stdout)
+        self.assertRegex(done.stdout, r"CC-4 .* PASS on (Mac|Linux) ")  # one system never shows a plain PASS
         # The repository is public: what a test saw stays out of everything but the private file.
         public = done.stdout + done.stderr + "".join(path.read_text() for path in (self.root / "out").iterdir())
         for seen in ("it stopped", "no gate", "wrong name"):
@@ -106,7 +107,7 @@ class TableTest(unittest.TestCase):
         for name, text in broken.items():
             with self.subTest(name):
                 state, private, result, done = self.one(text, "--require-all")
-                self.assertEqual((state, result["closed"], done.returncode), ("NO RESULT", [], 1), private)
+                self.assertEqual((state, result["passed"], done.returncode), ("NO RESULT", [], 1), private)
 
     def test_a_pass_needs_the_installed_program(self):
         for name, text in {
@@ -115,10 +116,11 @@ class TableTest(unittest.TestCase):
                 "installed, never used": CHECK + 'install(c); proven("fine")\n',
                 "used outside the check": USE + 'with Case("CC-4") as c:\n install(c).run("version")\n'
                                                 ' with c.check("CC-4") as proven: proven("fine")\n',
+                "another program too": RAN + 'install(c, "other").run("version"); proven("fine")\n',
                 "another program": RAN.replace("install(c)", 'install(c, "other")') + 'proven("fine")\n'}.items():
             with self.subTest(name):
                 state, private, result, _ = self.one(text)
-                self.assertEqual((state, result["closed"]), ("NO RESULT", []), private)
+                self.assertEqual((state, result["passed"]), ("NO RESULT", []), private)
         self.assertEqual(self.one(RAN + 'proven("fine")\n')[0], "PASS")
 
     def test_an_error_after_the_proof_takes_the_pass_away(self):
@@ -127,6 +129,9 @@ class TableTest(unittest.TestCase):
                              ('raise NotConnected("late")', "NOT CONNECTED")):
             with self.subTest(error):
                 self.assertEqual(self.one(RAN + f'proven("fine")\n  {error}\n')[0], state)
+        # The same after the check has ended, for example a last look that the app really stopped.
+        self.assertEqual(self.one(RAN + 'proven("fine")\n assert False, "still running"\n')[0], "FAIL")
+        self.assertEqual(self.one(RAN + 'proven("fine")\n raise TimeoutError("late")\n')[0], "NO RESULT")
 
     def test_python_without_assertions_cannot_pass(self):
         text = RAN + 'assert False, "wrong"\n  proven("fine")\n'
@@ -151,14 +156,14 @@ class TableTest(unittest.TestCase):
 
     def test_given_programs_name_no_commit_and_close_nothing(self):
         state, _, result, done = self.one(RAN + 'proven("fine")\n', "--require-all", extra={"V3_BUILT": "0"})
-        self.assertEqual((state, result["closed"], done.returncode), ("PASS", [], 1))
+        self.assertEqual((state, result["passed"], done.returncode), ("PASS", [], 1))
         self.assertTrue(result["commit"].startswith("unknown"))
         self.assertIn("Commit unknown", done.stdout)
 
     def test_a_program_that_changes_during_the_run_closes_nothing(self):
         state, _, result, _ = self.one(
             RAN + 'Path(os.environ["V3_BIN"], "elastos").write_text("new")\n  proven("fine")\n')
-        self.assertEqual((state, result["closed"]), ("NO RESULT", []))
+        self.assertEqual((state, result["passed"]), ("NO RESULT", []))
 
     def test_the_commit_is_read_from_the_tree(self):
         tree = self.root / "tree"
@@ -172,7 +177,8 @@ class TableTest(unittest.TestCase):
         git("commit", "-qm", "one")
         self.assertEqual(self.one("pass\n")[2]["commit"], git("rev-parse", "HEAD"))
         (tree / "a").write_text("2")
-        self.assertEqual(self.one("pass\n")[2]["commit"], git("rev-parse", "HEAD") + "-dirty")
+        _, _, result, _ = self.one(RAN + 'proven("fine")\n')
+        self.assertEqual((result["commit"], result["passed"]), (git("rev-parse", "HEAD") + "-dirty", []))
 
     def test_a_hanging_test_is_no_result_and_leaves_nothing_running(self):
         state, private, _, _ = self.one(RAN + '''proven("fine")
@@ -187,6 +193,46 @@ class TableTest(unittest.TestCase):
         self.assertIn("the runner stopped this test", private)
         table = subprocess.run(["ps", "-axwwo", "command="], capture_output=True, text=True).stdout
         self.assertNotIn("home/left-running", "\n".join(row for row in table.splitlines() if self.root.name in row))
+
+    def test_a_program_whose_command_names_nothing_is_stopped_too(self):
+        state, _, _, _ = self.one(RAN + """proven("fine")
+  left = subprocess.Popen(["/bin/sleep", "4321"], start_new_session=True)
+  (Path(os.environ["V3_WORK"]) / "sessions").write_text(str(left.pid))
+  Path(os.environ["V3_BIN"], "left").write_text(str(left.pid))
+""")
+        self.assertEqual(state, "PASS")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "left").read_text()), 0)
+
+    def combine(self, *results, options=()):
+        paths = []
+        for number, (platform, states, changes) in enumerate(results):
+            paths.append(self.root / f"result-{number}.json")
+            paths[-1].write_text(json.dumps(dict({"commit": "c" * 40, "platform": platform, "rows": [
+                {"check": check, "state": state or "NOT CONNECTED", "ran": state is not None}
+                for check, state in states.items()]}, **changes)))
+        done = subprocess.run([sys.executable, str(RUN.with_name("combine.py")), *map(str, paths), "--out",
+                               str(self.root / "both.json"), *options], capture_output=True, text=True)
+        rows = {row["check"]: row["state"] for row in json.loads((self.root / "both.json").read_text())["rows"]} \
+            if not done.returncode else {}
+        return done, rows
+
+    def test_a_check_closes_only_when_both_systems_pass(self):
+        mac = {"A": "PASS", "B": "PASS", "C": "PASS", "D": "PASS", "E": None, "F": None}
+        linux = {"A": "PASS", "B": "FAIL", "C": "NO RESULT", "D": None, "E": "PASS", "F": None}
+        done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-x86_64", linux, {}))
+        self.assertEqual(rows, {"A": "PASS", "B": "FAIL", "C": "NO RESULT", "D": "NO RESULT", "E": "NO RESULT",
+                                "F": "NOT CONNECTED"})
+        self.assertIn("1 of 6 checks are closed", done.stdout)
+        self.assertEqual(self.combine(("Darwin-arm64", {"A": "PASS"}, {}))[1], {"A": "NO RESULT"})
+        self.assertEqual(self.combine(("Darwin-arm64", {"A": "PASS"}, {}), ("Linux-x86_64", {"A": "PASS"}, {}),
+                                      ("Linux-aarch64", {"A": "FAIL"}, {}))[1], {"A": "FAIL"})
+        for change in ({"commit": "d" * 40}, {"commit": "unknown (programs given with --bin)"}):
+            self.assertIn("refused", self.combine(("Darwin-arm64", {"A": "PASS"}, change),
+                                                  ("Linux-x86_64", {"A": "PASS"}, {}))[0].stderr)
+        dirty = {"commit": "c" * 40 + "-dirty"}
+        self.assertIn("refused", self.combine(("Darwin-arm64", {"A": "PASS"}, dirty),
+                                              ("Linux-x86_64", {"A": "PASS"}, dirty))[0].stderr)
 
     def test_the_private_file_is_refused_in_ci(self):
         done = subprocess.run([sys.executable, str(RUN), "--out", str(self.root / "out"), "--private", "x"],

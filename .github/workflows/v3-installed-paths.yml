@@ -4,6 +4,9 @@ name: v3 checks in the installed program
 # the v3 wiring map (scripts/v3-installed-binary-acceptance.sh). The table is the
 # answer to "which v3 checks really work"; unit tests cannot say that.
 #
+# This is the Linux half. A check is closed only when it passes here and on a Mac
+# for the same commit: scripts/v3-acceptance/combine.py puts both together.
+#
 # It reports and blocks nothing: it is not a required check and no pull request
 # waits for it. When every path is connected, add --require-all below and move
 # the job into ci.yml's required list.
@@ -37,7 +40,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.sha }}
+          # The branch itself, not its trial merge, so that the result names the commit the Mac run names.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:

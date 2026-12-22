@@ -73,13 +73,13 @@ class Case:
     """Collects one result for each check of a path and prints the lines the runner reads."""
 
     def __init__(self, *checks):
-        self.open, self.homes, self.current = list(checks), [], None
+        self.open, self.homes, self.current, self.rows = list(checks), [], None, {}
         signal.signal(signal.SIGTERM, lambda *_: sys.exit("the runner stopped this test"))  # homes still stop
 
     def say(self, check, state, reason):
         if check in self.open:
             self.open.remove(check)
-            print(f"RESULT\t{check}\t{state}\t{one_line(reason)}", flush=True)
+            self.rows[check] = (state, one_line(reason))
 
     def used(self, digest, what):
         """Record that an installed program did something, and which one. Without this a PASS does not count."""
@@ -113,10 +113,14 @@ class Case:
     def __exit__(self, kind, error, _trace):
         for home in self.homes:
             home.stop()
+        # An error outside the checks, such as a last look at the end, takes every PASS of this file back.
         state = "FAIL" if kind and issubclass(kind, AssertionError) else "NO RESULT"
+        why = f"the test stopped outside a check: {kind.__name__}: {error}" if kind else "the test said nothing"
         for check in list(self.open):
-            self.say(check, state, f"the test stopped before this check: {kind.__name__}: {error}" if kind
-                     else "the test said nothing about this check")
+            self.say(check, state, why)
+        for check, (found, reason) in self.rows.items():
+            found, reason = (state, one_line(why)) if kind and found == "PASS" else (found, reason)
+            print(f"RESULT\t{check}\t{found}\t{reason}", flush=True)
         return kind is None or issubclass(kind, Exception)
 
     def home(self, name="home"):
@@ -286,6 +290,8 @@ class Home:
             self.process = subprocess.Popen([str(self.elastos), *map(str, arguments)], stdout=log, stderr=log,
                                             env=dict(self.env, **(env or {})), cwd=self.folder,
                                             start_new_session=True)
+        with (Path(os.environ["V3_WORK"]) / "sessions").open("a") as sessions:  # what the runner must stop
+            sessions.write(f"{self.process.pid}\n")
         deadline = time.monotonic() + LIMIT
         while time.monotonic() < deadline:
             assert self.process.poll() is None, f"Home stopped while starting: {self.last_log()}"
@@ -452,10 +458,13 @@ class Home:
             self.trust_publisher(signed, name)
         return self.stage(bundle, out)
 
-    def refused(self, bundle, signature, *codes):
-        """Prove that Home itself refuses this app at install, for one of these reasons (its refusal codes)."""
+    def refused(self, bundle, signature, *codes, at_launch=False):
+        """Prove that Home itself refuses this app, for one of these reasons (its refusal codes)."""
         accepted, why = self.stage(bundle, signature)
-        assert not accepted, f"an app that must be refused ({' or '.join(codes)}) was installed"
+        if accepted and at_launch:  # some conditions are only checked when the app starts
+            answer = self.launch(why)
+            accepted, why = answer.status == 200, str(answer)
+        assert not accepted, f"an app that must be refused ({' or '.join(codes)}) was let in"
         found = re.findall(r"\bbundle_[a-z_]+\b", why)
         assert set(found) & set(codes), f"refused, but not for {' or '.join(codes)}: {why}"
 

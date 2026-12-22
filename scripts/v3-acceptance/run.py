@@ -4,8 +4,15 @@
 Every check below always gets exactly one row. A test file that is missing, that says nothing about a
 check, that stops, or that hangs can never turn into a PASS.
 
+The runner cannot judge whether a test asks the right question, or enough of them: a PASS says that the test
+in that path file passes, and review of that file says what this proves. So the shared path files say PASS
+only where they cover the whole check; elsewhere the check's owner brings the test.
+
 A PASS also needs a trace that the installed program itself was used for that check, and the program that
 was installed must be the one that was built.
+
+One run speaks for one system only. A check is closed when it passes on macOS and on Linux, for the same
+commit: scripts/v3-acceptance/combine.py puts the two results together.
 
 This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
 test saw goes only to the file named by --private, which CI may not use.
@@ -58,11 +65,23 @@ def test_files(number, folder, tree):
 
 
 def processes(work):
-    """The processes that belong to this test: its folder is in their command line."""
-    rows = subprocess.run(["ps", "-axwwo", "pid=,command="], capture_output=True, text=True).stdout.splitlines()
+    """The processes that belong to this test: its folder is in their command line, or they run in a session
+    that the test started. Linux starts a helper from an open file, so its command line may name nothing."""
     marks = {str(work) + "/", str(work.resolve()) + "/"}
-    return [int(row.split(None, 1)[0]) for row in rows
-            if any(mark in row for mark in marks) and int(row.split(None, 1)[0]) != os.getpid()]
+    started = work / "sessions"
+    sessions = {int(line) for line in started.read_text().split()} if started.is_file() else set()
+    found = []
+    for row in subprocess.run(["ps", "-axwwo", "pid=,uid=,command="], capture_output=True,
+                              text=True).stdout.splitlines():
+        pid, user, command = row.split(None, 2)
+        if int(user) != os.getuid() or int(pid) == os.getpid():
+            continue
+        try:
+            if any(mark in command for mark in marks) or os.getsid(int(pid)) in sessions:
+                found.append(int(pid))
+        except OSError:
+            pass  # it has ended
+    return found
 
 
 def sweep(work):
@@ -86,8 +105,10 @@ def program_was_used(check, work, expected):
     programs = {line[1] for line in lines if line[0] == check}
     if not programs:
         return "the installed program was not used for this check"
+    if programs != {expected} and check != "UPG-1":  # an update starts from another release
+        return "a program other than the one that was built was used for this check"
     if expected not in programs:
-        return "the installed program is not the one that was built"
+        return "the built program was not used for this check"
     return None
 
 
@@ -220,12 +241,16 @@ def main():
     count = {state: sum(row["state"] == state for row in ran) for state in STATES}
     result = {"schema": "elastos.v3-acceptance/v1", "commit": commit,
               "program_sha256": expected, "platform": f"{os.uname().sysname}-{os.uname().machine}",
-              "count": count, "closed": sorted(
-                  row["check"] for row in rows if row["state"] == "PASS" and not commit.startswith("unknown")), "rows": rows}
+              "count": count, "passed": sorted(
+                  row["check"] for row in rows if row["state"] == "PASS"
+                  and not commit.startswith("unknown") and not commit.endswith("-dirty")), "rows": rows}
     (options.out / "v3-acceptance.json").write_text(json.dumps(result, indent=2) + "\n")
     lines = [f"{'check':<10} {'path':<38} {'state':<14} reason"]
-    lines += [f"{row['check']:<10} {row['path']:>2} {row['title']:<35} {row['state']:<14} {row['reason']}" for row in rows]
-    lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program; {count['FAIL']} fail, "
+    system = {"Darwin": "Mac"}.get(os.uname().sysname, os.uname().sysname)
+    shown = {row["check"]: f"PASS on {system}" if row["state"] == "PASS" else row["state"] for row in rows}
+    lines += [f"{row['check']:<10} {row['path']:>2} {row['title']:<35} {shown[row['check']]:<14} {row['reason']}"
+              for row in rows]
+    lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program on {system}; {count['FAIL']} fail, "
                  f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "
                  + (commit if commit.startswith("unknown") else commit[:12] + commit[40:]) + ".")
     (options.out / "v3-acceptance.txt").write_text("\n".join(lines) + "\n")
@@ -238,10 +263,10 @@ def main():
     if summary:
         with open(summary, "a") as page:
             page.write("### v3 checks in the installed program\n\n| check | path | state | reason |\n|---|---|---|---|\n")
-            page.writelines(f"| {row['check']} | {row['path']} {row['title']} | {row['state']} | "
+            page.writelines(f"| {row['check']} | {row['path']} {row['title']} | {shown[row['check']]} | "
                             f"{row['reason'].replace('|', '/')} |\n" for row in rows)
     wanted = [row for row in rows if row["path"] in chosen]
-    return 1 if options.require_all and len(result["closed"]) < len(wanted) else 0
+    return 1 if options.require_all and len(result["passed"]) < len(wanted) else 0
 
 
 if __name__ == "__main__":

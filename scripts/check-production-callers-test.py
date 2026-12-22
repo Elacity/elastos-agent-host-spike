@@ -21,10 +21,10 @@ FILES = {
         mod live;
         #[cfg(unix)]
         mod system { pub fn unix() {} }
-        fn main() { live::start(); server::api::serve(); system::unix(); lib_a::used(); let w = "worker-bin"; }
+        fn main() { live::start(); server::api::serve(); system::unix(); lib_a::used(); }
     ''',
     SERVER + "src/lib.rs": "pub mod api;\npub mod store;\n",
-    SERVER + "src/live.rs": "use server::store::{self as kept, Vault};\npub fn start() { Vault::open().lock(); kept::sweep(); }\n",
+    SERVER + "src/live.rs": "use server::store::{self as kept, Vault};\npub fn start() { Vault::open().lock(); kept::sweep(); let w = \"worker-bin\"; }\n",
     SERVER + "src/api.rs": "pub fn serve() { helper() }\nfn helper() {}\n#[cfg(test)]\nmod tests { fn t() { super::serve() } }\n",
     SERVER + "src/store.rs": '''
         pub struct Vault;
@@ -111,8 +111,8 @@ class CallersTest(unittest.TestCase):
         self.write("components.json", '{"external": {}}')
         self.caught("entry-point: worker-bin: V3-2: not in components.json")
         self.write("components.json", FILES["components.json"])
-        self.plant(SERVER + "src/main.rs", '"worker-bin"', '"other"')
-        self.caught("the shipped program never names it")
+        self.plant(SERVER + "src/live.rs", '"worker-bin"', '"other"')
+        self.caught("start does not name this program")
 
     def test_a_program_is_not_connected_by_its_name_alone(self):
         config = json.loads(FILES[callers.CONFIG])
@@ -148,6 +148,12 @@ class CallersTest(unittest.TestCase):
             with self.subTest(planted):
                 self.write(SERVER + "src/store.rs", FILES[SERVER + "src/store.rs"] + planted)
                 self.caught(rule)
+
+    def test_an_entry_point_cannot_be_replaced_by_a_copy_of_another(self):
+        one, two = ({"check": "V3-1", "file": SERVER + "src/store.rs", "fn": name} for name in ("sweep", "wipe"))
+        before = {"entry_points": [one, two], "v3_files": [], "shipped": []}
+        self.assertEqual(list(callers.weaker(self.root, before, before)), [])
+        self.assertEqual(len(list(callers.weaker(self.root, before, dict(before, entry_points=[one, one])))), 1)
 
     def test_an_entry_point_behind_an_off_feature_is_caught(self):
         config = json.loads(FILES[callers.CONFIG])

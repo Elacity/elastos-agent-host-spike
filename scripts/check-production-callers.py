@@ -24,10 +24,13 @@ may only shrink: a listed case that is fixed must be removed, and `--base REF` r
   check-production-callers.py --why FILE:FN  how main reaches a function
   check-production-callers.py --entry-points only the v3 entry points, as a table
 
-The graph is read by name, not by the compiler. `x.lock()` counts for every reachable type that has a
-`lock`, because the type of x is not known here. So CONNECTED means "no proof that it is cut off", and
-never that a check works: it can miss dead code, but does not invent it. A call that exists and never
-runs is not seen either. Only scripts/v3-installed-binary-acceptance.sh closes a check.
+Limits, on purpose. The graph is read by name, not by the compiler, so CONNECTED means "no proof that it is
+cut off" and never that a check works. It cannot know the type of x in `x.lock()`, follow a value, or decide
+a condition such as `cfg!(test) && ready`; a function that is only named (`let _f: fn() = idle;`) can look
+called; and it does not see a call that exists and never runs. Answering those needs the compiler or a trace
+of the running program. It finds what was forgotten, not what was hidden on purpose: a change of the config
+or of the allow-list is for the reviewer to read. Only scripts/v3-installed-binary-acceptance.sh, passed on
+macOS and Linux, closes a check.
 """
 import argparse
 import json
@@ -899,8 +902,6 @@ def analyse(root, config):
         why = None
         if "binary" in entry:
             name = entry["binary"]
-            named = any(f'"{name}"' in literal or f"/{name}" in literal
-                        for item in live for literal in source.strings.get(item, ()))
             starter = entry.get("started_by") or {}
             if name not in components.get("external", {}):
                 why = "not in components.json, so no Home installs it"
@@ -908,8 +909,9 @@ def analyse(root, config):
                 why = "no function that starts it is named in the config (started_by)"
             elif not any(item in live for item in index.get((starter["file"], starter["fn"]), ())):
                 why = f"{starter['fn']}, which starts it, is not reached from main"
-            elif not named:
-                why = "the shipped program never names it, so nothing starts it"
+            elif not any(f'"{name}"' in literal or f"/{name}" in literal
+                         for item in index[(starter["file"], starter["fn"])] for literal in source.strings.get(item, ())):
+                why = f"{starter['fn']} does not name this program, so it is not what starts it"
         else:
             name = entry["fn"]
             items = index.get((entry["file"], name))
@@ -959,7 +961,8 @@ def base_files(root, ref):
 def weaker(root, before, config):
     """Where the config checks less than it did. Adding checks is always fine."""
     def count(entries, check):
-        return sum(entry["check"] == check for entry in entries)
+        return len({(entry.get("file"), entry.get("fn"), entry.get("binary"))
+                    for entry in entries if entry["check"] == check})
     for check in sorted({entry["check"] for entry in before["entry_points"]}):
         if count(config["entry_points"], check) < count(before["entry_points"], check):
             yield f"{CONFIG}: {check} has fewer entry points than before; rename one, never drop one"

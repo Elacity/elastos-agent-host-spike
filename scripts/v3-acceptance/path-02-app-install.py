@@ -31,7 +31,7 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
                     let body = body.collect().await;
                     match trailer.await {
                         Err(error) => format!("answer refused: {error:?}"),
-                        Ok(()) => format!("service answered {}: {}", status.status, String::from_utf8_lossy(&body)),
+                        Ok(()) => format!("service answered {} {}", status.status, String::from_utf8_lossy(&body)),
                     }
                 }
             },
@@ -53,6 +53,13 @@ def copy(bundle, name):
     return folder
 
 
+def app_that_needs(home, bundle, name, part):
+    """The app again under another name, signed, with one part it needs."""
+    folder = copy(bundle, name)
+    edit_manifest(folder, name=name, requires=[dict(part, kind="capsule")])
+    return folder, home.sign(folder)[1]
+
+
 with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     home = case.home().install().start()
     home.enrol()
@@ -68,8 +75,25 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         home.refused(changed, signature, "bundle_signature_names_another_cid")
         accepted, cid = home.stage(bundle, signature)
         assert accepted and cid == signed["cid"], f"the signed app was refused: {cid}"
-        proven("a signed app installs after the owner approves its publisher; an unapproved publisher and "
-               "a changed file are refused")
+        launched = home.launch(cid)
+        assert launched.status == 200, f"the installed app does not start: {launched}"
+        home.frame(launched.json["id"], "Starter")
+        # The parts an app needs are named by their exact content.
+        edit_manifest(copy(bundle, "absent-2"), name="absent-2")
+        absent = home.sign(home.folder / "absent-2/bundle")[0]["cid"]
+        folder, seal = app_that_needs(home, bundle, "needs-part", dict(name="notes-demo", cid=cid))
+        accepted, whole = home.stage(folder, seal)
+        assert accepted, f"an app whose part is installed was refused: {whole}"
+        launched = home.launch(whole)
+        assert launched.status == 200, f"an app whose part is installed does not start: {launched}"
+        home.frame(launched.json["id"], "Starter")
+        for name, part, code in (
+                ("needs-absent", dict(name="absent-2", cid=absent), "bundle_missing"),
+                ("needs-other-name", dict(name="another-app", cid=cid), "bundle_requirement_mismatch"),
+                ("needs-unpinned", dict(name="notes-demo"), "bundle_requirement_unpinned")):
+            home.refused(*app_that_needs(home, bundle, name, part), code, at_launch=True)
+        proven("only a signed, unchanged app of an approved publisher installs and starts, and the parts it needs "
+               "must be there under their exact content and name")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")
@@ -98,24 +122,16 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         launched = home.launch(cid)
         assert launched.status == 200, f"the app does not start: {launched}"
         screen = home.settle(launched.json["id"], ("refused", "answered"))
-        # The answer itself: get_did returns the identity, and an error answer has none.
-        assert "service answered" in screen and re.search(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", screen), \
+        answer = re.search(r"service answered ok (\{.*\})", screen)
+        data = json.loads(answer.group(1)) if answer else {}
+        found = str(data.get("data", data).get("did"))
+        assert re.fullmatch(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", found), \
             f"the app got no identity from the service by its localhost:// name: {screen}"
-        proven("an app called a local service by its localhost://did name and got its answer")
+        raise NotConnected("the call works; the NS-1 owner adds the old names and the refusals here")
 
-    with case.check("KIT-2") as proven:
+    with case.check("KIT-2"):
         if not (bundle / "record.json").exists() and b"elastos.module.v1" not in \
                 (bundle / "notes-demo.component.wasm").read_bytes():
             raise NotConnected("the built and signed app carries no module record, so Home has none to check")
-        forged = copy(bundle, "forged")
-        record = forged / "record.json"
-        if not record.exists():
-            raise NotConnected("the record is inside the program file; the KIT-2 owner adds the forged case here")
-        content = json.loads(record.read_text())
-        content["signature"] = "00" * 64
-        record.chmod(0o644)
-        record.write_text(json.dumps(content))
-        # Sign as usual: only the record is wrong, so only the record may be the reason. The KIT-2 owner adds the
-        # code for a wrong record signature here.
-        home.refused(forged, home.sign(forged)[1], "bundle_record_creator_mismatch", "bundle_record_unparsed")
-        proven("an app with a forged module record is refused because of that record")
+        raise NotConnected("the app carries a module record; the KIT-2 owner adds a good one that installs and one "
+                           "whose signature is wrong and is refused for exactly that")
