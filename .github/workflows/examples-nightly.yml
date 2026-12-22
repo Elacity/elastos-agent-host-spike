@@ -160,5 +160,5 @@ jobs:
         run: |
           program="$RUNNER_TEMP/target/x86_64-unknown-linux-musl/release/elastos"
           file "$program" | grep -E 'static(ally|-pie) linked'
-          # Without the option once `capsule build` can put a record inside an app.
+          # Remove with #2403: the option accepts one untried case, an app whose inner record was changed.
           python3 scripts/v3-acceptance/app_journey.py --inner-record-may-be-missing "$program"

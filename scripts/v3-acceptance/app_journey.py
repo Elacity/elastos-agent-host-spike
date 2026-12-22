@@ -8,7 +8,7 @@ second round after a change. path-11 runs the same steps beside an installed Hom
 
 It copies the program to an empty folder with its own HOME outside any checkout, and exits 1 unless all of it was tried and works.
 --inner-record-may-be-missing accepts one untried case, an app whose built-in record was changed; it still says
-INCOMPLETE, never PASS. Remove the option when `capsule build` can put a record inside an app.
+INCOMPLETE, never PASS. Remove the option with #2403, which lets `capsule build` put a record inside an app.
 The machine needs Rust with the wasm32-unknown-unknown target. Standard library only.
 """
 import base64
@@ -73,11 +73,15 @@ class Preview:
             self.process = subprocess.Popen([program.elastos, "capsule", "dev", "--no-open", "--json"], cwd=project,
                                             env=dict(program.env, TMPDIR=str(self.tmp)), stdin=subprocess.DEVNULL,
                                             stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
-        ready, _, _ = select.select([self.process.stdout], [], [], LIMIT)
-        line = self.process.stdout.readline() if ready else b""
-        assert line, f"the preview did not start: {one_line((self.tmp.parent / f'{self.tmp.name}.log').read_text())}"
-        self.said = json.loads(line)
-        self.url = self.said["url"]
+        try:
+            ready, _, _ = select.select([self.process.stdout], [], [], LIMIT)
+            line = self.process.stdout.readline() if ready else b""
+            assert line, f"the preview did not start: {one_line((self.tmp.parent / f'{self.tmp.name}.log').read_text())}"
+            self.said = json.loads(line)
+            self.url = self.said["url"]
+        except BaseException:
+            self.__exit__()  # Python calls it only after a preview that did start
+            raise
         program.used("capsule dev")
 
     def ask(self, path, body=None, **headers):
@@ -109,13 +113,13 @@ class Preview:
         return self.ask(f"/api/dev/frame/{kind}", dict(app=app, revision=revision, action=action, **more),
                         **({"x_elastos_dev_token": token} if token else {}))[0]
 
-    def stop(self):
-        """Ctrl-C: it ends by itself, its address closes, and its temporary store is gone."""
+    def stop(self, how=signal.SIGINT):
+        """Ctrl-C, or a stop request: it ends by itself, its address closes, and its temporary store is gone."""
         port = int(self.url.rsplit(":", 1)[1])
-        self.process.send_signal(signal.SIGINT)
-        assert self.process.wait(60) == 0, f"the preview ended with {self.process.returncode} after Ctrl-C"
+        self.process.send_signal(how)
+        assert self.process.wait(60) == 0, f"the preview ended with {self.process.returncode} after {how.name}"
         with contextlib.closing(socket.socket()) as probe:
-            assert probe.connect_ex(("127.0.0.1", port)), "the preview still answers after Ctrl-C"
+            assert probe.connect_ex(("127.0.0.1", port)), "the preview still answers after its end"
         assert not list(self.tmp.iterdir()), f"the preview left files behind: {list(self.tmp.iterdir())}"
 
     def __enter__(self):
@@ -229,7 +233,7 @@ def change(program, project):
     program.run(project, "capsule", "sign")
     with Preview(program, project) as shown:
         shown.screen("Second version", "Presses: 0")
-        shown.stop()
+        shown.stop(signal.SIGTERM)
 
 
 def record_refusal(program, project, data):
@@ -267,7 +271,12 @@ def record_refusal(program, project, data):
     return True
 
 
-def main(source, record_missing):
+def offline():
+    return os.environ.get("CARGO_NET_OFFLINE") == "true"
+
+
+def with_new_developer(source, journey):
+    """Run journey(program, folder, data) with one program, an empty HOME and no checkout. The seconds it took."""
     began = time.monotonic()
     folder = Path(tempfile.mkdtemp(prefix="elastos-app-journey-")).resolve()
     home, elastos = folder / "home", folder / "elastos"
@@ -276,12 +285,23 @@ def main(source, record_missing):
     real = Path.home()
     env = {key: os.environ[key] for key in ("PATH", "LANG", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN") if key in os.environ}
     # An empty crate cache, as on a new computer, unless this machine may not download.
-    offline = env.get("CARGO_NET_OFFLINE") == "true"
     env.update(HOME=str(home), RUSTUP_AUTO_INSTALL="0", RUSTUP_HOME=os.environ.get("RUSTUP_HOME", f"{real}/.rustup"),
-               CARGO_HOME=os.environ.get("CARGO_HOME", f"{real}/.cargo") if offline else str(folder / "cargo"))
+               CARGO_HOME=os.environ.get("CARGO_HOME", f"{real}/.cargo") if offline() else str(folder / "cargo"))
     data = home / ("Library/Application Support" if sys.platform == "darwin" else ".local/share") / "elastos"
-    program, project = Program(elastos, env), folder / "demo-app"
     try:
+        journey(Program(elastos, env), folder, data)
+        took = time.monotonic() - began
+        assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
+        return took
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def main(source, record_missing):
+    tried = []
+
+    def journey(program, folder, data):
+        project = folder / "demo-app"
         program.run(folder, "capsule", "init", "demo-app")
         built = json.loads(program.run(project, "capsule", "build", "--json"))
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
@@ -289,14 +309,12 @@ def main(source, record_missing):
         refusals(program, project, folder / "someone-else")
         crash(program, project)
         change(program, project)
-        record = record_refusal(program, project, data)
-        took = time.monotonic() - began
-        assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        tried.append(record_refusal(program, project, data))
+
+    took = with_new_developer(source, journey)
     where = f"on {os.uname().sysname} {os.uname().machine}, " + (
-        "with the crates of this machine" if offline else "from an empty crate cache")
-    if not record:
+        "with the crates of this machine" if offline() else "from an empty crate cache")
+    if tried != [True]:
         print(f"app journey INCOMPLETE {where}: this program puts no record inside an app, so an app whose inner record "
               f"was changed was NOT TRIED. Everything else works, in {took:.0f} s")
         return 0 if record_missing else 1

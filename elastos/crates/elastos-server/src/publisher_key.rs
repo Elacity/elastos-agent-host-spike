@@ -713,6 +713,9 @@ pub fn sign_bundle(
     let cid = match record {
         RecordStep::Write(record) => {
             write_module_record(folder, &record).map_err(SignBundleError::Io)?;
+            // The next build may take this file away too.
+            crate::build_list::add(&normalized(folder)?, MODULE_RECORD_FILE, &record)
+                .map_err(SignBundleError::Io)?;
             bundle_cid(folder).map_err(SignBundleError::Walk)?
         }
         RecordStep::Keep | RecordStep::Inside => walked.cid().to_string(),

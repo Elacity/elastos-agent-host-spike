@@ -245,7 +245,10 @@ lacks. `build` writes the app to `dist/bundle` and prints its CID. `sign` makes
 your publisher key the first time, adds a signed record of the program to the
 bundle, and writes `dist/bundle.sig.json`; it prints the CID of the signed app. After a
 change, run `elastos capsule build --replace`, then `sign` and `dev` again.
-Without `--replace`, `build` keeps an existing `dist/bundle`.
+Without `--replace`, `build` keeps an existing `dist/bundle`. A build lists its
+files and their SHA-256 in `dist/bundle.built.json`. `--replace` deletes the
+earlier folder only when it still is exactly that; otherwise it moves the folder
+to `dist/bundle.kept-1` and says so.
 
 `dev` opens the app in your browser until Ctrl-C. It admits the bundle by the
 same checks as an installed Home and trusts only the key that signed on this
