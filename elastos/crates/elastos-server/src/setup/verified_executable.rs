@@ -197,7 +197,7 @@ impl VerifiedExecutable {
     }
 
     /// Digest of the bytes read into this hold, not a later read of the caller path.
-    pub(crate) fn held_content_sha256(&self) -> &str {
+    pub fn held_content_sha256(&self) -> &str {
         &self.content_sha256
     }
 

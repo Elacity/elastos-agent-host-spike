@@ -555,7 +555,8 @@ async fn spawn_allow_listed_provider(
             return Err(provider::bridge::BridgeError::NoPublicRuntimeDid);
         }
     }
-    let authority = binaries::AdmittedProvider::admit(data_dir, component_key)
+    // Admit the program that is about to start, not one an override names.
+    let authority = binaries::AdmittedProvider::admit_path(data_dir, component_key, binary.path())
         .map_err(|err| provider::bridge::BridgeError::Refused(err.to_string()))?
         .ok_or_else(|| {
             provider::bridge::BridgeError::Refused(format!(

@@ -2171,6 +2171,11 @@ fn main() {
 }
 
 pub(super) fn sign_probe(root: &Path, binary: &Path) {
+    sign_probe_as(root, binary, provider_digest(&fs::read(binary).unwrap()));
+}
+
+/// A signed row can name the same bytes in capitals or with SHA-512.
+pub(super) fn sign_probe_as(root: &Path, binary: &Path, checksum: String) {
     use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
     use elastos_server::crypto::{domain_separated_sign, encode_signing_key_did};
     use serde_json::json;
@@ -2181,7 +2186,7 @@ pub(super) fn sign_probe(root: &Path, binary: &Path) {
         serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     let name = binary.file_name().unwrap().to_str().unwrap();
     rows["external"][name]["platforms"][elastos_server::setup::detect_platform()]["checksum"] =
-        provider_digest(&fs::read(binary).unwrap()).into();
+        checksum.into();
     let components = serde_json::to_vec(&rows).unwrap();
     fs::write(manifest, &components).unwrap();
     let runtime = root.join("runtime");

@@ -67,13 +67,16 @@ pub(super) struct HomeStart {
     registry: Arc<ProviderRegistry>,
     // The gateway takes these sessions once the installer hand-over exists.
     _sessions: Arc<SessionRegistry>,
+    identity: AdmittedIdentity,
     localhost: Endpoint,
+    decrypt: Endpoint,
 }
 
 pub(super) enum Prepared {
     Runtime {
         check: Box<InitialCheck>,
         localhost: Endpoint,
+        decrypt: Option<ManagedStartup>,
     },
     Home(HomeStart),
 }
@@ -110,7 +113,7 @@ async fn prepare_runtime(
     for endpoint in [&links.check, &links.localhost, &links.decrypt] {
         Peer::check_pair(local, endpoint.peer)?;
     }
-    let (root, did) = (root.to_owned(), did.to_owned());
+    let (root, did, data) = (root.to_owned(), did.to_owned(), root.to_owned());
     let (check, decrypt) = spawn_blocking(move || {
         let admit = |endpoint| {
             let install = VerifiedInstall {
@@ -127,6 +130,13 @@ async fn prepare_runtime(
         Ok::<_, anyhow::Error>((check, decrypt))
     })
     .await??;
+    // Home's object helper reads this key itself. Home must not open it, so
+    // check it before Home gets an answer and can start that helper.
+    let prepared =
+        spawn_blocking(move || elastos_server::library::prepare_object_helper(&data)).await?;
+    if let Err(error) = prepared {
+        tracing::warn!("Library stays off: {error:#}");
+    }
     let check = check
         .start_check(addr, LocalhostProfile::CheckedHelper)
         .await?;
@@ -135,15 +145,10 @@ async fn prepare_runtime(
         LocalRoots::Ready(_) => tracing::info!("Local app folders verified."),
         LocalRoots::Deferred => tracing::info!("Local app folders wait for the update to finish."),
     }
-    if let Some(decrypt) = decrypt {
-        // Protected reads stay off without this answer. Home still starts.
-        if let Err(error) = spawn_blocking(move || decrypt.serve_decrypt()).await? {
-            tracing::warn!("protected content stays off: {error:#}");
-        }
-    }
     Ok(Prepared::Runtime {
         check: Box::new(check),
         localhost: links.localhost,
+        decrypt,
     })
 }
 
@@ -153,25 +158,14 @@ async fn prepare_home(local: Peer, links: Links, root: &Path, wait: Duration) ->
         .request_check_within(local, LocalhostProfile::CheckedHelper, root, wait)
         .await?;
     let sessions = managed::session_registry(&identity, Arc::new(AuditLog::new())).await;
-    if protected_content_enabled(root) {
-        if let Err(error) = links
-            .decrypt
-            .register_decrypt_provider(local, &registry)
-            .await
-        {
-            tracing::warn!("protected content stays off: {error:#}");
-        }
-    }
-    // Runtime leaves ElastOS unmade while the first check is deferred.
-    if !local_apps::refusal_leaves_elastos_unmade(root) {
-        start_object(root, &identity, &registry).await;
-    }
     Ok(Prepared::Home(HomeStart {
         local,
         root: root.to_owned(),
         registry,
         _sessions: sessions,
+        identity,
         localhost: links.localhost,
+        decrypt: links.decrypt,
     }))
 }
 
@@ -213,7 +207,19 @@ impl Prepared {
     /// host guard back and keeps it while Home is up, also after a refusal.
     pub(super) async fn run(self) -> Result<Option<FileLock>> {
         match self {
-            Self::Runtime { check, localhost } => {
+            Self::Runtime {
+                check,
+                localhost,
+                decrypt,
+            } => {
+                if let Some(decrypt) = decrypt {
+                    // Protected reads stay off without this answer.
+                    spawn_blocking(move || {
+                        if let Err(error) = decrypt.serve_decrypt() {
+                            tracing::warn!("protected content stays off: {error:#}");
+                        }
+                    });
+                }
                 let (host, outcome) = check.serve_localhost(localhost).await?;
                 if let Err(error) = outcome {
                     tracing::warn!("local apps stay off: {error:#}");
@@ -221,24 +227,55 @@ impl Prepared {
                 Ok(Some(host))
             }
             Self::Home(home) => {
-                home.localhost
-                    .follow_profile(
-                        home.local,
-                        &home.root,
-                        &home.registry,
-                        LocalhostProfile::CheckedHelper,
-                    )
-                    .await?;
+                let HomeStart {
+                    local,
+                    root,
+                    registry,
+                    _sessions,
+                    identity,
+                    localhost,
+                    decrypt,
+                } = home;
+                // Runtime waits only briefly for Home to take the local files,
+                // so a slow optional helper must not delay that answer.
+                let files = localhost.follow_profile(
+                    local,
+                    &root,
+                    &registry,
+                    LocalhostProfile::CheckedHelper,
+                );
+                let helpers = start_helpers(decrypt, local, &root, &identity, &registry);
+                let (files, ()) = tokio::join!(files, helpers);
+                files?;
                 Ok(None)
             }
         }
     }
 }
 
+/// Home starts without these. Their requests stay refused until they are up.
+async fn start_helpers(
+    decrypt: Endpoint,
+    local: Peer,
+    root: &Path,
+    identity: &AdmittedIdentity,
+    registry: &Arc<ProviderRegistry>,
+) {
+    if protected_content_enabled(root) {
+        if let Err(error) = decrypt.register_decrypt_provider(local, registry).await {
+            tracing::warn!("protected content stays off: {error:#}");
+        }
+    }
+    // Runtime leaves ElastOS unmade while the first check is deferred.
+    if !local_apps::refusal_leaves_elastos_unmade(root) {
+        start_object(root, identity, registry).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_infra::managed_tests::{start_install, HOME, RUNTIME};
+    use crate::server_infra::managed_tests::{sign_probe_as, start_install, HOME, LIMIT, RUNTIME};
     use elastos_runtime::session::SessionType;
     use elastos_server::host_lock::active_host_process;
     use std::{num::NonZeroU64, os::unix::net::UnixStream};
@@ -426,16 +463,152 @@ mod tests {
             );
             claim.shutdown().await.unwrap();
         };
-        let (guard, followed, ()) =
-            tokio::time::timeout(crate::server_infra::managed_tests::LIMIT, async {
-                tokio::join!(authority.run(), peer.run(), session)
-            })
-            .await
-            .unwrap();
+        let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(authority.run(), peer.run(), session)
+        })
+        .await
+        .unwrap();
         assert!(followed.unwrap().is_none());
         let guard = guard.unwrap().unwrap();
         assert!(active_host_process(root).unwrap().is_some());
         drop(guard);
         assert!(active_host_process(root).unwrap().is_none());
+    }
+
+    /// Start both halves, read the Runtime's file through Home and stop. The
+    /// change runs on Home's streams and on its data folder before the start.
+    async fn read_through_home(
+        sign: impl Fn(&Path, &Path),
+        change: impl FnOnce(&mut Links, &Path),
+        prepared: impl FnOnce(),
+        ready: impl FnOnce(),
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let home_root = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let did = start_install(root);
+        sign(root, &root.join("bin/localhost-provider"));
+        let install = VerifiedInstall {
+            id: RUNTIME.install,
+            root,
+            did: &did,
+        };
+        let (runtime, mut home) = pair();
+        change(&mut home, home_root.path());
+        let (authority, peer) = tokio::join!(
+            prepare(
+                Some((RUNTIME, runtime)),
+                Some(install),
+                root,
+                "fixture",
+                WAIT
+            ),
+            prepare(Some((HOME, home)), None, home_root.path(), "fixture", WAIT)
+        );
+        prepared();
+        let peer = peer.unwrap();
+        let Prepared::Home(home) = &peer else {
+            panic!("expected Home");
+        };
+        let registry = home.registry.clone();
+        let read = async {
+            #[cfg(target_os = "linux")]
+            crate::server_infra::managed_tests::record_parent(root).await;
+            assert_eq!(
+                local_apps::await_local_apps_decision(home_root.path()).await,
+                None
+            );
+            let claim = registry.get("localhost").await.unwrap();
+            let request = serde_json::json!({"op":"read", "path":"localhost://Public/original"});
+            let answer = claim.send_raw(&request).await.unwrap();
+            assert_eq!(
+                answer["data"]["content"],
+                serde_json::json!(b"original bytes")
+            );
+            ready();
+            claim.shutdown().await.unwrap();
+        };
+        let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(authority.unwrap().run(), peer.run(), read)
+        })
+        .await
+        .unwrap();
+        assert!(guard.unwrap().is_some());
+        followed.unwrap();
+    }
+
+    #[tokio::test]
+    async fn launcher_accepts_every_form_of_a_signed_helper_digest() {
+        use sha2::Digest;
+        let capitals = |root: &Path, helper: &Path| {
+            let digest = sha2::Sha256::digest(std::fs::read(helper).unwrap());
+            sign_probe_as(root, helper, format!("sha256:{digest:X}"));
+        };
+        let sha512 = |root: &Path, helper: &Path| {
+            let digest = sha2::Sha512::digest(std::fs::read(helper).unwrap());
+            sign_probe_as(root, helper, format!("sha512:{digest:x}"));
+        };
+        read_through_home(capitals, |_, _| (), || (), || ()).await;
+        read_through_home(sha512, |_, _| (), || (), || ()).await;
+    }
+
+    // The override is a process-wide variable, so give it a process of its own.
+    #[tokio::test]
+    async fn launcher_starts_the_installed_helper_despite_a_folder_override() {
+        const OVERRIDE: &str = "ELASTOS_CAPSULE_BIN_DIR";
+        const CHILD: &str = "ELASTOS_TEST_LAUNCHER_OVERRIDE";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::var_os(OVERRIDE).is_some());
+            return read_through_home(|_, _| (), |_, _| (), || (), || ()).await;
+        }
+        let empty = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server_infra::managed_launcher::tests::launcher_starts_the_installed_helper_despite_a_folder_override",
+                "--nocapture",
+            ])
+            .env(OVERRIDE, empty.path())
+            .env(CHILD, "1")
+            .output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Hold Home's optional request open. Local files must be ready meanwhile.
+    #[tokio::test]
+    async fn slow_optional_helpers_do_not_delay_local_files() {
+        let (held, stream) = UnixStream::pair().unwrap();
+        held.set_read_timeout(Some(WAIT)).unwrap();
+        // Remove Home's own limit, so only this test can end the request.
+        let waiting = stream.try_clone().unwrap();
+        let prepared = move || waiting.set_read_timeout(None).unwrap();
+        // Runtime's end keeps its own partner, which it would miss at once.
+        let mut partner = None;
+        let change = |home: &mut Links, root: &Path| {
+            std::fs::write(root.join("config.toml"), "protected_content = true\n").unwrap();
+            partner = Some(std::mem::replace(&mut home.decrypt.stream, stream));
+        };
+        let ready = move || {
+            use std::io::Read;
+            let mut request = Vec::new();
+            // Home has sent its request and shut that side, but still waits.
+            (&held).read_to_end(&mut request).unwrap();
+            assert!(!request.is_empty());
+            let answer = b"{}";
+            assert_eq!(
+                std::io::Write::write(&mut &held, answer).unwrap(),
+                answer.len(),
+                "Home gave up on its optional helper before local files were ready"
+            );
+        };
+        read_through_home(|_, _| (), change, prepared, ready).await;
+        drop(partner);
     }
 }

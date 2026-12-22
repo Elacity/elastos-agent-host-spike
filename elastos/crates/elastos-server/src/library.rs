@@ -5153,10 +5153,22 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
     Ok(uri)
 }
 
-pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
+pub fn object_helper_init_extra(data_dir: &Path, did: &str) -> anyhow::Result<Value> {
+    prepare_object_helper(data_dir)?;
+    Ok(object_helper_public_extra(did))
+}
+
+/// The process that holds the keys checks an existing recovery key before the
+/// helper starts. On a managed install that is Runtime, never Home.
+pub fn prepare_object_helper(_data_dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
-    Ok(json!({ "runtime_did": did }))
+    Ok(())
+}
+
+/// Only the public DID. Building this opens no file.
+pub fn object_helper_public_extra(did: &str) -> Value {
+    json!({ "runtime_did": did })
 }
 
 /// The start walk's folder-depth rule for Library writes (#449). Home does

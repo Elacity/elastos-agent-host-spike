@@ -466,8 +466,10 @@ impl InitialCheck {
                     "localhost-provider",
                     &path,
                 )?;
+                // The row can name SHA-512 or use capitals, so compare the bytes.
+                fresh.signed_checksum()?;
                 ensure!(
-                    fresh.signed_checksum()? == cid,
+                    format!("sha256:{}", fresh.held_content_sha256()) == cid,
                     "localhost selection changed"
                 );
                 let pin = CheckedExecutable::pinned(&path, &cid).map_err(anyhow::Error::msg)?;
@@ -626,6 +628,74 @@ mod tests {
                 check.unwrap();
             }
         }
+    }
+
+    // A lock that is never released must not keep the next start out as well.
+    #[tokio::test]
+    async fn runtime_gives_back_the_host_lock_when_the_file_lock_stays_taken() {
+        let runtime = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let did = crate::server_infra::managed_tests::start_install(root);
+        for name in LOCALHOST_ENCRYPTED_ROOTS {
+            let folder = root.join(name);
+            if folder.exists() {
+                std::fs::remove_dir_all(folder).unwrap();
+            }
+        }
+        let lock = std::fs::File::create(root.join("identity/localhost-file-key.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let startup = crate::server_infra::managed_tests::admit(root, &did, stream).unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let profile = LocalhostProfile::CheckedHelper;
+        let (check, answer) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(
+                startup.start_check("fixture", profile),
+                client.request_check_within(HOME, profile, home.path(), LIMIT)
+            )
+        })
+        .await
+        .expect("Runtime still waits for the file lock");
+        assert!(check.is_err());
+        assert!(answer.is_err());
+        assert!(elastos_server::host_lock::active_host_process(root)
+            .unwrap()
+            .is_none());
+        drop(lock);
+    }
+
+    #[test]
+    fn a_trickled_answer_ends_at_the_deadline() {
+        use std::io::Write;
+        let (stream, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let writer = std::thread::spawn(move || {
+            // Each byte arrives well inside one socket limit.
+            while sender.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = std::time::Instant::now();
+        let endpoint = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        let error = endpoint
+            .receive_within::<LocalhostChecking>(Duration::from_millis(300))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("in time"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(endpoint);
+        writer.join().unwrap();
     }
 
     async fn failed_spawn(root: &Path, config: BridgeProviderConfig) -> String {

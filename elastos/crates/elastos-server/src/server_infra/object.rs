@@ -16,9 +16,12 @@ pub(super) fn object_provider_bridge_config(
     #[cfg(all(test, unix))]
     super::managed_tests::observe_object_key(device_key);
     let (_, did) = elastos_identity::derive_did(device_key);
-    object_config_for_did(data_dir, &did)
+    let mut config = object_config_for_did(data_dir, &did)?;
+    config.extra = elastos_server::library::object_helper_init_extra(data_dir, &did)?;
+    Ok(config)
 }
 
+/// Managed Home builds this itself, so it must not open a key file.
 pub(super) fn object_config_for_did(
     data_dir: &Path,
     did: &str,
@@ -31,6 +34,29 @@ pub(super) fn object_config_for_did(
         allowed_paths: file_backed_prefixes(),
         read_only: false,
         encryption_key: Default::default(),
-        extra: elastos_server::library::object_helper_init_extra(data_dir, did)?,
+        extra: elastos_server::library::object_helper_public_extra(did),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // A key with these permissions is refused by every reader that opens it.
+    #[test]
+    fn managed_object_config_leaves_the_recovery_key_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let key = elastos_identity::load_or_create_device_key(&root).unwrap();
+        let did = elastos_identity::derive_did(&key).1;
+        let archive = root.join("ElastOS/System/Auth/recovery-archive.key");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, [7; 32]).unwrap();
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(object_provider_bridge_config(&root, &key).is_err());
+        let config = object_config_for_did(&root, &did).unwrap();
+        assert_eq!(config.extra["runtime_did"], did.as_str());
+        assert!(config.encryption_key.is_empty());
+    }
 }
