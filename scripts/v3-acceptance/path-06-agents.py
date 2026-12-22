@@ -61,7 +61,8 @@ async fn submit(said: &str) -> Result<(), BusError> {
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         if AGENT {
-            submit(&who()).await?;
+            let person = ask("PERSON", "read").await.is_ok();
+            submit(&format!("{} person={}", who(), if person { "given" } else { "refused" })).await?;
         } else {
             show("before").await?;
             let allowed = ask("PERSON", "read").await.is_ok();
@@ -145,6 +146,7 @@ def build(home, name, agent):
     if agent:
         edit_manifest(project, agent={"kind": "agent"}, asks=[
             {"resource": SUBMIT, "actions": ["write"]},
+            {"resource": PERSON, "actions": ["read"]},
             {"resource": "localhost://UsersAI/self/Documents/*", "actions": ["write"]}])
     else:
         edit_manifest(project, asks=[{"resource": PERSON, "actions": ["read"]}])
@@ -386,6 +388,11 @@ def agent_half(home, computer, person, none_yet, look):
     installed = home.app(f"{AGENTS}/apps")
     assert installed.json == {"apps": ["agent-probe"]}, f"Home does not name the agent app it has: {installed}"
     answer = home.app(f"{AGENTS}/enable", {})
+    assert 400 <= answer.status < 500, f"agents go on without the owner's passkey: {answer}"
+    assert home.app(AGENTS).text == OFF, "agents are on, and the owner did not confirm it"
+    system = home.open_app("system")
+    proof = home.step_up("agents.enable", {"enabled": True}, app_token=system)
+    answer = home.app(f"{AGENTS}/enable", {"step_up_token": proof}, token=system)
     assert answer.status == 200, f"the owner cannot turn agents on: {answer}"
     made = home.app(f"{AGENTS}/create", {"display_name": "Scout", "agent_host": "agent-probe", "request_id": "path-6"})
     assert made.status == 200, f"the owner cannot make an agent: {made}"
@@ -405,7 +412,9 @@ def agent_half(home, computer, person, none_yet, look):
     signed = signed_by(record["agent_envelope"], did, "elastos.agent.plan.v1")
     assert (signed["owner_id"], signed["requester_id"], signed["session_id"], signed["plan"]["steps"]) == \
         (home.principal, agent, started.json["session_id"], [record["request"]]), f"another plan was signed: {signed}"
-    told = who(bytes(record["request"]["request"]["content"]).decode())
+    said = bytes(record["request"]["request"]["content"]).decode()
+    told = who(said)
+    look("an agent cannot ask who the person is", said.rpartition("person=")[2], "refused")
     look("an agent's program learns which agent it is", told["principal"], agent)
     look("an agent's program learns the agent's identity", told["identity"], did)
     look("an agent's program learns this computer's identity", told["device"], computer)
