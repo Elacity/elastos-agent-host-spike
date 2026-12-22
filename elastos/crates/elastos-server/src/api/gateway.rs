@@ -247,6 +247,8 @@ pub(super) use gateway_home_token::bind_device_session_grant;
 pub(crate) use gateway_home_token::home_launch_auth_data_dir;
 #[cfg(test)]
 pub(super) use gateway_home_token::home_session_cookie_name;
+#[cfg(unix)]
+pub(super) use gateway_home_token::home_session_expiry;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;

@@ -52,6 +52,102 @@ mod v2 {
     });
 }
 
+mod v2_messaging {
+    wasmtime::component::bindgen!({
+        path: "../../wit-bus-v2",
+        world: "messaging-host",
+    });
+}
+
+type V2MessagingError = v2_messaging::elastos::messaging::types::MessagingError;
+type V2InboxEvent = v2_messaging::elastos::messaging::types::InboxEvent;
+
+/// Nested deadlines for `elastos:messaging/inbox@0.1.0` hostcalls:
+/// - `send`: outer 10 s > inner peer route connect (2 s) + reply wait (5 s).
+/// - `next-event`: outer 30 s > inner inbox park (25 s).
+const V2_MESSAGING_SEND_DEADLINE: Duration = Duration::from_secs(10);
+const V2_MESSAGING_NEXT_EVENT_DEADLINE: Duration = Duration::from_secs(30);
+const V2_MESSAGING_BODY_MAX: usize = 32 * 1024;
+const V2_MESSAGING_ATTACHMENTS_MAX: usize = 16;
+const V2_MESSAGING_ATTACHMENT_BYTES_MAX: usize = 512;
+const MESSAGING_SEND_URI: &str = "elastos://messaging/inbox/send";
+const MESSAGING_NEXT_EVENT_URI: &str = "elastos://messaging/inbox/next_event";
+
+mod modular {
+    use super::v2_messaging::elastos::messaging;
+    use super::{v2::elastos::bus, Component, ComponentState, HasSelf, Linker};
+    wasmtime::component::bindgen!({
+        path: ["../../wit/packages/core-0.1", "../../wit/packages/ui-0.2"],
+        inline: "package elastos:host; world pinned { import elastos:ui/ui@0.2.0; export elastos:core/lifecycle@0.1.0; }",
+        world: "elastos:host/pinned",
+        with: { "elastos:core/types": super::v2::elastos::bus::types },
+    });
+
+    pub(super) enum Bindings {
+        Pinned(Pinned),
+        Legacy(super::v2::ProductCapsuleV2),
+    }
+
+    impl Bindings {
+        pub(super) async fn instantiate_async(
+            store: &mut wasmtime::Store<ComponentState>,
+            component: &Component,
+            linker: &Linker<ComponentState>,
+        ) -> wasmtime::Result<Self> {
+            match store.data().modular.clone() {
+                Some(pre) => pre.instantiate_async(store).await.map(Self::Pinned),
+                None => super::v2::ProductCapsuleV2::instantiate_async(store, component, linker)
+                    .await
+                    .map(Self::Legacy),
+            }
+        }
+    }
+
+    // Bind the same host functions (including trappable random.fill) under
+    // exact package names. Wasmtime alone accepts absent empty instances.
+    pub(super) fn prepare(
+        component: &Component,
+        pinned: impl Fn(&str) -> bool,
+    ) -> wasmtime::Result<PinnedPre<ComponentState>> {
+        let mut linker = Linker::<ComponentState>::new(component.engine());
+        let ty = component.component_type();
+        let lifecycle = "elastos:core/lifecycle@0.1.0";
+        if !ty.exports(component.engine()).any(|(n, _)| n == lifecycle) {
+            wasmtime::bail!("component must export {lifecycle}");
+        }
+        for (name, _) in ty.imports(component.engine()) {
+            macro_rules! bind {
+                ($module:ident) => {
+                    bus::$module::add_to_linker_instance::<_, HasSelf<_>>(
+                        &mut linker.instance(name)?,
+                        |s| s,
+                    )?
+                };
+            }
+            match name {
+                "elastos:core/types@0.1.0" => bind!(types),
+                "elastos:core/runtime@0.1.0" => bind!(runtime),
+                "elastos:core/identity@0.1.0" => bind!(identity),
+                "elastos:core/capabilities@0.1.0" => bind!(capabilities),
+                "elastos:core/providers@0.1.0" => bind!(providers),
+                "elastos:core/clock@0.1.0" => bind!(clock),
+                "elastos:core/random@0.1.0" => bind!(random),
+                "elastos:ui/ui@0.2.0" if pinned("elastos:ui@0.2") => {
+                    elastos::ui::ui::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                }
+                "elastos:messaging/types@0.1.0" if pinned("elastos:messaging@0.1") => {
+                    messaging::types::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                }
+                "elastos:messaging/inbox@0.1.0" if pinned("elastos:messaging@0.1") => {
+                    messaging::inbox::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                }
+                _ => wasmtime::bail!("component import {name} is not pinned"),
+            }
+        }
+        PinnedPre::new(linker.instantiate_pre(component)?)
+    }
+}
+
 type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
@@ -208,6 +304,7 @@ struct LaunchContext {
 }
 
 struct ComponentActivation {
+    modular: Option<modular::PinnedPre<ComponentState>>,
     launch: LaunchContext,
     #[cfg(test)]
     observed_context: Option<(Option<String>, String, Option<String>)>,
@@ -470,6 +567,7 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    modular: Option<modular::PinnedPre<ComponentState>>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -1228,7 +1326,7 @@ impl ComponentProvider {
         {
             return Err(refused());
         }
-        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+        if !instance.manifest.uses_bounded_bus() {
             return Err(refused());
         }
         if instance.stop_requested.load(Ordering::Acquire)
@@ -1389,7 +1487,9 @@ impl ComponentProvider {
         entry.run_deadline = Duration::from_secs(30);
         if v2 {
             entry.status = CapsuleStatus::Running;
-            entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            if !entry.manifest.is_modular_bus() {
+                entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            }
         }
         true
     }
@@ -1599,7 +1699,7 @@ impl ComponentProvider {
         .map_err(|_| ElastosError::Compute("Component compiler is unavailable".into()))?;
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
-        let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        let is_v2 = manifest.uses_bounded_bus();
         let (engine, component) =
             tokio::task::spawn_blocking(move || -> Result<(Engine, Component)> {
                 let _compile_permit = compile_permit;
@@ -1613,16 +1713,22 @@ impl ComponentProvider {
             .map_err(|err| {
                 ElastosError::Compute(format!("Component load task join error: {err}"))
             })??;
+        let modular = manifest
+            .is_modular_bus()
+            .then(|| modular::prepare(&component, |id| manifest.wit_interfaces.contains_key(id)))
+            .transpose()
+            .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         let id = CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()));
 
         let mut instances = self.instances.write().await;
         let grants = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
-        if manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if manifest.uses_bounded_bus() {
             self.host_state.register_guest(id.clone(), grants.clone());
         }
         instances.insert(
             id.clone(),
             ComponentActivation {
+                modular,
                 launch: LaunchContext {
                     session: id.0.clone(),
                     ..LaunchContext::default()
@@ -1746,6 +1852,7 @@ impl ComponentProvider {
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
         let state = ComponentState {
+            modular: instance.modular.clone(),
             launch: instance.launch.clone(),
             sealed: instance.sealed,
             grants: instance.grants.clone(),
@@ -2082,13 +2189,14 @@ impl ComponentProvider {
                 "ComponentProvider only accepts elastos.component/v1 manifests".into(),
             ));
         }
-        // Unit 5 replaces this refusal with modular linking.
-        // Test: provider_refuses_modular_manifest_before_v1_load
-        if manifest.is_modular_bus() {
-            return Err(ElastosError::InvalidManifest(
-                "modular component capsules cannot load: this Runtime does not yet link wit_interfaces"
-                    .into(),
-            ));
+        for id in manifest.wit_interfaces.keys() {
+            if !matches!(
+                id.as_str(),
+                "elastos:core@0.1" | "elastos:ui@0.2" | "elastos:messaging@0.1"
+            ) {
+                let reason = format!("This Runtime cannot link {id}");
+                return Err(ElastosError::InvalidManifest(reason));
+            }
         }
         Ok(())
     }
@@ -2190,8 +2298,12 @@ impl ComponentProvider {
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
         let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        if state.modular.is_none() {
+            v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+                .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+            v2_messaging::MessagingHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+                .map_err(|err| run_error("Failed to link v2 messaging imports", err))?;
+        }
         let end = Self::run_v2_linked(
             engine,
             component,
@@ -2283,7 +2395,7 @@ impl ComponentProvider {
             }
         });
         let bindings =
-            match v2::ProductCapsuleV2::instantiate_async(&mut store, &component, &linker).await {
+            match modular::Bindings::instantiate_async(&mut store, &component, &linker).await {
                 Ok(bindings) => bindings,
                 Err(err) => {
                     if let Some(order) = &control.exit_order {
@@ -2315,12 +2427,11 @@ impl ComponentProvider {
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
         ready(Ok(())).await?;
+        use modular::Bindings::*;
         let ran = store
-            .run_concurrent(async move |accessor| {
-                bindings
-                    .elastos_bus_lifecycle()
-                    .call_run(accessor, events)
-                    .await
+            .run_concurrent(async move |accessor| match bindings {
+                Pinned(g) => g.elastos_core_lifecycle().call_run(accessor, events).await,
+                Legacy(g) => g.elastos_bus_lifecycle().call_run(accessor, events).await,
             })
             .await;
         if store.data().ended_by_stop {
@@ -3069,7 +3180,7 @@ fn bridge_failure(err: String) -> elastos::bus::types::BusError {
 /// A v2 guest that is running, stopping, or still has a worker that has not
 /// joined. A stop/start loop cannot pass the cap by leaving the thread up.
 fn v2_slot(item: &ComponentActivation) -> bool {
-    item.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+    item.manifest.uses_bounded_bus()
         && (item.starting
             || item.join.is_some()
             || matches!(
@@ -3151,9 +3262,7 @@ impl ResidentLifecycle for ComponentProvider {
             .get(&handle.id)
             .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
             .manifest
-            .bus_contract
-            .as_deref()
-            == Some(ELASTOS_BUS_V2_CONTRACT);
+            .uses_bounded_bus();
         if is_v2 {
             return self.start_v2_resident(handle).await;
         }
@@ -3285,7 +3394,7 @@ impl ComputeProvider for ComponentProvider {
     /// caller uses [`ComponentProvider::start_resident`] and waits for the end.
     async fn start(&self, handle: &CapsuleHandle) -> Result<()> {
         let mut resident = self.start_resident(handle).await?;
-        if resident.handle.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if resident.handle.manifest.uses_bounded_bus() {
             return Ok(());
         }
         match resident.ended().await {
@@ -3310,7 +3419,7 @@ impl ComputeProvider for ComponentProvider {
             return Ok(());
         };
         let id = handle.id.clone();
-        let v2 = instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        let v2 = instance.manifest.uses_bounded_bus();
         if !v2 && instance.status == CapsuleStatus::Running {
             // A resident v1 activation is ended by its own epoch callback; the
             // worker removes the entry when the run ends.
@@ -3609,6 +3718,7 @@ impl ComponentState {
         principal_id: Option<String>,
     ) -> Self {
         Self {
+            modular: None,
             sealed: false,
             hostcall,
             launch: LaunchContext {
@@ -4448,8 +4558,11 @@ impl v2::elastos::bus::types::Host for ComponentState {}
 
 impl v2::elastos::bus::runtime::Host for ComponentState {
     fn info(&mut self) -> v2::elastos::bus::runtime::RuntimeInfo {
+        let legacy = ELASTOS_BUS_V2_CONTRACT;
+        let core = "elastos:core@0.1.0";
+        let abi = if self.modular.is_some() { core } else { legacy };
         v2::elastos::bus::runtime::RuntimeInfo {
-            abi: ELASTOS_BUS_V2_CONTRACT.into(),
+            abi: abi.into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
             capsule_cid: self.launch.cid.clone(),
         }
@@ -4691,6 +4804,12 @@ fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> boo
 }
 
 fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
+    if resource == MESSAGING_SEND_URI && operation == "send" {
+        return V2_MESSAGING_SEND_DEADLINE;
+    }
+    if resource == MESSAGING_NEXT_EVENT_URI && operation == "next_event" {
+        return V2_MESSAGING_NEXT_EVENT_DEADLINE;
+    }
     let resource = elastos_common::localhost::canonicalize_resource_uri(resource);
     if operation == "submit_agent_plan" && resource == "localhost://inspect/submit_agent_plan" {
         return V2_PLAN_HOST_DEADLINE;
@@ -5099,16 +5218,319 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
     }
 }
 
-impl v2::elastos::bus::ui::Host for ComponentState {}
-impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
-    async fn present(
+fn messaging_error_from_code(code: &str, message: String) -> V2MessagingError {
+    match code {
+        "no_capability"
+        | "missing_token"
+        | "invalid_token"
+        | "capability_denied"
+        | "manifest_capability_denied"
+        | "denied" => V2MessagingError::NoCapability(message),
+        "payload_too_large" => V2MessagingError::PayloadTooLarge(message),
+        "busy" => V2MessagingError::Busy(message),
+        "offline" | "stopped" => V2MessagingError::Offline(message),
+        "timeout" => V2MessagingError::Timeout(message),
+        "unreachable" | "unavailable" | "provider_error" => V2MessagingError::Unreachable(message),
+        _ => V2MessagingError::Rejected(message),
+    }
+}
+
+struct PendingMessaging {
+    bridge: OpenBridge,
+    grant: String,
+    _hold: super::bus2_stream::ReadHold,
+}
+
+impl ComponentState {
+    fn begin_messaging(
+        &self,
+        resource: &str,
+        operation: &str,
+        body: serde_json::Value,
+    ) -> std::result::Result<PendingMessaging, V2MessagingError> {
+        if self.sealed {
+            return Err(V2MessagingError::NoCapability(SEALED_BRIDGE.into()));
+        }
+        if self.book_closed() {
+            return Err(V2MessagingError::Offline("this app is stopping".into()));
+        }
+        let grant = self
+            .grants
+            .lock()
+            .expect("grant book")
+            .live_grant_for(resource, "message")
+            .ok_or_else(|| {
+                V2MessagingError::NoCapability(format!(
+                    "missing message capability for {operation}"
+                ))
+            })?;
+        let line = guest_bus::bridge_envelope_json(
+            1,
+            guest_bus::invoke_request(guest_bus::InvokeRequest {
+                resource: resource.to_string(),
+                operation: operation.to_string(),
+                body,
+                grant: Some(grant.clone()),
+            }),
+        )
+        .map_err(|_| V2MessagingError::Rejected("could not encode message request".into()))?;
+        if line.len() > V2_BRIDGE_FRAME_MAX {
+            return Err(V2MessagingError::PayloadTooLarge(
+                "message exceeds the frame size limit".into(),
+            ));
+        }
+        let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, line.len()).ok_or_else(
+            || V2MessagingError::Busy("the host transfer cap is already in use".into()),
+        )?;
+        Ok(PendingMessaging {
+            bridge: self.open_bridge(line),
+            grant,
+            _hold: hold,
+        })
+    }
+
+    fn finish_messaging(
+        &self,
+        pending: PendingMessaging,
+        raw: HostAnswer,
+    ) -> std::result::Result<serde_json::Value, V2MessagingError> {
+        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
+        let PendingMessaging { grant, .. } = pending;
+        let outcome = (|| {
+            if self.book_closed() {
+                return Err(V2MessagingError::Offline("this app is stopping".into()));
+            }
+            let raw = match raw {
+                Ok(text) => text,
+                Err(err) if err == "stopped" => {
+                    return Err(V2MessagingError::Offline("this app is stopping".into()));
+                }
+                Err(err) if err == "timeout" => {
+                    return Err(V2MessagingError::Timeout(
+                        "messaging operation timed out".into(),
+                    ));
+                }
+                Err(_) => {
+                    return Err(V2MessagingError::Unreachable(
+                        "messaging service is unavailable".into(),
+                    ));
+                }
+            };
+            let envelope: ResponseEnvelope = serde_json::from_str(&raw).map_err(|_| {
+                V2MessagingError::Rejected("messaging service returned an invalid reply".into())
+            })?;
+            match envelope.response {
+                RuntimeResponse::ResourceResult { result, .. } => {
+                    if result.get("status").and_then(|v| v.as_str()) == Some("ok") {
+                        Ok(result
+                            .get("data")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null))
+                    } else {
+                        let code = result
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("rejected");
+                        let message = result
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("message request was refused")
+                            .to_string();
+                        Err(messaging_error_from_code(code, message))
+                    }
+                }
+                RuntimeResponse::Error { code, message } => {
+                    Err(messaging_error_from_code(&code, message))
+                }
+                _ => Err(V2MessagingError::Rejected(
+                    "unexpected reply from messaging service".into(),
+                )),
+            }
+        })();
+        if spent {
+            self.grants.lock().expect("grant book").spend(&grant);
+        }
+        outcome
+    }
+}
+
+impl ComponentState {
+    /// An app attaches only what it may read itself. A reference that names
+    /// no WebSpace object is left to the service, which refuses it by name.
+    fn may_read_attachments(&self, attachments: &[String]) -> bool {
+        let grants = self.grants.lock().expect("grant book");
+        attachments
+            .iter()
+            .filter(|uri| elastos_common::localhost::is_webspace_object(uri))
+            .all(|uri| grants.live_grant_for(uri, "read").is_some())
+    }
+}
+
+impl v2_messaging::elastos::messaging::types::Host for ComponentState {}
+impl v2_messaging::elastos::messaging::inbox::Host for ComponentState {}
+impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
+    for HasSelf<ComponentState>
+{
+    async fn send(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-        document: Vec<v2::elastos::bus::ui::Block>,
-    ) -> std::result::Result<(), v2::elastos::bus::types::BusError> {
+        to: String,
+        body: String,
+        attachments: Vec<String>,
+    ) -> std::result::Result<String, V2MessagingError> {
+        let (opened, bucket, pending) = accessor.with(|mut access| {
+            let opened = charge_access(&mut access);
+            let bucket = access.get().fuel_bucket.clone();
+            let pending = if to.trim().is_empty() {
+                Err(V2MessagingError::Rejected(
+                    "recipient identity is required".into(),
+                ))
+            } else if body.len() > V2_MESSAGING_BODY_MAX {
+                Err(V2MessagingError::PayloadTooLarge(
+                    "message body exceeds 32 KiB".into(),
+                ))
+            } else if attachments.len() > V2_MESSAGING_ATTACHMENTS_MAX {
+                Err(V2MessagingError::PayloadTooLarge(
+                    "too many attachments (maximum 16)".into(),
+                ))
+            } else if attachments
+                .iter()
+                .any(|item| item.len() > V2_MESSAGING_ATTACHMENT_BYTES_MAX)
+            {
+                Err(V2MessagingError::PayloadTooLarge(
+                    "attachment reference exceeds 512 bytes".into(),
+                ))
+            } else if !access.get().may_read_attachments(&attachments) {
+                Err(V2MessagingError::NoCapability(
+                    "this app may not read an attachment".into(),
+                ))
+            } else {
+                access.get().begin_messaging(
+                    MESSAGING_SEND_URI,
+                    "send",
+                    serde_json::json!({
+                        "to": to,
+                        "body": body,
+                        "attachments": attachments,
+                    }),
+                )
+            };
+            (opened, bucket, pending)
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                accessor.with(|mut access| release_access(&mut access));
+                return Err(err);
+            }
+        };
+        let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_SEND_DEADLINE).await;
+        let data = accessor.with(|mut access| {
+            release_access(&mut access);
+            access.get().finish_messaging(pending, raw)
+        })?;
+        data.get("message_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| V2MessagingError::Rejected("messaging reply omitted message id".into()))
+    }
+
+    async fn next_event(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+    ) -> std::result::Result<V2InboxEvent, V2MessagingError> {
+        let (opened, bucket, pending) = accessor.with(|mut access| {
+            let opened = charge_access(&mut access);
+            let bucket = access.get().fuel_bucket.clone();
+            let pending = access.get().begin_messaging(
+                MESSAGING_NEXT_EVENT_URI,
+                "next_event",
+                serde_json::json!({}),
+            );
+            (opened, bucket, pending)
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                accessor.with(|mut access| release_access(&mut access));
+                return Err(err);
+            }
+        };
+        let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_NEXT_EVENT_DEADLINE).await;
+        let data = accessor.with(|mut access| {
+            release_access(&mut access);
+            access.get().finish_messaging(pending, raw)
+        })?;
+        match data.get("kind").and_then(|v| v.as_str()) {
+            Some("received") => {
+                let message_id = data
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let from = data
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let body = data
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let attachments = data
+                    .get("attachments")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if message_id.is_empty() || from.is_empty() {
+                    return Err(V2MessagingError::Rejected(
+                        "received message is missing required identity fields".into(),
+                    ));
+                }
+                Ok(V2InboxEvent::Received((
+                    message_id,
+                    from,
+                    body,
+                    attachments,
+                )))
+            }
+            Some("delivered") => data
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| V2InboxEvent::Delivered(id.to_string()))
+                .ok_or_else(|| {
+                    V2MessagingError::Rejected("delivered event omitted message id".into())
+                }),
+            Some("read") => data
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| V2InboxEvent::Read(id.to_string()))
+                .ok_or_else(|| V2MessagingError::Rejected("read event omitted message id".into())),
+            _ => Err(V2MessagingError::Rejected(
+                "messaging reply carried an unknown inbox event".into(),
+            )),
+        }
+    }
+}
+
+impl ComponentState {
+    async fn present_blocks<T>(
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        document: Vec<T>,
+        convert: fn(T) -> Block,
+    ) -> V2Result<()> {
         let (opened, bucket, prepared) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
-            let blocks = document.into_iter().map(host_block).collect();
+            let blocks = document.into_iter().map(convert).collect();
             let prepared = access.get().present_parts(blocks);
             (opened, bucket, prepared)
         });
@@ -5201,9 +5623,23 @@ fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, g
     }
 }
 
-fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::Block {
+// The UI packages share frame and grant checks. The legacy package
+// alone has table, card and status-badge blocks.
+macro_rules! ui_blocks {
+    ($ui:ident, $($extra:tt)*) => {
+impl $ui::Host for ComponentState {}
+impl $ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn present(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        document: Vec<$ui::Block>,
+    ) -> V2Result<()> {
+        ComponentState::present_blocks(accessor, document, host_block).await
+    }
+}
+
+fn host_block(block: $ui::Block) -> crate::providers::bus2_ui::Block {
     use crate::providers::bus2_ui::{Block, FrameControl, Tab};
-    use v2::elastos::bus::ui::Block as Guest;
+    use $ui::Block as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
             level,
@@ -5224,9 +5660,7 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             items: items.into_iter().map(host_item).collect(),
         },
         Guest::Choice(choice) => host_choice(choice),
-        Guest::Table(t) => Block::Table(t.headers, t.rows),
-        Guest::Card(c) => Block::Card(c.title, c.body),
-        Guest::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
+        $($extra)*
         Guest::Tabs(tabs) => Block::Tabs {
             tabs: tabs
                 .into_iter()
@@ -5272,8 +5706,8 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
     }
 }
 
-fn host_choice(choice: v2::elastos::bus::ui::Choice) -> Block {
-    use v2::elastos::bus::ui::ChoiceState;
+fn host_choice(choice: $ui::Choice) -> Block {
+    use $ui::ChoiceState;
     Block::Choice {
         action: choice.control.action,
         spans: choice.control.label.into_iter().map(host_span).collect(),
@@ -5289,9 +5723,9 @@ fn host_choice(choice: v2::elastos::bus::ui::Choice) -> Block {
     }
 }
 
-fn host_span(span: v2::elastos::bus::ui::Span) -> crate::providers::bus2_ui::Span {
+fn host_span(span: $ui::Span) -> crate::providers::bus2_ui::Span {
     use crate::providers::bus2_ui::Span as Host;
-    use v2::elastos::bus::ui::Span as Guest;
+    use $ui::Span as Guest;
     match span {
         Guest::Plain(text) => Host::Plain(text),
         Guest::Strong(text) => Host::Strong(text),
@@ -5300,18 +5734,18 @@ fn host_span(span: v2::elastos::bus::ui::Span) -> crate::providers::bus2_ui::Spa
     }
 }
 
-fn host_item(item: v2::elastos::bus::ui::Item) -> crate::providers::bus2_ui::Item {
+fn host_item(item: $ui::Item) -> crate::providers::bus2_ui::Item {
     use crate::providers::bus2_ui::Item as Host;
-    use v2::elastos::bus::ui::Item as Guest;
+    use $ui::Item as Guest;
     match item {
         Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
         Guest::Blocks(blocks) => Host::Blocks(blocks.into_iter().map(host_nested).collect()),
     }
 }
 
-fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui::Block {
+fn host_nested(block: $ui::Nested) -> crate::providers::bus2_ui::Block {
     use crate::providers::bus2_ui::{Block, Item};
-    use v2::elastos::bus::ui::Nested as Guest;
+    use $ui::Nested as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
             level,
@@ -5355,6 +5789,21 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
             empty: false,
         },
     }
+}
+    };
+}
+
+use v2::elastos::bus::ui as legacy_ui;
+ui_blocks!(legacy_ui,
+        legacy_ui::Block::Table(t) => Block::Table(t.headers, t.rows),
+        legacy_ui::Block::Card(c) => Block::Card(c.title, c.body),
+        legacy_ui::Block::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
+);
+
+mod pinned_ui {
+    use super::modular::elastos::ui::ui;
+    use super::{Block, Choice, ComponentState, HasSelf, V2Result};
+    ui_blocks!(ui,);
 }
 
 #[cfg(test)]
@@ -5773,6 +6222,82 @@ mod tests {
 
     /// Direct provider loads skip the server import check. A modular
     /// manifest with a Bus v1 binary must fail closed here, not run as v1.
+    fn modular_manifest(pins: &[&str]) -> CapsuleManifest {
+        let (_, mut manifest) = component_fixture();
+        manifest.bus_contract = None;
+        manifest.wit_world_sha256 = None;
+        for id in pins {
+            let digest = elastos_common::wit_interface_sha256(id).unwrap();
+            manifest.wit_interfaces.insert(id.to_string(), digest);
+        }
+        manifest.validate().unwrap();
+        manifest
+    }
+
+    /// The same guest under the names of the pinned packages.
+    fn pinned_names(wat: &str) -> Vec<u8> {
+        let wat = wat
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0");
+        wat::parse_str(wat).unwrap()
+    }
+
+    /// The guest reports what it reads. Linking the runtime interface as an
+    /// empty instance, or answering with the legacy name, fails this test.
+    #[tokio::test]
+    async fn a_pinned_guest_reads_its_own_contract_name() {
+        let guest = include_str!("../../../../tests/fixtures/components/v2-context.wat");
+        let optional_cid = "i32.const 272 call $optional";
+        assert!(guest.contains(optional_cid));
+        let with_abi = format!("i32.const 256 call $string call $pipe {optional_cid}");
+        let guest = pinned_names(&guest.replacen(optional_cid, &with_abi, 1));
+        let provider = ComponentProvider::new();
+        let manifest = modular_manifest(&["elastos:core@0.1"]);
+        let handle = provider.load_checked(guest, manifest, false).await.unwrap();
+        provider.start(&handle).await.unwrap();
+        provider
+            .deliver_grant_revoked(&handle.id, "context-probe")
+            .await
+            .unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        let id = &handle.id.0;
+        let expected = format!("elastos:core@0.1.0|-|{id}|{id}|");
+        assert!(ending.contains(&expected), "{ending}");
+    }
+
+    /// Dropping the grant lookup, or accepting a write grant, fails this.
+    #[test]
+    fn an_app_attaches_only_what_it_may_read() {
+        let state = ComponentState::new(None, "app".into(), None);
+        let photo = "localhost://WebSpaces/Photos/a.png".to_string();
+        let note = "localhost://WebSpaces/Notes/a.md".to_string();
+        {
+            let mut grants = state.grants.lock().unwrap();
+            grants.hold("photos", "localhost://WebSpaces/Photos/*", "read");
+            grants.hold("notes", "localhost://WebSpaces/Notes/*", "write");
+        }
+        assert!(state.may_read_attachments(&[]));
+        assert!(state.may_read_attachments(&[photo.clone()]));
+        assert!(!state.may_read_attachments(&[note]));
+        state.grants.lock().unwrap().revoke("photos");
+        assert!(!state.may_read_attachments(&[photo]));
+    }
+
+    /// Messaging links only under its own pin.
+    #[tokio::test]
+    async fn messaging_needs_its_pin() {
+        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+        let messaging = r#"(component (import "elastos:messaging/inbox@0.1.0" (instance))"#;
+        let bytes = pinned_names(&guest.replacen("(component", messaging, 1));
+        let provider = ComponentProvider::new();
+        let core = modular_manifest(&["elastos:core@0.1"]);
+        let refused = provider.load_checked(bytes.clone(), core, false).await;
+        let expected = "component import elastos:messaging/inbox@0.1.0 is not pinned";
+        assert!(matches!(refused, Err(ElastosError::InvalidManifest(why)) if why == expected));
+        let both = modular_manifest(&["elastos:core@0.1", "elastos:messaging@0.1"]);
+        provider.load_checked(bytes, both, false).await.unwrap();
+    }
+
     #[tokio::test]
     async fn provider_refuses_modular_manifest_before_v1_load() {
         let provider = ComponentProvider::new();
@@ -5786,8 +6311,32 @@ mod tests {
         manifest.validate().unwrap();
         assert!(manifest.is_modular_bus());
         let bytes = std::fs::read(path.join(&manifest.entrypoint)).unwrap();
-        let expected =
-            "modular component capsules cannot load: this Runtime does not yet link wit_interfaces";
+        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0");
+        let runtime = r#"(component (import "elastos:core/runtime@0.1.0" (instance))"#;
+        let guest = guest.replace("(component", runtime);
+        let ui = r#"(component (import "elastos:ui/ui@0.2.0" (instance))"#;
+        let extra = wat::parse_str(guest.replace("(component", ui)).unwrap();
+        let core = wat::parse_str(guest).unwrap();
+        let mut m = manifest.clone();
+        for wasm in [core, extra.clone()] {
+            let loaded = provider.load_checked(wasm, m.clone(), false).await;
+            assert!(loaded.is_ok(), "{loaded:?}");
+            let handle = loaded.unwrap();
+            let mut resident = provider.start_resident(&handle).await.unwrap();
+            provider.stop(&handle).await.unwrap();
+            assert_eq!(resident.ended().await, ActivationOutcome::Stopped);
+            let id = "elastos:ui@0.2";
+            if !m.wit_interfaces.contains_key(id) {
+                let attempt = provider.load_checked(extra.clone(), m.clone(), false).await;
+                let expected = "component import elastos:ui/ui@0.2.0 is not pinned";
+                assert!(matches!(attempt, Err(ElastosError::InvalidManifest(s)) if s == expected));
+                m.wit_interfaces
+                    .insert(id.into(), elastos_common::wit_interface_sha256(id).unwrap());
+            }
+        }
+        let expected = "component must export elastos:core/lifecycle@0.1.0";
 
         let err = provider
             .load_admitted(bytes.clone(), manifest.clone())

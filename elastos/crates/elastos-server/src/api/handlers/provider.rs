@@ -72,6 +72,13 @@ pub async fn provider_proxy(
             format!("{OBJECT_SESSION_PROXY_DENIED}: Runtime owns object storage access"),
         ));
     }
+    // This route has no person to send as, so messages stay on the app bridge.
+    if scheme.eq_ignore_ascii_case("messaging") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "messages are sent and read by apps only".into(),
+        ));
+    }
     // The owner's shell hears the file sentence before the body is parsed.
     // Every other caller meets the grant check first.
     if scheme.eq_ignore_ascii_case("localhost") && owner_shell {
@@ -501,7 +508,7 @@ mod tests {
                     registry: registry.clone(),
                     capability_manager: None,
                 });
-            for scheme in ["exit:01-02", "EXIT%3A01-02"] {
+            for scheme in ["exit:01-02", "EXIT%3A01-02", "messaging", "Messaging"] {
                 let response = app
                     .clone()
                     .oneshot(

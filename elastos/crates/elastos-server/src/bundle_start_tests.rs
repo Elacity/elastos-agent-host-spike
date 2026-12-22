@@ -1756,6 +1756,7 @@ fn bus_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
     keys.insert("bus_contract".into(), serde_json::json!(v2));
     let wit = elastos_common::elastos_bus_v2_wit_sha256();
     keys.insert("wit_world_sha256".into(), serde_json::json!(wit));
+    keys.insert("wit_interfaces".into(), serde_json::json!({}));
 }
 
 /// A valid `access` policy.
@@ -1780,7 +1781,6 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
         "viewer",
         "model_content",
         "signature",
-        "wit_interfaces",
     ];
     let source = include_str!("../../elastos-common/src/manifest.rs").replace("\r\n", "\n");
     let start = source.find("pub struct CapsuleManifest {").unwrap();
@@ -1898,29 +1898,164 @@ async fn what_is_not_an_app_component_of_the_contract_is_refused() {
     assert_eq!(home.calls(), Vec::new());
 }
 
+#[tokio::test]
+async fn modular_record_in_an_older_slot_is_checked_again() {
+    let publisher = key(52);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut bytes = quiet_component();
+    bytes.extend_from_slice(b"\0\x13\x11elastos.module.v1!");
+    let cid = home.plant_slot("old", &manifest("old"), &bytes, &publisher);
+    let root = manifest_pinning("root", &[("old", &cid)]);
+    let folder = home.bundle("root", &root, &quiet_component());
+    let result = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(refusal_code(&result), Err("bundle_record_unparsed"));
+    assert_eq!(code(home.run(&cid, None).await), "bundle_record_unparsed");
+}
+
+#[cfg(unix)]
+fn signed_record_folder(home: &Home, key: &SigningKey, record: &str) -> PathBuf {
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+    use wasm_encoder::Encode;
+    let mut bytes = quiet_component();
+    bytes.push(0);
+    wasm_encoder::CustomSection {
+        name: elastos_module_record::SCHEMA.into(),
+        data: record.as_bytes().into(),
+    }
+    .encode(&mut bytes);
+    let mut app = serde_json::from_str(&manifest("recorded")).unwrap();
+    sign_capsule(key, &mut app, &hash_content(&bytes)).unwrap();
+    home.bundle("recorded", &serde_json::to_string(&app).unwrap(), &bytes)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_folder_rechecks_walked_module_records_before_load() {
+    let publisher = key(54);
+    let home = Home::trusting(&[&publisher]).await;
+    let good = module_record(
+        "recorded",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(&quiet_component()),
+        &publisher,
+    );
+    let mut bad: serde_json::Value = serde_json::from_str(&good).unwrap();
+    bad["signature"] = "00".repeat(64).into();
+    let bad = bad.to_string();
+    let oversize = "x".repeat(elastos_module_record::MAX_RECORD_BYTES + 1);
+    for (embedded, sidecar, cause) in [
+        (&bad, &good, "bad signature in elastos.module.v1"),
+        (&good, &bad, "bad signature in record.json"),
+        (&oversize, &good, "oversize record in elastos.module.v1"),
+        (&good, &oversize, "oversize record in record.json"),
+    ] {
+        let folder = signed_record_folder(&home, &publisher, embedded);
+        let file = folder.join("record.json");
+        fs::write(&file, sidecar).unwrap();
+        crate::setup::write_install_cid(home.dir.path(), &folder, &folder).unwrap();
+        let expected = format!("bundle_record_unparsed: {cause}");
+        let request = serde_json::from_value(serde_json::json!({"path": folder})).unwrap();
+        let detached = crate::api::routes::launch_capsule(
+            axum::Extension(home.runtime.clone()),
+            axum::Extension(Arc::new(AuditLog::new())),
+            axum::Extension(Some(home.dir.path().to_owned())),
+            None,
+            axum::Json(request),
+        )
+        .await;
+        let error = elastos_common::ElastosError::InvalidManifest(expected.clone());
+        assert_eq!(
+            detached.err(),
+            Some((StatusCode::BAD_REQUEST, error.to_string()))
+        );
+        let bounded = home
+            .runtime
+            .run_local_with_signer_observed(
+                &folder,
+                vec![],
+                |_| {},
+                |_| fs::write(&file, &good).unwrap(),
+            )
+            .await;
+        assert!(
+            matches!(&bounded, Err(elastos_common::ElastosError::InvalidManifest(e)) if e == &expected),
+            "{bounded:?}"
+        );
+        assert!(home.runtime.list_capsules().await.is_empty());
+    }
+    // A key-signed component can also arrive with only its entrypoint
+    // (no folder walk on a development Home). Its embedded record still counts.
+    home.admit(&[&publisher], true).await;
+    let folder = signed_record_folder(&home, &publisher, &bad);
+    let err = home.runtime.run_local(&folder, vec![]).await.unwrap_err();
+    assert!(
+        matches!(err, elastos_common::ElastosError::InvalidManifest(ref e)
+        if e == "bundle_record_unparsed: bad signature in elastos.module.v1"),
+        "{err}"
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+    home.trust(&[&publisher]).await;
+    let folder = signed_record_folder(&home, &publisher, &good);
+    fs::write(folder.join("record.json"), &good).unwrap();
+    crate::setup::write_install_cid(home.dir.path(), &folder, &folder).unwrap();
+    home.runtime.run_local(&folder, vec![]).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_slot_rechecks_module_creator_against_the_slot_signer() {
+    let (publisher, other) = (key(55), key(56));
+    let home = Home::trusting(&[&publisher, &other]).await;
+    let record = module_record(
+        "recorded",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(&quiet_component()),
+        &publisher,
+    );
+    let folder = signed_record_folder(&home, &publisher, &record);
+    let cid = bundle_cid(&folder).unwrap();
+    plant_slot(home.dir.path(), &folder, &cid, &other);
+    let err = home.runtime.run_local(&folder, vec![]).await.unwrap_err();
+    assert!(
+        matches!(err, elastos_common::ElastosError::InvalidManifest(ref e) if e == "bundle_record_creator_mismatch: creator_did is not the bundle signer"),
+        "{err}"
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+    plant_signature(home.dir.path(), &cid, &publisher);
+    home.runtime.run_local(&folder, vec![]).await.unwrap();
+}
+
 /// P2-12 slice P12-a on the product path: a by-CID start of a component with
 /// one `elastos.module.v1` record runs as before; with two it is refused at
 /// admission, before anything loads.
 #[tokio::test]
 async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
     use wasm_encoder::Encode;
+    let publisher = key(53);
     let with_records = |count: usize| {
         let mut bytes = quiet_component();
+        let record = module_record(
+            "one-record",
+            &did(&publisher.verifying_key()),
+            &sha256_hex(&bytes),
+            &publisher,
+        );
         for _ in 0..count {
             bytes.push(0); // custom section id
             wasm_encoder::CustomSection {
                 name: "elastos.module.v1".into(),
-                data: (&b"record"[..]).into(),
+                data: record.as_bytes().into(),
             }
             .encode(&mut bytes);
         }
         bytes
     };
-    let publisher = key(53);
     let home = Home::trusting(&[&publisher]).await;
-
-    let folder = home.bundle("two-records", &manifest("two-records"), &with_records(2));
-    let cid = home.stage(&folder, &publisher).await;
+    let two = &with_records(2);
+    let folder = home.bundle("duplicate", &manifest("two-records"), two);
+    let result = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(refusal_code(&result), Err("bundle_record_unparsed"));
+    let cid = home.plant_slot("two-records", &manifest("two-records"), two, &publisher);
     let refusal = home.run(&cid, None).await.unwrap_err();
     assert_eq!(refusal.code(), "bundle_not_a_component");
     assert!(
@@ -5861,16 +5996,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-fn module_record(name: &str, creator_did: &str, module_sha256: &str) -> String {
-    serde_json::json!({
+fn module_record(name: &str, creator_did: &str, module_sha256: &str, key: &SigningKey) -> String {
+    let mut record = serde_json::json!({
         "schema": "elastos.module.v1",
         "name": name,
         "creator_did": creator_did,
         "module_sha256": module_sha256,
         "dependencies": [],
-        "signature": "00",
-    })
-    .to_string()
+    });
+    record["signature"] = sign_by_hand(key, "elastos.module.v1", &record.to_string()).into();
+    record.to_string()
 }
 
 fn write_bundle(
@@ -5930,7 +6065,7 @@ async fn carrier_bundle_record_over_other_bytes_is_refused() {
     let named = b"carrier-binary-a";
     let shipped = b"carrier-binary-b";
     let signer = did(&publisher.verifying_key());
-    let record = module_record("carrier", &signer, &sha256_hex(named));
+    let record = module_record("carrier", &signer, &sha256_hex(named), &publisher);
     let folder = write_bundle(
         &home,
         "carrier-other",
@@ -5963,6 +6098,7 @@ async fn carrier_bundle_record_creator_is_not_the_signer_is_refused() {
         "carrier",
         &did(&stranger.verifying_key()),
         &sha256_hex(shipped),
+        &stranger,
     );
     let folder = write_bundle(
         &home,
@@ -6014,6 +6150,7 @@ async fn carrier_bundle_record_over_its_own_bytes_is_admitted() {
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(shipped),
+        &publisher,
     );
     let folder = write_bundle(
         &home,
@@ -6055,6 +6192,7 @@ async fn carrier_library_stages_and_stdio_claim_is_refused() {
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(shipped),
+        &publisher,
     );
     let sig = home.dir.path().join("library.sig.json");
     for (index, claim) in ["elastos://carrier", "elastos://carrier/*"]
@@ -6157,6 +6295,7 @@ async fn carrier_library_kind_is_distinct_and_refused_by_stdio_start_and_capsule
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(shipped),
+        &publisher,
     );
     let folder = write_bundle(
         &home,
@@ -6228,6 +6367,7 @@ async fn stage_signed_library(
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(bytes),
+        publisher,
     );
     let folder = write_bundle(
         home,
@@ -6435,6 +6575,7 @@ async fn carrier_library_manifest_over_64_kib_is_still_a_library() {
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(shipped),
+        &publisher,
     );
     let folder = write_bundle(
         &home,
@@ -6537,6 +6678,7 @@ async fn provider_bundle_record_over_other_bytes_is_refused() {
         "example-provider",
         &did(&publisher.verifying_key()),
         &sha256_hex(named),
+        &publisher,
     );
     let folder = write_bundle(
         &home,
@@ -6600,6 +6742,7 @@ async fn pinned_bundle_record_over_its_own_bytes_is_admitted() {
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(shipped),
+        &publisher,
     );
     let folder = write_bundle(
         &home,
@@ -6631,6 +6774,7 @@ async fn pinned_bundle_record_over_other_bytes_is_refused() {
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(named),
+        &publisher,
     );
     let folder = write_bundle(
         &home,
@@ -7493,6 +7637,20 @@ int main(void) {
         legacy_slot: bool,
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (Home, String) {
+        let (home, source) = fixture_source(executable, shutdown, adjust).await;
+        let cid = if legacy_slot {
+            legacy_provider_slot(&home, source)
+        } else {
+            home.stage(&source, &key(144)).await
+        };
+        (home, cid)
+    }
+
+    async fn fixture_source(
+        executable: bool,
+        shutdown: &str,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (Home, PathBuf) {
         let publisher = key(144);
         let home = Home::trusting(&[&publisher]).await;
         trust(&home, &[&publisher]).await;
@@ -7613,31 +7771,31 @@ int main(void) {
         } else {
             b"invalid executable: refusal must precede spawn".to_vec()
         };
-        let manifest = manifest.to_string();
-        let cid = if legacy_slot {
-            // This provider was stored before staging checked its dependency
-            // closure. Give it the same pending request as ordinary staging.
-            use crate::bundle_admission::{admit_bundle_manifest, walk_folder};
-            let cid = home.plant_slot("approved", &manifest, &binary, &publisher);
-            let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
-            let walked = walk_folder(&slot, BUNDLE_WALK_BUDGET).unwrap();
-            let admitted = admit_bundle_manifest(&walked.bundle).unwrap();
-            install::stage_provider(
-                &home.data(),
-                &cid,
-                &did(&publisher.verifying_key()),
-                &admitted.surface,
-                Some(&admitted.manifest.name),
-                admitted.kind,
-                || Ok(()),
-            )
-            .unwrap();
-            cid
-        } else {
-            let source = home.bundle("approved", &manifest, &binary);
-            home.stage(&source, &publisher).await
-        };
-        (home, cid)
+        let source = home.bundle("approved", &manifest.to_string(), &binary);
+        (home, source)
+    }
+
+    // Restore a signed slot from before staging checked records and pinned dependencies.
+    fn legacy_provider_slot(home: &Home, source: PathBuf) -> String {
+        use crate::bundle_admission::{admit_bundle_manifest, walk_folder};
+        let publisher = key(144);
+        let cid = bundle_cid(&source).unwrap();
+        let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
+        plant_signature(&home.data(), &cid, &publisher);
+        fs::rename(source, &slot).unwrap();
+        let walked = walk_folder(&slot, BUNDLE_WALK_BUDGET).unwrap();
+        let admitted = admit_bundle_manifest(&walked.bundle).unwrap();
+        install::stage_provider(
+            &home.data(),
+            &cid,
+            &did(&publisher.verifying_key()),
+            &admitted.surface,
+            Some(&admitted.manifest.name),
+            admitted.kind,
+            || Ok(()),
+        )
+        .unwrap();
+        cid
     }
 
     async fn approve(home: &Home, cid: &str) {
@@ -8723,6 +8881,112 @@ int main(void) {
             before,
             "a refused update re-signed or stored a successor grant"
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn approved_record_fixture(
+        scheme: &str,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (Home, String) {
+        let (home, source) = fixture_source(true, "clean", |manifest| {
+            manifest["provides"] = format!("elastos://{scheme}/*").into();
+            manifest["authority"]["capabilities"][0]["resource"] =
+                format!("elastos://{scheme}/*").into();
+        })
+        .await;
+        let binary = fs::read(source.join(ENTRYPOINT)).unwrap();
+        let publisher = key(144);
+        let mut record = serde_json::json!({
+            "schema": "elastos.module.v1", "name": "example-provider",
+            "creator_did": did(&publisher.verifying_key()),
+            "module_sha256": sha256_hex(&binary), "dependencies": [],
+        });
+        adjust(&mut record);
+        if record.get("signature").is_none() {
+            record["signature"] =
+                sign_by_hand(&publisher, "elastos.module.v1", &record.to_string()).into();
+        }
+        fs::write(source.join("record.json"), record.to_string()).unwrap();
+        let cid = legacy_provider_slot(&home, source);
+        approve(&home, &cid).await;
+        (home, cid)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn approved_provider_rechecks_the_root_record_before_spawn() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let scheme = "root-record-refusal";
+        for (field, value, reason) in [
+            ("signature", "00".repeat(64).into(), "bad signature"),
+            (
+                "dependencies",
+                serde_json::json!([{"name":"other","sha256":"0".repeat(64)}]),
+                "dependency list mismatch",
+            ),
+        ] {
+            let (home, cid) = approved_record_fixture(scheme, |record| record[field] = value).await;
+            let data = home.data();
+            let grants = data.join("ElastOS/System/Auth/provider-install-grants.json");
+            let before = fs::read(&grants).unwrap();
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&data, "serve", "fixture").unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
+            let result = crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &data,
+                &cid,
+            ))
+            .await;
+            if result.is_ok() {
+                stop(&home.runtime, &registry, &cid).await.unwrap();
+            }
+            let error = result.expect_err("accepted an invalid root record");
+            assert_eq!(
+                error.to_string(),
+                format!("bundle_record_unparsed: {reason} in record.json")
+            );
+            assert!(error.is::<BundleRefusal>());
+            crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+                &home.runtime,
+                &registry,
+                &data,
+            ))
+            .await;
+            assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+            assert!(!data.join(format!("provider-{cid}")).exists());
+            assert!(registry.schemes().await.is_empty());
+            assert!(home
+                .runtime
+                .running_bundle_providers
+                .lock()
+                .await
+                .is_empty());
+            assert_eq!(fs::read(&grants).unwrap(), before);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn approved_provider_starts_with_a_valid_root_record() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = approved_record_fixture("example", |_| {}).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        let pid = probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
     }
 
     #[tokio::test]
@@ -11651,8 +11915,6 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
 /// Reading an absent device identity leaves the Home without identity files.
 #[tokio::test]
 async fn start_resident_by_bundle_binds_guest_context() {
-    use elastos_compute::ComputeProvider;
-
     let publisher = key(137);
     let home = Home::trusting(&[&publisher]).await;
     empty_installed_inventory(&home.data());
@@ -11668,6 +11930,37 @@ async fn start_resident_by_bundle_binds_guest_context() {
             &publisher,
         )
         .await;
+    check_guest_context(home, cid).await;
+}
+
+pub(crate) fn modular_manifest() -> serde_json::Value {
+    let mut m: serde_json::Value = serde_json::from_str(&manifest("modular-context")).unwrap();
+    m.as_object_mut().unwrap().remove("bus_contract");
+    m.as_object_mut().unwrap().remove("wit_world_sha256");
+    let id = "elastos:core@0.1";
+    m["wit_interfaces"][id] = elastos_common::wit_interface_sha256(id).unwrap().into();
+    m
+}
+
+#[tokio::test]
+async fn modular_bundle_requires_a_resident_start() {
+    let publisher = key(137);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let guest = include_str!("../../../tests/fixtures/components/v2-context.wat")
+        .replace("elastos:bus/", "elastos:core/")
+        .replace("@2.0.0", "@0.1.0");
+    let bytes = wat::parse_str(guest).unwrap();
+    let json = modular_manifest().to_string();
+    let cid = home.staged("modular", &json, &bytes, &publisher).await;
+    let err = home.run(&cid, Some(PERSON)).await.unwrap_err();
+    let refusal = crate::runtime::BOUNDED_V2_REFUSAL;
+    assert_eq!(err.to_string(), format!("bundle_start_failed: {refusal}"));
+    check_guest_context(home, cid).await;
+}
+
+async fn check_guest_context(home: Home, cid: String) {
+    use elastos_compute::ComputeProvider;
     let component = home.runtime.component_guests().unwrap();
     #[cfg(unix)]
     let devices = ["-", "existing"];

@@ -45,6 +45,13 @@ pub static PINNED_WIT_PACKAGES: &[PinnedWitPackage] = &[
         exports: &[],
         wit_bytes: include_bytes!("../../../wit/packages/ui-0.2/package.wit"),
     },
+    PinnedWitPackage {
+        pin_id: "elastos:messaging@0.1",
+        package_name: "elastos:messaging@0.1.0",
+        imports: &["types", "inbox"],
+        exports: &[],
+        wit_bytes: include_bytes!("../../../wit/packages/messaging-0.1/package.wit"),
+    },
 ];
 
 /// Lowercase hex SHA-256 of the pinned package bytes for `pin_id`, if known.
@@ -77,9 +84,10 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
     }
 
-    fn resolve_pinned_packages() -> (Resolve, PackageId, PackageId) {
+    fn resolve_pinned_packages() -> (Resolve, PackageId, PackageId, PackageId) {
         let core = pinned_wit_package("elastos:core@0.1").expect("core pin");
         let ui = pinned_wit_package("elastos:ui@0.2").expect("ui pin");
+        let messaging = pinned_wit_package("elastos:messaging@0.1").expect("messaging pin");
         let mut resolve = Resolve::default();
         let core_id = resolve
             .push_str(
@@ -93,8 +101,14 @@ mod tests {
                 wit_text(ui.wit_bytes),
             )
             .expect("elastos:ui@0.2.0 resolves elastos:core/types@0.1.0");
-        assert_eq!(resolve.packages.iter().count(), 2);
-        (resolve, core_id, ui_id)
+        let messaging_id = resolve
+            .push_str(
+                "elastos/wit/packages/messaging-0.1/package.wit",
+                wit_text(messaging.wit_bytes),
+            )
+            .expect("elastos:messaging@0.1.0 parses");
+        assert_eq!(resolve.packages.iter().count(), 3);
+        (resolve, core_id, ui_id, messaging_id)
     }
 
     fn defining_interface(
@@ -187,7 +201,7 @@ mod tests {
 
     #[test]
     fn pinned_wit_packages_resolve_versioned_core_dependency() {
-        let (resolve, core_id, ui_id) = resolve_pinned_packages();
+        let (resolve, core_id, ui_id, messaging_id) = resolve_pinned_packages();
         let ui = pinned_wit_package("elastos:ui@0.2").expect("ui pin");
         let text = wit_text(ui.wit_bytes);
         assert!(
@@ -199,6 +213,10 @@ mod tests {
             "elastos:core@0.1.0"
         );
         assert_eq!(resolve.packages[ui_id].name.to_string(), "elastos:ui@0.2.0");
+        assert_eq!(
+            resolve.packages[messaging_id].name.to_string(),
+            "elastos:messaging@0.1.0"
+        );
         for type_name in ["bus-error", "grant-id"] {
             assert_eq!(
                 defining_interface(&resolve, ui_id, "ui", type_name),
@@ -225,6 +243,7 @@ mod tests {
                 "--",
                 "elastos/wit/packages/core-0.1/package.wit",
                 "elastos/wit/packages/ui-0.2/package.wit",
+                "elastos/wit/packages/messaging-0.1/package.wit",
             ])
             .current_dir(&root)
             .output()
@@ -236,7 +255,7 @@ mod tests {
         );
         let text = String::from_utf8(output.stdout).expect("check-attr output is UTF-8");
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines.len(), 3, "{text}");
         for line in lines {
             assert!(
                 line.ends_with(": text: unset"),
@@ -255,9 +274,10 @@ mod tests {
 
     #[test]
     fn pinned_wit_package_lists_imports_and_exports() {
-        let (resolve, core_id, ui_id) = resolve_pinned_packages();
+        let (resolve, core_id, ui_id, messaging_id) = resolve_pinned_packages();
         assert_pin_matches_package(&resolve, "elastos:core@0.1", core_id);
         assert_pin_matches_package(&resolve, "elastos:ui@0.2", ui_id);
+        assert_pin_matches_package(&resolve, "elastos:messaging@0.1", messaging_id);
         assert!(pinned_wit_package("elastos:unknown@0.1").is_none());
         assert!(pinned_wit_package("").is_none());
         assert!(pinned_wit_package("elastos:core@0.1.0").is_none());
@@ -273,6 +293,7 @@ mod tests {
             let folder = match pkg.pin_id {
                 "elastos:core@0.1" => "core-0.1",
                 "elastos:ui@0.2" => "ui-0.2",
+                "elastos:messaging@0.1" => "messaging-0.1",
                 other => panic!("unexpected pin id {other}"),
             };
             let path = root.join(folder).join("package.wit");

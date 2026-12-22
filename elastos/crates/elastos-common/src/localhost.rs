@@ -39,6 +39,7 @@ pub const ELASTOS_NETWORK_NAMES: &[&str] = &[
     "collaboration-direct",
     "collaboration-profile",
     "content",
+    "messaging",
     "peer",
 ];
 
@@ -188,6 +189,13 @@ pub fn is_runtime_system_service_resource(uri: &str) -> bool {
 pub fn parse_localhost_uri(uri: &str) -> Option<(&str, &str)> {
     let rest = uri.strip_prefix("localhost://")?;
     parse_localhost_path(rest)
+}
+
+/// Whether `uri` names one object in a WebSpace: a path below
+/// `localhost://WebSpaces/` with no empty, `.` or `..` part.
+pub fn is_webspace_object(uri: &str) -> bool {
+    matches!(parse_localhost_uri(uri), Some(("WebSpaces", path))
+        if path.split('/').all(|part| !matches!(part.trim(), "" | "." | "..")))
 }
 
 pub fn parse_localhost_path(path: &str) -> Option<(&str, &str)> {
@@ -662,6 +670,7 @@ mod tests {
             "collaboration-custody",
             "collaboration-direct",
             "collaboration-profile",
+            "messaging",
         ] {
             assert!(ELASTOS_NETWORK_NAMES.contains(&name), "{name}");
         }

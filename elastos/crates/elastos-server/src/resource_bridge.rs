@@ -840,6 +840,52 @@ fn instance_has_ended(ctx: &BridgeContext) -> bool {
         .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
 }
 
+/// An app's `send` or `next_event`. In an installed Home the process that
+/// runs apps has no contacts, so the call goes on to the one that does.
+async fn answer_message_call(
+    ctx: &BridgeContext,
+    dispatch: &ResourceInvokeDispatch,
+) -> serde_json::Value {
+    use crate::collaboration_direct_messages::app_inbox::{self, AppCall};
+    let call = match dispatch.operation.as_str() {
+        "send" => serde_json::from_value(dispatch.request.clone())
+            .ok()
+            .map(AppCall::Send),
+        "next_event" => Some(AppCall::NextEvent {}),
+        _ => None,
+    };
+    let Some(call) = call else {
+        return serde_json::json!({
+            "status": "error", "code": "rejected", "message": "the message is not complete",
+        });
+    };
+    let stopped = || instance_has_ended(ctx);
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_home, home_is_elsewhere, HomeCall};
+        if home_is_elsewhere() {
+            return ask_home(&ctx.session_id, HomeCall::Message(call), stopped).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (call, stopped);
+        return serde_json::json!({
+            "status": "error", "code": "unavailable",
+            "message": "messages are not available on this system",
+        });
+    }
+    #[cfg(unix)]
+    app_inbox::invoke_for_app(
+        &ctx.provider_registry,
+        ctx.principal_id.as_deref(),
+        &ctx.session_id,
+        &call,
+        stopped,
+    )
+    .await
+}
+
 fn stopped_before_send() -> serde_json::Value {
     resource_error_response("stopped", "the agent was stopped before this step was sent")
 }
@@ -3147,6 +3193,15 @@ async fn dispatch_admitted_effect(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
+    // App messages go out as the person this app runs for. The body cannot
+    // name a sender.
+    if dispatch.scheme == "messaging" {
+        let result = answer_message_call(bridge_ctx, &dispatch).await;
+        let outcome = invoke_outcome(&result);
+        let response = serde_json::json!({"type": "resource_result", "result": result});
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 

@@ -214,6 +214,12 @@ pub fn wall_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Picks a held grant only. The Runtime checks the grant it backs again.
+fn grant_covers(pattern: &str, resource: &str) -> bool {
+    pattern == resource
+        || (pattern.ends_with("/*") && resource.starts_with(&pattern[..pattern.len() - 1]))
+}
+
 impl GrantBook {
     /// Records a grant the host just gave. A closed book, or an id already
     /// revoked, is refused: a late hold must not undo that revoke.
@@ -337,6 +343,21 @@ impl GrantBook {
         self.revoked.clear();
         self.dropped.clear();
         self.closed = true;
+    }
+
+    /// The newest held grant that can still back `action` on `resource`: not
+    /// spent, expired or revoked. A closed book has none.
+    pub fn live_grant_for(&self, resource: &str, action: &str) -> Option<String> {
+        self.grants
+            .iter()
+            .rev()
+            .find(|held| {
+                !self.closed
+                    && self.refusal(&held.id).is_none()
+                    && held.actions.iter().any(|kept| kept == action)
+                    && grant_covers(&held.resource, resource)
+            })
+            .map(|held| held.id.clone())
     }
 
     /// A revoked, forgotten, or closed grant cannot back a read. An id that
@@ -1639,6 +1660,30 @@ mod tests {
         );
         book.revoke("g");
         assert!(present_blocks(vec![control("save", Some("g"))], &book, 9).is_err());
+    }
+
+    #[test]
+    fn a_live_grant_backs_only_its_own_resource_and_action() {
+        const SEND: &str = "elastos://messaging/inbox/send";
+        let mut book = GrantBook::default();
+        book.hold("read", SEND, "read");
+        book.hold("next", "elastos://messaging/inbox/next_event", "message");
+        book.hold("near", "elastos://messaging/inboxes/*", "message");
+        book.hold_limited("old", SEND, "message", None, Some(1));
+        book.hold_limited("once", SEND, "message", Some(1), None);
+        assert_eq!(
+            book.live_grant_for(SEND, "message").as_deref(),
+            Some("once")
+        );
+        book.spend("once");
+        assert_eq!(book.live_grant_for(SEND, "message"), None);
+        book.hold("all", "elastos://messaging/inbox/*", "message");
+        assert_eq!(book.live_grant_for(SEND, "message").as_deref(), Some("all"));
+        book.revoke("all");
+        assert_eq!(book.live_grant_for(SEND, "message"), None);
+        book.hold("last", SEND, "message");
+        book.clear();
+        assert_eq!(book.live_grant_for(SEND, "message"), None);
     }
 
     #[test]

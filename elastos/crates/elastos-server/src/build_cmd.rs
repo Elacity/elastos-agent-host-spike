@@ -25,7 +25,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (manifest, _) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
-    let component = build_component(&dir)?;
+    let component = build_component(&dir, &manifest)?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -46,7 +46,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     checked_bundle_path(&dir, &out)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
-    let component = build_component(&dir)?;
+    let component = build_component(&dir, &manifest)?;
     let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &out)?;
     if options.json {
         let receipt = serde_json::json!({
@@ -61,18 +61,38 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
+fn check_legacy_wit(dir: &Path) -> anyhow::Result<()> {
     // One byte past the embedded contract is enough to tell a longer file
     // from a match, and the read stops there.
     // A missing file is a contract mismatch. Permission errors and other I/O
     // failures stay visible; masking them would hide a file the build could
     // not read.
-    match read_wit(&dir.join(WIT_FILE)) {
+    match read_wit(&dir.join(WIT_FILE), BUS_V2_WIT.len()) {
         Ok(bytes) if bytes.as_slice() == BUS_V2_WIT => {}
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
         Ok(_) | Err(_) => {
             anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
         }
+    }
+    Ok(())
+}
+
+fn build_component(dir: &Path, manifest: &CapsuleManifest) -> anyhow::Result<Vec<u8>> {
+    let mut pins = Vec::new();
+    for id in manifest.wit_interfaces.keys() {
+        let pkg = elastos_common::pinned_wit_package(id).expect("validated pin");
+        let folder = id.trim_start_matches("elastos:").replace('@', "-");
+        let path = format!("wit/{folder}/package.wit");
+        let bytes = read_wit(&dir.join(&path), pkg.wit_bytes.len())
+            .map_err(|e| anyhow::anyhow!("Cannot read {path} for {id} ({})", e.kind()))?;
+        if bytes != pkg.wit_bytes {
+            anyhow::bail!("{path} does not match {id}");
+        }
+        pins.push(id.as_str());
+    }
+    if pins.is_empty() {
+        check_legacy_wit(dir)?;
+        pins.push(ELASTOS_BUS_V2_CONTRACT);
     }
     let cdylib = one_cdylib(dir)?;
     let scratch = tempfile::tempdir()?;
@@ -105,7 +125,7 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
         .join(format!("{cdylib}.wasm"));
     let core = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
-    let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
+    let component = encode::componentize_core(&core, Some(&pins.join("+")))?;
     scan_forbidden_host_paths(&component, &remaps.forbidden_paths)?;
     Ok(component)
 }
@@ -294,18 +314,18 @@ fn assemble_clean_bundle(
     Ok(cid)
 }
 
-/// Reads at most one byte past the embedded Bus v2 WIT.
+/// Reads at most one byte past the length of the WIT it must equal.
 ///
 /// The open matches `capsule_manifest_file::read`: stat the path without
 /// following a link, then open with `O_NONBLOCK | O_NOFOLLOW`, then require a
 /// regular file. A FIFO must not block the build, and a symlink must not
 /// supply the contract bytes.
-fn read_wit(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_wit(path: &Path, expected_len: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
     let path_metadata = std::fs::symlink_metadata(path)?;
     if !path_metadata.file_type().is_file() {
-        return Err(wit_not_file());
+        return Err(wit_not_file(path));
     }
 
     let mut options = std::fs::OpenOptions::new();
@@ -318,19 +338,19 @@ fn read_wit(path: &Path) -> std::io::Result<Vec<u8>> {
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(wit_not_file());
+        return Err(wit_not_file(path));
     }
 
     let mut bytes = Vec::new();
-    file.take((BUS_V2_WIT.len() + 1) as u64)
+    file.take((expected_len + 1) as u64)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-fn wit_not_file() -> std::io::Error {
+fn wit_not_file(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        format!("{WIT_FILE} is not a regular file"),
+        format!("{} is not a regular file", path.display()),
     )
 }
 
@@ -343,8 +363,10 @@ fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
     if manifest.execution != Some(CapsuleExecution::Component) {
         anyhow::bail!("manifest execution must be component");
     }
-    if manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
-        anyhow::bail!("manifest bus_contract must be {ELASTOS_BUS_V2_CONTRACT}");
+    if !manifest.uses_bounded_bus() {
+        anyhow::bail!(
+            "manifest must pin wit_interfaces or name bus_contract {ELASTOS_BUS_V2_CONTRACT}"
+        );
     }
     let entry = Path::new(&manifest.entrypoint);
     let outside = !manifest.entrypoint.ends_with(".component.wasm")
@@ -848,6 +870,18 @@ fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
 }
 
 #[cfg(test)]
+pub(crate) fn pin_core(dir: &Path) {
+    let file = dir.join("capsule.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let keys = m.as_object_mut().unwrap();
+    keys.remove("bus_contract");
+    keys.remove("wit_world_sha256");
+    let id = "elastos:core@0.1";
+    m["wit_interfaces"][id] = elastos_common::wit_interface_sha256(id).unwrap().into();
+    std::fs::write(file, m.to_string()).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -900,13 +934,46 @@ mod tests {
     }
 
     #[test]
+    fn encoder_pins_match_the_registry() {
+        let registry: Vec<(&str, Vec<String>)> = elastos_common::PINNED_WIT_PACKAGES
+            .iter()
+            .map(|pkg| {
+                let (package, version) = pkg.package_name.split_once('@').unwrap();
+                let name = |interface: &&str| format!("{package}/{interface}@{version}");
+                (pkg.pin_id, pkg.imports.iter().map(name).collect())
+            })
+            .collect();
+        let encoder: Vec<(&str, Vec<String>)> = super::encode::PINNED_INTERFACES
+            .iter()
+            .map(|(pin, names)| (*pin, names.iter().map(|name| name.to_string()).collect()))
+            .collect();
+        assert_eq!(encoder, registry);
+    }
+
+    #[test]
+    fn modular_build_checks_package_bytes_before_cargo() {
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        super::pin_core(&project);
+        let path = project.join("wit/core-0.1");
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("package.wit");
+        let wit = include_bytes!("../../../wit/packages/core-0.1/package.wit");
+        std::fs::write(&file, wit).unwrap();
+        assert!(super::checked_entry(&project).is_ok());
+        std::fs::write(file, &wit[1..]).unwrap();
+        let expected = "wit/core-0.1/package.wit does not match elastos:core@0.1";
+        assert_eq!(run(project).unwrap_err().to_string(), expected);
+    }
+
+    #[test]
     fn wit_read_stops_one_byte_past_the_embedded_contract() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("elastos-bus-v2.wit");
         let mut bytes = super::BUS_V2_WIT.to_vec();
         bytes.extend_from_slice(&[b'x'; 64]);
         std::fs::write(&path, &bytes).unwrap();
-        let read = super::read_wit(&path).unwrap();
+        let read = super::read_wit(&path, super::BUS_V2_WIT.len()).unwrap();
         assert_eq!(read.len(), super::BUS_V2_WIT.len() + 1);
         assert_eq!(&read[..super::BUS_V2_WIT.len()], super::BUS_V2_WIT);
         assert_eq!(read.last().copied(), Some(b'x'));
