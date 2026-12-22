@@ -120,7 +120,6 @@ fn invoke_body_limit(request: &v2::elastos::bus::types::InvokeRequest) -> usize 
         V2_INVOKE_BODY_MAX
     }
 }
-#[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
 /// Tick cap for compute tests and for the worker binary's test build.
 /// `test-hooks` is off in a normal build, which keeps the 1_000 tick cap.
@@ -13524,55 +13523,96 @@ mod tests {
         );
     }
 
-    /// A positive sleep parks for at least [`V2_SLEEP_FLOOR`] (1 ms). A loop
-    /// of that length yields the core and stays inside the tick budget.
+    const INVOKE_LOOP: &str =
+        include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat");
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pending_events_read_beside_two_thousand_slow_invokes_lives() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = calls.clone();
+        check_slow_invokes(INVOKE_LOOP, 2000, Duration::from_secs(20)).await;
+    }
+
+    // Ten 50 ms guest slices cross the short test budget (30 x 10 ms)
+    // even on an idle runner. Host waits do not refill guest ticks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_invokes_survive_more_than_thirty_guest_ticks() {
+        let source = INVOKE_LOOP
+            .replace("(i32.const 2000)", "(i32.const 10)")
+            .replace("(i64.const 0)", "(i64.const 50)");
+        check_slow_invokes(&source, 10, Duration::from_millis(500)).await;
+    }
+
+    // A read first polled at the end fools a check of the final flag alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[should_panic(expected = "events read missing during invokes")]
+    async fn slow_invokes_that_starve_the_events_read_fail_the_load_check() {
+        let read = "global.get $events i32.const 8 i32.const 1 call $read drop";
+        let finish = "(func $finish (result i32)";
+        let source = INVOKE_LOOP
+            .replace("(i32.const 2000)", "(i32.const 2)")
+            .replace(read, "")
+            .replace(finish, &format!("{finish}\n      {read}"));
+        check_slow_invokes(&source, 2, Duration::from_millis(20)).await;
+    }
+
+    async fn check_slow_invokes(source: &str, expected: usize, minimum: Duration) {
         let provider = ComponentProvider::new();
-        provider.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
-            let seen = seen.clone();
-            Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(12)).await;
-                seen.fetch_add(1, Ordering::Release);
-                Ok("{}".to_string())
-            })
-        }));
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-invoke-loop.wat"
-        ))
-        .unwrap();
+        let bytes = wat::parse_str(source).unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
         provider
             .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
             .await;
-        let pending = provider.instances.read().await[&handle.id]
-            .pending_read
-            .clone();
-        provider.start(&handle).await.expect("the invoker starts");
+        let pending = {
+            let mut entries = provider.instances.write().await;
+            let guest = entries.get_mut(&handle.id).unwrap();
+            // The 2,000 brief guest resumes share one tick window. Use the
+            // normal guest limit here, leaving the short spin tests intact.
+            guest.test_max_ticks = V2_EPOCH_TICKS;
+            guest.test_wall_clock = true;
+            guest.pending_read.clone()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicBool::new(true));
+        let seen = calls.clone();
+        let during = overlap.clone();
+        let read = pending.clone();
+        provider.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let seen = seen.clone();
+            let during = during.clone();
+            let read = read.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                during.fetch_and(read.load(Ordering::Acquire), Ordering::Release);
+                seen.fetch_add(1, Ordering::Release);
+                Ok("{}".to_string())
+            })
+        }));
+        // Each bridge has a 2 s deadline. Allow 90 s for startup and all
+        // 2,000 waits (24 s minimum plus scheduling on a two-CPU runner).
         let started = Instant::now();
-        let ending = tokio::time::timeout(Duration::from_secs(50), async {
-            loop {
-                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
-                    return ending;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        let outcome = tokio::time::timeout(Duration::from_secs(90), async {
+            let mut resident = provider.start_resident(&handle).await?;
+            Ok::<_, ElastosError>(resident.ended().await)
         })
-        .await
-        .expect("2000 invokes did not finish");
+        .await;
         let elapsed = started.elapsed();
-        assert_eq!(ending, "returned", "{ending}");
-        assert_eq!(calls.load(Ordering::Acquire), 2000, "host calls");
-        assert!(
-            pending.load(Ordering::Acquire),
-            "the events read must still be pending"
+        let calls = calls.load(Ordering::Acquire);
+        let pending = pending.load(Ordering::Acquire);
+        let overlap = overlap.load(Ordering::Acquire);
+        let progress = format!(
+            "outcome={outcome:?}, host calls={calls}/{expected}, pending={pending}, \
+             pending at every completion={overlap}, elapsed={elapsed:?}"
         );
         assert!(
-            elapsed >= Duration::from_secs(20),
-            "2000 invokes of at least 10 ms finished in {elapsed:?}"
+            matches!(outcome, Ok(Ok(ActivationOutcome::Returned))),
+            "expected Returned within 90 s, {progress}"
         );
+        assert_eq!(calls, expected, "{progress}");
+        assert!(
+            elapsed >= minimum,
+            "expected at least {minimum:?}, {progress}"
+        );
+        assert!(pending, "the events read must still be pending, {progress}");
+        assert!(overlap, "events read missing during invokes, {progress}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
