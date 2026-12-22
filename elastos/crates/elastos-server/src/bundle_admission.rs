@@ -4305,7 +4305,8 @@ pub(crate) mod tests {
             trust: &trusting(&[&publisher]),
             expected_cid: None,
         };
-        let folder = CapsuleSource::Folder(source.path());
+        let walked = walk_folder(source.path(), BUNDLE_WALK_BUDGET).unwrap();
+        let folder = CapsuleSource::HeldWalk(source.path(), Box::new(walked));
         let error = admit_capsule(home.path(), folder, policy, BUNDLE_WALK_BUDGET, home.path())
             .await
             .unwrap_err();

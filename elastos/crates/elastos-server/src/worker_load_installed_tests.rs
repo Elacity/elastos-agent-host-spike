@@ -112,9 +112,19 @@ async fn installed(
     let data = home.path().canonicalize().unwrap();
     let folder = signed_app(&data, "load-app", v2, &bytes, None);
     install_worker(&data, worker);
-    crate::setup::record_install_cid(&data, &folder, &folder);
+    release_names(&data, &["load-app"]);
     let provider = worker_load_home::app_provider(&data);
     (runtime_of(&data, provider).await, home, folder)
+}
+
+/// Makes these apps members of the signed release, installed as setup does. In
+/// a Home that has a release, no other folder starts.
+fn release_names(data: &Path, names: &[&str]) {
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, names);
+    for name in names {
+        let folder = data.join("capsules").join(name);
+        crate::setup::record_install_cid(data, &folder, &folder);
+    }
 }
 
 /// An app folder signed by the fixture release's own publisher.
@@ -126,8 +136,8 @@ fn signed_app(
     window: Option<elastos_common::CapsuleWindowPolicy>,
 ) -> PathBuf {
     let key = SigningKey::from_bytes(&[0x71; 32]);
-    let folder = data.join(name);
-    fs::create_dir(&folder).unwrap();
+    let folder = data.join("capsules").join(name);
+    fs::create_dir_all(&folder).unwrap();
     let mut manifest: CapsuleManifest =
         serde_json::from_str(&tests::component_manifest_json(name)).unwrap();
     if v2 {
@@ -1098,7 +1108,7 @@ async fn a_slow_start_is_answered_by_what_became_of_it() {
     let data = home.path().canonicalize().unwrap();
     let folder = signed_app(&data, "slow", true, &parked_guest(), None);
     install_worker(&data, b"not started here");
-    crate::setup::record_install_cid(&data, &folder, &folder);
+    release_names(&data, &["slow"]);
     let told = Arc::new(tokio::sync::Semaphore::new(0));
     let runtime = Arc::new(runtime_of(&data, workers_that_cannot_compile(told.clone())).await);
     for stopped in [false, true] {
@@ -1128,7 +1138,7 @@ async fn slow_home(
     let single = Some(elastos_common::CapsuleWindowPolicy::Single);
     let folder = signed_app(data, "slow", true, &parked_guest(), single);
     install_worker(data, b"not started here");
-    crate::setup::record_install_cid(data, &folder, &folder);
+    release_names(data, &["slow"]);
     let told = Arc::new(tokio::sync::Semaphore::new(0));
     let runtime = runtime_of(data, workers_that_wait(told.clone(), compiles)).await;
     (Arc::new(runtime), told, folder)
@@ -1376,9 +1386,7 @@ async fn two_one_window_apps_opened_together_do_not_wait_for_each_other() {
     let folders =
         ["left", "right"].map(|name| signed_app(&data, name, true, &parked_guest(), single));
     install_worker(&data, b"not started here");
-    for folder in &folders {
-        crate::setup::record_install_cid(&data, folder, folder);
-    }
+    release_names(&data, &["left", "right"]);
     let told = Arc::new(tokio::sync::Semaphore::new(0));
     let runtime = Arc::new(runtime_of(&data, workers_that_cannot_compile(told.clone())).await);
     let person = || Some(crate::resource_bridge::BridgePrincipal::for_test("person"));

@@ -315,6 +315,13 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             "spawn()",
             SignedProgram,
         ),
+        // The program that runs one app. The app was admitted before.
+        (
+            "elastos-server/src/worker_load_home.rs",
+            "spawn",
+            "ProviderBridge::spawn",
+            SignedProgram,
+        ),
     ]
 }
 

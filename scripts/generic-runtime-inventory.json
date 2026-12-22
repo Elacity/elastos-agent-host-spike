@@ -460,6 +460,11 @@
       "slice": 2
     },
     {
+      "file": "elastos/crates/elastos-server/src/binaries.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/browser_app_hosts.rs",
       "name": "elacitylabs",
       "slice": 2

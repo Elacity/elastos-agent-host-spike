@@ -1564,7 +1564,11 @@ mod tests {
             );
             replace_by_rename(&resolv, b"nameserver 127.0.0.9\n");
             for reason in [expected, CHAIN_IS_OFF] {
-                let Some(BridgeError::Refused(actual)) = resolver.before(&host).await.err() else {
+                let Some(BridgeError::Refused(actual)) = resolver
+                    .before(&host, std::time::Duration::from_secs(30))
+                    .await
+                    .err()
+                else {
                     panic!("expected a restart refusal");
                 };
                 assert_eq!(actual, reason);
