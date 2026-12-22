@@ -1324,9 +1324,28 @@ async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> 
     // A gateway-owned child's watchdog exits with its owner. The fixture owns
     // this managed serve process so it can outlive the first gateway.
     let path = home_runtime_coord_path(dir);
-    let mut child = elastos(home)
+    // It runs in the folder that a gateway gives its managed Runtime.
+    let child_home = dir.join("managed-runtimes/home/home");
+    let child_share = child_home.join(".local/share");
+    let child_data = if cfg!(target_os = "macos") {
+        data(&child_home)
+    } else {
+        data(&child_share)
+    };
+    fs::create_dir_all(&child_data)?;
+    for name in ["components.json", "config.toml"] {
+        fs::copy(dir.join(name), child_data.join(name))?;
+    }
+    let mut child = elastos(&child_home)
         .args(["serve", "--addr", &format!("127.0.0.1:{}", free_port())])
+        .env("XDG_DATA_HOME", &child_share)
         .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+        .env("ELASTOS_CAPSULE_BIN_DIR", dir.join("bin"))
+        .env("ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR", dir)
+        .env(
+            "ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID",
+            elastos_identity::load_or_create_did(dir)?.1,
+        )
         .env("ELASTOS_RUNTIME_KIND", RUNTIME_KIND_MANAGED_HOME)
         .env("ELASTOS_RUNTIME_COORDS_FILE", &path)
         .stdin(Stdio::null())
