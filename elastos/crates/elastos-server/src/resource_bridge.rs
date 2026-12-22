@@ -272,8 +272,8 @@ fn launch_response(
 /// A bridge principal: who a capsule runs for, after verification.
 ///
 /// The seal is the private field plus the `pub(crate)` constructors: a
-/// `BridgePrincipal` is minted only from a verified launch grant
-/// (`from_grant`) or from an agent admission context (`from_admission`), and
+/// `BridgePrincipal` comes from a verified grant, an agent admission
+/// or the fixed human id of an isolated preview, and
 /// no string constructor, `From`, `Deref`, `Default`, `FromStr`, `Serialize`
 /// or `Deserialize` exists. Reading the id (`principal_str`) gives no
 /// authority. The guarantee ends at the two named conversion sites that hand
@@ -283,6 +283,12 @@ fn launch_response(
 pub struct BridgePrincipal(String);
 
 impl BridgePrincipal {
+    pub(crate) const DEV_ID: &'static str = "person:local:capsule-dev";
+
+    pub(crate) fn for_ephemeral_dev() -> Self {
+        Self(Self::DEV_ID.into())
+    }
+
     pub(crate) fn from_grant(grant: &crate::api::gateway::VerifiedLaunchGrant) -> Self {
         Self(grant.principal_id().to_string())
     }
