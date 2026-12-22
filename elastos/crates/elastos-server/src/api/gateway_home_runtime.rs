@@ -2806,50 +2806,71 @@ async fn stop_on_every_runtime(
 pub(super) async fn remove_home_app(
     data_dir: &FsPath,
     owner: &str,
-    publisher_did: &str,
-    app_name: &str,
+    removal: crate::app_install::Removal,
     delete_saved_state: bool,
-) -> anyhow::Result<(crate::app_install::InstalledAppRecord, bool)> {
+) -> anyhow::Result<(
+    crate::app_install::InstalledAppRecord,
+    crate::app_install::SavedState,
+)> {
     use crate::app_install::*;
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
-    anyhow::ensure!(
-        list_installed_apps(&dir)?
-            .iter()
-            .any(|app| app.publisher_did == publisher_did && app.app_name == app_name),
-        NOT_INSTALLED
-    );
+    let (did, name) = (&removal.publisher_did, &removal.app_name);
+    let app = list_installed_apps(&dir)?
+        .into_iter()
+        .find(|app| app.publisher_did == *did && app.app_name == *name)
+        .ok_or_else(|| anyhow::anyhow!(NOT_INSTALLED))?;
+    anyhow::ensure!(app.install_number == removal.install_number, APPS_CHANGED);
     // Refuse this before anything changes. It is checked again at the deletion.
     if delete_saved_state {
-        saved_state_folder(&dir, owner, publisher_did, app_name)?;
+        saved_state_folder(&dir, owner, did, name)?;
     }
     let what = HomeStop::App {
-        publisher_did,
-        app_name,
+        publisher_did: did,
+        app_name: name,
     };
     stop_on_every_runtime(data_dir, what).await?;
-    let app = take_installed_app(&dir, publisher_did, app_name)?;
-    let finish = async {
-        // An open that registered before the line above ends here. A later one
-        // reads the list again and ends itself.
-        stop_on_every_runtime(data_dir, what).await?;
-        if delete_saved_state {
-            let (dir, owner) = (dir.clone(), owner.to_owned());
-            let (did, name) = (publisher_did.to_owned(), app_name.to_owned());
-            return tokio::task::spawn_blocking(move || {
-                crate::app_install::delete_saved_state_folder(&dir, &owner, &did, &name)
-            })
-            .await?;
-        }
-        anyhow::Ok(false)
-    };
-    match finish.await {
-        Ok(deleted) => Ok((app, deleted)),
-        Err(error) => {
-            // Not finished: list it again, so the owner can retry the removal.
-            restore_installed_app(&dir, app)?;
-            Err(error)
-        }
+    let app = begin_removal(&dir, &removal, delete_saved_state.then_some(owner))?;
+    // An open that registered before the line above ends here. A later one
+    // reads the list again and ends itself.
+    if let Err(error) = stop_on_every_runtime(data_dir, what).await {
+        undo_removal(&dir, &removal, app)?;
+        return Err(error);
     }
+    // From here on the app is gone. What cannot be deleted now goes at the next
+    // start of Home.
+    let saved = finish_home_removal(dir, removal).await;
+    Ok((app, saved))
+}
+
+async fn finish_home_removal(
+    dir: PathBuf,
+    removal: crate::app_install::Removal,
+) -> crate::app_install::SavedState {
+    let ended = tokio::task::spawn_blocking(move || {
+        let state = crate::app_install::finish_removal(&dir, &removal);
+        state.inspect_err(
+            |error| tracing::warn!(%error, app = %removal.app_name, "Saved data is not deleted yet"),
+        )
+    });
+    match ended.await {
+        Ok(Ok(state)) => state,
+        _ => crate::app_install::SavedState::Pending,
+    }
+}
+
+/// End the removals a stopped Home left halfway: stop what still runs, then
+/// delete the saved data the owner asked to delete.
+pub(crate) async fn finish_left_removals(data_dir: &FsPath) -> anyhow::Result<()> {
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    for removal in crate::app_install::unfinished_removals(data_dir)? {
+        let what = HomeStop::App {
+            publisher_did: &removal.publisher_did,
+            app_name: &removal.app_name,
+        };
+        stop_on_every_runtime(data_dir, what).await?;
+        finish_home_removal(dir.clone(), removal).await;
+    }
+    Ok(())
 }
 
 async fn enforce_remote_agent_plane(
@@ -2914,6 +2935,9 @@ pub(super) fn sweep_on_gateway_start(data_dir: &FsPath) {
         }
         if let Err(error) = enforce_home_revocations(&dir).await {
             tracing::warn!(%error, "Could not reconcile Home revocations at startup");
+        }
+        if let Err(error) = finish_left_removals(&dir).await {
+            tracing::warn!(%error, "Could not end an earlier app removal at startup");
         }
     });
 }

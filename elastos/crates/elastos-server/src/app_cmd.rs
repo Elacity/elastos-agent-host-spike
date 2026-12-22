@@ -8,7 +8,10 @@ pub async fn install(cid: &str) -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     // Say what the app wants before anyone approves.
     eprintln!("{}", app_install::describe_staged_app(&dir, cid)?);
-    let change = AppChange::Install { cid: cid.into() };
+    let change = AppChange::Install {
+        cid: cid.into(),
+        number: app_install::list_number(&dir)?,
+    };
     let (status, answer) = ask_home("install", change).await?;
     if answer["code"] == "app_update_pending" {
         println!("This version asks for more. Review it in Inbox. The version you have stays.");
@@ -40,6 +43,7 @@ pub async fn remove(
     let change = AppChange::Remove {
         publisher_did: app.publisher_did,
         app_name: app.app_name,
+        install_number: app.install_number,
         delete_saved_state: delete_saved_data,
     };
     let (status, answer) = ask_home("remove", change).await?;

@@ -1008,8 +1008,11 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     // Removing the app closes it and keeps the owner's draft. Installed again
     // it opens with that draft, and the owner can delete it with the app.
     let remove = async |delete: bool| {
+        let apps = list_installed_apps(dir)?;
+        let app = apps.iter().find(|app| app.app_name == "notes-app");
+        let number = app.map_or(0, |app| app.install_number);
         let body = json!({"publisher_did": lab.did, "app_name": "notes-app",
-            "delete_saved_state": delete});
+            "install_number": number, "delete_saved_state": delete});
         owner(&origin, dir, "home", "/api/home/apps/remove", Some(body)).await
     };
     let open = launch_ok(&origin, dir, "notes-app", &wide).await?;
