@@ -323,9 +323,10 @@ def allow_browser(home, page):
     wish = json.loads((home.data / "browser-internet.json").read_text())
     source = (ROOT / SERVER / "api/gateway_browser_internet.rs").read_text()
     text = re.search(r'CONSENT_TEXT: &str =\s*"([^"]+)"', source).group(1)
+    resource = re.search(r'const RESOURCE: &str = "([^"]+)"', source).group(1)
     inbox = home.open_app("inbox")
     proof = home.step_up("browser.internet.grant", {
-        "resource": "elastos://browser/internet", "text": text, "request_id": wish["request_id"],
+        "resource": resource, "text": text, "request_id": wish["request_id"],
         "expires_at": wish["expires_at"]}, inbox)
     answer = home.app("/api/apps/inbox/actions", {"action_id": f"browser-internet-allow:{wish['request_id']}",
                                                   "step_up_token": proof}, token=inbox)

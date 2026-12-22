@@ -1018,8 +1018,8 @@ def stage(arguments, home, data):
         return entry
 
     external = {"localhost-provider": component("localhost-provider", "localhost://*"),
-                "did-provider": component("did-provider", "elastos://did/*"), "shell": component("shell"),
-                PROVIDER: component(PROVIDER, "elastos://model/*")}
+                "did-provider": component("did-provider", "localhost://did/*"), "shell": component("shell"),
+                PROVIDER: component(PROVIDER, "localhost://model/*")}
     for page in PAGES:
         external[page] = {"version": "0.1.0", "install_path": f"capsules/{page}", "description": page,
                           "platforms": {key_platform: {"install_path": f"capsules/{page}"}}}
