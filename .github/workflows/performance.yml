@@ -104,6 +104,15 @@ jobs:
           scripts/ci-installed-journeys.sh performance 2>&1 | tee performance.log || status=$?
           { echo "### Performance limits, ${{ matrix.os }}"; echo '```'; grep -E '^(round|ok|FAIL|machine:|helper:)' performance.log || echo 'no reading'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: close the page early, and settled, twenty times
+        if: always() && runner.os == 'Linux'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/performance-home
+        run: |
+          python3 scripts/measure-early-close.py "$CI_SOURCE_HOME" "$CI_SOURCE_HOME/.local/share/elastos" 20 2>&1 | tee early.log
+          grep -E '^(early|settled)' early.log >> "$GITHUB_STEP_SUMMARY"
       - name: time one full read of Home's program
         if: always()
         env:
