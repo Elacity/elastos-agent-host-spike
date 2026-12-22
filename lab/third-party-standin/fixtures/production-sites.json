@@ -151,8 +151,8 @@
       "Delete": 1,
       "Execute": 1,
       "Message": 1,
-      "Read": 10,
-      "Write": 8
+      "Read": 11,
+      "Write": 9
     }
   },
   "h6_launch_calls": [
