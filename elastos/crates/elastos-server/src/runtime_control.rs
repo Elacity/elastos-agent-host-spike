@@ -227,20 +227,21 @@ async fn wait_for_managed_runtime_ready(
     }
 }
 
-#[cfg(unix)]
-fn current_process_managed_runtime_child(runtime_kind: &str) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        current_process_child_pids()
-            .into_iter()
-            .find(|child_pid| process_env_contains_runtime_kind(*child_pid, runtime_kind))
-    }
+/// The app Runtimes of this kind that this process started and that still run.
+/// Every app launch asks. On a Mac the gateway's own records say it, so no
+/// program is started and nothing is judged by its looks: a process without a
+/// record is not ours.
+#[cfg(target_os = "macos")]
+fn own_managed_runtimes(data_dir: &Path, runtime_kind: &str) -> Vec<u32> {
+    let coords_path = managed_runtime_coord_path(data_dir, runtime_kind);
+    gateway_children::own_running(data_dir, &coords_path)
+}
 
-    #[cfg(not(unix))]
-    {
-        let _ = runtime_kind;
-        None
-    }
+#[cfg(all(unix, not(target_os = "macos")))]
+fn own_managed_runtimes(_data_dir: &Path, runtime_kind: &str) -> Vec<u32> {
+    let mut children = current_process_child_pids();
+    children.retain(|pid| process_env_contains_runtime_kind(*pid, runtime_kind));
+    children
 }
 
 #[cfg(target_os = "linux")]
@@ -267,7 +268,7 @@ fn current_process_child_pids() -> Vec<u32> {
     children
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn current_process_child_pids() -> Vec<u32> {
     let parent_pid = std::process::id();
     let Ok(output) = std::process::Command::new("ps")
@@ -309,7 +310,7 @@ fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
         .any(|entry| entry == format!("ELASTOS_RUNTIME_KIND={runtime_kind}").as_bytes())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
     let _ = runtime_kind;
     let Ok(output) = std::process::Command::new("ps")
@@ -326,36 +327,15 @@ fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn terminate_sibling_managed_runtime_children(
-    runtime_kind: &str,
-    keep_pid: u32,
-) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        for child_pid in current_process_child_pids() {
-            if child_pid == keep_pid {
-                continue;
-            }
-            if process_env_contains_runtime_kind(child_pid, runtime_kind) {
-                unsafe {
-                    libc::kill(child_pid as i32, libc::SIGTERM);
-                }
+fn terminate_sibling_managed_runtime_children(data_dir: &Path, runtime_kind: &str, keep_pid: u32) {
+    for pid in own_managed_runtimes(data_dir, runtime_kind) {
+        if pid != keep_pid {
+            // SAFETY: a signal to one process by its number.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
             }
         }
     }
-
-    #[cfg(not(unix))]
-    {
-        let _ = runtime_kind;
-        let _ = keep_pid;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "managed Runtime sibling termination is unsupported on Windows",
-        )
-        .into());
-    }
-    #[cfg(unix)]
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1444,7 +1424,7 @@ async fn ensure_managed_runtime(
             )
             .await
             {
-                terminate_sibling_managed_runtime_children(runtime_kind, coords.pid)?;
+                terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
                 return Ok(coords);
             }
             anyhow::bail!(
@@ -1467,6 +1447,18 @@ async fn ensure_managed_runtime(
     });
     let policy_sha256 = sha256_bytes(serde_json::to_vec(&policy)?.as_slice());
     let dependency_sha256 = managed_runtime_dependency_sha256();
+    // The one comparison for a Runtime that is already there, however it was
+    // found: it must have been started from this program, with this policy and
+    // these helper programs.
+    let fits = |coords: &RuntimeCoords| -> anyhow::Result<bool> {
+        let binary_sha256 = match &signed_sha {
+            Some(sha) => sha.clone(),
+            None => crate::running_executable::RunningExecutable::current()?.sha256,
+        };
+        Ok(coords.binary_sha256 == binary_sha256
+            && coords.policy_sha256 == policy_sha256
+            && coords.dependency_sha256 == dependency_sha256)
+    };
 
     // 1. Check for existing runtime (operator-started or previous chat-started)
     if let Some(coords) = read_runtime_coords(&coords_path).await {
@@ -1488,24 +1480,16 @@ async fn ensure_managed_runtime(
                 {
                     match runtime_version_from_health(&coords.api_url).await {
                         Some(actual) if actual == expected => {
-                            let binary_sha256 = match &signed_sha {
-                                Some(sha) => sha.clone(),
-                                None => {
-                                    crate::running_executable::RunningExecutable::current()?.sha256
-                                }
-                            };
-                            if coords.binary_sha256 == binary_sha256
-                                && coords.policy_sha256 == policy_sha256
-                                && coords.dependency_sha256 == dependency_sha256
-                            {
+                            if fits(&coords)? {
                                 let child = managed_runtime_child_home_dir(data_dir, runtime_kind);
                                 if let Err(error) = repair_child_app_worker(data_dir, &child) {
                                     eprintln!("Apps may not start: {error:#}");
                                 }
                                 terminate_sibling_managed_runtime_children(
+                                    data_dir,
                                     runtime_kind,
                                     coords.pid,
-                                )?;
+                                );
                                 return Ok(coords);
                             }
                             if runtime_notices_enabled() {
@@ -1556,30 +1540,44 @@ async fn ensure_managed_runtime(
         std::fs::create_dir_all(managed_runtime_child_xdg_data_home(child_home_dir))?;
     }
 
-    if let Some(pid) = current_process_managed_runtime_child(runtime_kind) {
+    if let Some(pid) = own_managed_runtimes(data_dir, runtime_kind).first() {
         if runtime_notices_enabled() {
             eprintln!(
                 "Managed {} runtime is already starting (pid {}). Waiting for readiness...",
                 surface_name, pid
             );
         }
-        if let Some(coords) = wait_for_managed_runtime_ready(
+        let Some(coords) = wait_for_managed_runtime_ready(
             &coords_path,
             env!("ELASTOS_VERSION"),
             RUNTIME_READY_TIMEOUT,
         )
         .await
-        {
-            terminate_sibling_managed_runtime_children(runtime_kind, coords.pid)?;
+        else {
+            anyhow::bail!(
+                "managed {} runtime child {} did not become ready within {} seconds",
+                surface_name,
+                pid,
+                RUNTIME_READY_TIMEOUT.as_secs()
+            );
+        };
+        // Another Runtime can have written these coordinates meanwhile. It may
+        // be used if it fits, but only one of our own is ever ended here.
+        let ours = own_managed_runtimes(data_dir, runtime_kind).contains(&coords.pid);
+        if coords.runtime_kind == runtime_kind && fits(&coords)? {
+            if ours {
+                terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
+            }
             drop(start_guard);
             return Ok(coords);
         }
-        anyhow::bail!(
-            "managed {} runtime child {} did not become ready within {} seconds",
+        anyhow::ensure!(
+            ours,
+            "another {} runtime (pid {}) answered while ours was starting",
             surface_name,
-            pid,
-            RUNTIME_READY_TIMEOUT.as_secs()
+            coords.pid
         );
+        terminate_managed_chat_runtime(&coords, &coords_path).await?;
     }
 
     if runtime_notices_enabled() {
@@ -1716,7 +1714,7 @@ async fn ensure_managed_runtime(
     .await?;
     match ready {
         StartWait::Ready(coords) => {
-            terminate_sibling_managed_runtime_children(runtime_kind, coords.pid)?;
+            terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
             child.ready();
             drop(start_guard);
             // The child adopted the private copy before it became ready.
@@ -1764,6 +1762,144 @@ async fn windows_refuses_managed_runtime_before_start() {
         Some(std::io::ErrorKind::Unsupported)
     );
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+/// A Runtime of ours that was still starting is taken over only if it passes
+/// the comparison every other one passes, and only one of ours is ever ended.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
+    use axum::{routing::get, Json, Router};
+    use std::os::unix::process::CommandExt as _;
+    if !crate::binaries::run_isolated(
+        "runtime_control::a_runtime_found_starting_is_reused_only_if_it_still_fits",
+    ) {
+        return;
+    }
+    // This process has no Home of its own, whatever is installed here.
+    let empty = tempfile::tempdir().unwrap();
+    for name in ["HOME", "XDG_DATA_HOME", "ELASTOS_DATA_DIR", "PATH"] {
+        std::env::set_var(name, empty.path());
+    }
+    for name in [
+        "ELASTOS_CAPSULE_BIN_DIR",
+        "ELASTOS_LOCALHOST_PROVIDER_BIN",
+        "ELASTOS_DID_PROVIDER_BIN",
+    ] {
+        std::env::remove_var(name);
+    }
+    let install = crate::binaries::InstallableRuntime::of(&std::env::current_exe().unwrap());
+    let sleeping = |kind: &str| {
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .env("ELASTOS_RUNTIME_KIND", kind)
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    // Whose coordinates appear, and whether a helper program has changed since
+    // that one was started.
+    for (its_own, changed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
+        let data = fixture.data.clone();
+        let allow = managed_home_allow_resources();
+        let _published = publish_gateway_runtime_coords(
+            &data,
+            RuntimeCoords {
+                api_url: "http://127.0.0.1:1".into(),
+                attach_secret: "test".into(),
+                pid: std::process::id(),
+                runtime_kind: RUNTIME_KIND_GATEWAY.into(),
+                binary_sha256: String::new(),
+                policy_sha256: String::new(),
+                dependency_sha256: String::new(),
+                generation: "found".into(),
+                process_start: String::new(),
+                home_url: String::new(),
+            },
+        )
+        .unwrap();
+        let owner = gateway_children::Owner::read(&data).unwrap();
+        let coords_path = home_runtime_coord_path(&data);
+        let child = sleeping(RUNTIME_KIND_MANAGED_HOME);
+        let mut child =
+            gateway_children::StartingChild::new(child, Some(&owner), &coords_path).unwrap();
+        child.ready();
+        let mut other = sleeping("someone else's");
+        let pid = if its_own {
+            child.child.id()
+        } else {
+            other.id()
+        };
+
+        let health = || async {
+            Json(serde_json::json!({"status": "ok", "version": env!("ELASTOS_VERSION")}))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let attach = || async { Json(serde_json::json!({"token": "test"})) };
+        let server = Router::new()
+            .route("/api/health", get(health))
+            .route("/api/auth/attach", axum::routing::post(attach));
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        // It writes its coordinates only after Home has looked for them once.
+        let (home, path) = (data.clone(), coords_path.clone());
+        let written = tokio::spawn(async move {
+            while !home.join("identity/device.key").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (_key, did) = elastos_identity::load_or_create_did(&home).unwrap();
+            let policy = serde_json::json!({
+                "allow": allow,
+                "home_launch_signer_did": did,
+                "home_launch_auth_data_dir": home.display().to_string(),
+            });
+            let helpers = managed_runtime_dependency_sha256();
+            let coords = serde_json::json!({
+                "api_url": api_url,
+                "attach_secret": "secret",
+                "pid": pid,
+                "runtime_kind": RUNTIME_KIND_MANAGED_HOME,
+                "binary_sha256":
+                    crate::running_executable::RunningExecutable::current().unwrap().sha256,
+                "policy_sha256": sha256_bytes(&serde_json::to_vec(&policy).unwrap()),
+                "dependency_sha256": if changed { "older helpers".into() } else { helpers },
+            });
+            let partial = path.with_extension("partial");
+            std::fs::write(&partial, serde_json::to_vec(&coords).unwrap()).unwrap();
+            std::fs::rename(partial, path).unwrap();
+        });
+        let found = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home").await;
+        written.abort();
+        server.abort();
+        match (its_own, changed) {
+            (_, false) => assert_eq!(found.unwrap().pid, pid),
+            // It is ended, and Home goes on to start a new one. This Home has
+            // no helper programs, so it says so instead.
+            (true, true) => {
+                let error = found.expect_err("an outdated Runtime was reused");
+                let said = error.to_string();
+                assert!(said.contains("prerequisites not installed"), "{error:#}");
+            }
+            (false, true) => {
+                let error = found.expect_err("an outdated Runtime was reused");
+                let said = error.to_string();
+                assert!(
+                    said.contains("answered while ours was starting"),
+                    "{error:#}"
+                );
+            }
+        }
+        let ended = child.child.try_wait().unwrap().is_some();
+        assert_eq!(ended, its_own && changed);
+        assert!(other.try_wait().unwrap().is_none(), "one that is not ours");
+        for child in [&mut child.child, &mut other] {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

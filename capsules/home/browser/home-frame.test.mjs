@@ -605,6 +605,102 @@ test("a frame that answers after an app switch is dropped", async () => {
   }
 });
 
+test("opening another app does not wait behind the first app's unanswered read", async () => {
+  const panel = root();
+  panel.dataset.app = "AppA";
+  const asked = [];
+  let refresh;
+  const timer = startHomeFrame(
+    panel,
+    () => {
+      asked.push(panel.dataset.app);
+      if (panel.dataset.app === "AppA") return new Promise(() => {});
+      return Promise.resolve({
+        nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "second app" }] }],
+      });
+    },
+    60000,
+    { deadlineMs: 60000, onRefresh: (repoll) => { refresh = repoll; } },
+  );
+  try {
+    refresh();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(asked, ["AppA"], "the same app is not asked twice at once");
+    panel.dataset.app = "AppB";
+    refresh();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(asked, ["AppA", "AppB"]);
+    assert.ok(texts(panel).includes("second app"));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("a newly opened app never shows what was painted before it", async () => {
+  const panel = root();
+  panel.dataset.app = "AppA";
+  const words = (text) => ({ nodes: [{ kind: "paragraph", spans: [{ style: "plain", text }] }] });
+  const asked = [];
+  let refresh;
+  const timer = startHomeFrame(
+    panel,
+    () => new Promise((answer) => asked.push(answer)),
+    60000,
+    { deadlineMs: 60000, onRefresh: (repoll) => { refresh = repoll; } },
+  );
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  try {
+    asked[0](words("first app"));
+    await settle();
+    assert.ok(texts(panel).includes("first app"));
+
+    // Another app opens and has painted nothing yet.
+    panel.dataset.app = "AppB";
+    refresh();
+    assert.ok(!texts(panel).includes("first app"));
+    await settle();
+
+    // The same app is opened again while its old read is out.
+    panel.dataset.opening = "second";
+    refresh();
+    await settle();
+    assert.equal(asked.length, 3);
+    asked[1](words("old document"));
+    await settle();
+    assert.ok(!texts(panel).includes("old document"));
+    asked[2](words("new document"));
+    await settle();
+    assert.ok(texts(panel).includes("new document"));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("what is on screen is asked at the moment of painting, without any notice", async () => {
+  for (const change of ["opening", "background"]) {
+    const panel = root();
+    panel.dataset.app = "documents";
+    panel.dataset.opening = "one";
+    let answer;
+    let background = false;
+    const timer = startHomeFrame(
+      panel,
+      () => new Promise((resolve) => { answer = resolve; }),
+      60000,
+      { deadlineMs: 60000, hidden: () => background },
+    );
+    try {
+      if (change === "opening") panel.dataset.opening = "two";
+      else background = true;
+      answer({ revision: 1, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "late words" }] }] });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.ok(!texts(panel).includes("late words"), change);
+    } finally {
+      clearInterval(timer);
+    }
+  }
+});
+
 test("button blocks render as native buttons with action, spans and disabled state", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";
@@ -1371,6 +1467,37 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
     assert.deepEqual(w.sent, how === "confirm" ? [{ app: "notes", revision: 7, action: "remove" }] : []);
   });
 }
+
+test("an open confirmation closes when the tab goes to the background", async () => {
+  const w = widgets();
+  const tab = { hidden: false, listeners: [] };
+  globalThis.document = {
+    get hidden() { return tab.hidden; },
+    addEventListener: (type, fn) => { if (type === "visibilitychange") tab.listeners.push(fn); },
+  };
+  let timer;
+  try {
+    timer = startHomeFrame(w.panel, () => Promise.resolve({ revision: 7, nodes: [confirmBlock] }), 60000, {
+      deadlineMs: 60000,
+      press: async (body) => { w.sent.push(body); return { ok: true, status: 204, text: "" }; },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const opener = w.find((n) => n["aria-haspopup"] === "dialog");
+    const dialog = w.find((n) => n.tag === "dialog");
+    opener.focus();
+    opener.onclick();
+    assert.equal(dialog.open, true);
+    tab.hidden = true;
+    for (const fn of tab.listeners) fn();
+    assert.equal(dialog.open, false);
+    assert.equal(w.panel.inert, true);
+    await w.find((n) => n.textContent === "Confirm").onclick();
+    assert.deepEqual(w.sent, []);
+  } finally {
+    clearInterval(timer);
+    delete globalThis.document;
+  }
+});
 
 for (const change of ["reorder", "remove earlier"]) {
   test(`a confirmation follows its action when openers change (${change})`, () => {

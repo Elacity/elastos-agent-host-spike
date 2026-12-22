@@ -1043,7 +1043,38 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   let failures = 0;
   let busy = false;
   let again = false;
-  let lastApp = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+  // What the panel shows now: the app, and which opening of it. A frame is
+  // painted only while this is what it was when the frame was asked for.
+  const showing = () => {
+    const { app, opening } = root.dataset || {};
+    return app ? JSON.stringify([String(app), String(opening || "")]) : "";
+  };
+  let last = showing();
+  // Each opening and each closing, also of the same running app.
+  let changes = 0;
+  // While the tab is in the background Home may have ended this app. What was
+  // painted is covered until Home answers again: not seen, not read aloud, and
+  // it takes no key or click. Drafts stay, and the focus comes back.
+  let covered = false;
+  let focused = null;
+  const cover = (on) => {
+    if (on === covered) return;
+    covered = on;
+    const doc = root.ownerDocument;
+    // An open confirmation is above the page and would not be covered.
+    if (on) for (const modal of painted.get(root)?.modals || []) modal.close();
+    if (on) focused = doc && containsNode(root, doc.activeElement) ? doc.activeElement : null;
+    root.inert = on;
+    if (root.style) root.style.opacity = on ? "0" : "";
+    if (on || !focused) return;
+    const now = doc.activeElement;
+    if ((!now || now === doc.body || now === focused) && containsNode(root, focused)) {
+      focused.focus({ preventScroll: true });
+    }
+    focused = null;
+  };
+  // The read in flight, so a new opening does not wait behind it.
+  let reading = null;
   const hidden = () => {
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
@@ -1054,7 +1085,24 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const el = statusNode(root, root && root.ownerDocument, options.status);
     if (el) el.textContent = message;
   };
+  // Another opening, or a close: what was painted before goes at once and the
+  // read asked for it ends, also while the tab is in the background.
+  const settle = () => {
+    const now = showing();
+    if (now === last) return;
+    last = now;
+    changes += 1;
+    failures = 0;
+    setStatus("");
+    if (reading) reading.drop();
+    cover(false);
+    if (!painted.has(root)) return;
+    const authorized =
+      typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
+    paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized, options.submit, options.change);
+  };
   const repoll = () => {
+    settle();
     if (hidden()) return;
     if (busy) {
       again = true;
@@ -1070,7 +1118,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           const handled = { handled: true };
           const retry = { handled: true, retry: true };
           if (!payload || !payload.app || currentApp() !== payload.app) return retry;
-          const current = () => currentApp() === payload.app && (!isCurrent || isCurrent());
+          // The answer belongs to the opening it was pressed in.
+          const [at, pressed] = [changes, showing()];
+          const current = () => changes === at && showing() === pressed && (!isCurrent || isCurrent());
           try {
             const answer = await Promise.resolve(options.press(payload));
             if (!current()) return handled;
@@ -1122,17 +1172,27 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     // The frame answers the app this tick asked about. A switch to another
     // app while the read is in flight drops the late answer, so its blocks
     // and its picture reads stay under the app that started them.
-    const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-    if (app !== lastApp) {
-      lastApp = app;
-      setStatus("");
-    }
+    settle();
+    const asked = last;
     const authorized =
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
+    let dropped = false;
+    // Asked at the moment of painting, whatever is painted.
+    const onScreen = () => !dropped && !hidden() && showing() === asked &&
+      (typeof authorized !== "function" || authorized());
+    const paint = (frame, ...input) => {
+      cover(false);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, ...input);
+    };
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
         new Promise((_, reject) => {
+          reading = { drop() {
+            dropped = true;
+            if (controller) controller.abort();
+            reject(new Error("something else was opened"));
+          } };
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
             reject(new Error("deadline"));
@@ -1140,18 +1200,17 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         }),
       ]);
       failures = 0;
-      const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (current !== app || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
+      if (!onScreen()) return;
+      paint(frame, options.submit, options.change);
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
-      failures += 1;
-      if (failures >= 2) {
-        paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
-      }
+      // Home did not fail: this page stopped asking about the app it left.
+      if (!dropped) failures += 1;
+      if (failures >= 2 && onScreen()) paint(unavailableFrame);
     } finally {
       clearDeadline(timer);
       busy = false;
+      reading = null;
       if (again && !hidden()) {
         again = false;
         tick();
@@ -1163,7 +1222,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const poll = schedulePoll(tick, intervalMs);
   if (typeof document !== "undefined" && typeof options.hidden !== "function") {
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) tick();
+      if (!document.hidden) return repoll();
+      if (reading) reading.drop();
+      cover(true);
     });
   }
   return poll;

@@ -1039,7 +1039,8 @@ async fn an_app_whose_frame_was_shown_is_not_ended_as_unseen() {
         let runtime = runtime.clone();
         async move {
             let person = runtime.get_capsule(&id).await.unwrap().principal.unwrap();
-            let answer = crate::api::routes::resident_frame_body(&runtime, &id, &person).await;
+            let answer =
+                crate::api::routes::resident_frame_body(&runtime, Some(&id), &person).await;
             let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
             let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
             body["nodes"].as_array().unwrap().len()

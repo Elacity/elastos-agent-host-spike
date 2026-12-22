@@ -131,6 +131,8 @@ pub(crate) mod object_store;
 pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
+#[cfg(unix)]
+mod program_digest;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
 pub(crate) mod protected_content_market;

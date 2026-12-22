@@ -166,7 +166,52 @@ pub(crate) async fn resident_frame(
         Err(response) => return response,
     };
     let _query_names = query.principal.as_str();
-    resident_frame_body(&runtime, &query.app, &principal).await
+    let (app, waited) = wait_for_first_frame(&runtime, &query.app, &principal).await;
+    if waited {
+        // A sign-out during the wait ends this read before any frame is read.
+        match frame_shell_principal(&sessions, &shells, &headers).await {
+            Ok(current) if current == principal => {}
+            Ok(_) => return (StatusCode::UNAUTHORIZED, "no session").into_response(),
+            Err(response) => return response,
+        }
+    }
+    resident_frame_body(&runtime, app.as_deref(), &principal).await
+}
+
+/// The page asks for a frame the moment an app opens, before the app painted.
+/// An empty answer then cost it a whole turn of its 2 second timer. This read
+/// answers as soon as the first frame exists. The limit only frees the
+/// request: it is shorter than the page's own (1.5 s) and the gateway client's
+/// (2 s). A slower app answers empty, and the page asks again.
+const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+const FIRST_FRAME_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Waits only for a live app of this caller that has painted nothing yet.
+/// Returns that app's own id, and whether any time passed.
+async fn wait_for_first_frame(
+    runtime: &Runtime,
+    app: &str,
+    principal: &str,
+) -> (Option<String>, bool) {
+    if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
+        return (None, false);
+    }
+    if runtime.component_guests().is_none() {
+        return (None, false);
+    }
+    let limit = tokio::time::Instant::now() + FIRST_FRAME_WAIT;
+    let mut waited = false;
+    loop {
+        let live = resident_app_id(runtime, app, principal).await;
+        let ready = live
+            .as_ref()
+            .is_none_or(|id| runtime.host_state().has_v2_frame(id));
+        if ready || tokio::time::Instant::now() >= limit {
+            return (live, waited);
+        }
+        waited = true;
+        tokio::time::sleep(FIRST_FRAME_STEP).await;
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -515,28 +560,24 @@ async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<Strin
     Ok(app.to_owned())
 }
 
+/// `app` is the id of one this principal owns and that was live a moment ago.
+/// The read itself checks both again.
 pub(crate) async fn resident_frame_body(
     runtime: &Runtime,
-    app: &str,
+    app: Option<&str>,
     principal: &str,
 ) -> axum::response::Response {
-    if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
-        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
-    }
-    if runtime.component_guests().is_none() {
-        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
-    }
-    let Some(app) = resident_app_id(runtime, app, principal).await else {
+    let Some(app) = app else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
     let empty = || Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
-    let Some(frame) = runtime.host_state().read_v2_frame(Some(principal), &app) else {
+    let Some(frame) = runtime.host_state().read_v2_frame(Some(principal), app) else {
         return empty();
     };
     // From its first frame on a person sees the app. One that is ending because
     // every launch left it is not shown any more. The frame read above is the
     // one that goes out: a later one could be the first, and not be marked.
-    if !runtime.show_opening(&app) {
+    if !runtime.show_opening(app) {
         return empty();
     }
     match crate::component::v2_frame_answer(&frame) {

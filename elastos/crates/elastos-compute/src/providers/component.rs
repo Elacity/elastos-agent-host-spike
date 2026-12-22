@@ -948,6 +948,12 @@ impl HostState {
         self.try_read_v2_frame(caller, id).ok()
     }
 
+    /// Whether `id` has painted anything yet. This reads no frame; reading one
+    /// checks the caller.
+    pub fn has_v2_frame(&self, id: &str) -> bool {
+        self.frames.lock().expect("frames").contains_key(id)
+    }
+
     /// Keep the refusal cause for input to components without a Runtime registry entry.
     pub fn try_read_v2_frame(
         &self,

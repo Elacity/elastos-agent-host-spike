@@ -1561,6 +1561,65 @@ ns['main']()
         assert_eq!(digest, hex::encode(sha2::Sha256::digest(b"held-bytes")));
     }
 
+    /// The kept hash speeds up the launch check only. Here it is as wrong as it
+    /// can be: it says "good" for bytes that are not. The start check refuses
+    /// them by reading them, with that kept result still in memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_good_hash_never_lets_changed_bytes_start() {
+        use crate::program_digest::tests::{
+            full_reads, needs_fine_times, plant, rely_on_this_machine,
+        };
+        let _relied = rely_on_this_machine();
+        let folder = tempfile::tempdir().unwrap();
+        let install = folder.path().join("runtime");
+        std::fs::write(&install, b"signed program").unwrap();
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+        needs_fine_times(&install);
+        let install = std::fs::canonicalize(install).unwrap();
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install);
+        let good = hex::encode(sha2::Sha256::digest(b"signed program"));
+        let admit = || admit_runtime(&fixture.data, || Ok(good.clone()), || Ok(install.clone()));
+
+        // An unchanged program is read once, checked every time, and starts.
+        admit().unwrap();
+        let reads = full_reads();
+        let admitted = admit().unwrap();
+        assert_eq!(full_reads(), reads, "the kept hash answered");
+        admitted.prepare().unwrap();
+
+        // Changed bytes: the launch check reads them and refuses.
+        std::fs::write(&install, b"forged program").unwrap();
+        assert!(admit().is_err());
+
+        // The worst case: "good" is kept for exactly these changed bytes.
+        plant(&install, &good);
+        let reads = full_reads();
+        let admitted = admit().expect("the kept result says the installation matches");
+        let Err(refused) = admitted.prepare() else {
+            panic!("changed bytes were started");
+        };
+        assert!(
+            format!("{refused:#}").contains("differs from signed release digest"),
+            "{refused:#}"
+        );
+        admit().expect("the kept result was not dropped");
+        assert_eq!(full_reads(), reads, "the start check refused on its own");
+
+        // Setup, update and repair do not ask the kept result.
+        let source = setup::installed_release_source(&fixture.data)
+            .unwrap()
+            .unwrap();
+        let full = crate::installed_release::read_signed_release(
+            &fixture.data,
+            &install,
+            &source,
+            false,
+            false,
+        );
+        assert!(full.is_err(), "a full check used the kept hash");
+    }
+
     /// Parent admits the test binary, `prepare` makes the macOS private copy,
     /// and the child started from that copy admits its own bytes.
     #[cfg(target_os = "macos")]

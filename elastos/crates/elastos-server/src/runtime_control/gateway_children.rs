@@ -356,6 +356,31 @@ struct Pending {
     killed: bool,
 }
 
+/// The app Runtimes that this very process started for `coords_path`, which
+/// names their kind, and that still run. Each must be named by a record of this
+/// gateway, still have the start time it had then, so that its number was not
+/// given to another process, and be our own child that has not ended.
+#[cfg(target_os = "macos")]
+pub(super) fn own_running(data_dir: &Path, coords_path: &Path) -> Vec<u32> {
+    let Ok(owner) = Owner::read(data_dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(owner.directory()) else {
+        return Vec::new();
+    };
+    entries
+        .take(4096)
+        .flatten()
+        .filter_map(|entry| read_record(&entry.path()).ok())
+        .filter(|record| {
+            record.coords_path == coords_path
+                && process_start(record.pid).as_ref() == Some(&record.process_start)
+                && matches!(process_ownership::observe_exit(record.pid), Ok(None))
+        })
+        .map(|record| record.pid)
+        .collect()
+}
+
 fn read_record(path: &Path) -> anyhow::Result<Record> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -825,6 +850,109 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Which of its children Home may stop is said by its records alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_recorded_runtime_of_the_same_kind_is_ever_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let home = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_HOME);
+        let chat = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_CHAT);
+        assert_ne!(home, chat);
+        // All look alike: Home's name for its private copy, and the arguments
+        // of an app Runtime. `yes` takes them and waits, as nobody reads it.
+        let start = || {
+            let folder = tempfile::Builder::new()
+                .prefix("elastos-exec-")
+                .tempdir()
+                .unwrap();
+            let program = folder.path().join("executable");
+            std::os::unix::fs::symlink("/usr/bin/yes", &program).unwrap();
+            let child = Command::new(&program)
+                .args(["serve", "--addr", "127.0.0.1:0"])
+                .stdout(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            // The folder is gone from here on, as after a clean-up.
+            drop(folder);
+            assert!(!program.exists());
+            child
+        };
+        let running = |child: &mut Child| child.try_wait().unwrap().is_none();
+
+        // Without a gateway there are no records, so nothing is ours.
+        let mut unrecorded = start();
+        assert!(own_running(data, &home).is_empty());
+
+        let (_published, owner) = fixture_owner(data, "records");
+        let record = |coords_path: &Path| {
+            let mut child = StartingChild::new(start(), Some(&owner), coords_path).unwrap();
+            child.ready();
+            child
+        };
+        let mut leftover = record(&home);
+        let mut kept = record(&home);
+        let mut chatting = record(&chat);
+        let mut reused = record(&home);
+        // The same number, but the process that had it started at another time.
+        let path = reused.record.clone().unwrap();
+        let mut stale = read_record(&path).unwrap();
+        let (seconds, rest) = stale.process_start["macos:".len()..].split_at(1);
+        let other = if seconds == "1" { "2" } else { "1" };
+        stale.process_start = format!("macos:{other}{rest}");
+        std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let mut found = own_running(data, &home);
+        found.sort_unstable();
+        let mut expected = [leftover.child.id(), kept.child.id()];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+        assert_eq!(own_running(data, &chat), [chatting.child.id()]);
+
+        terminate_sibling_managed_runtime_children(
+            data,
+            RUNTIME_KIND_MANAGED_HOME,
+            kept.child.id(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let ended = loop {
+            match leftover.child.try_wait().unwrap() {
+                Some(ended) => break ended,
+                None if std::time::Instant::now() < deadline => std::thread::yield_now(),
+                None => {
+                    leftover.child.kill().unwrap();
+                    panic!("the leftover was not stopped");
+                }
+            }
+        };
+        assert_eq!(ended.signal(), Some(libc::SIGTERM));
+        for child in [
+            &mut kept.child,
+            &mut chatting.child,
+            &mut reused.child,
+            &mut unrecorded,
+        ] {
+            assert!(running(child));
+        }
+
+        // One that ended by itself is no longer found, collected or not.
+        kept.child.kill().unwrap();
+        while process_ownership::observe_exit(kept.child.id())
+            .unwrap()
+            .is_none()
+        {
+            std::thread::yield_now();
+        }
+        assert!(own_running(data, &home).is_empty());
+        kept.child.wait().unwrap();
+        assert!(own_running(data, &home).is_empty());
+        for child in [&mut chatting.child, &mut reused.child, &mut unrecorded] {
+            child.kill().unwrap();
+            child.wait().unwrap();
         }
     }
 

@@ -220,35 +220,36 @@ async fn launch_home_app(
         None
     };
 
-    let mut target_summary = {
+    let read_target = || {
         let data = state.data_dir.clone();
         let target = target.to_string();
         let platform = platform.to_string();
         blocking_capsule_inventory(move || {
             home_launch_target_for_platform(&data, &target, &platform)
         })
-        .await
     };
+    // Reading the list opens every installed app. An installed target is read
+    // once, after its package check, which may repair it. Only for one that is
+    // not installed does the list say first whether its package is missing.
     let installed_target = state.data_dir.join("capsules").join(target).exists();
+    let mut target_summary = if installed_target {
+        None
+    } else {
+        read_target().await
+    };
     let mut local_frame = false;
-    if target_summary.is_none() || installed_target {
+    if target_summary.is_none() {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
-        let required = target_summary.is_none() && !installed_target;
-        match ensure_home_target_package(&state.data_dir, target, required).await {
-            Ok(()) => {
-                let data = state.data_dir.clone();
-                let target = target.to_string();
-                let platform = platform.to_string();
-                target_summary = blocking_capsule_inventory(move || {
-                    home_launch_target_for_platform(&data, &target, &platform)
-                })
-                .await;
+        let checked = ensure_home_target_package(&state.data_dir, target, !installed_target).await;
+        if checked.is_ok() || installed_target {
+            target_summary = read_target().await;
+        }
+        if let Err(err) = checked {
+            if !runtime_owns_local_frame(target_summary.as_ref(), &err) {
+                return Err(home_target_package_error(err));
             }
-            Err(err) if runtime_owns_local_frame(target_summary.as_ref(), &err) => {
-                local_frame = true;
-            }
-            Err(err) => return Err(home_target_package_error(err)),
+            local_frame = true;
         }
     }
 
@@ -376,6 +377,10 @@ async fn launch_home_app(
             )
         })?
     };
+    let opening = launch
+        .as_ref()
+        .filter(|_| target_summary.attach_kind == "component")
+        .and_then(|summary| summary.capsule_id.clone());
     let capsule_id = launch.as_ref().and_then(|summary| {
         let id = summary.capsule_id.as_ref()?;
         let single =
@@ -408,6 +413,7 @@ async fn launch_home_app(
         launch_status: launch.as_ref().map(|summary| summary.status.clone()),
         launch_detail: launch.as_ref().and_then(|summary| summary.detail.clone()),
         capsule_id,
+        opening,
     }))
 }
 
@@ -555,10 +561,23 @@ pub(super) fn home_launch_targets(data_dir: &std::path::Path) -> Vec<HomeTargetS
     home_launch_targets_for_platform(data_dir, &crate::setup::detect_platform())
 }
 
+#[cfg(all(test, unix))]
+static LISTS_MADE: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// How often the whole list of launch targets was put together for this Home.
+/// One time may open an app's manifest more than once.
+#[cfg(all(test, unix))]
+pub(super) fn launch_lists_made(data_dir: &std::path::Path) -> usize {
+    let reads = LISTS_MADE.lock().unwrap();
+    reads.iter().filter(|home| *home == data_dir).count()
+}
+
 fn home_launch_targets_for_platform(
     data_dir: &std::path::Path,
     platform: &str,
 ) -> Vec<HomeTargetSummary> {
+    #[cfg(all(test, unix))]
+    LISTS_MADE.lock().unwrap().push(data_dir.to_path_buf());
     let mut targets = home_browser_targets(data_dir, false, platform);
     targets.extend(home_viewer_targets(data_dir));
     targets.sort_by(|left, right| left.title.cmp(&right.title));

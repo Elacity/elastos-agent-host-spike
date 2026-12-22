@@ -2,7 +2,6 @@ use std::fs::OpenOptions;
 use std::io::Read;
 
 use anyhow::Context as _;
-use sha2::{Digest as _, Sha256};
 
 /// Identity of the image executing this process, independent of its install path.
 pub struct RunningExecutable {
@@ -60,17 +59,8 @@ impl RunningExecutable {
                 && crate::setup::verified_executable::private_exec_dir(&path).is_some()
         };
 
-        let mut hasher = Sha256::new();
-        let mut buf = [0; 16 * 1024];
-        loop {
-            let count = file.read(&mut buf).context("read running Runtime image")?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buf[..count]);
-        }
         Ok(Self {
-            sha256: hex::encode(hasher.finalize()),
+            sha256: sha256_of_all(&mut file).context("read running Runtime image")?,
             #[cfg(target_os = "linux")]
             sealed,
             #[cfg(target_os = "macos")]
@@ -89,6 +79,27 @@ impl RunningExecutable {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         false
+    }
+}
+
+/// The SHA-256 of every byte. Home does this at every app launch, over more
+/// than 100 MB, so it uses the AWS-LC code it already carries for encrypted
+/// connections. The `sha2` crate gives the same answer, but on ARM it does not
+/// use the processor's SHA-256 instructions.
+fn sha256_of_all(file: &mut impl Read) -> anyhow::Result<String> {
+    let sha256 = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .context("AWS-LC offers no SHA-256")?
+        .common
+        .hash_provider;
+    let mut hasher = sha256.start();
+    let mut buf = [0; 16 * 1024];
+    loop {
+        let count = file.read(&mut buf)?;
+        if count == 0 {
+            return Ok(hex::encode(hasher.finish()));
+        }
+        hasher.update(&buf[..count]);
     }
 }
 
@@ -148,9 +159,47 @@ fn mapped_executable_identity() -> anyhow::Result<(u64, u64)> {
     Ok((u64::from(stat.vst_dev), stat.vst_ino))
 }
 
+#[cfg(test)]
+mod digest_tests {
+    use sha2::Digest as _;
+
+    #[test]
+    fn aws_lc_and_sha2_agree_on_every_kind_of_length() {
+        let bytes: Vec<u8> = (0..5_000_003_u32).map(|n| ((n * 31) >> 3) as u8).collect();
+        // Nothing, around the padding and the 64-byte block, around the read
+        // buffer, and a few megabytes.
+        for length in [
+            0,
+            1,
+            55,
+            56,
+            63,
+            64,
+            65,
+            128,
+            16 * 1024 - 1,
+            16 * 1024,
+            16 * 1024 + 1,
+            bytes.len(),
+        ] {
+            let bytes = &bytes[..length];
+            assert_eq!(
+                super::sha256_of_all(&mut &bytes[..]).unwrap(),
+                hex::encode(sha2::Sha256::digest(bytes)),
+                "{length} bytes"
+            );
+        }
+        assert_eq!(
+            super::sha256_of_all(&mut std::io::empty()).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
     use std::io::Write as _;
     use std::os::unix::fs::symlink;
     use std::process::{Command, Stdio};

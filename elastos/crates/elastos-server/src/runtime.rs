@@ -13407,6 +13407,98 @@ pub(crate) mod tests {
         }
     }
 
+    /// The page asks for a frame as soon as an app opens, before the app has
+    /// painted. That read answers when the first frame exists, not on the
+    /// page's next timer. It is bounded, and signing out ends it.
+    #[tokio::test]
+    async fn the_first_frame_read_waits_for_the_app_to_paint() {
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::bus2_ui::{Block, Span};
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use std::time::{Duration, Instant};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let runtime = Arc::new(runtime);
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        let routes = crate::api::server::resident_frame_routes(
+            runtime.clone(),
+            sessions.clone(),
+            shells.clone(),
+        );
+        let open = async |person: &str| {
+            let launcher = Some(BridgePrincipal::for_test(person));
+            let opened = runtime
+                .start_local_with_signer(&folder, vec![], launcher, Some("people"), None)
+                .await;
+            let shell = sessions.create_session(SessionType::Shell, None).await;
+            shells.note_frame(&shell.token, person);
+            (opened.unwrap().0.id, shell.token.clone())
+        };
+        let read = |token: &str| {
+            let request = Request::get("/api/residents/frame?app=people&principal=ignored")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                let answer = routes.oneshot(request).await.unwrap();
+                let status = answer.status().as_u16();
+                let body = axum::body::to_bytes(answer.into_body(), 4096)
+                    .await
+                    .unwrap();
+                if status != 200 {
+                    return (status, 0, 0);
+                }
+                let frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let nodes = frame["nodes"].as_array().unwrap().len();
+                (status, frame["revision"].as_u64().unwrap(), nodes)
+            })
+        };
+        let paint = |id: &CapsuleId, person: &str| {
+            runtime.component_guests().unwrap().testing_store_v2_frame(
+                id.as_str(),
+                Some(person),
+                vec![Block::Paragraph {
+                    spans: vec![Span::Plain("first".into())],
+                }],
+            );
+        };
+
+        let (id, token) = open("guest").await;
+        let early = read(&token);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!early.is_finished(), "answered before the app painted");
+        paint(&id, "guest");
+        let painted = Instant::now();
+        assert_eq!(early.await.unwrap(), (200, 1, 1));
+        // Promptness only. The time from the click is for an installed Home to
+        // prove.
+        assert!(painted.elapsed() < Duration::from_millis(500));
+
+        // Signing out during the wait gets no frame, even once one exists.
+        let (id, token) = open("leaver").await;
+        let left = read(&token);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(sessions.invalidate_session(&token).await.is_some());
+        paint(&id, "leaver");
+        assert_eq!(left.await.unwrap().0, 401);
+
+        // An app that never paints answers empty inside the page's own limit.
+        let (_, token) = open("silent").await;
+        let asked = Instant::now();
+        assert_eq!(read(&token).await.unwrap(), (200, 0, 0));
+        assert!(asked.elapsed() < Duration::from_millis(1400));
+        // An app that is not open has nothing to wait for.
+        let stranger = sessions.create_session(SessionType::Shell, None).await;
+        shells.note_frame(&stranger.token, "stranger");
+        let asked = Instant::now();
+        assert_eq!(read(&stranger.token).await.unwrap(), (200, 0, 0));
+        assert!(asked.elapsed() < Duration::from_millis(500));
+    }
+
     /// Two Documents opens at once keep one resident and a frame that presses.
     #[cfg(unix)]
     #[tokio::test]
