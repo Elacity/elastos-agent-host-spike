@@ -164,6 +164,11 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
                 {
                     row.launchable = false;
                     row.launch_target = None;
+                    if row.revoked != Some(true) {
+                        row.description =
+                            "Another app on this Home has the same name, so this one cannot open."
+                                .into();
+                    }
                 }
             }
             capsules.extend(apps);
@@ -306,6 +311,7 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
     let revocations = crate::bundle_revocation::load_revocations(&dir)?;
+    let approved = crate::runtime::read_trusted_publishers_bounded(&dir);
     let mut rows = Vec::with_capacity(apps.len());
     for app in apps {
         let mut row = catalog_capsule_summary(
@@ -331,8 +337,12 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
         }
         row.revoked = Some(revoked);
         row.update_pending = Some(app.pending_update.is_some());
+        row.install_number = Some(app.install_number);
         row.active_cid = Some(app.active_cid.clone());
         row.cid = Some(app.active_cid);
+        let key = crate::crypto::decode_did_key(&app.publisher_did)?;
+        row.publisher_key = Some(crate::publisher_key::fingerprint(&key));
+        row.publisher_approved = Some(approved.iter().any(|one| one.did == app.publisher_did));
         row.publisher_did = Some(app.publisher_did);
         row.source = "installed-app".into();
         row.cid_state = "staged".into();
@@ -436,6 +446,9 @@ fn catalog_capsule_summary(
         publisher_did: None,
         content_size_bytes: None,
         active_cid: None,
+        publisher_key: None,
+        publisher_approved: None,
+        install_number: None,
         revoked: None,
         update_pending: None,
         version: manifest.version,
@@ -1157,6 +1170,14 @@ pub(in crate::api::gateway) struct CapsuleSummary {
         Option<elastos_common::host_memory::ModelMemoryFit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) publisher_did: Option<String>,
+    /// The short form of the key that signed an app from another publisher.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher_approved: Option<bool>,
+    /// Which installation of an app this is. A removal names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) content_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -84,7 +84,7 @@ fn joined() -> ComponentProvider {
 
 /// With `name_error`, a guest's own error ends the run by its text.
 pub(in super::super) fn joined_and(name_error: bool) -> ComponentProvider {
-    ComponentProvider::in_workers(Arc::new(move |_| {
+    ComponentProvider::in_workers(Arc::new(move |_, _| {
         Box::pin(async move {
             let start: WorkerStart = Box::new(move |job| Box::pin(join_ends(job, name_error)));
             Ok(start)

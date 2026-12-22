@@ -16408,8 +16408,9 @@ fn after() {
                 // Frame read, Documents press, and the shared frame input
                 // helper call require_frame_launch, and that gate calls
                 // require_home_token_context in gateway_home_token.rs.
-                // Resident frame routes still admit one attach shell.
-                ("elastos-server/src/api/gateway_home_system.rs", 2),
+                // Resident frame routes still admit one attach shell. Home
+                // prepares apps only for the person its page is open for.
+                ("elastos-server/src/api/gateway_home_system.rs", 3),
                 ("elastos-server/src/api/gateway_home_token.rs", 4),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),

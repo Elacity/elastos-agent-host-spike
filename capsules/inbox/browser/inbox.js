@@ -10,6 +10,8 @@
       homeToken: new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "",
       entries: [],
       refreshInFlight: null,
+      // Why Home refused, by the request it belongs to. It stays with its card.
+      refusals: new Map(),
       filter: "all",
       requestedSelectionId: requestedNotificationId.trim(),
       selectedId: requestedNotificationId.trim(),
@@ -648,6 +650,9 @@
 
     function renderInbox() {
       const entries = filteredEntries();
+      for (const id of state.refusals.keys()) {
+        if (!state.entries.some((entry) => entryId(entry) === id)) state.refusals.delete(id);
+      }
       const attentionCount = state.entries.filter((entry) => entry && entry.severity === "attention").length;
       const pendingCount = pendingRequestEntries().length;
       elements.pendingCount.textContent = String(pendingCount);
@@ -758,6 +763,7 @@
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
+      actions.dataset.entryId = entryId(entry);
       if (isInstallOrUpdate(entry)) {
         // The collapsed rail card exposes no approval action. Expand the complete
         // plain-text fact list first, including facts below the rail's line clamp.
@@ -767,12 +773,14 @@
           card.replaceChildren(top, facts, actions);
           actions.replaceChildren();
           fillEntryActions(actions, entry);
+          placeRefusal(actions);
         }));
       } else {
         fillEntryActions(actions, entry);
       }
 
       card.append(top, snippet, actions);
+      placeRefusal(actions);
       const site = walletRequestSite(entry);
       if (site) card.insertBefore(site, actions);
       return card;
@@ -1175,8 +1183,10 @@
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
+      actions.dataset.entryId = entryId(entry);
       fillEntryActions(actions, entry);
       elements.entryDetail.append(titleRow, time, body, actions);
+      placeRefusal(actions);
       const site = walletRequestSite(entry);
       if (site) elements.entryDetail.insertBefore(site, actions);
       if (entry.localAcknowledgement) {
@@ -1242,9 +1252,34 @@
       button.addEventListener("click", () => {
         Promise.resolve(onClick(button)).catch((error) => {
           setStatus(error.message || "Action failed.");
+          showRefusal(button);
         });
       });
       return button;
+    }
+
+    // The side panel has no status line, and the window cuts a long one. So the
+    // answer to a button also stands right under the buttons of its card. A
+    // refresh draws the cards again, so the answer is kept by its request.
+    function showRefusal(button) {
+      const id = button.closest?.(".entry-actions")?.dataset.entryId;
+      const text = elements.statusText.textContent;
+      if (!id || !text) return;
+      state.refusals.set(id, text);
+      const actions = [...document.querySelectorAll(".entry-actions")].find((node) => node.dataset.entryId === id);
+      if (actions) placeRefusal(actions)?.scrollIntoView({ block: "nearest" });
+    }
+
+    function placeRefusal(actions) {
+      const text = state.refusals.get(actions.dataset.entryId);
+      if (!text || !actions.parentElement) return null;
+      actions.parentElement.querySelector(".entry-refusal")?.remove();
+      const note = document.createElement("p");
+      note.className = "entry-refusal";
+      note.setAttribute("role", "alert");
+      note.textContent = text;
+      actions.after(note);
+      return note;
     }
 
     function createActionButton(label, actionId, className) {

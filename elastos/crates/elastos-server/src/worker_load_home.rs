@@ -20,7 +20,7 @@ use elastos_common::worker_load::{
 use elastos_common::{CapsuleManifest, ProviderAuthority};
 use elastos_compute::providers::{
     AppPreparer, ComponentProvider, DriverCause, WorkerJob, WorkerLauncher, WorkerStart,
-    LINKED_INTERFACES,
+    LINKED_INTERFACES, PAID_INTERFACE,
 };
 use elastos_runtime::provider::{
     bridge::{BridgeError, WorkerChannel},
@@ -124,9 +124,12 @@ impl Workers {
     /// checked when they start. There is no other way to run an app.
     fn launcher(self: &Arc<Self>) -> WorkerLauncher {
         let workers = self.clone();
-        Arc::new(move |app: &[u8]| {
+        Arc::new(move |app: &[u8], manifest: &CapsuleManifest| {
             let workers = workers.clone();
-            let missing = crate::component::interface_outside(app, LINKED_INTERFACES);
+            let mut provided = LINKED_INTERFACES.to_vec();
+            // The worker gives the proof only to an app that names a paid item.
+            provided.extend(manifest.access.as_ref().map(|_| PAID_INTERFACE));
+            let missing = crate::component::interface_outside(app, &provided);
             Box::pin(async move {
                 if let Some(name) = missing {
                     return Err(format!(

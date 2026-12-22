@@ -1067,7 +1067,7 @@ pub(crate) fn workers_that_wait(
 ) -> ComponentProvider {
     use elastos_common::worker_load::Outcome;
     use elastos_compute::providers::WorkerStart;
-    ComponentProvider::in_workers(Arc::new(move |_| {
+    ComponentProvider::in_workers(Arc::new(move |_, _| {
         let told = told.clone();
         Box::pin(async move {
             let start: WorkerStart = Box::new(move |job| {

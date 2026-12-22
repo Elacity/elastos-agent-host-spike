@@ -11,6 +11,9 @@ use serde_json::{json, Value};
 use std::process::{Child, Command};
 use std::{env, fs, net::TcpListener, os::unix::process::CommandExt, time::Duration};
 
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+
 /// The guest's file. Its name must not outlive it either.
 const FILE: &str = "tax-return.pdf";
 const FILE_URI: &str = "localhost://Local/tax-return.pdf";
@@ -383,6 +386,7 @@ fn run(launch: Launch, end: End) -> anyhow::Result<()> {
         b"localhost-provider-stub\n",
     )?;
     let platform = elastos_server::setup::detect_platform();
+    app_worker::install_binary(&data);
     let components = json!({"external":{"localhost-provider":{
         "install_path":"bin/localhost-provider","platforms":{(platform):{
             "checksum":"sha256:fe4d4ae6392aba6ebd7b7b954f970c4f96b28335d86da2aa1eff3dfa1bfe0dcf",
@@ -548,6 +552,7 @@ fn run(launch: Launch, end: End) -> anyhow::Result<()> {
         fs::create_dir_all(&runtime_data)?;
         fs::copy(&config, runtime_data.join("components.json"))?;
         fs::write(runtime_data.join("config.toml"), "dev_mode = true\n")?;
+        app_worker::install_binary(&runtime_data);
     }
     let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut server = cli(&format!("serve -a {addr} --storage-path storage"), managed);
@@ -878,7 +883,9 @@ fn installed_home(end: End) -> anyhow::Result<()> {
             "provider_runtime":{"role":"provider","substrate":"native",
                 "runtime_abi":"elastos.provider-stdio/v1","execution":"native-provider","provides":scheme}})
     };
+    app_worker::install_binary(&data);
     let components = json!({"external":{
+        (app_worker::WORKER):app_worker::row(),
         "localhost-provider":provider("localhost-provider","localhost://"),
         "did-provider":provider("did-provider","elastos://did/"),
         "guest-notes":{"install_path":"capsules/guest-notes","platforms":{}}},

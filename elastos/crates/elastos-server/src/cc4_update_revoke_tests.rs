@@ -441,12 +441,10 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
         auth::PrincipalKind::Human,
     )
     .await;
-    assert!(
-        cards
-            .iter()
-            .any(|(id, _, body)| id == &format!("app-update-request:{wide}")
-                && body.contains("write"))
-    );
+    assert!(cards
+        .iter()
+        .any(|(id, _, body)| id == &format!("app-update-request:{wide}")
+            && body.contains("Write personal files in self's Documents folder")));
     // A declined update stays declined. The next refresh does not ask again,
     // and the owner can still ask for it.
     clear_pending_app_update(data, &wide)?;

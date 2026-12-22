@@ -24,6 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+
 fn isolated(mut cmd: Command, home: &Path) -> Command {
     cmd.env("HOME", home)
         .env("XDG_DATA_HOME", home)
@@ -169,6 +172,8 @@ fn stamp_providers(dir: &Path) -> Result<()> {
     fs::write(&path, &shell)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
     external.insert("shell".into(), provider_row("shell", &shell, None));
+    app_worker::install_binary(dir);
+    external.insert(app_worker::WORKER.into(), app_worker::row());
     fs::write(
         dir.join("components.json"),
         serde_json::to_vec_pretty(&json!({

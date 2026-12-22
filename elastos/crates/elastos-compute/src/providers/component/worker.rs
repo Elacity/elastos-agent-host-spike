@@ -60,8 +60,9 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "elastos:ui/ui@0.2.0",
     "elastos:messaging/types@0.1.0",
     "elastos:messaging/inbox@0.1.0",
-    "elastos:access/proof@0.1.0",
 ];
+/// Given beside them to an app whose signed manifest names a paid item.
+pub const PAID_INTERFACE: &str = "elastos:access/proof@0.1.0";
 
 struct V2Task {
     abort: tokio::task::AbortHandle,
@@ -805,7 +806,7 @@ mod tests {
         let unpinned = refusal("elastos:ui/ui@0.2.0", "present", &["elastos:core@0.1"]);
         assert!(unpinned.contains("is not pinned"), "{unpinned}");
         // The proof has a linker entry of its own, for a paid app alone.
-        let proof = "elastos:access/proof@0.1.0";
+        let proof = super::PAID_INTERFACE;
         assert!(!linked(true, proof, "check"), "{proof}");
         let mut linker = Linker::new(&engine);
         super::super::link_access(&mut linker).unwrap();
@@ -814,7 +815,6 @@ mod tests {
             let any = ResourceType::host::<()>();
             assert!(interface.resource(function, any, |_, _| Ok(())).is_err());
         }
-        probed.push(proof.into());
         // An interface of types only has nothing to link.
         let mut listed = super::LINKED_INTERFACES.to_vec();
         listed.retain(|name| !name.contains("/types@"));

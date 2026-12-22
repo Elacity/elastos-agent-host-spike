@@ -690,6 +690,13 @@ button {
   color: var(--success);
 }
 
+.permission-dot {
+  display: block;
+  text-align: center;
+  line-height: 16px;
+  color: var(--text-muted);
+}
+
 .modal-footer {
   display: flex;
   align-items: center;

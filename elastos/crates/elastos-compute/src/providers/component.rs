@@ -372,7 +372,11 @@ pub type WorkerStart =
     Box<dyn FnOnce(WorkerJob) -> Pin<Box<dyn Future<Output = WorkerEnd> + Send>> + Send>;
 /// Finds and checks the installed worker for one app. `Err` refuses the load.
 pub type WorkerLauncher = Arc<
-    dyn Fn(&[u8]) -> Pin<Box<dyn Future<Output = std::result::Result<WorkerStart, String>> + Send>>
+    dyn Fn(
+            &[u8],
+            &CapsuleManifest,
+        )
+            -> Pin<Box<dyn Future<Output = std::result::Result<WorkerStart, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -2107,7 +2111,7 @@ impl ComponentProvider {
             )));
         }
         if let Some(launcher) = self.worker_launcher.get().cloned() {
-            let start = launcher(&bytes).await.map_err(|why| {
+            let start = launcher(&bytes, &manifest).await.map_err(|why| {
                 ElastosError::Compute(format!(
                     "app_worker_unavailable: this app did not start in a process of its own: {why}"
                 ))

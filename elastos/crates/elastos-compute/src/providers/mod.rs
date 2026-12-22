@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub use component::app_bus::{AppPort, HomeJob, HomeReply, WorkerBus};
 pub use component::worker::{
     compile_app, pack_source, run_v1, run_v1_app, run_v2_app, run_v2_guest, AppCode, WorkerStop,
-    LINKED_INTERFACES,
+    LINKED_INTERFACES, PAID_INTERFACE,
 };
 #[cfg(feature = "test-hooks")]
 pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};

@@ -266,6 +266,10 @@ enum Commands {
     Publish {
         /// Path to capsule directory
         path: PathBuf,
+        #[arg(long, requires = "key")]
+        bundle: bool,
+        #[arg(long, requires = "bundle", help = "This Home's publisher/signing.key")]
+        key: Option<PathBuf>,
     },
 
     /// Publish or refresh signed app catalogs
@@ -1641,21 +1645,28 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
             let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
             let sources = sources::load_trusted_sources(&dir)?;
-            let source = sources
+            let named = sources
                 .sources
-                .iter()
-                .find(|s| s.publisher_dids.contains(&publisher))
-                .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?;
+                .into_iter()
+                .find(|s| s.publisher_dids.contains(&publisher));
+            let source = match named {
+                Some(source) => source,
+                None => elastos_server::app_install::publisher_source(&dir, &publisher)?
+                    .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?,
+            };
             let runtime = create_runtime(dir.join("storage")).await?;
             let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
-                &runtime, &dir, &publisher, source,
+                &runtime, &dir, &publisher, &source,
             )
             .await?;
             println!("{}", serde_json::json!({"sequence": sequence}));
             return Ok(());
         }
 
-        Commands::Publish { path } => {
+        Commands::Publish { path, key, bundle } => {
+            if let (true, Some(key)) = (bundle, key) {
+                return capsule_publish_cmd::signed(path, key);
+            }
             return capsule_publish_cmd::run_publish(path).await;
         }
 
@@ -1787,6 +1798,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             // The Runtime is made as `run` makes it, so the keys asked here
             // are the keys a start of this Home would ask.
             let data_dir = default_data_dir();
+            elastos_server::app_install::check_folder(&data_dir, &folder)?;
             let runtime = create_runtime(data_dir.join("storage")).await?;
             let staged =
                 elastos_server::stage_cmd::stage_bundle(&runtime, &data_dir, &folder, &signature)
@@ -2880,7 +2892,7 @@ fn app_component_provider(data_dir: &std::path::Path) -> ComponentProvider {
     #[cfg(not(unix))]
     {
         let _ = data_dir;
-        ComponentProvider::in_workers(Arc::new(|_| {
+        ComponentProvider::in_workers(Arc::new(|_, _| {
             Box::pin(async { Err("it is not available on this system".into()) })
         }))
     }

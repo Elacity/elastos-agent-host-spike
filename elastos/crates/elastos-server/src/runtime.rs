@@ -550,7 +550,7 @@ pub(crate) fn reserved_resident_name(name: &str) -> bool {
         )
 }
 
-fn read_trusted_publishers_bounded(
+pub(crate) fn read_trusted_publishers_bounded(
     trust_dir: &Path,
 ) -> Vec<elastos_runtime::bootstrap::TrustedPublisher> {
     let table = match crate::config_file::read(trust_dir) {
@@ -6615,23 +6615,9 @@ impl Runtime {
                 "App installation requires Bus v2".into(),
             ));
         }
-        // The install check runs the app, and a paid app runs only for a person
-        // who holds its item.
-        if root.starts.manifest().access.is_some() {
-            return Err(BundleRefusal::NotAComponent(
-                "Home cannot install a paid app yet".into(),
-            ));
-        }
+        crate::app_install::refuse_paid(root.starts.manifest())?;
         let (manifest, bytes) = root.starts.into_component();
-        // It would be refused at every call. Say so before it is installed.
-        let app = crate::app_data::AppData::new(&root.accepted.signer_did, &manifest.name);
-        if let Some(ask) = manifest
-            .asks
-            .iter()
-            .find(|ask| app.own_address(&ask.resource).is_err())
-        {
-            return Err(BundleRefusal::AsksForAnotherAppsData(ask.resource.clone()));
-        }
+        crate::app_data::check_asks(&root.accepted.signer_did, &manifest)?;
         self.check_app_opens(bytes, manifest.clone())
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;

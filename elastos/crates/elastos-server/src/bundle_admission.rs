@@ -212,6 +212,8 @@ impl BundleRefusal {
     pub(crate) fn advice(&self) -> Option<String> {
         match self {
             BundleRefusal::Requirement { refusal, .. } => refusal.advice(),
+            BundleRefusal::MemberKindRefused(why) if why.starts_with(kind_word(BundleKind::Provider)) => Some(crate::app_install::NEEDS_HELPER.into()),
+            BundleRefusal::NotAComponent(why) if why == crate::app_install::PAID_APP => Some(format!("{why}.")),
             BundleRefusal::InstalledFromAnotherPublisher => Some("These files are installed from another publisher. Remove that app first. Its saved data stays.".into()),
             // Removing the app would not help: the other publisher's app has a
             // folder of its own, and there the saved data looks lost.

@@ -160,33 +160,11 @@ mod app_catalog {
     }
 }
 
-const WORKER: &str = "elastos-component-worker";
-
-/// The app worker of this checkout. A server-only test run builds it here.
 #[cfg(unix)]
-fn worker_binary() -> &'static [u8] {
-    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    BYTES.get_or_init(|| {
-        // The server's own tests build another worker to the same path.
-        let lock = std::env::current_exe().unwrap();
-        let lock = fs::File::create(lock.with_file_name("worker-build.lock")).unwrap();
-        lock.lock().unwrap();
-        let built = Command::new(env!("CARGO"))
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args(["build", "--locked", "--offline", "-p", WORKER])
-            .arg("--message-format=json")
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "{}", text(&built));
-        let path = String::from_utf8(built.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find_map(|row| row["executable"].as_str().map(str::to_owned))
-            .unwrap();
-        fs::read(path).unwrap()
-    })
-}
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+#[cfg(unix)]
+use app_worker::{worker_binary, WORKER};
 
 /// Install the app worker as setup does. `signed` adds this Home's signed
 /// release, which names the worker's digest. A dev_mode Home has none.
@@ -194,12 +172,8 @@ fn worker_binary() -> &'static [u8] {
 fn install_worker(data: &Path, signed: bool) {
     use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
     use elastos_server::crypto::{domain_separated_sign, encode_signing_key_did};
-    use std::os::unix::fs::PermissionsExt;
 
-    let worker = data.join("bin").join(WORKER);
-    fs::create_dir_all(worker.parent().unwrap()).unwrap();
-    fs::write(&worker, worker_binary()).unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    app_worker::install_binary(data);
     if !signed {
         return;
     }

@@ -18,7 +18,7 @@ const LARGE: usize = 1 << 20;
 async fn app() -> (ComponentProvider, CapsuleHandle, Pump) {
     let slot = Arc::new(Mutex::new(None));
     let taken = slot.clone();
-    let provider = ComponentProvider::in_workers(Arc::new(move |_| {
+    let provider = ComponentProvider::in_workers(Arc::new(move |_, _| {
         let taken = taken.clone();
         Box::pin(async move {
             let start: WorkerStart = Box::new(move |job| {
@@ -275,7 +275,7 @@ async fn driven() -> Driven {
     let provider = ComponentProvider::in_workers(Arc::new({
         let io = io.clone();
         let exit_rx = exit_rx.clone();
-        move |_| {
+        move |_, _| {
             let io = io.clone();
             let exit_rx = exit_rx.clone();
             Box::pin(async move {

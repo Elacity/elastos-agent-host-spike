@@ -199,11 +199,8 @@ pub(super) async fn append_inbox_requests(
             let cid = &update.cid;
             let publisher = app.publisher_did;
             let mut body = format!("Publisher: {publisher}\nBundle: {cid}\nRequested permissions");
-            for ask in &update.asks {
-                let actions = ask.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>();
-                let resource = ask.resource.escape_debug();
-                body.push_str(&format!("\n{} on {resource}", actions.join(", ")));
-            }
+            let asks = crate::capability_summary::summarize_app_asks(&app.app_name, &update.asks);
+            body.push_str(&format!("\n{}", asks.render()));
             notifications.entries.push(HomeNotificationEntrySummary {
                 id: format!("app-update-request:{cid}"),
                 source_app: "inbox".into(),

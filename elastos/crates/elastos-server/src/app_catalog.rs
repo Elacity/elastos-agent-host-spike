@@ -372,7 +372,7 @@ pub fn publish_catalog_revocation(
     cid: &str,
     reason: &str,
 ) -> Result<AppCatalogPayload> {
-    publish(data, Some((cid, reason)), |key, catalog| {
+    let withdrawn = publish(data, Some((cid, reason)), |key, catalog| {
         let payload = RevocationPayload {
             schema: "elastos.capsule.revocation/v1".into(),
             publisher_did: key.did().into(),
@@ -386,7 +386,16 @@ pub fn publish_catalog_revocation(
             .push(sign_revocation(key.signing_key(), &payload)?);
         catalog.entries.retain(|e| e.bundle_cid != cid);
         Ok(None)
-    })
+    })?;
+    // This Home no longer offers it to others either.
+    if let Ok(offer) = cid.parse::<elastos_bundle_identity::LabCid>() {
+        let notice = data.join(format!("marketplace-published/{offer}.notice"));
+        match std::fs::remove_file(notice) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok(withdrawn)
 }
 
 #[cfg(all(test, unix))]
