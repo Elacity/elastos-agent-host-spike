@@ -1,3 +1,124 @@
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+mod emergency {
+    use elastos_runtime::signature::{generate_keypair, SigningKey};
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    use std::{fs, io, process::Stdio};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+        process::Command,
+        time::{timeout, Duration},
+    };
+
+    const OUTPUT_LIMIT: usize = 8192;
+
+    async fn capture<T>(
+        pipe: impl AsyncRead + Unpin,
+        on_first_line: impl FnOnce() -> T,
+    ) -> io::Result<(String, T)> {
+        let mut reader = BufReader::new(pipe.take((OUTPUT_LIMIT + 1) as u64));
+        let mut text = String::new();
+        reader.read_line(&mut text).await?;
+        let snapshot = on_first_line();
+        reader.read_to_string(&mut text).await?;
+        if text.len() > OUTPUT_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "excess CLI output",
+            ));
+        }
+        Ok((text, snapshot))
+    }
+
+    #[tokio::test]
+    async fn rotation_capture_rejects_excess_output() {
+        let bytes = [b'x'; OUTPUT_LIMIT + 1];
+        let (text, ()) = capture(&bytes[..OUTPUT_LIMIT], || ()).await.unwrap();
+        assert_eq!(text.as_bytes(), &bytes[..OUTPUT_LIMIT]);
+        let error = capture(&bytes[..], || ()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "excess CLI output");
+    }
+
+    #[tokio::test]
+    async fn emergency_rotate_reports_success_only_after_saving_key_and_epoch() {
+        let home = tempfile::tempdir().unwrap();
+        let data = if cfg!(target_os = "macos") {
+            home.path().join("Library/Application Support/elastos")
+        } else {
+            home.path().join("elastos")
+        };
+        let store = data.join("capability_store");
+        fs::create_dir_all(&store).unwrap();
+        let key = data.join("signing_key");
+        let epoch = store.join("epoch");
+        let (original, _) = generate_keypair();
+        fs::write(&key, original.as_bytes()).unwrap();
+
+        let rotate = async || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_elastos"))
+                .env_clear()
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path())
+                .current_dir(home.path())
+                .args(["emergency", "rotate"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let group = Pid::from_raw(child.id().unwrap() as i32);
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
+            let result = timeout(Duration::from_secs(15), async {
+                // Snapshot at the success line (or EOF on refusal), before waiting for exit.
+                let ((out, (saved_key, saved_epoch)), (err, ())) = tokio::try_join!(
+                    capture(stdout, || (fs::read(&key), fs::read(&epoch))),
+                    capture(stderr, || ()),
+                )?;
+                let (bytes, epoch) = (saved_key?, saved_epoch?);
+                let status = child.wait().await?;
+                let rotated = SigningKey::try_from(bytes.as_slice()).unwrap();
+                Ok::<_, io::Error>((status, out, err, rotated, epoch))
+            })
+            .await;
+            let failure = match result {
+                Ok(Ok(output)) => return output,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "exceeded 15 seconds".into(),
+            };
+            let _ = killpg(group, Signal::SIGKILL);
+            let _ = child.wait().await;
+            panic!("emergency rotate: {failure}");
+        };
+
+        fs::write(&epoch, b"damaged").unwrap();
+        let (status, out, err, saved_key, saved_epoch) = rotate().await;
+        assert_eq!(status.code(), Some(1));
+        assert!(out.is_empty() && !err.contains("Signing key rotated."));
+        assert!(err.contains(
+            "Key rotation failed. Check the Home data directory and capability store before retrying."
+        ));
+        assert!(err.contains("Invalid capability epoch"));
+        assert!(saved_key == original);
+        assert_eq!(saved_epoch, b"damaged");
+
+        fs::write(&epoch, b"7").unwrap();
+        let (status, out, err, saved_key, saved_epoch) = rotate().await;
+        assert!(status.success(), "{err}");
+        assert_eq!(out.lines().next(), Some("Signing key rotated."));
+        assert_eq!(saved_epoch, b"8");
+        assert!(saved_key != original);
+        let public = hex::encode(saved_key.verifying_key().as_bytes());
+        assert_eq!(
+            out.lines().nth(1).unwrap(),
+            format!("  New public key: {public}")
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn security_status_requires_the_running_gateway() {

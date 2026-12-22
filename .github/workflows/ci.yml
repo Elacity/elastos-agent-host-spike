@@ -557,18 +557,23 @@ jobs:
       # its test targets. `elastos-runtime` and `elastos-server` are compiled
       # and tested on native Windows in the `windows-check` job below, and their
       # unsupported-OS arm is also checked on the host with
-      # `elastos_unsupported_os_check` (keeping `-D warnings`) with a separate
+      # `elastos_unsupported_os_check` (keeping `-D warnings`), which also runs
+      # the Runtime and server refusal tests under the same cfg with a separate
       # --target-dir so the normal build cache stays untouched.
       # The binary filter covers server_infra. The agent-launch row is a
       # integration test and runs only with the agents feature; exactly one pass
       # is required, so a missing row cannot pass.
-      # The enclave key refusal is a library test under this cfg. Exactly one
-      # pass is required, so a missing test cannot pass.
+      # Check the capability, emergency CLI and enclave refusals by exact name.
       - name: unsupported operating system arm
         working-directory: elastos
         run: |
+          set -o pipefail
           cargo check --locked --target x86_64-pc-windows-msvc -p elastos-common --all-targets
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib --tests
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-runtime --lib --target-dir target-unsupported capability::manager::tests::unsupported_platform_refuses_capability_writes -- --exact --color never 2>&1 | tee unsupported-os-capability.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-capability.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported security_cmd::emergency_refuses_before_creating_a_key -- --exact --color never 2>&1 | tee unsupported-os-emergency.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-emergency.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log

@@ -208,20 +208,6 @@ working copies, revisions, heads, keys, and replicas.
 
 The following security-relevant findings remain open in the current runtime and are documented here for transparency.
 
-### Capability state and key rotation are not restart safe
-
-**Severity:** Medium
-**Files:** `elastos/crates/elastos-runtime/src/capability/manager.rs`, `elastos/crates/elastos-server/src/security_cmd.rs`
-**Status:** Open
-
-Capability signing-key creation and `elastos emergency rotate` log persistence
-errors but continue with in-memory state. The emergency command can therefore
-report success even when the new key was not written. Rotation also advances a
-fresh in-process capability store rather than a durable epoch record. Until the
-key and revocation state are committed atomically, operators must verify the
-persisted key and restart result instead of treating command completion as a
-durable rotation receipt.
-
 ### Runtime owns Carrier admission
 
 **Severity:** Medium
@@ -300,6 +286,47 @@ Home stages a file in chunks of at most 64 KiB with a 30-second idle limit.
 It checks the size, end of stream and content ID before import. The sender
 checks access before reading and again before sending. Local providers
 still handle complete objects.
+
+### Capability state and key rotation are not restart safe
+
+**Severity:** High
+**Status:** Fixed in source for rotation
+
+`elastos emergency rotate` reports success after Runtime saves the key and
+epoch. Runtime creates private temporary files beside each destination,
+syncs their contents, then replaces the key and syncs its directory first.
+If power fails before the epoch changes, the new key already rejects all
+old signatures. Runtime restores the previous files on a write error and
+keeps the active key and epoch until both directory syncs succeed.
+Restart the running Home to load the new key. Initial key creation can
+still use an ephemeral key if storage is unavailable.
+
+On Unix, the shell confirms a request to revoke all grants after Runtime
+saves the new epoch. If the store is busy, retry when the other writer
+finishes. On platforms without the required directory operations, Runtime
+refuses key rotation and persistent epoch changes.
+
+**Recovery for a damaged capability epoch**
+
+Home accepts the existing decimal `capability_store/epoch` format. Older
+Homes can have an empty or damaged file after an interrupted write. Home
+stops at startup if the file is unreadable or invalid. Keep Home stopped
+and restore the latest verified epoch for this Home. Use a copy that
+includes every completed revocation for the current signing key. If you
+cannot verify that value, keep Home offline and contact the operator for
+recovery. Deleting the file or resetting it to zero can restore revoked
+grants because a Home without an epoch file starts at zero.
+
+Home also stops at startup if `capability_store/revoked_tokens` holds a line
+it cannot read, or if either file is a link, a pipe or a folder. Restore the
+file from a verified copy in the same way.
+
+`startup_refuses_damaged_epoch_until_restored` checks refusal and recovery.
+`revoke_all_refuses_busy_store_before_changing_grants` checks the shell
+response and retry. The capability manager tests cover failed writes
+(`rotation_write_failure_preserves_authority`, `rotation_rolls_back_after_rename`),
+restart (`rotation_survives_restart`), links (`rotation_refuses_key_symlink`)
+and file permissions (`rotation_replaces_inode_with_private_file`).
 
 ### I/O bridge parse-size check
 
