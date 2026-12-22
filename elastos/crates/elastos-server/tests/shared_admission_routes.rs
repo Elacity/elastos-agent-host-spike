@@ -949,8 +949,11 @@ fn an_approved_publishers_app_is_held_to_the_same_checks() {
     );
     write(&provider.join(entrypoint), b"guest provider", 0o700);
     let cid = elastos_server::stage_cmd::bundle_cid(&provider).unwrap();
+    let answer = stage(&(provider, cid), &maker);
+    let told = "This Home takes services only from its release";
+    assert!(answer.1.contains(told), "{}", answer.1);
     refused(
-        stage(&(provider, cid), &maker),
+        answer,
         "stage, a provider outside the release",
         &["bundle_not_release_row"],
     );

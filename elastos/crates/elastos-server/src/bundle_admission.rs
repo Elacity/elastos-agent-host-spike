@@ -1720,18 +1720,26 @@ async fn admit_stored_bundle(
     let Some(pins) = release_for_root(pins, trust.0, &accepted.signer_did, bundle) else {
         return staged_without_release(signed, trust, budget, store).await;
     };
-    let record =
-        match bind_release_member(pins, name, &bundle.cid().to_string(), &accepted.signer_did)? {
-            Some(record) => record,
-            None => {
-                // Refused either way. An invalid manifest says more, such as a
-                // claim on a name that belongs to Home.
-                return Err(match admit_staged_provider(bundle) {
+    let record = match bind_release_member(
+        pins,
+        name,
+        &bundle.cid().to_string(),
+        &accepted.signer_did,
+    )? {
+        Some(record) => record,
+        None => {
+            // Refused either way. An invalid manifest says more, such as a
+            // claim on a name that belongs to Home.
+            return Err(match admit_staged_provider(bundle) {
                     Err(fault) if fault.code() == "bundle_manifest_invalid" => fault,
+                    _ if bundle.manifest_role() == "provider" => BundleRefusal::Walk {
+                        code: NOT_RELEASE_ROW,
+                        detail: format!("{name} is a service from outside this Home's release. This Home takes services only from its release, so nothing was added"),
+                    },
                     _ => not_a_release_row(name),
                 });
-            }
-        };
+        }
+    };
     let parts = admit_module_record(bundle, &accepted.signer_did)?;
     let provider = admit_staged_release_provider(bundle, pins)?;
     let manifest = bundle
@@ -1787,9 +1795,12 @@ fn bind_release_member<'a>(
 }
 
 #[cfg(unix)]
+const NOT_RELEASE_ROW: &str = "bundle_not_release_row";
+
+#[cfg(unix)]
 fn not_a_release_row(name: &str) -> BundleRefusal {
     BundleRefusal::Walk {
-        code: "bundle_not_release_row",
+        code: NOT_RELEASE_ROW,
         detail: format!("{name} is not a signed member of this Home's release"),
     }
 }

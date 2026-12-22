@@ -279,8 +279,10 @@ def prove(case, home, proven):
 
     # A service another publisher offers cannot take this name, in any spelling. A free name passes that rule, and the
     # service is refused later, because a Home with a release takes services from that release only.
-    turned_away(home, provider(home, built, "free-name", "localhost://my-service/*"), "bundle_not_release_row",
-                "a service outside the release")
+    free = provider(home, built, "free-name", "localhost://my-service/*")
+    turned_away(home, free, "bundle_not_release_row", "a service outside the release")
+    said = home.command("stage-bundle", free, "--signature", free.parent / "bundle.sig.json")[2]
+    assert "This Home takes services only from its release" in said, f"the owner is not told why: {said}"
     for number, name in enumerate(["localhost://did/*", "elastos://did/*", "localhost://DID/*", "elastos://Did/*",
                                    "localhost://d\u0456d/*", "localhost://users/*"]):
         folder = provider(home, built, f"bad-claim-{number}", name)

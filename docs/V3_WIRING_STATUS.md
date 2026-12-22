@@ -37,8 +37,8 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CORE-1 checks the files and dependencies acquired by the supervisor | wired `verify_acquired_capsule_closure` at `elastos/crates/elastos-server/src/supervisor.rs:863` | Yes |
 | CORE-1 checks the bundle signature against current trust before staging | wired `check_bundle_signature` at `elastos/crates/elastos-server/src/bundle_admission.rs:745` | Yes |
 | CORE-1 checks pinned dependencies before writing a staged bundle | wired `close_staged_bundle` at `elastos/crates/elastos-server/src/runtime.rs:4104` | Yes |
-| KIT-2 checks the schema, creator and entry digest of a supplied module record | wired `admit_module_record` at `elastos/crates/elastos-server/src/bundle_admission.rs:2347` | Yes |
-| KIT-2 verifies the module signature and the app's parts | wired `admit_entrypoint_records` at `elastos/crates/elastos-server/src/bundle_admission.rs:2126` | Yes. Every admission checks the record and hands the parts on, `bundle_admission.rs:1342,1402,1450,1483,1608,1672,1735,2347,2499`. |
+| KIT-2 checks the schema, creator and entry digest of a supplied module record | wired `admit_module_record` at `elastos/crates/elastos-server/src/bundle_admission.rs:2358` | Yes |
+| KIT-2 verifies the module signature and the app's parts | wired `admit_entrypoint_records` at `elastos/crates/elastos-server/src/bundle_admission.rs:2137` | Yes. Every admission checks the record and hands the parts on, `bundle_admission.rs:1342,1402,1450,1483,1608,1672,1743,2358,2510`. |
 | KIT-2 gives a starting app its checked parts | wired `set_module_bundle` at `elastos/crates/elastos-server/src/runtime.rs:6125` | Yes. A start by CID uses `runtime.rs:7138`. |
 | APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1623` | Yes. The CLI checks Unix support at `main.rs:1620,2336`. |
 | APP-4 validates dependency pins in the manifest | wired `validate_pins` at `elastos/crates/elastos-common/src/manifest.rs:1015` | Yes |

@@ -614,6 +614,10 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
                              "interface; the BUS-1 owner adds a really modular app here")
 
     with case.check("NS-1") as proven:
+        # CORE-1 stopped its Home and started it again. That can be at another address, and a passkey is for one address.
+        home.stop()
+        home = case.home("names").install().start()
+        home.enrol()
         local_names.prove(case, home, proven)
 
     with case.check("KIT-2") as proven:
