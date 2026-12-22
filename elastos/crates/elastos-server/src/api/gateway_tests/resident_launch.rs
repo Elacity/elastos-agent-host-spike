@@ -334,7 +334,7 @@ async fn a_persons_apps_ask_in_their_name_and_each_card_names_its_app() {
             post_gateway(&app, opened, Some(&owner.home_token), &cid, false).await;
         assert_eq!(status, StatusCode::OK, "{launched}");
         let launched: Value = serde_json::from_str(&launched).unwrap();
-        ids.push(launched["id"].as_str().unwrap().to_string());
+        ids.push((launched["id"].as_str().unwrap().to_string(), name));
     }
     let shell = gateway_attach_runtime_token(
         &reqwest::Client::new(),
@@ -367,7 +367,6 @@ async fn a_persons_apps_ask_in_their_name_and_each_card_names_its_app() {
     for row in &rows {
         assert_eq!(row["principal_did"], person.as_str(), "{row}");
         assert_eq!(row["resource"], right);
-        assert!(ids.iter().any(|id| row["session_id"] == id.as_str()));
     }
     let summary = app
         .clone()
@@ -384,19 +383,32 @@ async fn a_persons_apps_ask_in_their_name_and_each_card_names_its_app() {
         .await
         .unwrap();
     let summary: Value = serde_json::from_slice(&summary).unwrap();
-    let mut cards: Vec<_> = summary["notifications"]["entries"]
+    let cards: Vec<_> = summary["notifications"]["entries"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|entry| entry["kind"] == "capability_request")
-        .map(|entry| entry["body"].as_str().unwrap().to_string())
         .collect();
-    cards.sort();
-    let key = crate::publisher_key::fingerprint(&key(139).verifying_key());
     assert_eq!(cards.len(), 2, "{cards:?}");
-    for (card, name) in cards.iter().zip(["first-app", "second-app"]) {
+    // From each app that was opened to its own request, and to the card that
+    // answers exactly that request.
+    let key = crate::publisher_key::fingerprint(&key(139).verifying_key());
+    for (id, name) in &ids {
+        let row = rows
+            .iter()
+            .find(|row| row["session_id"] == id.as_str())
+            .unwrap_or_else(|| panic!("{name} did not ask: {rows:?}"));
+        let answers = format!(
+            "capability-approve-request:{}",
+            row["request_id"].as_str().unwrap()
+        );
+        let card = cards
+            .iter()
+            .find(|card| card["action_ref"]["action_id"] == answers.as_str())
+            .unwrap_or_else(|| panic!("no card answers {name}: {cards:?}"));
+        let body = card["body"].as_str().unwrap();
         let who = format!("{name:?} (publisher key {key}) wants to know your public identity.");
-        assert!(card.starts_with(&who), "{card}");
+        assert!(body.starts_with(&who), "{body}");
     }
 }
 
