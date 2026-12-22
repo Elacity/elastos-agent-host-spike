@@ -258,6 +258,9 @@ fn manifests() -> BTreeMap<String, BTreeSet<String>> {
             "webspace".to_owned()
         } else if provides == "localhost://*" {
             "localhost".to_owned()
+        } else if let Some((name, _)) = elastos_common::localhost::parse_local_service_uri(provides)
+        {
+            name.to_owned()
         } else {
             panic!("unknown first-party provider scheme in {}", path.display());
         };
