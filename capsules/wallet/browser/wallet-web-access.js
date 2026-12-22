@@ -3,19 +3,21 @@
 export const WEB_ACCESS_REFUSED = "carrier_www_unavailable";
 const PATH = "/api/apps/wallet/web-access";
 
-const LIST_FULL = "The list of allowed addresses is full. Remove one in System > Models > Web access, then try again.";
+const LIST_FULL = "Home could not add this. The list holds up to 64 addresses, each by its name. Remove one in System > Models > Web access, then try again.";
+const PUBLISHERS_FULL = "Home can use 16 publisher addresses. Remove one first, in System > Models > Web access.";
 
 /// What to say when an address was not added.
 export function notAllowedText(error) {
-  return error?.message === LIST_FULL
-    ? LIST_FULL
+  return [LIST_FULL, PUBLISHERS_FULL].includes(error?.message)
+    ? error.message
     : "Nothing was changed. Confirm with an owner's passkey to allow this.";
 }
 
-/// Throws unless Home saved the list. 409: it is already allowed.
+/// Throws unless Home now allows every address that was asked for.
 export function requireSaved(response) {
   if (response.status === 400) throw new Error(LIST_FULL);
-  if (!response.ok && response.status !== 409) throw new Error("not saved");
+  if (response.status === 422) throw new Error(PUBLISHERS_FULL);
+  if (!response.ok) throw new Error("not saved");
 }
 
 export function joinNames(names) {
@@ -27,7 +29,8 @@ export function joinNames(names) {
 
 /// What to ask for, or null. `refusedNetworks` are the ones whose balance check
 /// was refused, so Wallet never asks for a network this person does not use.
-export function webAccessRequest(answer, refusedNetworks) {
+/// `oldPrices`: Wallet still shows prices from before.
+export function webAccessRequest(answer, refusedNetworks, oldPrices = false) {
   const needs = Array.isArray(answer?.needs) ? answer.needs : [];
   const balances = needs.filter((need) => need.purpose === "balances" && refusedNetworks.has(need.network));
   const prices = needs.filter((need) => need.purpose === "prices");
@@ -37,7 +40,7 @@ export function webAccessRequest(answer, refusedNetworks) {
   const what = joinNames([...(balances.length ? ["balances"] : []), ...(prices.length ? ["prices"] : [])]);
   const wants = [
     ...(balances.length ? [`check balances at ${joinNames(balances.map((need) => need.host))}`] : []),
-    ...(prices.length ? [`show prices from ${joinNames(prices.map((need) => need.host))}`] : []),
+    ...(prices.length ? [`${oldPrices ? "get new prices" : "show prices"} from ${joinNames(prices.map((need) => need.host))}`] : []),
   ];
   return {
     hosts,
@@ -59,14 +62,14 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
     button.hidden = !request?.canAllow;
   }
 
-  async function update(rows, pricesUnavailable) {
+  async function update(rows, prices) {
     const refused = new Set(rows.filter((row) => row.refused).map((row) => row.network));
-    if (!refused.size && !pricesUnavailable) {
+    if (!refused.size && !prices.unavailable && !prices.stale) {
       request = null;
       return render();
     }
     try {
-      request = webAccessRequest(await fetchJson(PATH, { headers: shellHeaders() }), refused);
+      request = webAccessRequest(await fetchJson(PATH, { headers: shellHeaders() }), refused, prices.stale && !prices.unavailable);
     } catch (_) {
       // Keep the last answer: a failed read is not a permission.
     }

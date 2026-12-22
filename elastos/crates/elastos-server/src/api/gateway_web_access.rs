@@ -1,6 +1,7 @@
 //! What an app still needs from the owner's web access list, the button that
 //! allows it, and the one notice for a Home that was updated.
 use super::*;
+use crate::carrier::web_gateway_policy::TooManyGateways;
 use crate::carrier_www::{allow_hosts_if, allows_host, was_saved, InvalidPolicy};
 use crate::chain_web_access::ADDRESSES_OP;
 
@@ -108,23 +109,24 @@ async fn read(state: GatewayState, headers: HeaderMap, app: &str) -> Response {
     }
 }
 
-async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow) -> StatusCode {
+/// The owner's yes to exactly these hosts. All of them are allowed afterwards,
+/// also when somebody else allowed some of them in the meantime.
+async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow) -> Response {
     let home = &state.data_dir;
     let launch = || {
         require_home_launch_token_binding(home, &headers, &[app])
             .ok()
             .filter(|launch| is_owner(home, &launch.context))
     };
-    if launch().is_none() {
-        return StatusCode::FORBIDDEN;
-    }
     let needs = needs(&state, app).await;
-    let needed = |host: &String| needs.iter().any(|need| need.host == *host);
-    if allow.hosts.is_empty() || !allow.hosts.iter().all(needed) {
-        return StatusCode::CONFLICT;
+    let named =
+        |host: &String| needs.iter().any(|need| need.host == *host) || allows_host(home, host);
+    // One answer for every refusal: a page learns nothing about the list.
+    if launch().is_none() || allow.hosts.is_empty() || !allow.hosts.iter().all(named) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let intent = serde_json::json!({"hosts": allow.hosts});
-    let saved = allow_hosts_if(home, allow.hosts, || {
+    let saved = allow_hosts_if(home, allow.hosts.clone(), || {
         let Some(launch) = launch() else {
             return Ok(false);
         };
@@ -136,10 +138,13 @@ async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow)
         }
     });
     match saved {
-        Ok(Some(_)) => StatusCode::NO_CONTENT,
-        Ok(None) => StatusCode::FORBIDDEN,
-        Err(error) if error.is::<InvalidPolicy>() => StatusCode::BAD_REQUEST,
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+        Ok(Some(_)) => Json(serde_json::json!({"allowed": allow.hosts})).into_response(),
+        Ok(None) => StatusCode::FORBIDDEN.into_response(),
+        Err(error) if error.is::<InvalidPolicy>() => StatusCode::BAD_REQUEST.into_response(),
+        Err(error) if error.is::<TooManyGateways>() => {
+            StatusCode::UNPROCESSABLE_ENTITY.into_response()
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -151,7 +156,7 @@ pub(super) async fn wallet_allow(
     state: State<GatewayState>,
     headers: HeaderMap,
     Json(change): Json<Allow>,
-) -> StatusCode {
+) -> Response {
     allow(state.0, headers, WALLET_CAPSULE_ID, change).await
 }
 
@@ -163,7 +168,7 @@ pub(super) async fn marketplace_allow(
     state: State<GatewayState>,
     headers: HeaderMap,
     Json(change): Json<Allow>,
-) -> StatusCode {
+) -> Response {
     allow(state.0, headers, MARKETPLACE_CAPSULE_ID, change).await
 }
 

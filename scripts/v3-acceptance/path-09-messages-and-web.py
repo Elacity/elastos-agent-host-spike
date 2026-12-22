@@ -17,6 +17,7 @@ from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
 WALLET_NEEDS = "/api/apps/wallet/web-access"
+ITEM = "Mountain film"
 GATEWAY = "https://gateway.invalid"  # a name that never resolves: nothing can be sent there
 ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
 
@@ -44,7 +45,18 @@ class WebServer:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if self.command == "POST":
+                if self.path == "/graphql":  # the list of other people's items
+                    media = {"uri": "ipfs://Qma6zsq5rQXK1dwtF6xvFSGNvVY8q5yGGUugH3bVTst5m8", "contentType": "video"}
+                    key = "27df70c564295e2fbc1967719ffdb12e"
+                    reply = {"data": {"result": {"total": 1, "data": [{
+                        "__typename": "ProtectedAsset", "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
+                        "hexTokenID": "0xba7651", "name": ITEM, "contentType": None, "price": 0.1, "priceInUSD": None,
+                        "tokenURI": "ipfs://Qmci4hRgVsUg2oN254FrnG1TBCPXwbkHc2v3KKDUHSxXYi/metadata.json", "views": 7,
+                        "paymentToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "createdAt": 1790138251000,
+                        "metadata": {"kid": key, "media": media},
+                        "operative": {"address": "0x1aa4dd2cb9c9b784eaccedf5c679fd267cab1033", "opType": 2,
+                                      "contentId": key, "access": {"listings": []}}}]}}}
+                elif self.command == "POST":
                     reply = {"jsonrpc": "2.0", "id": json.loads(body)["id"], "result": "0x2a"}
                 elif "address" in self.path:
                     spent = {"funded_txo_sum": 42, "spent_txo_sum": 0, "tx_count": 1}
@@ -154,7 +166,10 @@ def web_home(case, allowed, other):
         "loopback_ca_pem": authority,
         "venice_rate_limits_url": f"{other.url}/limits", "venice_models_url": f"{other.url}/models"}))
     os.chmod(helper / "validate-fixtures.json", 0o600)
-    home.addresses = {"BASE_RPC_URL": allowed.url, "BITCOIN_REST_URL": other.url}
+    home.addresses = {
+        "BASE_RPC_URL": allowed.url, "BITCOIN_REST_URL": other.url,
+        "ELASTOS_ONCHAIN_GRAPHQL_URL": f"{allowed.url}/graphql",
+        "ELASTOS_MARKETPLACE_DIRECTORY_SOURCE": "onchain_graphql", "ELASTOS_MARKETPLACE_DIRECTORY_HTTP_APPROVED": "1"}
     home.start(env=home.addresses)
     home.enrol()
     open_apps(home)
@@ -232,9 +247,10 @@ def allow_from_wallet(home, allowed, other):
         return home.app(WALLET_NEEDS, dict(change, step_up_token=proof), token=home.wallet)
 
     assert press(["127.0.0.1"], "").status == 403, "Allow works without a passkey"
-    assert press(["made-up.example"]).status == 409, "a page can ask for an address Home did not name"
+    assert press(["made-up.example"]).status == 403, "a page can ask for an address Home did not name"
     assert refused(balance(home, "base-mainnet")) and not allowed.asked, "an Allow that was refused still opened access"
-    assert press(["127.0.0.1"]).status == 204, "the owner's Allow is not accepted"
+    done = press(["127.0.0.1"])
+    assert done.status == 200 and done.json == {"allowed": ["127.0.0.1"]}, f"the owner's Allow is not accepted: {done}"
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"the balance is still refused after Allow: {reply}"
     assert refused(balance(home, "btc-mainnet")) and not other.asked, "Allow opened more than the address it named"
@@ -242,6 +258,33 @@ def allow_from_wallet(home, allowed, other):
     assert need not in home.app(WALLET_NEEDS, token=home.wallet).json["needs"], "Wallet keeps asking for an allowed address"
     save_list(home, False, [])
     allowed.asked.clear()
+
+
+def allow_from_marketplace(home, allowed):
+    """What Marketplace does on an updated Home: its page asks, the owner allows, and other people's items appear."""
+    token, needs = home.open_app("marketplace"), "/api/apps/marketplace/web-access"
+    page = home.get("/apps/marketplace/web-access.js").text
+    assert "Marketplace needs your permission to" in page, "the installed Marketplace has no sentence that asks"
+    box = home.get("/apps/home/web-access-confirm.js").text
+    assert "home-web-access" in box, "the installed Home has no box that lists the addresses before the passkey"
+
+    def items():
+        reply = home.app("/api/apps/marketplace/items", token=token)
+        assert reply.status == 200, f"Marketplace cannot ask for items: {reply}"
+        return [item.get("name") or item.get("displayName") for item in reply.json["items"]]
+
+    allowed.asked.clear()
+    assert not items() and not allowed.asked, f"Marketplace asked an address nobody allowed: {allowed.asked}"
+    seen = home.app(needs, token=token)
+    assert seen.status == 200 and seen.json["can_allow"], f"Marketplace cannot ask the owner: {seen}"
+    assert {"host": "127.0.0.1", "purpose": "items"} in seen.json["needs"], f"Marketplace does not ask for its items: {seen}"
+    hosts = list(dict.fromkeys(row["host"] for row in seen.json["needs"]))  # the button sends all that the page names
+    assert set(hosts) <= {"127.0.0.1", "localhost", "gateway.invalid"}, f"this test would reach a real address: {hosts}"
+    change = {"hosts": hosts}
+    done = home.app(needs, dict(change, step_up_token=home.step_up("web-access.allow", change, token)), token=token)
+    assert done.status == 200 and done.json == {"allowed": hosts}, f"the owner's Allow in Marketplace fails: {done}"
+    assert items() == [ITEM] and allowed.asked, "Marketplace shows no items after the owner allowed their address"
+    assert not home.app(needs, token=token).json["needs"], "Marketplace keeps asking for what the owner allowed"
 
 
 def web_access(case):
@@ -298,7 +341,8 @@ def web_access(case):
         hosted_model(home, home.models, other)
         hosted = " and an encrypted online model connection"
     updated_home_says_so_once(home)
-    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once; the owner saves the list in System, it survives a restart and "
+    allow_from_marketplace(home, allowed)
+    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and Marketplace shows its items once their address is allowed there; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
             f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
 
@@ -411,10 +455,6 @@ def updated_home_says_so_once(home):
     sign_in(home)
     shown = notices()
     assert len(shown) == 1, f"an updated Home does not tell its owner that apps wait for permission: {shown}"
-    for app, need in (("wallet", "balances"), ("marketplace", None)):
-        seen = home.app(f"/api/apps/{app}/web-access", token=home.open_app(app))
-        assert seen.status == 200 and seen.json["can_allow"], f"{app} cannot ask the owner of an updated Home: {seen}"
-        assert need is None or need in [row["purpose"] for row in seen.json["needs"]], f"{app} asks for nothing: {seen}"
     put_away = home.app("/api/apps/inbox/actions", {"action_id": f"notification-dismiss:{shown[0]}"}, token=home.open_app("inbox"))
     assert put_away.status == 200, f"the notice cannot be put away: {put_away}"
     home.stop()

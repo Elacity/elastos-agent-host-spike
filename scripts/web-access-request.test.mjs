@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { webAccessRequest as wallet, notAllowedText as walletText, requireSaved as walletSaved } from "../capsules/wallet/browser/wallet-web-access.js";
+import { bindWebAccess, webAccessRequest as wallet, notAllowedText as walletText, requireSaved as walletSaved } from "../capsules/wallet/browser/wallet-web-access.js";
 import { createWalletStateLoader } from "../capsules/wallet/browser/wallet-state.js";
 import { confirmWebAccess, requestedHosts } from "../capsules/home/browser/web-access-confirm.js";
 import { webAccessRequest as market, notAllowedText as marketText, requireSaved as marketSaved } from "../capsules/marketplace/browser/web-access.js";
@@ -110,10 +110,35 @@ test("a full list is named, instead of asking for the passkey again", () => {
     const answer = (status) => {
       try { saved({ status, ok: status < 300 }); return ""; } catch (error) { return say(error); }
     };
-    assert.equal(answer(204), "");
-    assert.equal(answer(409), "", "it is already allowed");
-    assert.match(answer(400), /list of allowed addresses is full\. Remove one in System > Models > Web access/);
+    assert.equal(answer(200), "");
+    assert.equal(answer(422), "Home can use 16 publisher addresses. Remove one first, in System > Models > Web access.");
+    assert.match(answer(409), /^Nothing was changed/, "only Home's yes to every address counts");
+    assert.match(answer(400), /holds up to 64 addresses, each by its name\. Remove one in System > Models > Web access/);
     assert.match(answer(403), /^Nothing was changed/);
     assert.doesNotMatch(answer(400), /passkey/);
   }
+});
+
+test("old prices ask for permission too", () => {
+  const prices = [{ host: "prices.example", purpose: "prices" }];
+  assert.equal(wallet({ needs: prices, can_allow: true }, new Set(), true).text,
+    "Wallet needs your permission to get new prices from prices.example.");
+});
+
+test("Wallet asks Home whenever prices are old, not only when there are none", async () => {
+  const parts = { p: {}, button: { addEventListener() {} } };
+  const section = { querySelector: (name) => parts[name] };
+  let reads = 0;
+  const access = bindWebAccess({ section, shellHeaders: () => ({}), fetchJson: async () => {
+    reads += 1;
+    return { needs: [{ host: "prices.example", purpose: "prices" }], can_allow: true };
+  } });
+  await access.update([], { stale: false, unavailable: false });
+  assert.equal(reads, 0);
+  assert.equal(section.hidden, true);
+  await access.update([], { stale: true, unavailable: false });
+  assert.equal(reads, 1);
+  assert.equal(section.hidden, false);
+  assert.equal(parts.button.hidden, false);
+  assert.match(parts.p.textContent, /get new prices from prices\.example/);
 });

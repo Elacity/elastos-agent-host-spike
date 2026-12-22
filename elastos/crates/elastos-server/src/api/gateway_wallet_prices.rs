@@ -326,7 +326,7 @@ pub(in crate::api::gateway) fn upsert_wallet_price_http_request(
         WALLET_PRICE_HTTP_REQUEST_ID,
         WALLET_CAPSULE_ID,
         "Wallet requests market prices",
-        "Wallet wants approved HTTP access to CoinGecko for BTC, ELA, ETH, USDC, and USDT prices.",
+        "Wallet asks to fetch prices for BTC, ELA, ETH, USDC and USDT from api.coingecko.com.",
         WALLET_PRICE_HTTP_APPROVE_ACTION_ID,
         created_at,
     )?;

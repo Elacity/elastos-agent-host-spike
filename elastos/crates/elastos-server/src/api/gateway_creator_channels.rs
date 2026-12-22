@@ -356,7 +356,7 @@ pub(in crate::api::gateway) const CREATOR_CHANNEL_DIRECTORY: OnchainDirectory = 
     policy_file: CREATOR_CHANNELS_POLICY_FILE,
     audit_prefix: "creator.channel_directory",
     request_title: "Creator requests your channel list",
-    request_body: "Creator wants approved HTTP access to an on-chain index, to list the channels you can publish into. Publishing works without it; you would type a channel address instead.",
+    request_body: "Creator asks to fetch the list of channels you can publish into. Publishing works without it; you would type a channel address instead.",
     user_agent: "ElastOS-Creator/0.2",
 };
 

@@ -1269,7 +1269,9 @@ fn gateway_routes(
         )
         .route("/api/apps/wallet/web-access", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let route = get(gateway_web_access::wallet_read).post(gateway_web_access::wallet_allow);
+            let route = get(gateway_web_access::wallet_read)
+                .post(gateway_web_access::wallet_allow)
+                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
                 .post(|| async { StatusCode::NOT_IMPLEMENTED });
@@ -1278,7 +1280,8 @@ fn gateway_routes(
         .route("/api/apps/marketplace/web-access", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let route = get(gateway_web_access::marketplace_read)
-                .post(gateway_web_access::marketplace_allow);
+                .post(gateway_web_access::marketplace_allow)
+                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
                 .post(|| async { StatusCode::NOT_IMPLEMENTED });

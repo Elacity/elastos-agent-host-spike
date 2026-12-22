@@ -234,7 +234,11 @@ pub(crate) fn allow_hosts_if(
             allowed_hosts: Some(mut list),
             ..
         }) => {
-            list.extend(hosts);
+            for host in hosts {
+                if !list.contains(&host) {
+                    list.push(host);
+                }
+            }
             (true, Some(list))
         }
         None => (true, Some(hosts)),
@@ -254,18 +258,23 @@ fn policy_lock(home: &Path) -> &'static Mutex<()> {
     crate::auth_state_files::home_mutex(&LOCKS, home)
 }
 
-/// Signs the trusted gateways on hosts this policy allows, when any is missing.
-fn sign_gateways(home: &Path, folder: &File, policy: &Policy) -> anyhow::Result<()> {
-    use crate::carrier::web_gateway_policy as gateways;
+/// The list, still to be signed, of the trusted gateways on hosts this policy
+/// allows. `None` when Home already has it, or has a list it cannot read: that
+/// one is left alone and stays refused.
+fn gateways_to_sign(home: &Path, policy: &Policy) -> anyhow::Result<Option<Vec<u8>>> {
+    use crate::carrier::web_gateway_policy::{with_trusted_gateways, TooManyGateways};
     if !policy.enabled {
-        return Ok(());
+        return Ok(None);
     }
     let hosts = policy.allowed_hosts.as_deref();
     let allows = |host: &str| hosts.is_none_or(|list| list.iter().any(|h| h == host));
-    if let Some(bytes) = gateways::signed_with_trusted_gateways(home, allows)? {
-        replace_file(folder, gateways::FILE, &bytes)?;
+    match with_trusted_gateways(home, allows) {
+        Err(error) if !error.is::<TooManyGateways>() => {
+            tracing::warn!(%error, "the web gateway list was not updated");
+            Ok(None)
+        }
+        list => list,
     }
-    Ok(())
 }
 
 /// The same for the list the owner saved before. It allows no new host.
@@ -275,7 +284,15 @@ pub(crate) fn sign_allowed_gateways(home: &Path) -> anyhow::Result<()> {
     let Some(policy) = read_policy(&dir)? else {
         return Ok(());
     };
-    sign_gateways(home, &open_folder(&dir)?, &policy)
+    match gateways_to_sign(home, &policy)? {
+        Some(list) => save_gateways(home, &open_folder(&dir)?, &list),
+        None => Ok(()),
+    }
+}
+
+fn save_gateways(home: &Path, folder: &File, list: &[u8]) -> anyhow::Result<()> {
+    use crate::carrier::web_gateway_policy::{signed_with_trusted_gateways, FILE};
+    replace_file(folder, FILE, &signed_with_trusted_gateways(home, list)?)
 }
 
 fn change_policy(
@@ -292,6 +309,8 @@ fn change_policy(
         allowed_hosts,
     };
     policy.normalize().context(InvalidPolicy)?;
+    // Before the approval, so that a list with no room costs no passkey.
+    let gateways = gateways_to_sign(home, &policy)?;
     if !approve()? {
         return Ok(None);
     }
@@ -302,9 +321,9 @@ fn change_policy(
     }
     let folder = open_folder(&dir)?;
     // Name the gateways first: without the host permission below they stay
-    // unused. A list this Home cannot read is left alone and stays refused.
-    if let Err(error) = sign_gateways(home, &folder, &policy) {
-        tracing::warn!(%error, "the web gateway list was not updated");
+    // unused.
+    if let Some(list) = gateways {
+        save_gateways(home, &folder, &list)?;
     }
     replace_policy(&folder, &policy)?;
     signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));

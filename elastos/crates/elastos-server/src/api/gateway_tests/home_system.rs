@@ -21470,14 +21470,14 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
             "wallet",
             &owner_wallet,
             "evil.example",
-            StatusCode::CONFLICT,
+            StatusCode::FORBIDDEN,
         ),
         (
             MARKET,
             "marketplace",
             &owner_marketplace,
             PRICES,
-            StatusCode::CONFLICT,
+            StatusCode::FORBIDDEN,
         ),
     ] {
         assert_eq!(
@@ -21503,6 +21503,24 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     assert_eq!(policy.allowed_hosts, Some(vec![PRICES.into()]));
     let (_, seen) = read(WALLET, &owner_wallet).await;
     assert_eq!(seen, none);
+    // Somebody else allowed one of two addresses while the box was open. The
+    // owner's yes to both leaves both allowed, and the answer names them.
+    let items = market["needs"][0]["host"].as_str().unwrap();
+    set_policy(home, true, Some(vec![items.into()]))?;
+    let mut both = json!({"hosts":[items, PUBLISHER]});
+    both["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "marketplace",
+        &owner_marketplace,
+        "web-access.allow",
+        &both
+    ));
+    let (status, answer) =
+        ai_provider_raw(&app, "POST", MARKET, &owner_marketplace, Some(both)).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_str(&answer)?;
+    assert_eq!(answer, json!({"allowed":[items, PUBLISHER]}));
+    assert!(allows_host(home, items) && allows_host(home, PUBLISHER));
     Ok(())
 }
 
@@ -21559,6 +21577,15 @@ async fn web_access_an_updated_home_says_so_once() -> anyhow::Result<()> {
     let refused: Vec<_> = refused.map(|e| e["body"].as_str().unwrap()).collect();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].contains("publisher.example"), "{refused:?}");
+    // It leaves Inbox once an owner has allowed it.
+    crate::carrier_www::set_policy(home, true, Some(vec!["publisher.example".into()]))?;
+    let (_, inbox) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &owner_inbox, "null").await;
+    assert!(
+        !inbox.to_string().contains("carrier_www_refusal"),
+        "{inbox}"
+    );
+    std::fs::remove_file(home.join("carrier/www-policy.json"))?;
     let act = async |token: &str| {
         let body = json!({"action_id": format!("notification-dismiss:{NOTICE_ID}")});
         ai_provider_raw(&app, "POST", "/api/apps/inbox/actions", token, Some(body)).await

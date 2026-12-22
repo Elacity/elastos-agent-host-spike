@@ -132,6 +132,8 @@ pub(super) async fn append_inbox_requests(
                 notifications.entries.push(card);
             }
             let mut refusals = crate::carrier_www::recent_refusals(&state.data_dir);
+            // What an owner has allowed since is not waiting for anybody.
+            refusals.retain(|(host, ..)| !crate::carrier_www::allows_host(&state.data_dir, host));
             if !refusals.is_empty() {
                 let asked = super::gateway_web_access::asked_in_apps(state).await;
                 refusals.retain(|(host, ..)| !asked.contains(host));

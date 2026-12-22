@@ -59,7 +59,7 @@ const DOMAIN: &str = "elastos.web-gateway-policy.v1";
 pub(crate) const FILE: &str = "web-gateway-policy.sig.json";
 
 /// Only a gateway list signed by this Home enables gateway dials. Home signs it
-/// when the owner allows a host (`signed_with_trusted_gateways`).
+/// when the owner allows a host (`with_trusted_gateways`).
 pub fn load_from_data_dir(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, false)
 }
@@ -109,11 +109,26 @@ pub(super) fn warn_of_unsigned_section(data_dir: &Path) {
     }
 }
 
-/// The signed list with the gateways of Home's trusted sources added, for each
+/// The owner would allow more publishers' addresses than Home can sign.
+#[derive(Debug)]
+pub(crate) struct TooManyGateways;
+
+impl std::error::Error for TooManyGateways {}
+
+impl std::fmt::Display for TooManyGateways {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Home can use {MAX_ALLOWLIST_ENTRIES} publisher addresses."
+        )
+    }
+}
+
+/// The list with the gateways of Home's trusted sources added, for each
 /// host the owner allows. `None` when it would not change. A gateway answers
 /// for its source's publisher, so an entry names that identity.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn signed_with_trusted_gateways(
+pub(crate) fn with_trusted_gateways(
     data_dir: &Path,
     allows: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<u8>>> {
@@ -158,10 +173,7 @@ pub(crate) fn signed_with_trusted_gateways(
             let unused = section.allowlist.iter().position(|old| {
                 plain(old) && validate_entry(old, true).is_ok_and(|old| !allows(&old.host))
             });
-            let Some(unused) = unused else {
-                tracing::warn!(host = %entry.host, "the web gateway list is full of allowed gateways");
-                continue;
-            };
+            let unused = unused.ok_or(TooManyGateways)?;
             section.allowlist.remove(unused);
         }
         section.allowlist.push(raw.clone());
@@ -170,8 +182,14 @@ pub(crate) fn signed_with_trusted_gateways(
     if payload == before {
         return Ok(None);
     }
+    Ok(Some(payload))
+}
+
+/// Home's signature on the list from `with_trusted_gateways`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn signed_with_trusted_gateways(data_dir: &Path, list: &[u8]) -> Result<Vec<u8>> {
     let (key, _) = elastos_identity::load_existing_did(data_dir)?;
-    crate::signature_envelope::sign_envelope(&key, &payload, DOMAIN).map(Some)
+    crate::signature_envelope::sign_envelope(&key, list, DOMAIN)
 }
 
 fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<AllowlistEntry>> {
@@ -537,6 +555,25 @@ pub(super) mod tests {
             assert!(hosts()?.contains(&name(n)), "{n}");
         }
         assert_eq!(hosts()?.len(), MAX_ALLOWLIST_ENTRIES);
+        // While all of them stay allowed there is no room for one more. Home
+        // says so before it asks for the passkey, and saves nothing.
+        let mut all = hosts()?;
+        set_policy(home, true, Some(all.clone()))?;
+        let saved = || -> Result<_> {
+            let policy = home.join("carrier/www-policy.json");
+            Ok((std::fs::read(&file)?, std::fs::read(policy)?))
+        };
+        let before = saved()?;
+        let extra = name(MAX_ALLOWLIST_ENTRIES + 9);
+        sources(vec![format!("https://{extra}")], &publisher)?;
+        let refused = crate::carrier_www::allow_hosts_if(home, vec![extra.clone()], || {
+            panic!("the passkey is not asked for")
+        });
+        assert!(refused.unwrap_err().is::<TooManyGateways>());
+        assert_eq!(saved()?, before);
+        all[0] = extra;
+        set_policy(home, true, Some(all.clone()))?;
+        assert!(hosts()?.contains(&all[0]), "removing one makes room");
         // A source with a new publisher keeps a working gateway.
         let last = name(MAX_ALLOWLIST_ENTRIES + 2);
         let next = iroh::SecretKey::from_bytes(&[47; 32]).public();

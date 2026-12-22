@@ -655,7 +655,7 @@ async function refreshWalletMarketState() {
         pricesUnavailable = Boolean(prices.unavailable);
         currentBalanceRows = balances;
         renderAll();
-        await webAccess.update(balances, pricesUnavailable);
+        await webAccess.update(balances, { stale: pricesStale, unavailable: pricesUnavailable });
       } while (walletMarketRefreshQueued);
     } finally {
       refreshWalletMarketInFlight = null;
@@ -865,7 +865,7 @@ function renderHero(accounts) {
   } else if (pricesUnavailable && Object.keys(currentPrices).length === 0) {
     balanceStateNode.textContent = "No approved price source configured.";
   } else if (pricesStale && Object.keys(currentPrices).length > 0) {
-    balanceStateNode.textContent = "Using the latest cached market prices.";
+    balanceStateNode.textContent = "These prices are old. Home could not get new ones.";
   } else {
     balanceStateNode.textContent = "";
     balanceStateNode.hidden = true;
