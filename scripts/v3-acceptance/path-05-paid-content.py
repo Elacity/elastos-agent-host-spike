@@ -160,6 +160,14 @@ def allow_chain(home):
     assert saved.status == 200, f"the owner cannot allow the test's chain: {saved}"
 
 
+def key_of(did):
+    """The 32 key bytes in a did:key address, as hex."""
+    number = 0
+    for letter in did[len("did:key:z"):]:
+        number = number * 58 + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(letter)
+    return number.to_bytes(34, "big")[2:].hex()
+
+
 def add_app(home, program):
     """Put the paid app in this Home as a folder, with an icon. Its publisher signs the app with a key made here."""
     folder = home.data / "capsules" / INSTALLED
@@ -168,6 +176,10 @@ def add_app(home, program):
     key.write_text(os.urandom(32).hex())
     key.chmod(0o600)
     home.run("sign", folder, "--key", key)
+    # Home judges a folder's own signature by the keys in its settings, not by publishers approved for bundles.
+    did = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", key, stdin=b"-"))
+    with (home.data / "config.toml").open("a") as settings:
+        settings.write(f'trusted_keys = ["{key_of(did["signer_did"])}"]\n')
     path = home.data / "components.json"
     release = json.loads(path.read_text())
     release["external"][INSTALLED] = {"install_path": f"capsules/{INSTALLED}", "description": "A paid test app"}
