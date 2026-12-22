@@ -21,7 +21,7 @@
 //! | it is full | `busy` |
 //! | it refused, or is too old to know the call | `rejected` |
 //! | nothing was sent: no route, no connection, Home not ready | `unreachable` |
-//! | it was sent, and no answer came or the way broke off | `timeout` with the message ID |
+//! | it was sent, and no answer came, or none that can be read here | `timeout` with the message ID |
 //! | a notice came before any of these | the message ID |
 //!
 //! After `timeout` a later answer or notice names that ID. Only
@@ -35,7 +35,7 @@
 //! of an ended app can be missed, and none can be old.
 
 use super::*;
-use crate::carrier::PEER_ROUTE_IN_TRANSIT;
+use crate::carrier::peer_answered_no;
 use crate::did_route_resolver::{
     DidRouteBinding, DidRouteResolver, RuntimeDidRouteResolver, CONTACT_STORE_UNAVAILABLE,
 };
@@ -78,7 +78,8 @@ const NOT_VERIFIED: Refusal = (
 );
 pub(crate) const NOT_ACCEPTED: Refusal = ("rejected", "the recipient did not accept this message");
 const INBOX_FULL: Refusal = ("busy", "the recipient's inbox is full");
-const UNREACHABLE: Refusal = ("unreachable", "the recipient's Home could not be reached");
+pub(crate) const UNREACHABLE: Refusal =
+    ("unreachable", "the recipient's Home could not be reached");
 /// Nobody knows whether the message arrived. The app gets its ID instead of
 /// these words.
 pub(crate) const NO_ANSWER: Refusal = ("timeout", "the recipient's Home gave no answer in time");
@@ -142,6 +143,8 @@ struct SentMessage {
     app: String,
     /// The call that sent it has its answer.
     answered: bool,
+    /// The app still waits for what `send` answers.
+    waiting: bool,
     delivered: bool,
     read: bool,
 }
@@ -204,11 +207,9 @@ impl AppInbox {
         self.delivered(message_id);
         let sent = &mut self.sent[index];
         sent.read = true;
-        let (app, answered) = (sent.app.clone(), sent.answered);
+        let app = sent.app.clone();
         self.notice(&app, "read", message_id);
-        if answered {
-            self.sent.remove(index);
-        }
+        self.forget_settled();
         true
     }
 
@@ -225,18 +226,33 @@ impl AppInbox {
         let sent = &mut self.sent[index];
         sent.answered = true;
         let arrived = sent.delivered;
-        if sent.read || (!arrived && outcome != Err(NO_ANSWER)) {
+        if !arrived && outcome != Err(NO_ANSWER) {
             self.sent.remove(index);
         }
+        self.forget_settled();
         match arrived {
             true => Ok(()),
             false => outcome,
         }
     }
 
-    fn has_arrived(&self, message_id: &str) -> bool {
-        let mut sent = self.sent.iter();
-        sent.any(|sent| sent.message_id == message_id && sent.delivered)
+    /// Nothing more can come about a message that was read, once its call and
+    /// the app that waited for it are done.
+    fn forget_settled(&mut self) {
+        self.sent
+            .retain(|sent| !(sent.read && sent.answered && !sent.waiting));
+    }
+
+    /// The app that sent the message stops waiting. Says whether the message
+    /// is known to have arrived by then.
+    fn stop_waiting(&mut self, message_id: &str) -> bool {
+        let Some(sent) = self.sent.iter_mut().find(|s| s.message_id == message_id) else {
+            return false;
+        };
+        sent.waiting = false;
+        let arrived = sent.delivered;
+        self.forget_settled();
+        arrived
     }
 
     /// Frees what a launch holds that may not read now. The oldest is next.
@@ -343,9 +359,8 @@ pub(crate) fn outcome_of_delivery(result: &Result<Value, ProviderError>) -> Resu
                 .find_map(|end| why.split_once(end));
             match sent {
                 None => Err(UNREACHABLE),
-                Some((_, cause)) if cause.contains(PEER_ROUTE_IN_TRANSIT) => Err(NO_ANSWER),
-                Some((_, cause)) if cause.contains("timed out") => Err(NO_ANSWER),
-                Some(_) => Err(NOT_ACCEPTED),
+                Some((_, cause)) if peer_answered_no(cause) => Err(NOT_ACCEPTED),
+                Some(_) => Err(NO_ANSWER),
             }
         }
         Err(_) => Err(UNREACHABLE),
@@ -591,6 +606,7 @@ impl CollaborationDirectMessageService {
             to: message.to.clone(),
             app: app.to_string(),
             answered: false,
+            waiting: true,
             delivered: false,
             read: false,
         };
@@ -636,11 +652,14 @@ impl CollaborationDirectMessageService {
         });
         let outcome = match tokio::time::timeout(wait, sending).await {
             Ok(Ok(outcome)) => outcome,
-            // The limit ends the wait, and the record says what is known.
-            _ => match self.app_inboxes().get(&sender) {
-                Some(inbox) if inbox.has_arrived(&message_id) => Ok(()),
-                _ => Err(NO_ANSWER),
-            },
+            _ => Err(NO_ANSWER),
+        };
+        // The record says what is known, also when the limit ends the wait.
+        let mut inboxes = self.app_inboxes();
+        let inbox = inboxes.entry(sender).or_default();
+        let outcome = match inbox.stop_waiting(&message_id) {
+            true => Ok(()),
+            false => outcome,
         };
         match outcome {
             Ok(()) => Ok(message_id),
@@ -917,6 +936,7 @@ mod tests {
                 to: to.into(),
                 app: "writer".into(),
                 answered: message_id != "m-2",
+                waiting: false,
                 delivered: false,
                 read: false,
             };
@@ -1008,6 +1028,7 @@ mod tests {
                 to: "bob".into(),
                 app: "writer".into(),
                 answered: false,
+                waiting: true,
                 delivered: false,
                 read: false,
             };
@@ -1072,6 +1093,32 @@ mod tests {
         assert_eq!((early, read), (Ok("early".into()), true));
     }
 
+    /// The answer and the limit can meet. A message that was read stays on
+    /// record until the app that waits has its answer.
+    #[test]
+    fn a_read_message_is_on_record_until_its_app_has_the_answer() {
+        let mut inbox = AppInbox::default();
+        let sent = |id: &str| SentMessage {
+            message_id: id.into(),
+            to: "bob".into(),
+            app: "writer".into(),
+            answered: false,
+            waiting: true,
+            delivered: false,
+            read: false,
+        };
+        inbox.sent.extend([sent("m-1"), sent("m-2"), sent("m-3")]);
+        assert!(inbox.read("bob", "m-1"));
+        assert_eq!(inbox.answered("m-1", Ok(())), Ok(()));
+        assert!(inbox.stop_waiting("m-1"));
+        assert!(!inbox.stop_waiting("m-2"));
+        assert_eq!(inbox.answered("m-2", Err(NO_ANSWER)), Err(NO_ANSWER));
+        assert!(inbox.read("bob", "m-2"));
+        assert_eq!(inbox.answered("m-3", Err(UNREACHABLE)), Err(UNREACHABLE));
+        assert!(!inbox.stop_waiting("m-3"));
+        assert!(inbox.sent.is_empty());
+    }
+
     /// The rows of the table that do not need a route. The route's own rows
     /// are in `carrier_peer_route`.
     #[test]
@@ -1099,14 +1146,23 @@ mod tests {
             ),
             // The other Home answered.
             (
-                provider("Carrier provider invocation peer_did route failed: denied"),
+                provider("Carrier provider invocation peer_did route failed: provider_error"),
                 Err(NOT_ACCEPTED),
             ),
             (
-                provider("Carrier provider invocation failed: ticket[0] connect failed | ticket[1] invoke failed"),
+                provider("Carrier provider invocation failed: ticket[0] connect failed | ticket[1] denied"),
                 Err(NOT_ACCEPTED),
             ),
-            // It did not, and the message was on its way.
+            // An answer that this Home could not read says nothing.
+            (
+                provider("Carrier provider invocation peer_did route failed: failed"),
+                Err(NO_ANSWER),
+            ),
+            (
+                provider("Carrier provider invocation failed: ticket[0] invoke failed"),
+                Err(NO_ANSWER),
+            ),
+            // No answer, and the message was on its way.
             (
                 provider("Carrier provider invocation peer_did route failed: in_transit"),
                 Err(NO_ANSWER),

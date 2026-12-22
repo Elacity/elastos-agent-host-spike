@@ -4638,7 +4638,7 @@ fn carrier_provider_failure_answer(target: &str, err: &ProviderError) -> serde_j
     }
     serde_json::json!({
         "ok": false,
-        "code": "provider_error",
+        "code": CARRIER_PROVIDER_ERROR,
         "error": err.to_string(),
     })
 }
@@ -10234,7 +10234,10 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
         *client.conn.remote_id().as_bytes()
     }
     async fn open(client: &CarrierClient) -> Result<(Self::Send, Self::Recv)> {
-        Ok(client.conn.open_bi().await?)
+        client.conn.open_bi().await.context(CarrierNothingSent)
+    }
+    fn is_closed(client: &CarrierClient) -> bool {
+        client.conn.close_reason().is_some()
     }
     async fn finish(send: &mut Self::Send) -> Result<()> {
         Ok(send.finish()?)
@@ -10662,11 +10665,15 @@ pub(crate) const CARRIER_CONTENT_BUSY: &str = "busy";
 /// A peer-DID call whose stream broke in transit, after the connect.
 pub(crate) const PEER_ROUTE_IN_TRANSIT: &str = "in_transit";
 
-const CARRIER_PROVIDER_DECISION_CODES: [&str; 15] = [
+/// The peer's provider failed or does not know the call.
+const CARRIER_PROVIDER_ERROR: &str = "provider_error";
+
+const CARRIER_PROVIDER_DECISION_CODES: [&str; 16] = [
     "denied",
     "rate_limited",
     "offer_unavailable",
     "provider_failure",
+    CARRIER_PROVIDER_ERROR,
     "invalid_provider_invocation",
     "unauthorized_provider_target",
     CARRIER_PEER_REFUSED,
@@ -10693,6 +10700,23 @@ impl CarrierProviderDecision {
 impl std::fmt::Display for CarrierProviderDecision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.code)
+    }
+}
+
+/// Whether a route's failure ends with an answer that the peer gave. Any other
+/// failure after the connect says nothing about what the peer did.
+pub(crate) fn peer_answered_no(route_failure: &str) -> bool {
+    let last = route_failure.rsplit(' ').next();
+    last.is_some_and(|code| CARRIER_PROVIDER_DECISION_CODES.contains(&code))
+}
+
+/// Marks a call whose stream never opened, so no byte of it left this Home.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CarrierNothingSent;
+
+impl std::fmt::Display for CarrierNothingSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Carrier stream did not open")
     }
 }
 

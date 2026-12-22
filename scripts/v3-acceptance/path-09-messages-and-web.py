@@ -854,6 +854,21 @@ def messages_to_people(case):
     reply = silent.type(f"send|{bob_did}|undeclared")
     assert reply.startswith("refused|no-capability|"), f"an app that never declared messaging sent a message: {reply}"
 
+    # Bob's computer is off, and then on again. While it is off nothing leaves, and Alice's app hears that. Her first
+    # message after that reaches him: Home does not use the connection from before.
+    bob.stop()
+    reply = sender.type(f"send|{bob_did}|your computer is off")
+    assert reply.startswith("refused|unreachable|"), f"a message to a computer that is off was not called unreachable: {reply}"
+    bob.start(env=DIRECT)
+    assert person(bob) == bob_did, "Bob is somebody else after his Home started again"
+    receiver = Messenger(bob, program)
+    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
+    back = "you are back " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{back}")
+    assert reply.startswith("sent|"), f"the first message after Bob's Home started again was not sent: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{reply[5:]}|{alice_did}|{back}", f"Bob's app got something else after his Home started again: {got}"
+
     # Bob removes Alice, so Alice is no longer a verified person for Bob.
     row = contacts_of(bob)[0]
     removed = bob.app("/api/apps/people/contacts/remove", {"contact_id": row["contact_id"]}, token=bob.open_app("people"))
@@ -862,7 +877,7 @@ def messages_to_people(case):
     assert reply.startswith("refused|rejected|"), f"a removed person could still send: {reply}"
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
-    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; a message whose answer comes too late is called unconfirmed, and its ID settles it; an attachment the app may read arrives; every name that "
+    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; a message whose answer comes too late is called unconfirmed, and its ID settles it; a computer that is off is unreachable, and the first message after it is on again arrives; an attachment the app may read arrives; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
             "large, and an attachment the app may not read")
