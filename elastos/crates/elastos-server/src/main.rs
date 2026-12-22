@@ -747,6 +747,10 @@ enum CapsuleSubcommand {
         /// Print bundle_cid, bundle_dir and component_sha256 as JSON
         #[arg(long)]
         json: bool,
+
+        /// Build this app again over its earlier build
+        #[arg(long)]
+        replace: bool,
     },
 
     /// Sign a built capsule with your own publisher key
@@ -1881,8 +1885,18 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(CapsuleSubcommand::Init { name, dir }) => {
                 init_cmd::run_capsule_init(name, dir)?;
             }
-            Some(CapsuleSubcommand::Build { dir, out, json }) => {
-                build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            Some(CapsuleSubcommand::Build {
+                dir,
+                out,
+                json,
+                replace,
+            }) => {
+                let build = if replace {
+                    build_cmd::run_replacing
+                } else {
+                    build_cmd::run_with_options
+                };
+                build(build_cmd::BuildOptions { dir, out, json })?;
             }
             Some(CapsuleSubcommand::Sign { folder, out, json }) => {
                 dev_cmd::run_sign(folder, out, json)?;

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """CC-1: a developer makes an app with the installed `elastos` only, and uses it in a preview.
 
-create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse.
-path-11 runs `preview` and `refusals` beside an installed Home. On its own, with nothing but one program:
+create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse, and a
+second round after a change. path-11 runs the same steps beside an installed Home. On its own, with nothing but one program:
 
   python3 scripts/v3-acceptance/app_journey.py path/to/elastos
 
@@ -199,16 +199,30 @@ def refusals(program, project, other_home):
     signature.write_bytes(good)
 
 
+def change(program, project):
+    """The developer's next round: change the source, build again, sign again, and see the new screen."""
+    source = project / "src/lib.rs"
+    source.write_text(source.read_text().replace('"Starter"', '"Second version"'))
+    code, _, err = program.command(project, "capsule", "build")
+    assert code != 0 and "--replace" in err, f"a second build did not name the option it needs: {one_line(err)}"
+    program.run(project, "capsule", "build", "--replace")
+    refused(program, project, "bundle_signature_names_another_cid")
+    program.run(project, "capsule", "sign")
+    with Preview(program, project) as shown:
+        shown.screen("Second version", "Presses: 0")
+        shown.stop()
+
+
 def record_refusal(program, project, data):
     """An app whose built-in record names other bytes is refused, also when its signature is right.
 
     False when this program cannot build an app with a record."""
     if "--sign-key-file" not in program.run(project, "capsule", "build", "--help"):
         return False
-    program.run(project, "capsule", "build", "--sign-key-file", data / "publisher/signing.key")
+    program.run(project, "capsule", "build", "--replace", "--sign-key-file", data / "publisher/signing.key")
     program.run(project, "capsule", "sign")
     with Preview(program, project) as shown:
-        shown.screen("Starter")
+        shown.screen("Presses: 0")
         shown.stop()
     component = next((project / "dist/bundle").glob("*.component.wasm"))
     component.chmod(0o644)
@@ -239,13 +253,14 @@ def main(source):
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
         preview(program, project, data, built, signed)
         refusals(program, project, folder / "someone-else")
+        change(program, project)
         record = record_refusal(program, project, data)
         took = time.monotonic() - began
         assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     print(f"app journey PASS in {took:.0f} s on {os.uname().sysname} {os.uname().machine}: create, build, sign, preview, "
-          f"use, stop, and the refusals{'' if record else ' (this program has no app records yet)'}; "
+          f"use, change, stop, and the refusals{'' if record else ' (this program has no app records yet)'}; "
           f"{'with the crates of this machine' if offline else 'from an empty crate cache'}")
 
 

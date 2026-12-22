@@ -243,7 +243,8 @@ elastos capsule dev
 every dependency pinned in `Cargo.lock`, and names any tool this computer still
 lacks. `build` writes the app to `dist/bundle` and prints its CID. `sign` makes
 your publisher key the first time and writes `dist/bundle.sig.json`. After a
-change, run the last three commands again.
+change, run `elastos capsule build --replace`, then `sign` and `dev` again.
+Without `--replace`, `build` keeps an existing `dist/bundle`.
 
 `dev` opens the app in your browser until Ctrl-C. It admits the bundle by the
 same checks as an installed Home and trusts only the key that signed on this
