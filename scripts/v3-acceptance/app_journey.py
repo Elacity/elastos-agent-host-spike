@@ -2,7 +2,8 @@
 """CC-1: a developer makes an app with the installed `elastos` only, and uses it in a preview.
 
 create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse, and a
-second round after a change. path-11 runs the same steps beside an installed Home. On its own, with nothing but one program:
+second round after a change. path-11 runs the same steps beside an installed Home, and also opens the preview in a real
+browser. On its own, with nothing but one program:
 
   python3 scripts/v3-acceptance/app_journey.py path/to/elastos
 
@@ -174,6 +175,8 @@ def preview(program, project, data, built, signed):
             app, token = meta["capsule_id"], meta["csrf_token"]
             first = shown.screen("Starter", "Presses: 0")
             assert first["revision"] == 1, f"the first screen has revision {first['revision']}, not 1"
+            controls = {(node["kind"], node.get("action")) for node in first["nodes"]}
+            assert {("button", "increment"), ("composer", "note")} <= controls, f"the first screen has only {controls}"
             assert shown.send("press", app, first["revision"], "increment", None) == 403, "a press without the token worked"
             assert shown.ask("/api/dev/meta", sec_fetch_site="cross-site")[0] == 403, "another site can read the preview"
             assert shown.send("press", app, first["revision"], "increment", token) == 204, "the button did not work"
@@ -184,6 +187,26 @@ def preview(program, project, data, built, signed):
         assert not key.exists(), "the preview made a new private key"
     finally:
         os.rename(away, key)
+
+
+def in_browser(program, project, signed, script):
+    """A real browser opens the preview's page, presses the button and sends a text, at desktop and phone size.
+    False when this machine has no browser for tests."""
+    real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
+    module = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE", f"{real}/.local/pw/node_modules/playwright-core/index.js")
+    node = shutil.which("node") or shutil.which("node", path=f"{real}/.local/bin:/opt/homebrew/bin")
+    if not node or not Path(module).is_file():
+        return False
+    with Preview(program, project) as shown:
+        # The browser finds its own files in the real HOME; the program keeps the empty one.
+        done = subprocess.run([node, str(script), shown.url, signed["cid"]], capture_output=True, text=True, timeout=LIMIT,
+                              env=dict(os.environ, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=module))
+        if "BROWSER DID NOT START" in done.stderr:
+            return False
+        assert done.returncode == 0, f"the preview's page in a browser: {one_line(done.stderr)}"
+        assert done.stdout.count("PASS desktop") == done.stdout.count("PASS phone") == 1, one_line(done.stdout)
+        shown.stop()
+    return True
 
 
 def crash(program, project):

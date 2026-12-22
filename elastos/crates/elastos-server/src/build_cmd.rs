@@ -42,33 +42,25 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
 /// private work folder. With `replace`, a folder that has the name moves aside
 /// first. It is deleted only at the end, and only when it is exactly what an
 /// earlier build and signature of this app made.
+///
+/// A build locks nothing. Whoever puts a folder at the bundle's name between the
+/// check here and the move may find it under its kept name; it is never deleted.
 fn publish(
     staging: tempfile::TempDir,
+    dir: &Path,
     dest: &Path,
     app: &str,
     replace: bool,
 ) -> anyhow::Result<()> {
-    let list = build_list::BuildList::of(app, staging.path())?;
+    let list = build_list::BuildList::of(app, staging.path())?.prepare(dest)?;
+    // The rule from before the build, asked again for what is there now.
+    bundle_place(dir, dest, app, replace)?;
     let earlier = build_list::read(dest);
     let aside = match std::fs::symlink_metadata(dest) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-        Ok(meta) if replace && meta.is_dir() => Some(free_name(dest)?),
-        Ok(_) => anyhow::bail!(
-            "{} appeared while this app was built; it is left as it is",
-            dest.display()
-        ),
+        found => found.map(|_| free_name(dest))?.map(Some)?,
     };
-    if let Some(aside) = &aside {
-        std::fs::rename(dest, aside)?;
-    }
-    // A folder that is not empty is never replaced by a rename, so a build that
-    // got the name a moment ago stays.
-    if let Err(error) = std::fs::rename(staging.path(), dest) {
-        return Err(put_back(&staging.keep(), aside.as_deref(), dest, error));
-    }
-    let _ = staging.keep();
-    list.save(dest)?;
+    swap(staging, list, dest, aside.as_deref())?;
     let Some(aside) = aside else {
         return Ok(());
     };
@@ -83,6 +75,28 @@ fn publish(
         );
     }
     Ok(())
+}
+
+/// Move the earlier folder aside, and give the new one and its list their names.
+/// If any step fails, the earlier folder and its list are as they were.
+fn swap(
+    staging: tempfile::TempDir,
+    list: build_list::Prepared,
+    dest: &Path,
+    aside: Option<&Path>,
+) -> anyhow::Result<()> {
+    if let Some(aside) = aside {
+        std::fs::rename(dest, aside)?;
+    }
+    // A folder that is not empty is never replaced by a rename, so a build that
+    // got the name a moment ago stays.
+    let placed = std::fs::rename(staging.path(), dest).and_then(|()| {
+        list.place().inspect_err(|_| {
+            let _ = std::fs::rename(dest, staging.path());
+        })
+    });
+    let new = staging.keep();
+    placed.map_err(|error| put_back(&new, aside, dest, error))
 }
 
 /// `<name>.kept-1` beside `dest`, or the next number that is free.
@@ -108,12 +122,13 @@ fn put_back(new: &Path, aside: Option<&Path>, dest: &Path, error: std::io::Error
         Some(aside) if std::fs::rename(aside, dest).is_err() => aside,
         _ => dest,
     };
-    anyhow::anyhow!(
-        "cannot put the new build at {}: {error}. The earlier one is at {}, the new one at {}",
-        dest.display(),
-        earlier.display(),
-        new.display()
-    )
+    let mut said = format!("cannot put the new build at {}: {error}.", dest.display());
+    for (what, place) in [("earlier", earlier), ("new", new)] {
+        if place.exists() {
+            said += &format!(" The {what} one is at {}.", place.display());
+        }
+    }
+    anyhow::anyhow!(said)
 }
 
 pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
@@ -402,7 +417,7 @@ fn assemble_clean_bundle(
         }
     }
     let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
-    publish(staging, &dest, &manifest.name, replace)?;
+    publish(staging, dir, &dest, &manifest.name, replace)?;
     Ok(cid)
 }
 
@@ -1774,13 +1789,13 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                         if found == SecondBuild {
                             put("second");
                         }
-                        super::publish(staging, &dest, "demo", replace)
+                        super::publish(staging, &dir, &dest, "demo", replace)
                     });
                     // Outside the project only an unchanged build of this app may go.
                     let works = match (replace, own_place) {
                         (false, _) => plain,
                         (true, true) => replaced || found == SecondBuild,
-                        (true, false) => matches!(found, Nothing | Mine | SecondBuild),
+                        (true, false) => matches!(found, Nothing | Mine),
                     };
                     assert_eq!(built.is_ok(), works, "{case}: {built:?}");
                     if works {
@@ -1813,10 +1828,42 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     }
 
     #[test]
+    fn a_list_that_cannot_get_its_name_brings_the_earlier_build_back() {
+        use std::fs;
+        for earlier in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dest = temp.path().join("bundle");
+            let staging = tempfile::tempdir_in(temp.path()).unwrap();
+            fs::write(staging.path().join("app"), "new").unwrap();
+            let list = super::build_list::BuildList::of("demo", staging.path()).unwrap();
+            let list = list.prepare(&dest).unwrap();
+            let notes = super::build_list::list_path(&dest).unwrap();
+            fs::write(&notes, "my notes").unwrap();
+            let aside = earlier.then(|| super::free_name(&dest).unwrap());
+            if earlier {
+                fs::create_dir(&dest).unwrap();
+                fs::write(dest.join("app"), "earlier").unwrap();
+            }
+            let new = staging.path().to_owned();
+            let said = super::swap(staging, list, &dest, aside.as_deref()).unwrap_err();
+            assert!(
+                said.to_string().contains(&new.display().to_string()),
+                "{said}"
+            );
+            assert_eq!(said.to_string().contains("earlier"), earlier, "{said}");
+            assert_eq!(fs::read_to_string(new.join("app")).unwrap(), "new");
+            assert_eq!(fs::read_to_string(&notes).unwrap(), "my notes");
+            let now = fs::read_to_string(dest.join("app")).ok();
+            assert_eq!(now.as_deref(), earlier.then_some("earlier"));
+        }
+    }
+
+    #[test]
     fn a_failed_swap_keeps_both_builds_and_says_where() {
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let (dest, new) = (temp.path().join("bundle"), temp.path().join("new"));
+        fs::create_dir(&new).unwrap();
         for taken in [false, true] {
             let aside = super::free_name(&dest).unwrap();
             fs::create_dir(&aside).unwrap();

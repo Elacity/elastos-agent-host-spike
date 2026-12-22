@@ -38,8 +38,11 @@ pub fn list_path(bundle: &Path) -> io::Result<PathBuf> {
 /// The list beside `bundle`. A missing or damaged one proves nothing.
 pub fn read(bundle: &Path) -> Option<BuildList> {
     let mut bytes = Vec::new();
-    let file = open(&list_path(bundle).ok()?).ok()?;
-    file.take(MAX_LIST_BYTES).read_to_end(&mut bytes).ok()?;
+    let mut file = open(&list_path(bundle).ok()?).ok()?.take(MAX_LIST_BYTES);
+    file.read_to_end(&mut bytes).ok()?;
+    if file.limit() == 0 {
+        return None; // There may be more, so this is not the whole list.
+    }
     serde_json::from_slice::<BuildList>(&bytes)
         .ok()
         .filter(|list| list.schema == SCHEMA)
@@ -78,6 +81,11 @@ impl BuildList {
 
     /// Write it beside `bundle`, over an earlier list but over nothing else.
     pub fn save(&self, bundle: &Path) -> io::Result<()> {
+        self.prepare(bundle)?.place()
+    }
+
+    /// Everything that can run out of room, before anything moves.
+    pub fn prepare(&self, bundle: &Path) -> io::Result<Prepared> {
         let path = list_path(bundle)?;
         let parent = path
             .parent()
@@ -86,17 +94,16 @@ impl BuildList {
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(&mut file, self)?;
         file.as_file().sync_all()?;
-        if read(bundle).is_some() {
-            file.persist(path)?;
-        } else {
-            file.persist_noclobber(path)?;
-        }
-        Ok(())
+        let bundle = bundle.to_owned();
+        Ok(Prepared { file, bundle })
     }
 
     /// `folder` is this app's, and holds exactly the listed files with the
-    /// listed bytes. It opens no file and enters no folder that is not listed.
+    /// listed bytes. It opens no file that is not listed.
     pub fn matches(&self, app: &str, folder: &Path) -> bool {
+        if self.app != app {
+            return false;
+        }
         let mut seen = 0;
         let walked = walk(folder, "", &mut |path, file| {
             let listed = self.files.get(path).ok_or(io::ErrorKind::InvalidData)?;
@@ -106,7 +113,25 @@ impl BuildList {
             seen += 1;
             Ok(())
         });
-        self.app == app && walked.is_ok() && seen == self.files.len()
+        walked.is_ok() && seen == self.files.len()
+    }
+}
+
+/// A finished list that does not have its name yet.
+pub struct Prepared {
+    file: tempfile::NamedTempFile,
+    bundle: PathBuf,
+}
+
+impl Prepared {
+    pub fn place(self) -> io::Result<()> {
+        let path = list_path(&self.bundle)?;
+        if read(&self.bundle).is_some() {
+            self.file.persist(path)?;
+        } else {
+            self.file.persist_noclobber(path)?;
+        }
+        Ok(())
     }
 }
 
@@ -228,7 +253,9 @@ mod tests {
         let list = BuildList::of("demo", &bundle).unwrap();
         let path = temp.path().join("bundle.built.json");
         assert!(may_write(&bundle).unwrap());
-        for mine in ["{}", "my notes"] {
+        let real = serde_json::to_string(&list).unwrap();
+        let too_long = real + &" ".repeat(MAX_LIST_BYTES as usize);
+        for mine in ["{}", "my notes", &too_long] {
             fs::write(&path, mine).unwrap();
             assert!(!may_write(&bundle).unwrap());
             assert!(list.save(&bundle).is_err());

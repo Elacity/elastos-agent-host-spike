@@ -1256,6 +1256,10 @@ fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
         .is_some_and(|provides| provides_is_carrier(&provides))
 }
 
+/// Signing and admission refuse a record beside an app that has one inside.
+pub(crate) const RECORD_TWICE: &str =
+    "the app has its signed record inside; remove record.json and sign again";
+
 /// When `bundle` holds `record.json`, `module_sha256` must be the SHA-256 of
 /// the manifest entrypoint and `creator_did` must be `signer_did`, the signer
 /// admission already accepted. A Carrier bundle with no record is refused.
@@ -1298,6 +1302,9 @@ pub(crate) fn admit_module_record(
             manifest.entrypoint
         ))
     })?;
+    if elastos_module_record::module_record_sections(binary).is_ok_and(|count| count > 0) {
+        return Err(BundleRefusal::RecordUnparsed(RECORD_TWICE.to_string()));
+    }
     if record.module_sha256 != sha256_hex(binary) {
         return Err(BundleRefusal::RecordHashMismatch);
     }
