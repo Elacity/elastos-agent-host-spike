@@ -424,13 +424,14 @@ async fn unread_answers_are_counted_for_each_person() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_v1_calls_are_limited_for_each_person_also_after_their_app_ended() {
     let share = Arc::<Share>::default();
-    let gate = Arc::new(std::sync::RwLock::new(()));
-    let shut = gate.write().unwrap();
+    let open = Arc::new(AtomicBool::new(false));
     let ask = || {
         let mut state = state();
-        let gate = gate.clone();
+        let open = open.clone();
         state.hostcall = Some(Arc::new(move |_, _, _| {
-            drop(gate.read());
+            while !open.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Ok(String::new())
         }));
         let (mut bus, _events, _revoked) = home_with(share.clone(), false, state);
@@ -448,7 +449,7 @@ async fn open_v1_calls_are_limited_for_each_person_also_after_their_app_ended() 
         panic!("not an answer");
     };
     assert_eq!(why(&answer), Refusal::Unavailable);
-    drop(shut);
+    open.store(true, Ordering::Release);
     within(async {
         while share.lines.available_permits() < OPEN_LINES {
             tokio::time::sleep(Duration::from_millis(5)).await;

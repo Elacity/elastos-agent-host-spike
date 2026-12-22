@@ -55,6 +55,15 @@ mod v2 {
     });
 }
 
+/// The one place each bus is linked, for this process and for a worker.
+fn link_v1(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
+    ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+}
+
+fn link_v2(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
+    v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+}
+
 type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
@@ -2552,9 +2561,9 @@ impl ComponentProvider {
         started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> std::result::Result<(), ActivationOutcome> {
         let mut linker = Linker::new(engine);
-        ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
-            |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
-        )?;
+        link_v1(&mut linker).map_err(|err| {
+            ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}"))
+        })?;
         Self::run_linked(engine, component, state, linker, || {
             if let Some(started) = started {
                 let _ = started.send(());
@@ -2619,8 +2628,7 @@ impl ComponentProvider {
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
         let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        link_v2(&mut linker).map_err(|err| run_error("Failed to link v2 bus imports", err))?;
         let end = Self::run_v2_linked(
             engine,
             component,
