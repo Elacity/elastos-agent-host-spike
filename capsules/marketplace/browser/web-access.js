@@ -45,6 +45,8 @@ export function webAccessRequest(answer) {
   return {
     hosts,
     canAllow,
+    // Whether the items and the channel list wait for this permission. If not, a failed read can be tried again.
+    items: items.length > 0,
     text: canAllow
       ? `Marketplace needs your permission to ${wants.join(", and to ")}.`
       : "Marketplace cannot check items and purchases yet. An owner of this Home can allow it in Marketplace.",

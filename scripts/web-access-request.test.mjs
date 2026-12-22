@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { bindWebAccess, webAccessRequest as wallet, notAllowedText as walletText, requireSaved as walletSaved } from "../capsules/wallet/browser/wallet-web-access.js";
 import { createWalletStateLoader } from "../capsules/wallet/browser/wallet-state.js";
@@ -22,6 +23,44 @@ test("Wallet asks only for the balances it was refused, and names each address",
   assert.equal(wallet({ needs: needs.slice(0, 2), can_allow: true }, new Set()), null);
   assert.equal(wallet({ needs: [], can_allow: true }, new Set(["base-mainnet"])), null);
   assert.equal(wallet(null, new Set(["base-mainnet"])), null);
+});
+
+// The page's own functions, with nothing around them but what they draw into.
+function drawn(state) {
+  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const cut = (name) => {
+    const start = source.indexOf(`  function ${name}(`);
+    assert.ok(start > 0, `${name} is in marketplace.js`);
+    return source.slice(start, source.indexOf("\n  }\n", start) + 5);
+  };
+  return new Function("state", `
+    const els = { storeSections: {} }, icons = {};
+    const emptyState = (title) => title, escapeHtml = (text) => text;
+    const bindAppActions = () => {}, renderExploreChips = () => {};
+    ${["webAccessNotice", "renderShopsSections", "renderMarketPending"].map(cut).join("\n")}
+    renderShopsSections();
+    const shops = els.storeSections.innerHTML;
+    renderMarketPending();
+    return { shops, market: els.storeSections.innerHTML };
+  `)(state);
+}
+
+test("a failed read can be tried again unless it is the one that waits for permission", () => {
+  const items = { host: "index.example", purpose: "items" };
+  const purchases = { host: "a.example", purpose: "purchases" };
+  const page = (...needs) => drawn({
+    catalogFailed: true, shopsUnavailable: true, webAccess: market({ needs, can_allow: true }),
+  });
+  for (const [answer, retry, allow] of [
+    [page(), true, false],
+    [page(purchases), true, true],
+    [page(items), false, true],
+    [page(items, purchases), false, true],
+  ]) {
+    assert.equal(answer.shops.includes('data-action="retry-shops"'), retry);
+    assert.equal(answer.market.includes('data-action="retry-market"'), retry);
+    for (const html of [answer.shops, answer.market]) assert.equal(html.includes('data-action="allow-web-access"'), allow);
+  }
 });
 
 test("Marketplace names the address of each thing it cannot do", () => {

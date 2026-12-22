@@ -1681,14 +1681,14 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       bindAppActions(els.storeSections);
       return;
     }
-    if (state.shopsUnavailable && state.webAccess) {
+    if (state.shopsUnavailable && state.webAccess?.items) {
       els.storeSections.innerHTML = webAccessNotice()
         + emptyState("Channels are not shown yet", "", icons.package);
       bindAppActions(els.storeSections);
       return;
     }
     if (state.shopsUnavailable) {
-      els.storeSections.innerHTML = `
+      els.storeSections.innerHTML = `${webAccessNotice()}
         ${emptyState(
           "Channel list unavailable",
           "The on-chain index could not be reached. Nothing else is affected.",
@@ -1968,7 +1968,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // My listings meanwhile; standing alone here they would read as the market.
   function renderMarketPending() {
     renderExploreChips(new Map(), 0);
-    if (state.catalogFailed && !state.catalogLoading && state.webAccess) {
+    if (state.catalogFailed && !state.catalogLoading && state.webAccess?.items) {
       els.storeSections.innerHTML = webAccessNotice() + emptyState(
         "Other people’s items are not shown yet",
         "Your own items are in My listings.",
@@ -1978,7 +1978,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       return;
     }
     if (state.catalogFailed && !state.catalogLoading) {
-      els.storeSections.innerHTML = `
+      els.storeSections.innerHTML = `${webAccessNotice()}
         <div class="market-unreachable" role="status">
           ${emptyState(
             "Couldn’t reach the market.",

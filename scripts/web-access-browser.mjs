@@ -20,7 +20,7 @@ try {
 }
 
 // Whether these words can be seen. Pictures decide, whatever may hide the words: the place where they are changes when
-// the words themselves are taken away, and is the same again afterwards. That holds at the beginning, middle and end of
+// only the paint of the letters is taken away, and is the same again afterwards. That holds at the beginning, middle and end of
 // every line, so half covered words do not count.
 async function visible(page, frame, words) {
   const { width, height } = page.viewportSize();
@@ -49,7 +49,7 @@ async function visible(page, frame, words) {
     const style = await element.evaluate((node) => {
       const style = node.style.cssText;
       node.style.setProperty("transition", "none", "important");
-      node.style.setProperty("visibility", "hidden", "important");
+      node.style.setProperty("-webkit-text-fill-color", "transparent", "important");
       return style;
     });
     const without = await look();
