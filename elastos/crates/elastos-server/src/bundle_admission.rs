@@ -29,7 +29,6 @@ use elastos_common::{
     ManifestAsk, PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
     ELASTOS_BUS_V2_CONTRACT,
 };
-use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
 use serde::de::Error as _;
 use serde::Deserialize;
@@ -1990,16 +1989,12 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         ));
     }
     manifest.validate().map_err(invalid)?;
-    // An ask names something under its scheme. One that, read as the bridge
-    // reads a pattern, covers two different names directly under the scheme
-    // covers the scheme: that is no ceiling, and this start refuses it. (A
+    // An ask names something under its scheme. One that the bridge reads as
+    // `scheme://*` covers the whole scheme: that is no ceiling, and this start
+    // refuses it. The spelling decides, not what the matcher makes of it. (A
     // start from a folder is not held to this.)
-    let covers = |ask: &str, top: &str| {
-        let scheme = ask.split("://").next().unwrap_or_default();
-        ResourceId::new(format!("{scheme}://{top}")).matches(&ResourceId::new(ask))
-    };
     let mut asked = manifest.asks.iter().map(|ask| &ask.resource);
-    if let Some(wide) = asked.find(|ask| covers(ask, "a") && covers(ask, "b")) {
+    if let Some(wide) = asked.find(|ask| normalize_resource_path(ask).ends_with("://*")) {
         return Err(BundleRefusal::AskTooWide(wide.clone()));
     }
     // The v2 Bus is taken by name only: `manifest.validate()` above is the
@@ -2053,8 +2048,10 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         BundleKind::Page
     } else if component_of_the_contract {
         if let Some(ask) = manifest.asks.iter().find(|ask| {
-            ask.resource.starts_with("localhost://")
-                && (!ask_is_canonical(&ask.resource) || ask_matches_runtime_resource(&ask.resource))
+            ask_misspells_a_service(&ask.resource)
+                || ask.resource.starts_with("localhost://")
+                    && (!ask_is_canonical(&ask.resource)
+                        || ask_matches_runtime_resource(&ask.resource))
         }) {
             return Err(invalid(ask_refusal(&ask.resource)));
         }
@@ -2155,7 +2152,7 @@ fn ask_has_final_wildcard(rest: &str) -> bool {
             .is_some_and(|base| !base.contains('*'))
 }
 
-fn ask_is_canonical(resource: &str) -> bool {
+pub(crate) fn ask_is_canonical(resource: &str) -> bool {
     if let Some(rest) = resource.strip_prefix("elastos://") {
         return rest != "*" && !rest.is_empty() && normalize_resource_path(resource) == resource;
     }
@@ -2169,6 +2166,25 @@ fn ask_is_canonical(resource: &str) -> bool {
         || (localhost::parse_local_service_uri(resource).is_some()
             && !ask_has_query_or_fragment(rest)
             && ask_has_final_wildcard(rest))
+}
+
+/// `elastos://Did`, `elastos://dıd` or `elastos://localhost:x`: it reads like a
+/// service or a scheme and names neither. A content address may hold capitals,
+/// so only the known names are judged for them.
+fn ask_misspells_a_service(resource: &str) -> bool {
+    let Some(rest) = resource.strip_prefix("elastos://") else {
+        return false;
+    };
+    let name = rest.split('/').next().unwrap_or_default();
+    !name.is_ascii()
+        || name.contains(':') && !name.starts_with("sha256:")
+        || ["elastos", "localhost"]
+            .iter()
+            .any(|scheme| scheme.eq_ignore_ascii_case(name))
+        || localhost::LOCAL_SERVICE_NAMES
+            .iter()
+            .chain(localhost::ELASTOS_NETWORK_NAMES)
+            .any(|known| *known != name && known.eq_ignore_ascii_case(name))
 }
 
 fn ask_refusal(resource: &str) -> String {
@@ -2204,7 +2220,7 @@ fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
     ask_matches_runtime_resource(resource)
 }
 
-fn ask_matches_runtime_resource(resource: &str) -> bool {
+pub(crate) fn ask_matches_runtime_resource(resource: &str) -> bool {
     if localhost::is_system_only_backend_resource(resource) {
         return true;
     }
@@ -2260,6 +2276,7 @@ fn provider_name_grammar(name: &str) -> bool {
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+    use elastos_runtime::capability::ResourceId;
     use sha2::{Digest, Sha256};
 
     #[test]

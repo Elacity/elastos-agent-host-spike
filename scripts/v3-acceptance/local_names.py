@@ -4,6 +4,7 @@ One signed app makes the same calls under different manifests, and the owner ans
 `prove` is one row of the v3 table: path-02 calls it. The Home runs `elastos gateway`, as people run it, so
 the app and the service live in Home's second process.
 """
+import json
 import re
 import shutil
 import time
@@ -114,6 +115,43 @@ def answers(home, bundle, reply="approve", seconds=600):
     raise NoResult(f"the app never finished: {lines}")
 
 
+def old_records(home):
+    """Give the installed service records the names that release 2.0.2 wrote."""
+    rows = home.data / "components.json"
+    manifest = json.loads(rows.read_text())
+    cards = [home.data / "capsules" / name / "capsule.json" for name in manifest["external"]]
+    for path in [rows, *(card for card in cards if card.is_file())]:
+        text = path.read_text()
+        for name in ("did", "wallet", "object", "model", "net", "exit", "ipfs", "block-graph", "browser-engine"):
+            text = text.replace(f'"localhost://{name}/', f'"elastos://{name}/')
+        path.write_text(text)
+    assert '"elastos://did/*"' in rows.read_text(), "the record of the service was not changed"
+
+
+def home_identity(home):
+    shown = re.search(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", home.run("identity", "show"))
+    assert shown, "the Home shows no identity of its own"
+    return shown.group(0)
+
+
+def served(told, mine, name):
+    for step in SERVED:
+        assert identity(told[step]) == mine, \
+            f"{name}, {STEPS[step]}: the answer is not this Home's identity {mine}: {told[step]}"
+    refused(told, [step for step in range(len(STEPS)) if step not in SERVED], f"{name} reached a service it must not")
+
+
+def turned_away(home, folder, code):
+    """The installed program refuses this bundle for its manifest. The reader of the folder may do so first: then
+    it cannot even be signed."""
+    codes, envelope = (code, "bundle_walk_manifest_invalid"), folder.parent / "bundle.sig.json"
+    failed, _, why = home.command("sign-bundle", folder, "--out", envelope)
+    if failed:
+        assert any(known in why for known in codes), f"{folder.parent.name} cannot be signed, but not for {codes}: {why}"
+    else:
+        home.refused(folder, envelope, *codes)
+
+
 def identity(line):
     """The identity a step was answered with, or None when it was refused."""
     found = re.fullmatch(r"answered ok .*?(did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44})\b.*", line)
@@ -125,21 +163,22 @@ def refused(told, steps, why):
         assert re.match(r"(request|call) refused: ", told[step]), f"{why}, step {STEPS[step]}: {told[step]}"
 
 
-def prove(home, proven):
+def prove(case, home, proven):
     """The Home is installed, started and enrolled."""
-    shown = re.search(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", home.run("identity", "show"))
-    assert shown, "the Home shows no identity of its own"
-    mine, built = shown.group(0), build(home)
-    every = range(len(STEPS))
+    mine, built, every = home_identity(home), build(home), range(len(STEPS))
 
     # An app that asks by the new name, and one written with the old name: both names mean the same service.
     for name, asks in (("new-name", "localhost://did/*"), ("old-name", "elastos://did/*")):
         told, cards = answers(home, variant(home, built, name, asks=ask(asks)))
-        for step in SERVED:
-            assert identity(told[step]) == mine, \
-                f"{name}, {STEPS[step]}: the answer is not this Home's identity {mine}: {told[step]}"
-        refused(told, [step for step in every if step not in SERVED], f"{name} reached a service it must not")
+        served(told, mine, name)
         assert cards, "the owner was never asked"
+
+    # A Home whose own records still hold the old names serves the same app.
+    older = case.home("older").install(old_records).start()
+    older.enrol()
+    told, _ = answers(older, variant(older, built, "old-name", asks=ask("elastos://did/*")))
+    served(told, home_identity(older), "old-name in a Home with old records")
+    older.stop()
 
     # No request in the manifest, or an owner who says no: every step is refused.
     told, cards = answers(home, variant(home, built, "never-asked", asks=ask("localhost://inspect/*")))
@@ -149,13 +188,16 @@ def prove(home, proven):
     refused(told, every, "the owner said no, but the app was served")
     assert cards, "the owner was never asked"
 
-    # At install: names that are not one exact local service, and names that belong to others.
-    for number, name in enumerate(["localhost://DID/*", "elastos://Did/*", "localhost://dіd/*", "localhost://*",
-                                   "elastos://*", "localhost://chain/*", "localhost://peer/*", "localhost://net/*",
-                                   "elastos://net/*", "localhost://users/*"]):
+    # At install: a whole scheme, names that are not one exact local service, and names that belong to others.
+    for number, (name, code) in enumerate(
+            [(name, "bundle_ask_too_wide") for name in ("localhost://*", "elastos://*", "elastos:///*", "elastos://./*")]
+            + [(name, "bundle_manifest_invalid") for name in (
+                "localhost://DID/*", "elastos://Did/*", "localhost://d\u0456d/*", "elastos://d\u0456d/*",
+                "localhost://System/*", "localhost://users/*", "localhost://elastos/*", "elastos://localhost/*",
+                "elastos://localhost://did/*", "LOCALHOST://*", "localhost://chain/*", "localhost://peer/*",
+                "localhost://net/*", "elastos://net/*")]):
         folder = variant(home, built, f"bad-ask-{number}", asks=ask(name))
-        home.refused(folder, home.sign(folder)[1], "bundle_ask_too_wide", "bundle_manifest_invalid",
-                     "bundle_walk_manifest_invalid")
+        turned_away(home, folder, code)
 
     # A service another publisher offers cannot take this name, in any spelling. A free name is admitted.
     accepted, why = home.install_app(provider(home, built, "free-name", "localhost://my-service/*"))
@@ -163,7 +205,7 @@ def prove(home, proven):
     for number, name in enumerate(["localhost://did/*", "elastos://did/*", "localhost://DID/*", "elastos://Did/*",
                                    "localhost://d\u0456d/*", "localhost://users/*"]):
         folder = provider(home, built, f"bad-claim-{number}", name)
-        home.refused(folder, home.sign(folder)[1], "bundle_manifest_invalid", "bundle_walk_manifest_invalid")
+        turned_away(home, folder, "bundle_manifest_invalid")
     proven("an app with the owner's approval reaches a service of this Home by its localhost:// name and by its old "
            "elastos:// name and gets this Home's identity; without the approval, or under a name that only looks "
            "like it, it is refused")

@@ -5417,7 +5417,6 @@ pub(crate) mod tests {
         assert_eq!(unoffered_v2_read_root("https://example/a"), None);
     }
 
-    // Run the same guest as the modular staging test with the Bus v2 imports.
     // The test owner grants its one pending request. Only the DID endpoint is a fixture.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ns1_bus_v2_guest_invokes_localhost_did() {
@@ -5478,7 +5477,7 @@ pub(crate) mod tests {
             })
         }));
         let handle = component
-            .load_admitted(did_guest::wasm(false), manifest)
+            .load_admitted(did_guest::wasm(), manifest)
             .await
             .unwrap();
         let mut resident = component.start_resident(&handle).await.unwrap();

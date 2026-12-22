@@ -3754,9 +3754,30 @@ async fn an_ask_that_covers_a_whole_scheme_is_refused_at_a_start_by_cid() {
             format!("bundle_ask_too_wide: the ask for {wide:?} covers a whole scheme")
         );
     }
+    // A name that only looks like a service is refused too.
+    for odd in [
+        "elastos://Did/*",
+        "elastos://PEER/*",
+        "elastos://d\u{131}d/*",
+        "elastos://localhost/*",
+        "elastos://localhost://did/*",
+        "localhost://elastos/*",
+        "localhost://localhost:did/*",
+        "localhost://DID/*",
+        "localhost://System/*",
+        "localhost://users/*",
+    ] {
+        let cid = home
+            .staged("odd", &asking(odd), &quiet_component(), &publisher)
+            .await;
+        let refusal = home.run(&cid, None).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_manifest_invalid", "{odd}");
+    }
     for named in [
         "elastos://did/*",
+        "localhost://did/*",
         "elastos://a",
+        "elastos://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/*",
         "elastos://launch/content/*",
         "localhost://Users/self/Documents/*",
     ] {

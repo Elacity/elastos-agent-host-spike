@@ -1,6 +1,6 @@
 // The grant guest requests execute, passes its grant to get_did, and checks
 // the status, audit id, nonempty reply and trailer before it returns.
-pub fn wasm(modular: bool) -> Vec<u8> {
+pub fn wasm() -> Vec<u8> {
     let uri = "localhost://did/get_did";
     let source = include_str!("../../../../tests/fixtures/components/v2-grant.wat")
         .replace(
@@ -24,12 +24,5 @@ pub fn wasm(modular: bool) -> Vec<u8> {
             "i32.add i32.const 64 i32.gt_u",
             "i32.add i32.const 4096 i32.gt_u",
         );
-    let source = if modular {
-        source
-            .replace("elastos:bus/", "elastos:core/")
-            .replace("@2.0.0", "@0.1.0")
-    } else {
-        source
-    };
     wat::parse_str(source).unwrap()
 }

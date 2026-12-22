@@ -4010,7 +4010,7 @@ impl ComponentState {
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
         }
-        if elastos_backend(&request.resource) == Some("peer") {
+        if backend_name(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
                 "peer calls are not available".into(),
             ));
@@ -4673,8 +4673,11 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
     }
 }
 
-fn elastos_backend(resource: &str) -> Option<&str> {
-    let rest = resource.strip_prefix("elastos://")?;
+/// The service a resource names, for both spellings of a local service.
+fn backend_name(resource: &str) -> Option<&str> {
+    let rest = resource
+        .strip_prefix("elastos://")
+        .or_else(|| resource.strip_prefix("localhost://"))?;
     let name = rest.split(['/', '?', '#']).next().unwrap_or("");
     (!name.is_empty()).then_some(name)
 }
@@ -4682,17 +4685,18 @@ fn elastos_backend(resource: &str) -> Option<&str> {
 fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
     request.operation != "read"
         || matches!(
-            elastos_backend(&request.resource),
+            backend_name(&request.resource),
             Some("object" | "model" | "inspect")
         )
 }
 
 fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
-    if operation == "submit_agent_plan" && resource == "elastos://inspect/submit_agent_plan" {
+    let resource = elastos_common::localhost::canonicalize_resource_uri(resource);
+    if operation == "submit_agent_plan" && resource == "localhost://inspect/submit_agent_plan" {
         return V2_PLAN_HOST_DEADLINE;
     }
     if operation == "runs_get" {
-        if let Some(rest) = resource.strip_prefix("elastos://model/runs/sha256/") {
+        if let Some(rest) = resource.strip_prefix("localhost://model/runs/sha256/") {
             if !rest.is_empty() && !rest.contains(['/', '?', '#']) {
                 return V2_APPROVAL_DEADLINE;
             }
@@ -9234,18 +9238,27 @@ mod tests {
     #[test]
     fn provider_host_deadline_keeps_a_plan_park_inside_the_wait() {
         let plan = "elastos://inspect/submit_agent_plan";
-        assert_eq!(
-            provider_host_deadline(plan, "submit_agent_plan"),
-            V2_PLAN_HOST_DEADLINE
-        );
+        for name in [plan, "localhost://inspect/submit_agent_plan"] {
+            assert_eq!(
+                provider_host_deadline(name, "submit_agent_plan"),
+                V2_PLAN_HOST_DEADLINE
+            );
+        }
         assert!(V2_PLAN_HOST_DEADLINE > Duration::from_secs(V2_PLAN_PARK_SECS));
         assert_eq!(provider_host_deadline(plan, "write"), V2_HOST_DEADLINE);
         assert_eq!(
             provider_host_deadline("elastos://object/stat", "submit_agent_plan"),
             V2_HOST_DEADLINE
         );
-        let runs = provider_host_deadline("elastos://model/runs/sha256/ab", "runs_get");
-        assert_eq!(runs, V2_APPROVAL_DEADLINE);
+        for runs in [
+            "elastos://model/runs/sha256/ab",
+            "localhost://model/runs/sha256/ab",
+        ] {
+            assert_eq!(
+                provider_host_deadline(runs, "runs_get"),
+                V2_APPROVAL_DEADLINE
+            );
+        }
         assert_eq!(
             provider_host_deadline("elastos://model/other", "runs_get"),
             V2_HOST_DEADLINE
@@ -9833,18 +9846,18 @@ mod tests {
 
     #[test]
     fn a_read_of_object_model_or_inspect_uses_provider_invoke() {
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://object/read",
-            "read"
-        )));
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://model/runs/sha256/ab",
-            "read"
-        )));
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://inspect/submit_agent_plan",
-            "read"
-        )));
+        for scheme in ["elastos", "localhost"] {
+            for path in [
+                "object/read",
+                "model/runs/sha256/ab",
+                "inspect/submit_agent_plan",
+            ] {
+                assert!(uses_provider_invoke(&invoke_request(
+                    &format!("{scheme}://{path}"),
+                    "read"
+                )));
+            }
+        }
         assert!(!uses_provider_invoke(&invoke_request(
             "localhost://Users/self/Documents/note.bin",
             "read"

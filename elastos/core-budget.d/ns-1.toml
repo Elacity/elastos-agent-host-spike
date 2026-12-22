@@ -1,0 +1,2 @@
+delta = 3
+reason = "NS-1 finds a service only under its exact lowercase name in ProviderRegistry::namespace_provider."

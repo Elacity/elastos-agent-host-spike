@@ -1532,10 +1532,14 @@ impl ProviderRegistry {
         provider.handle(request).await
     }
 
+    /// A URI names a service in lowercase. Another spelling is not that service.
     async fn namespace_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return None;
+        }
         match self.get_sub_provider(name).await {
             Some(provider) => Some(provider),
-            None if bundle_namespace(&name.to_ascii_lowercase()) => self.get(name).await,
+            None if bundle_namespace(name) => self.get(name).await,
             None => None,
         }
     }
@@ -7860,6 +7864,25 @@ mod claim_guard_tests {
             matches!(reg.send_raw("localhost", &serde_json::json!({"op":"list","path":dynamic})).await,
             Err(ProviderError::NoProvider(name)) if name == "webspace")
         );
+        // The old name works too. A service has no other spelling.
+        let mut served = 2;
+        for (uri, provider) in [
+            ("elastos://did/get_did", Some("did-provider")),
+            ("elastos://chain/head", Some("chain-provider")),
+            ("elastos://demo-service/ping", Some("demo-bundle")),
+            ("elastos://Did/get_did", None),
+            ("elastos://DID/get_did", None),
+            ("elastos://Chain/head", None),
+            ("elastos://Demo-service/ping", None),
+        ] {
+            let found = reg.registration_for_uri(uri).await.map(|row| row.provider);
+            assert_eq!(found.as_deref(), provider, "{uri}");
+            let routed = reg.route(uri, "c", ResourceAction::Read, None).await;
+            assert_eq!(routed.is_ok(), provider.is_some(), "{uri}: {routed:?}");
+            served += usize::from(provider == Some("did-provider"));
+            assert_eq!(*did_n.lock().await, served, "{uri}");
+        }
+        *chain_n.lock().await = 0;
         for bad in [
             "localhost://chain/esc/balance",
             "localhost://Did/get_did",
@@ -7891,7 +7914,7 @@ mod claim_guard_tests {
                     "{path}: {raw:?}"
                 );
             }
-            assert_eq!(*did_n.lock().await, 2, "{bad}");
+            assert_eq!(*did_n.lock().await, served, "{bad}");
             assert_eq!(*chain_n.lock().await, 0, "{bad}");
             assert_eq!(*fs_n.lock().await, 0, "{bad}");
         }
