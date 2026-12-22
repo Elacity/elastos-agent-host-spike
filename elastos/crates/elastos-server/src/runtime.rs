@@ -6681,6 +6681,8 @@ impl Runtime {
                         _ => (CAPSULE_FAILED, message),
                     }
                 }
+                // The worker is gone without a checked end, stop or no stop.
+                Ok(ActivationOutcome::Driver(cause)) => (CAPSULE_FAILED, cause.to_string()),
                 Ok(ActivationOutcome::Stopped) => (
                     CAPSULE_STOPPED,
                     held.requested_stop()

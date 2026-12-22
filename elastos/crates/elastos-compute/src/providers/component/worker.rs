@@ -1,4 +1,5 @@
 //! Single-use engine entry for the confined worker.
+use super::app_bus::{AppPort, EventPipe};
 use super::{
     ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
     V2RunControl, V2_FUEL_SLICE,
@@ -8,7 +9,7 @@ use elastos_common::ElastosError;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex, OnceLock,
 };
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::Component;
@@ -25,27 +26,170 @@ std::thread_local! {
 #[cfg(feature = "test-hooks")]
 pub const STOP_GRACE_MARKER: &[u8] = b"elastos-worker-stop-grace";
 
-fn sealed_state() -> ComponentState {
+/// Every interface the worker gives an app. Home refuses an app that needs
+/// another one, by name: a missing interface must never look like a crash.
+/// Who adds an interface to a linker below adds it here.
+pub const LINKED_INTERFACES: &[&str] = &[
+    "elastos:bus/types@1.0.0",
+    "elastos:bus/runtime@1.0.0",
+    "elastos:bus/identity@1.0.0",
+    "elastos:bus/capabilities@1.0.0",
+    "elastos:bus/providers@1.0.0",
+    "elastos:bus/types@2.0.0",
+    "elastos:bus/runtime@2.0.0",
+    "elastos:bus/identity@2.0.0",
+    "elastos:bus/capabilities@2.0.0",
+    "elastos:bus/providers@2.0.0",
+    "elastos:bus/clock@2.0.0",
+    "elastos:bus/random@2.0.0",
+    "elastos:bus/ui@2.0.0",
+];
+
+struct V2Task {
+    abort: tokio::task::AbortHandle,
+    // Installed at the Ready decision, before the guest can enter run.
+    events: Option<mpsc::UnboundedSender<super::v2::elastos::bus::types::Event>>,
+}
+
+#[derive(Default)]
+pub struct WorkerStop {
+    requested: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    deadline: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+    task: Mutex<Option<V2Task>>,
+    /// Set for an app whose calls Home answers. Stop ends the open ones.
+    port: OnceLock<Arc<AppPort>>,
+}
+
+impl WorkerStop {
+    /// A guest that fails after Stop took its call away was stopped. Any other
+    /// failure is its own.
+    fn failed(&self) -> Outcome {
+        match self.port.get() {
+            Some(port) if port.cut_by_stop() => Outcome::Stopped,
+            _ => Outcome::Trapped,
+        }
+    }
+
+    pub fn request_stop(self: &Arc<Self>) -> io::Result<()> {
+        let mut slot = self.task.lock().expect("worker task");
+        super::raise_flag(&self.requested, &self.wake);
+        let task = slot.take();
+        if let Some(port) = self.port.get() {
+            port.close();
+        }
+        let Some(task) = task else {
+            return Ok(()); // compiling or synchronous v1
+        };
+        if task.abort.is_finished() {
+            return Ok(());
+        }
+        let Some(events) = task.events else {
+            super::raise_flag(&self.cancel, &self.wake);
+            task.abort.abort();
+            return Ok(());
+        };
+        let grace = std::time::Instant::now() + super::V2_STOP_GRACE;
+        let _ = events.send(super::v2::elastos::bus::types::Event::Closed);
+        drop(events);
+        // Neither guest execution nor the pipe reader owns the grace wait.
+        let stop = self.clone();
+        std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(grace.saturating_duration_since(std::time::Instant::now()));
+            if !task.abort.is_finished() {
+                stop.deadline.store(true, Ordering::Release);
+                super::raise_flag(&stop.cancel, &stop.wake);
+                task.abort.abort();
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// Shipped v1 fuel matches a local activation. `stop-target-fuel` is a
+/// test-only build: the separate stop-target worker uses the same ceiling
+/// `prepare_stop_target_for_test` sets on a local entry. A release worker
+/// leaves the feature off. See the component-worker README.
+#[cfg(not(feature = "stop-target-fuel"))]
+fn v1_fuel() -> u64 {
+    super::COMPONENT_FUEL
+}
+
+#[cfg(feature = "stop-target-fuel")]
+fn v1_fuel() -> u64 {
+    // Names this build. The acceptance test refuses a program that holds it.
+    #[used]
+    static MARK: [u8; 31] = *b"elastos-worker-stop-target-fuel";
+    u64::MAX
+}
+
+fn sealed_state(stop: &WorkerStop) -> ComponentState {
     let mut state = ComponentState::new(None, String::new(), None);
     state.sealed = true;
+    state.stop_requested = stop.requested.clone();
+    state.cancel_requested = stop.cancel.clone();
+    state.wake = stop.wake.clone();
     state
 }
 
-pub fn run_v1(bytes: Vec<u8>, ready: impl FnOnce()) -> io::Result<Outcome> {
-    run_with_state(bytes, ready, sealed_state())
+/// Take Home's answers for this run. The port is set once per process.
+fn app_state(stop: &WorkerStop, port: &Arc<AppPort>) -> ComponentState {
+    let mut state = sealed_state(stop);
+    port.attach(&mut state);
+    let _ = stop.port.set(port.clone());
+    if stop.requested.load(Ordering::Acquire) {
+        port.close();
+    }
+    state
+}
+
+/// One Bus v1 app with the whole bus linked. Home answers each call.
+pub fn run_v1_app(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    port: &Arc<AppPort>,
+    ready: impl FnOnce(),
+) -> io::Result<Outcome> {
+    let mut state = app_state(stop, port);
+    state.fuel = v1_fuel();
+    run_with_state(bytes, stop, ready, state)
+}
+
+/// One Bus v2 app with the whole bus linked. Home answers each call.
+pub fn run_v2_app(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    port: &Arc<AppPort>,
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Outcome> {
+    let state = app_state(stop, port);
+    let events = port.events().ok_or(io::ErrorKind::InvalidInput)?;
+    run_v2(bytes, stop, ready, state, Some(events))
+}
+
+pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Result<Outcome> {
+    let mut state = sealed_state(stop);
+    state.fuel = v1_fuel();
+    run_with_state(bytes, stop, ready, state)
 }
 
 /// Only the epoch test executable uses these limits. Its spin cannot end on fuel.
 #[cfg(feature = "test-hooks")]
-pub fn run_v1_epoch_test(bytes: Vec<u8>, ready: impl FnOnce()) -> io::Result<Outcome> {
-    let mut state = sealed_state();
+pub fn run_v1_epoch_test(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    ready: impl FnOnce(),
+) -> io::Result<Outcome> {
+    let mut state = sealed_state(stop);
     state.fuel = u64::MAX;
     state.run_deadline = std::time::Duration::from_millis(200);
-    run_with_state(bytes, ready, state)
+    run_with_state(bytes, stop, ready, state)
 }
 
 fn run_with_state(
     bytes: Vec<u8>,
+    stop: &WorkerStop,
     ready: impl FnOnce(),
     state: ComponentState,
 ) -> io::Result<Outcome> {
@@ -68,23 +212,65 @@ fn run_with_state(
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut linker = Linker::new(&engine);
-    if linker.instance("elastos:bus/types@1.0.0").is_err() {
+    let linked = match &state.port {
+        Some(_) => super::link_v1(&mut linker),
+        None => linker.instance("elastos:bus/types@1.0.0").map(drop),
+    };
+    if linked.is_err() {
         return Ok(Outcome::Trapped);
     }
+    if stop.requested.load(Ordering::Acquire) {
+        return Ok(Outcome::Stopped);
+    }
+    let publish = || {
+        if stop.requested.load(Ordering::Acquire) {
+            return Err(ActivationOutcome::Stopped);
+        }
+        ready();
+        Ok(())
+    };
     Ok(
-        match ComponentProvider::run_linked(&engine, &component, state, linker, ready) {
+        match ComponentProvider::run_linked(&engine, &component, state, linker, publish) {
+            Err(ActivationOutcome::Stopped) => Outcome::Stopped,
             Ok(()) => Outcome::Returned,
             Err(ActivationOutcome::Limited(_)) => Outcome::Limited,
-            Err(_) => Outcome::Trapped,
+            Err(_) => stop.failed(),
         },
     )
 }
 
-pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> io::Result<Outcome> {
+pub fn run_v2_guest(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Outcome> {
+    run_v2(bytes, stop, ready, sealed_state(stop), None)
+}
+
+fn run_v2(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    ready: impl FnOnce() -> io::Result<()>,
+    state: ComponentState,
+    pipe: Option<EventPipe>,
+) -> io::Result<Outcome> {
+    #[cfg(not(feature = "test-hooks"))]
+    let fuel_slice = V2_FUEL_SLICE;
     #[cfg(feature = "test-hooks")]
-    let prove_stop_grace = bytes
-        .windows(STOP_GRACE_MARKER.len())
-        .any(|window| window == STOP_GRACE_MARKER);
+    let (prove_stop_grace, fuel_slice, pause_ms) = {
+        let marked = |tag: &[u8]| bytes.windows(tag.len()).any(|window| window == tag);
+        // Pace only the two spins. At 250 ms per yield the 30 ticks outlast
+        // both Home observation windows. At 5 ms the guest keeps spinning
+        // through the 200 ms grace. Both retain the test fuel and tick caps.
+        let (slice, pause) = if marked(b"worker-spin-home_start") {
+            (10_000, 250)
+        } else if marked(b"worker-spin-ignore") {
+            (10_000, 5)
+        } else {
+            (V2_FUEL_SLICE, 0)
+        };
+        (marked(STOP_GRACE_MARKER), slice, pause)
+    };
     let (engine, component) = match guest_bytes(&bytes, true)? {
         GuestBytes::Compiled(engine, component) => (engine, component),
         GuestBytes::Rejected => {
@@ -104,17 +290,20 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut linker = Linker::new(&engine);
-    if linker.instance("elastos:bus/types@2.0.0").is_err() {
+    let linked = match &state.port {
+        Some(_) => super::link_v2(&mut linker),
+        None => linker.instance("elastos:bus/types@2.0.0").map(drop),
+    };
+    if linked.is_err() {
         return Ok(Outcome::Trapped);
     }
-    let state = sealed_state();
     let limited = Arc::new(AtomicBool::new(false));
     let control = V2RunControl {
         exit_order: None,
         runtime_limit: limited.clone(),
         stop_requested: state.stop_requested.clone(),
         cancel_requested: state.cancel_requested.clone(),
-        stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
+        stop_deadline_elapsed: stop.deadline.clone(),
         #[cfg(not(any(test, feature = "test-hooks")))]
         max_ticks: super::V2_EPOCH_TICKS,
         #[cfg(any(test, feature = "test-hooks"))]
@@ -123,7 +312,7 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
         #[cfg(any(test, feature = "test-hooks"))]
         fuel: super::V2_TEST_FUEL,
-        fuel_slice: V2_FUEL_SLICE,
+        fuel_slice,
         #[cfg(test)]
         pending_read: Arc::new(AtomicBool::new(false)),
         #[cfg(test)]
@@ -133,16 +322,15 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         #[cfg(feature = "test-fixtures")]
         observed_inputs: None,
     };
-    let stop = control.stop_requested.clone();
     let cancel = control.cancel_requested.clone();
     let deadline = control.stop_deadline_elapsed.clone();
     // Dropping the sender would close the stream under a parked guest.
-    let (_events, receiver) = mpsc::unbounded_channel();
+    let (events, receiver) = pipe.unwrap_or_else(mpsc::unbounded_channel);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
     let (started, start) = oneshot::channel();
-    let task = rt.spawn(ComponentProvider::run_v2_linked(
+    let guest = ComponentProvider::run_v2_linked(
         engine,
         component,
         state,
@@ -156,11 +344,44 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
             started.send(flushed).map_err(|_| closed())?;
             wait.await.map_err(|_| closed())
         },
-    ));
+    );
+    #[cfg(feature = "test-hooks")]
+    let guest = async move {
+        use std::future::{poll_fn, Future};
+        let mut guest = std::pin::pin!(guest);
+        poll_fn(|cx| {
+            let result = guest.as_mut().poll(cx);
+            if pause_ms > 0 && result.is_pending() {
+                std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+            }
+            result
+        })
+        .await
+    };
+    let task = rt.spawn(guest);
+    // A current-thread runtime first polls the guest inside block_on.
+    {
+        let mut slot = stop.task.lock().expect("worker task");
+        if stop.requested.load(Ordering::Acquire) {
+            return Ok(Outcome::Stopped);
+        }
+        *slot = Some(V2Task {
+            abort: task.abort_handle(),
+            events: None,
+        });
+    }
     rt.block_on(async {
         // The caller owns the locked stdout. Keep run suspended until the flush succeeds.
         if let Ok(flushed) = start.await {
-            ready()?;
+            {
+                let mut slot = stop.task.lock().expect("worker task");
+                let Some(task) = slot.as_mut() else {
+                    return Ok(Outcome::Stopped);
+                };
+                // Keep the Ready write and the running Stop path in the same order.
+                ready()?;
+                task.events = Some(events);
+            }
             // GuestReady is already flushed. The first sleep lets the test
             // start its clock. The second sleep is the stop grace, in full.
             #[cfg(feature = "test-hooks")]
@@ -168,10 +389,12 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 std::thread::sleep(super::V2_STOP_GRACE);
             }
-            flushed.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+            if flushed.send(()).is_err() && !deadline.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
         }
         let result = task.await;
-        let stop_armed = stop.load(Ordering::Acquire);
+        let stop_armed = stop.requested.load(Ordering::Acquire);
         let cancel_armed = cancel.load(Ordering::Acquire);
         let deadline_armed = deadline.load(Ordering::Acquire);
         match result {
@@ -183,17 +406,25 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
                 }
             }
             Err(err) => Err(io::Error::other(err)),
-            Ok(Err(_)) => Ok(
-                cancellation(stop_armed, cancel_armed, deadline_armed).unwrap_or(
-                    if limited.load(Ordering::Acquire) {
-                        Outcome::Limited
-                    } else {
-                        Outcome::Trapped
-                    },
-                ),
-            ),
+            Ok(Err(_error)) => {
+                #[cfg(test)]
+                GUEST_ERROR.set(Some(_error.to_string()));
+                let failed = if limited.load(Ordering::Acquire) {
+                    Outcome::Limited
+                } else {
+                    stop.failed()
+                };
+                Ok(cancellation(stop_armed, cancel_armed, deadline_armed).unwrap_or(failed))
+            }
         }
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What the last v2 guest of this thread returned. The outcome drops it.
+    pub(super) static GUEST_ERROR: std::cell::Cell<Option<String>> =
+        const { std::cell::Cell::new(None) };
 }
 
 enum GuestBytes {
@@ -267,6 +498,49 @@ mod tests {
     use super::super::V2End;
     use super::{cancellation, guest_end};
     use elastos_common::worker_load::Outcome;
+
+    /// The list Home checks is what the two linkers hold, no more. A linker
+    /// refuses a second definition, so one real function tells for each.
+    #[test]
+    fn the_listed_interfaces_are_the_linked_ones() {
+        use super::Linker;
+        use wasmtime::component::ResourceType;
+        let linked = |v2: bool, name: &str, function: &str| {
+            let mut linker = Linker::new(&super::resolve_engine(v2).unwrap());
+            if v2 {
+                super::super::link_v2(&mut linker).unwrap();
+            } else {
+                super::super::link_v1(&mut linker).unwrap();
+            }
+            let mut interface = linker.instance(name).unwrap();
+            let any = ResourceType::host::<()>();
+            interface.resource(function, any, |_, _| Ok(())).is_err()
+        };
+        let mut probed = vec![];
+        for (interface, function, v1, v2) in [
+            ("runtime", "info", true, true),
+            ("identity", "context", true, true),
+            ("capabilities", "request", true, true),
+            ("providers", "invoke", true, true),
+            ("clock", "now-ms", false, true),
+            ("random", "fill", false, true),
+            ("ui", "present", false, true),
+        ] {
+            for (is_v2, version, expected) in [(false, "1.0.0", v1), (true, "2.0.0", v2)] {
+                let name = format!("elastos:bus/{interface}@{version}");
+                assert_eq!(linked(is_v2, &name, function), expected, "{name}");
+                probed.extend(expected.then_some(name));
+            }
+        }
+        // An interface of types only has nothing to link.
+        let mut listed = super::LINKED_INTERFACES.to_vec();
+        listed.retain(|name| !name.contains("/types@"));
+        listed.sort_unstable();
+        probed.sort_unstable();
+        assert_eq!(probed, listed);
+        let inbox = "elastos:messaging/inbox@0.1.0";
+        assert!(!linked(true, inbox, "send"), "list {inbox} as linked");
+    }
 
     #[test]
     fn only_linux_workers_copy_static_memory() {
@@ -366,8 +640,10 @@ mod tests {
     #[test]
     fn engine_init_failure_is_not_a_guest_trap() {
         let _hold = HoldEngineRefusal::enter();
-        let v1 = super::run_v1(returning_v1_bytes(), || {});
-        let v2 = super::run_v2_guest(returning_v2_bytes(), || Ok(()));
+        let v1 = super::run_v1(returning_v1_bytes(), &super::WorkerStop::default(), || {});
+        let v2 = super::run_v2_guest(returning_v2_bytes(), &super::WorkerStop::default(), || {
+            Ok(())
+        });
         for (bus, result) in [("v1", v1), ("v2", v2)] {
             let err = result.unwrap_err();
             assert_eq!(
@@ -386,11 +662,11 @@ mod tests {
     fn byte_compile_failure_stays_a_guest_trap() {
         let junk = b"not-a-component".to_vec();
         assert_eq!(
-            super::run_v1(junk.clone(), || {}).unwrap(),
+            super::run_v1(junk.clone(), &super::WorkerStop::default(), || {}).unwrap(),
             Outcome::Trapped
         );
         assert_eq!(
-            super::run_v2_guest(junk, || Ok(())).unwrap(),
+            super::run_v2_guest(junk, &super::WorkerStop::default(), || Ok(())).unwrap(),
             Outcome::Trapped
         );
     }

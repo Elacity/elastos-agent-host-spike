@@ -74,6 +74,17 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
+            file: "elastos-server/src/worker_load_home.rs",
+            function: "spawn",
+            call: "ProviderBridge::spawn",
+            class: "n/a",
+            checks: "admitted rights+bound executable+OS confinement",
+            trust_root: "release-signature or explicit source Home dev mode",
+            verified_when: "at-every-start",
+            evidence: "executable: &CheckedExecutable".into(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -2375,15 +2386,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Retiring the helper removes one command and two signed starts.
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
-    assert_eq!(columns.len(), 141);
+    // CORE-3 adds the app worker. worker_load_home.rs::admit checks it
+    // against the signed release before the app load is accepted.
+    assert_eq!(columns.len(), 142);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
-        Some(&3)
+        Some(&4)
     );
     assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&71));
+    assert_eq!(classes.get("n/a"), Some(&72));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&37));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2418,10 +2431,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&86));
+    assert_eq!(times.get("at-every-start"), Some(&87));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&76));
+        assert_eq!(times.get("at-every-start"), Some(&77));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

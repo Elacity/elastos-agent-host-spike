@@ -204,6 +204,31 @@ pub(crate) fn validate_component_imports_for_manifest(
     validate_component_imports_for_contract(bytes, contract)
 }
 
+/// The first interface the app itself imports that is not in `provided`. The
+/// imports of a component inside it are satisfied inside it.
+#[cfg(unix)]
+pub(crate) fn interface_outside(bytes: &[u8], provided: &[&str]) -> Option<String> {
+    let mut depth = 0usize;
+    for payload in Parser::new(0).parse_all(bytes).map_while(|part| part.ok()) {
+        match payload {
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+            Payload::End(_) => depth = depth.saturating_sub(1),
+            Payload::ComponentImportSection(section) if depth == 0 => {
+                for import in section.into_iter().flatten() {
+                    let name = import.name.name;
+                    if matches!(import.ty, ComponentTypeRef::Instance(_))
+                        && !provided.contains(&name)
+                    {
+                        return Some(name.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) fn validate_component_imports_for_contract(
     bytes: &[u8],
     contract: &str,

@@ -1,0 +1,528 @@
+//! The installed, signed worker as a whole Home finds, checks and runs it.
+use crate::runtime::{tests, Runtime};
+use crate::worker_load_home::{self, admit, launcher};
+use elastos_common::CapsuleManifest;
+use elastos_compute::providers::{ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START};
+use elastos_compute::{ComputeProvider, ResidentLifecycle};
+use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+const WORKER: &str = "elastos-component-worker";
+
+// A server-only test run also needs the worker from this checkout.
+// The shared bytes match a release build. `stop-target-fuel` stays off.
+pub(crate) fn worker_binary() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| build_worker(None)).as_slice()
+}
+
+/// v1 fuel raised to the stop-test ceiling. Only tests that stop a spinning
+/// v1 guest install this build. See the component-worker README.
+pub(super) fn stop_target_worker_binary() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| build_worker(Some("stop-target-fuel")))
+        .as_slice()
+}
+
+fn build_worker(feature: Option<&str>) -> Vec<u8> {
+    // Both builds write one executable path, and some tests are processes of
+    // their own. Hold it across processes until the bytes are read.
+    let held = std::env::current_exe()
+        .unwrap()
+        .with_file_name("worker-build.lock");
+    let held = fs::File::create(held).unwrap();
+    held.lock().unwrap();
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["build", "--locked", "--offline"]);
+    if let Some(feature) = feature {
+        command.args(["--features", feature]);
+    }
+    let build = command
+        .args(["--message-format=json", "-p", WORKER])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let path = build
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|row| row["executable"].as_str().map(PathBuf::from))
+        .unwrap();
+    assert_eq!(path.file_name().unwrap(), WORKER);
+    fs::read(path).unwrap()
+}
+
+#[test]
+fn stop_target_worker_is_not_the_release_worker() {
+    assert_ne!(
+        worker_binary(),
+        stop_target_worker_binary(),
+        "stop-target-fuel must stay off the shared worker"
+    );
+}
+
+pub(crate) fn install_worker(data: &Path, bytes: &[u8]) {
+    let path = format!("bin/{WORKER}");
+    fs::create_dir_all(data.join("bin")).unwrap();
+    crate::test_support::write_from_child(&data.join(&path), bytes, 0o700);
+    let platform = crate::setup::detect_platform();
+    let mut template: Value =
+        serde_json::from_str(include_str!("../../../../components.json")).unwrap();
+    let mut worker = template["external"][WORKER].take();
+    let mut info = worker["platforms"][&platform].take();
+    assert_eq!(info["install_path"], path);
+    assert_eq!(info["release_path"], format!("{WORKER}-{platform}"));
+    assert!(worker.get("provider_runtime").is_none());
+    info["checksum"] = json!(format!("sha256:{:x}", Sha256::digest(bytes)));
+    info["cid"] = json!(crate::setup::catalog_head_cid(bytes).unwrap());
+    info["size"] = json!(bytes.len());
+    worker["platforms"] = json!({(platform): info});
+    worker["version"] = json!("0.1.0");
+    let components = serde_json::to_vec(&json!({
+        "external": {(WORKER): worker}, "capsules":{}, "profiles":{}
+    }))
+    .unwrap();
+    fs::write(data.join("components.json"), &components).unwrap();
+    let publisher = SigningKey::from_bytes(&[0x71; 32]);
+    let records = crate::capsule_record::records_matching_components(&components, &publisher);
+    crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
+}
+
+/// A signed Home with the worker, and one signed app folder in it.
+async fn installed(
+    v2: bool,
+    bytes: Vec<u8>,
+    worker: &'static [u8],
+) -> (Runtime, tempfile::TempDir, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    // The fixture release's own publisher signs the app too.
+    let key = SigningKey::from_bytes(&[0x71; 32]);
+    let folder = data.join("load-app");
+    fs::create_dir(&folder).unwrap();
+    let mut manifest: CapsuleManifest =
+        serde_json::from_str(&tests::component_manifest_json("load-app")).unwrap();
+    if v2 {
+        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    }
+    sign_capsule(&key, &mut manifest, &hash_content(&bytes)).unwrap();
+    fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(folder.join(manifest.entrypoint), &bytes).unwrap();
+    install_worker(&data, worker);
+    crate::setup::record_install_cid(&data, &folder, &folder);
+    let storage = elastos_storage::providers::LocalFSProvider::new(data.join("storage"))
+        .await
+        .unwrap();
+    let provider = ComponentProvider::in_workers(launcher(data.clone()));
+    let runtime = Runtime::with_providers_and_component(
+        Arc::new(storage),
+        Vec::new(),
+        Some(Arc::new(provider)),
+    );
+    runtime
+        .configure_capsule_admission(&data, &[], false)
+        .await
+        .unwrap();
+    (runtime, home, folder)
+}
+
+pub(crate) fn parked_guest() -> Vec<u8> {
+    let text = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+    wat::parse_str(text).unwrap()
+}
+
+fn spinning_guest(start: bool) -> Vec<u8> {
+    let init = if start { "(start $spin)" } else { "" };
+    wat::parse_str(format!(
+        r#"(component
+          (import "elastos:bus/types@1.0.0" (instance $types
+            (type $error (variant
+              (case "denied" string) (case "not-found" string) (case "invalid" string)
+              (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+            (export "bus-error" (type (eq $error)))))
+          (alias export $types "bus-error" (type $bus-error))
+          (core module $m
+            (memory (export "memory") 1)
+            (func $spin (loop $again (br $again)))
+            (func (export "run") (result i32) (call $spin) (i32.const 0)) {init})
+          (core instance $i (instantiate $m))
+          (func $run (result (result (error $bus-error)))
+            (canon lift (core func $i "run") (memory $i "memory")))
+          (instance $lifecycle (export "run" (func $run)))
+          (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
+    ))
+    .expect("component text")
+}
+
+async fn start(runtime: &Runtime, folder: &Path) -> elastos_common::Result<String> {
+    let started = runtime
+        .start_local_with_signer(folder, Vec::new(), None, None, None)
+        .await?;
+    Ok(started.0.id.0)
+}
+
+async fn row(runtime: &Runtime, id: &str, wanted: &str) -> crate::runtime::RunningCapsuleInfo {
+    // A debug worker compiles the guest slowly on a busy machine.
+    for _ in 0..2400 {
+        let info = runtime.get_capsule(id).await.expect("listed app");
+        if info.status == wanted {
+            return info;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{id} is not {wanted}: {:?}", runtime.get_capsule(id).await);
+}
+
+/// The path every launch takes: signed folder, checked worker, one child per
+/// app, no guest thread in this process, and a stop that reaps that child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_runs_the_app_in_its_own_process() {
+    let name = "worker_load_installed_tests::a_launch_runs_the_app_in_its_own_process";
+    if !crate::binaries::run_isolated(name) {
+        return;
+    }
+    let (runtime, _home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let before = children();
+    let first = start(&runtime, &folder).await.unwrap();
+    row(&runtime, &first, "running").await;
+    let own: Vec<_> = children().difference(&before).copied().collect();
+    let [lost] = own[..] else {
+        panic!("one process for the first app: {own:?}")
+    };
+    let second = start(&runtime, &folder).await.unwrap();
+    row(&runtime, &second, "running").await;
+    let live: Vec<_> = children().difference(&before).copied().collect();
+    let listed = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,etime=,stat=,command="])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let ours: Vec<_> = listed
+        .lines()
+        .filter(|line| live.iter().any(|pid| line.contains(&pid.to_string())))
+        .collect();
+    assert_eq!(live.len(), 2, "one process per app: {ours:#?}");
+
+    // Losing one worker ends that app only.
+    assert_eq!(unsafe { libc::kill(lost as i32, libc::SIGKILL) }, 0);
+    let ended = row(&runtime, &first, "failed").await;
+    assert_eq!(ended.cause.as_deref(), Some("abnormal worker exit"));
+    row(&runtime, &second, "running").await;
+    runtime.stop_capsule_by_id(&second).await.unwrap();
+    row(&runtime, &second, "stopped").await;
+    assert_eq!(children(), before);
+}
+
+/// A missing or changed worker refuses the launch itself. No app
+/// row appears, no process starts, and nothing falls back to this process.
+#[tokio::test]
+async fn a_missing_or_changed_worker_refuses_the_launch() {
+    let (runtime, home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let binary = home.path().join("bin").join(WORKER);
+    let refused = |why: &'static str| {
+        let (runtime, folder) = (&runtime, &folder);
+        async move {
+            let error = start(runtime, folder).await.unwrap_err().to_string();
+            assert!(error.contains("app_worker_unavailable"), "{error}");
+            assert!(error.contains(why), "{error}");
+            assert!(runtime.list_capsules().await.is_empty());
+        }
+    };
+    fs::remove_file(&binary).unwrap();
+    refused("is not installed").await;
+    crate::test_support::write_from_child(&binary, b"replacement", 0o700);
+    refused("verification failed").await;
+}
+
+/// A bounded Bus v1 app asks for a grant and reads with it. This process
+/// answers over the pipe, once with far more than one frame holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bus_v1_app_reads_through_its_own_process() {
+    let (_runtime, home, _) = installed(false, tests::quiet_component(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let provider = ComponentProvider::in_workers(launcher(data));
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let seen = kinds.clone();
+    provider.set_bus_hostcall(Arc::new(move |line, _, principal| {
+        assert!(principal.is_some_and(|id| id.starts_with("agent:v2:")));
+        let request: Value = serde_json::from_str(line).unwrap();
+        let kind = request["request"]["type"].as_str().unwrap().to_owned();
+        let response = if kind == "request_capability" {
+            json!({"type": "capability_token", "token": "g"})
+        } else {
+            json!({"type": "resource_result", "audit": "read",
+                "result": {"status": "ok", "data": "x".repeat(1 << 20)}})
+        };
+        seen.lock().unwrap().push(kind);
+        Ok(json!({"id": request["id"], "response": response}).to_string())
+    }));
+    let manifest: CapsuleManifest =
+        serde_json::from_str(&tests::component_manifest_json("reader")).unwrap();
+    let bytes = include_bytes!(
+        "../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
+    );
+    let handle = provider
+        .load_admitted(bytes.to_vec(), manifest)
+        .await
+        .unwrap();
+    let agent = format!("agent:v2:{}", "0".repeat(32));
+    provider.set_bridge_principal(&handle.id, Some(agent)).await;
+    provider.start(&handle).await.unwrap();
+    assert_eq!(
+        *kinds.lock().unwrap(),
+        ["request_capability", "resource_invoke"]
+    );
+    assert!(provider.status(&handle).await.is_err());
+}
+
+#[tokio::test]
+async fn resident_stop_before_spawn_is_a_start_error() -> anyhow::Result<()> {
+    use crate::worker_resident::{StartFailure, TestStop};
+    use elastos_common::worker_load::Outcome;
+
+    let (_, home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let json = fs::read(folder.join("capsule.json"))?;
+    let (request, started, stop) = worker_load_home::request(&json, TestStop::Cooperate)?;
+    stop.send(tokio::time::Instant::now()).unwrap();
+    let data = home.path().canonicalize()?;
+    let error = worker_load_home::spawn(&data, &admit(&data)?, parked_guest(), Some(request))
+        .await
+        .unwrap_err();
+    assert!(started.await.is_err());
+    assert_eq!(error.to_string(), STOPPED_DURING_START);
+    assert_eq!(
+        error.downcast_ref::<StartFailure>().unwrap().0,
+        Outcome::Stopped
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_refuses_empty_or_oversized_components_before_launch() {
+    let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    for size in [0, elastos_common::worker_load::MAX_TOTAL_BYTES as usize + 1] {
+        let error = worker_load_home::load(data.clone(), vec![0; size])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid worker load size");
+    }
+}
+
+pub(crate) fn children() -> std::collections::HashSet<u32> {
+    let mut ps = Command::new("ps");
+    ps.args(["-axo", "pid=,ppid="])
+        .stdout(std::process::Stdio::piped());
+    let probe = ps.spawn().unwrap();
+    let id = probe.id();
+    let output = probe.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let rows = String::from_utf8(output.stdout).unwrap();
+    rows.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(|s| s.parse::<u32>().unwrap());
+            let pid = fields.next()?;
+            (pid != id && fields.next()? == std::process::id()).then_some(pid)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
+    use crate::worker_resident::TestStop::{Cooperate, LoseWorker, Stall};
+    use elastos_common::worker_load::Outcome::{StopDeadline, Stopped};
+    use elastos_runtime::provider::bridge::take_worker_transfers;
+    use futures_util::future::Either::Right;
+    let name = "worker_load_installed_tests::resident_owns_the_loaded_child";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
+    let bytes = parked_guest();
+    let (_runtime, home, folder) = installed(true, bytes.clone(), worker_binary()).await;
+    let home_path = home.path().canonicalize()?;
+    let before = children();
+    worker_load_home::load(home_path.clone(), bytes.clone()).await?;
+    assert_eq!(take_worker_transfers().len(), 1);
+    assert_eq!(worker_load_home::take_evidence(), (vec![0], vec![]));
+    assert_eq!(children(), before);
+    for mode in [Cooperate, LoseWorker, Stall] {
+        let json = fs::read(folder.join("capsule.json"))?;
+        let (request, started, control) = worker_load_home::request(&json, mode)?;
+        let (data, bytes) = (home_path.clone(), bytes.clone());
+        let done = tokio::spawn(async move {
+            worker_load_home::spawn(&data, &admit(&data)?, bytes, Some(request)).await
+        });
+        started.await?;
+        let live: Vec<_> = children().difference(&before).copied().collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(take_worker_transfers(), live);
+        control.send(tokio::time::Instant::now()).unwrap();
+        let result = done.await?;
+        let expected = if mode == Cooperate { 0 } else { libc::SIGKILL };
+        let (reaped, targets) = worker_load_home::take_evidence();
+        assert_eq!(reaped, [expected]);
+        if mode == Cooperate {
+            assert!(targets.is_empty());
+        } else {
+            assert!(targets.contains(&(live[0] as i32)));
+        }
+        match mode {
+            Cooperate => assert!(matches!(result?, Right(Stopped))),
+            LoseWorker => assert!(result.is_err()),
+            Stall => assert!(matches!(result?, Right(StopDeadline))),
+        }
+        assert_eq!(children(), before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
+    use crate::worker_resident::TestStop::{Cooperate, LoseWorker};
+    use elastos_runtime::provider::bridge::take_worker_transfers;
+    let name = "worker_load_installed_tests::installed_provider_owns_the_resident_child";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
+    use elastos_common::CapsuleStatus;
+    use elastos_compute::providers::ActivationOutcome;
+    let parked = parked_guest();
+    let (_, home, folder) = installed(true, parked.clone(), stop_target_worker_binary()).await;
+    let provider = ComponentProvider::new();
+    let before = children();
+    let v1: CapsuleManifest = serde_json::from_str(&tests::component_manifest_json("spin"))?;
+    let v2: CapsuleManifest = serde_json::from_slice(&fs::read(folder.join("capsule.json"))?)?;
+    for case in ["v1", "v2", "v1-loss", "v2-loss", "start"] {
+        let (kill, starting) = (case.ends_with("loss"), case == "start");
+        let (manifest, bytes) = if case.starts_with("v2") {
+            (v2.clone(), parked.clone())
+        } else {
+            (v1.clone(), spinning_guest(starting))
+        };
+        let path = home.path().canonicalize()?;
+        let (sent, run) = tokio::sync::oneshot::channel();
+        let handle = provider
+            .register_worker(
+                manifest.clone(),
+                false,
+                move |ready, stop, order, bus| async move {
+                    let request = crate::worker_resident::Resident {
+                        manifest,
+                        ready,
+                        stop,
+                        order,
+                        mode: if kill { LoseWorker } else { Cooperate },
+                        run_sent: Some(sent),
+                        bus: Some(bus),
+                    };
+                    let executable = admit(&path).expect("installed worker");
+                    worker_load_home::resident_result(
+                        worker_load_home::spawn(&path, &executable, bytes, Some(request)).await,
+                    )
+                },
+            )
+            .await?;
+        assert_eq!(provider.status(&handle).await?, CapsuleStatus::Loading);
+        assert!(take_worker_transfers().is_empty());
+        provider
+            .set_activation_order(&handle.id, Arc::default())
+            .await;
+        let start = provider.start_resident(&handle);
+        if starting {
+            let (result, stopped) = tokio::join!(start, async {
+                run.await.unwrap();
+                let status = provider.status(&handle).await.unwrap();
+                assert_eq!(status, CapsuleStatus::Loading);
+                provider.stop(&handle).await
+            });
+            stopped?;
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains(STOPPED_BEFORE_RUN));
+            assert_eq!(take_worker_transfers().len(), 1);
+        } else {
+            let mut activation = start.await?;
+            let live: Vec<_> = children().difference(&before).copied().collect();
+            assert_eq!(live.len(), 1);
+            assert_eq!(take_worker_transfers(), live);
+            assert_eq!(provider.status(&handle).await?, CapsuleStatus::Running);
+            let result = provider.stop_resident(&handle).await;
+            let end = activation.ended().await;
+            assert_eq!(activation.outcome(), Some(end.clone()));
+            if kill {
+                assert!(
+                    result.is_err()
+                        && matches!(
+                            end,
+                            ActivationOutcome::Driver(
+                                elastos_compute::providers::DriverCause::AbnormalExit
+                            )
+                        )
+                );
+            } else {
+                result?;
+                assert_eq!(end, ActivationOutcome::Stopped);
+            }
+        }
+        let word = if kill { libc::SIGKILL } else { 0 };
+        assert_eq!(worker_load_home::take_evidence().0, [word]);
+        assert_eq!(children(), before);
+        assert!(provider.status(&handle).await.is_err());
+    }
+    Ok(())
+}
+
+/// The folder changes after its one walk. The worker still runs the bytes that
+/// were admitted: the replacement is no component and could never be ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_the_source_after_admission_runs_the_admitted_bytes() {
+    let (runtime, _home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let entry = folder.join("app.component.wasm");
+    let (handle, _) = runtime
+        .run_local_with_signer_observed(
+            &folder,
+            Vec::new(),
+            |_| {},
+            |_| fs::write(&entry, b"replaced").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&entry).unwrap(), b"replaced");
+    row(&runtime, &handle.id.0, "running").await;
+    runtime.stop_capsule_by_id(&handle.id.0).await.unwrap();
+}
+
+/// Home admits the messaging interface, and the worker does not provide it
+/// yet. The launch is refused with its name, and no process starts.
+#[tokio::test]
+async fn an_app_that_needs_an_interface_the_worker_lacks_is_refused_by_name() {
+    let name = "elastos:messaging/inbox@0.1.0";
+    let app = wat::parse_str(format!(r#"(component (import "{name}" (instance)))"#)).unwrap();
+    let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let provider = worker_load_home::app_provider(&data);
+    let mut manifest: CapsuleManifest =
+        serde_json::from_str(&tests::component_manifest_json("mail")).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let error = provider.load_admitted(app, manifest).await.unwrap_err();
+    assert!(error.to_string().contains(name), "{error}");
+}

@@ -67,6 +67,124 @@ fn folder(home: &Path, manifest: &str) -> std::path::PathBuf {
     folder
 }
 
+#[cfg(unix)]
+const WORKER: &str = "elastos-component-worker";
+
+/// The app worker of this checkout. A server-only test run builds it here.
+#[cfg(unix)]
+fn worker_binary() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| {
+        // The server's own tests build another worker to the same path.
+        let lock = std::env::current_exe().unwrap();
+        let lock = fs::File::create(lock.with_file_name("worker-build.lock")).unwrap();
+        lock.lock().unwrap();
+        let built = Command::new(env!("CARGO"))
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .args(["build", "--locked", "--offline", "-p", WORKER])
+            .arg("--message-format=json")
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", text(&built));
+        let path = String::from_utf8(built.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|row| row["executable"].as_str().map(str::to_owned))
+            .unwrap();
+        fs::read(path).unwrap()
+    })
+}
+
+/// Install the app worker as setup does. `signed` adds this Home's signed
+/// release, which names the worker's digest. A dev_mode Home has none.
+#[cfg(unix)]
+fn install_worker(data: &Path, signed: bool) {
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    use elastos_server::crypto::{domain_separated_sign, encode_signing_key_did};
+    use std::os::unix::fs::PermissionsExt;
+
+    let worker = data.join("bin").join(WORKER);
+    fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    fs::write(&worker, worker_binary()).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    if !signed {
+        return;
+    }
+    let template = include_str!("../../../../components.json");
+    let mut row: serde_json::Value = serde_json::from_str(template).unwrap();
+    let mut row = row["external"][WORKER].take();
+    let platform = elastos_server::setup::detect_platform();
+    let mut info = row["platforms"][&platform].take();
+    info["checksum"] = serde_json::json!(format!("sha256:{:x}", Sha256::digest(worker_binary())));
+    info["size"] = serde_json::json!(worker_binary().len());
+    row["platforms"] = serde_json::json!({(platform): info});
+    let components = serde_json::to_vec(&serde_json::json!({
+        "external": {(WORKER): row}, "capsules": {}, "profiles": {}
+    }))
+    .unwrap();
+    fs::write(data.join("components.json"), &components).unwrap();
+
+    let key = SigningKey::from_bytes(&[0x71; 32]);
+    let cid = |bytes: &[u8]| {
+        let hash = cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap();
+        cid::Cid::new_v1(0x55, hash).to_string()
+    };
+    let named = |bytes: &[u8]| {
+        serde_json::json!({"cid": cid(bytes), "sha256": hex::encode(Sha256::digest(bytes)),
+            "size": bytes.len()})
+    };
+    let sign = |payload: serde_json::Value, domain: &str| {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let (signature, signer_did) = domain_separated_sign(&key, domain, &bytes);
+        serde_json::to_vec(&serde_json::json!({
+            "payload": payload, "signature": signature, "signer_did": signer_did
+        }))
+        .unwrap()
+    };
+    let runtime = data.join("installed-runtime");
+    fs::write(&runtime, b"installed runtime").unwrap();
+    let release = sign(
+        serde_json::json!({"schema": "elastos.release/v1", "version": "0.7.0",
+            "channel": "stable", "platforms": {
+            (elastos_server::update::detect_release_platform()): {
+                "binary": named(b"installed runtime"), "components": named(&components)}}}),
+        "elastos.release.v1",
+    );
+    let head = sign(
+        serde_json::json!({"schema": "elastos.release.head/v1", "version": "0.7.0",
+            "channel": "stable", "latest_release_cid": cid(&release),
+            "release_sha256": hex::encode(Sha256::digest(&release))}),
+        "elastos.release.head.v1",
+    );
+    fs::create_dir_all(publisher_release_head_path(data).parent().unwrap()).unwrap();
+    fs::write(publisher_release_head_path(data), &head).unwrap();
+    fs::write(publisher_release_manifest_path(data), &release).unwrap();
+    let sources = serde_json::json!({"schema": "elastos.trusted-sources/v1",
+        "default_source": "fixture", "sources": [{"name": "fixture",
+        "publisher_dids": [encode_signing_key_did(&key)], "channel": "stable",
+        "installed_version": "0.7.0", "install_path": runtime, "head_cid": cid(&head)}]});
+    fs::write(data.join("sources.json"), sources.to_string()).unwrap();
+}
+
+/// No installed worker, no run. The program has no other way to run an app.
+#[cfg(unix)]
+#[test]
+fn a_home_without_the_app_worker_refuses_the_run() {
+    let key = SigningKey::from_bytes(&[93; 32]);
+    let (home, data_dir) = trusted_home(&key);
+    let bundle = bundle_named(home.path(), "alone", &manifest_named("alone", None));
+    let staged = stage_signed(home.path(), &bundle, &key);
+    let cid = staged["cid"].as_str().unwrap();
+    assert_ran(home.path(), cid, "alone");
+    fs::remove_file(data_dir.join("bin").join(WORKER)).unwrap();
+    let refused = command(home.path(), &["run", "--bundle", cid]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let refusal = text(&refused);
+    assert!(refusal.contains("app_worker_unavailable"), "{refusal}");
+    assert!(refusal.contains("is not installed"), "{refusal}");
+}
+
 #[test]
 fn documented_stage_then_run_and_explicit_development_commands() {
     // Read at run time: Rust sources outside lab/ must not embed notes (scripts/ci-installed-app-paths-test.py).
@@ -117,6 +235,8 @@ fn documented_stage_then_run_and_explicit_development_commands() {
         .unwrap()
         .write_all(format!("trusted_keys = [\"{key_hex}\"]\n").as_bytes())
         .unwrap();
+    #[cfg(unix)]
+    install_worker(Path::new(config_path).parent().unwrap(), true);
 
     let path = bundle_folder.to_str().unwrap();
     let missing = command(signed_home.path(), &["run", path]);
@@ -164,8 +284,7 @@ fn documented_stage_then_run_and_explicit_development_commands() {
     );
     assert!(staged.status.success(), "{}", text(&staged));
     let run = command(signed_home.path(), &["run", path]);
-    assert!(run.status.success(), "{}", text(&run));
-    assert!(text(&run).contains("Component capsule 'cli-component' exited"));
+    assert_ran_or_refused(&run, "Component capsule 'cli-component' exited");
 
     let dev_home = tempfile::tempdir().unwrap();
     assert_isolated_home(dev_home.path());
@@ -196,9 +315,22 @@ fn documented_stage_then_run_and_explicit_development_commands() {
     let config_path = configured.trim().strip_prefix("Set dev_mode in ").unwrap();
     let data_dir = Path::new(config_path).parent().unwrap();
     live_operator_coords(data_dir);
+    #[cfg(unix)]
+    install_worker(data_dir, false);
     let run = command(dev_home.path(), &dev_run);
-    assert!(run.status.success(), "{}", text(&run));
-    assert!(text(&run).contains("Development Component capsule 'cli-component' exited"));
+    assert_ran_or_refused(&run, "Development Component capsule 'cli-component' exited");
+}
+
+/// An app runs only in its own process. Windows has none yet, so there every
+/// run is refused with that reason.
+fn assert_ran_or_refused(run: &Output, exited: &str) {
+    assert_eq!(run.status.success(), cfg!(unix), "{}", text(run));
+    let expected = if cfg!(unix) {
+        exited
+    } else {
+        "app_worker_unavailable"
+    };
+    assert!(text(run).contains(expected), "{}", text(run));
 }
 
 /// Operator coordinates the CLI accepts as live: a loopback health answer and
@@ -263,6 +395,7 @@ fn trusted_home(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
         .write_all(format!("trusted_keys = [\"{key_hex}\"]\n").as_bytes())
         .unwrap();
     let data_dir = Path::new(&config_path).parent().unwrap().to_path_buf();
+    install_worker(&data_dir, true);
     (home, data_dir)
 }
 

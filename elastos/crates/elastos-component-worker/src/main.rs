@@ -42,7 +42,7 @@ pub fn main() -> std::io::Result<()> {
         return Err(error);
     }
     load::set_stdin_nonblocking()?;
-    let mut output = std::io::stdout().lock();
+    let mut output = std::io::stdout();
     output.write_all(b"{\"ready\":true}\n")?;
     output.flush()?;
     load::serve(input, output)

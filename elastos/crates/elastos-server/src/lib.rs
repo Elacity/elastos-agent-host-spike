@@ -178,6 +178,17 @@ pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
+#[cfg(unix)]
+pub mod worker_load_home;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod worker_load_installed_tests;
+#[cfg(unix)]
+mod worker_resident;
 
 pub mod provider_claims;
 

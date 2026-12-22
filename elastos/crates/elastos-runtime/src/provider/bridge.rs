@@ -611,6 +611,13 @@ impl Confined {
                 reader: Box::new(tokio::io::empty()),
             },
         );
+        #[cfg(feature = "test-hooks")]
+        if let Some(child) = bridge.fork.get_mut() {
+            WORKER_TRANSFERS
+                .lock()
+                .unwrap()
+                .push(child.pid().get() as u32);
+        }
         Ok(WorkerChannel {
             io,
             input_closed: false,
@@ -642,6 +649,24 @@ pub struct WorkerChannel {
     io: ProviderIo,
     input_closed: bool,
     _owner: ProviderBridge,
+}
+
+// Transfer runs on the blocking pool. The isolated test reads from its executor.
+#[cfg(feature = "test-hooks")]
+static WORKER_TRANSFERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "test-hooks")]
+pub fn take_worker_transfers() -> Vec<u32> {
+    std::mem::take(&mut *WORKER_TRANSFERS.lock().unwrap())
+}
+
+impl WorkerChannel {
+    /// Keep both pipes open until the reaper confirms the signal on the exit watch.
+    pub fn signal_kill(&mut self) {
+        if let Some(child) = self._owner.fork.get_mut() {
+            child.signal_kill();
+        }
+    }
 }
 
 impl tokio::io::AsyncRead for WorkerChannel {

@@ -20,6 +20,7 @@
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use elastos_common::worker_load::app::serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use PresentError::Invalid;
 
@@ -29,7 +30,8 @@ pub use elastos_frame_rules::{
 };
 use elastos_frame_rules::{MAX_COLUMNS, MAX_OPTIONS, MAX_ROWS};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Span {
     Plain(String),
     Strong(String),
@@ -37,13 +39,15 @@ pub enum Span {
     Code(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Item {
     Spans(Vec<Span>),
     Blocks(Vec<Block>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Choice {
     Toggle(bool),
     Select {
@@ -73,14 +77,16 @@ pub enum InputKind {
     Change,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub struct FrameControl {
     pub action: String,
     pub grant: Option<String>,
     pub disabled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub struct Tab {
     pub spans: Vec<Span>,
     pub content: Vec<Span>,
@@ -96,7 +102,8 @@ pub enum ControlKind<'a> {
     Change(&'a Choice),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Block {
     Heading {
         level: u8,

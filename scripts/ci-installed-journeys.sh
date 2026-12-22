@@ -78,6 +78,13 @@ PYDOCS
         python3 scripts/perf-gate.py "$CI_HOME" "$DATA" "$EVIDENCE/performance" \
             --helper "${CARGO_TARGET_DIR:-elastos/target}/release/elastos-component-worker"
         ;;
+    app-worker)
+        # Install, spoil and restore the worker with the built programs. Then,
+        # in Homes of their own, the installed programs run apps: every app
+        # process is the key-free worker, and no worker means no app.
+        python3 scripts/component-worker-install-smoke.py -v
+        ELASTOS_ACCEPTANCE_BIN="$DATA/bin" python3 scripts/app-worker-acceptance.py -v
+        ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
         ;;
@@ -278,5 +285,5 @@ if spread["status"] == "incomplete" or any(result != "passed" for result in resu
     raise SystemExit("installed journey acceptance is incomplete")
 PY
         ;;
-    *) echo "Usage: $0 prepare|home|home-repeat|documents|performance|model-repair|two-home-messages|summary" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare|home|home-repeat|documents|app-worker|performance|model-repair|two-home-messages|summary" >&2; exit 2 ;;
 esac
