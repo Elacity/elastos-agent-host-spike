@@ -30,14 +30,18 @@ to the launch path. The following launch sites are in
 - Wallet and DID use confined starts (`server_infra.rs:525,1542`). macOS uses
   Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
   (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1522`).
-- The localhost, object and chain providers use path allow-lists
-  (`server_infra.rs:584,916,1409,1828,2161`).
+- The localhost, object and chain providers run in the same kind of box, with
+  path allow-lists (`server_infra.rs:584,916,1409,1828,2161`).
 - Runtime confines the model provider (`server_infra.rs:1998,2012`) and starts
   `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585`).
   Both use Seatbelt on macOS and Landlock and seccomp on Linux.
-- Other paths, including the block graph and WebSpace providers
-  (`server_infra.rs:1786,1878`), still use ordinary host processes. See the
+- Other paths, including the block graph, IPFS and WebSpace providers
+  (`server_infra.rs:1786,1878`), still use ordinary host processes with the
+  Runtime user's rights. So does the trusted shell helper. See the
   [isolation boundary](../SECURITY.md#current-isolation-and-target-boundary).
+
+Each box holds only the rights compiled into the signed Runtime. Boxes exist on
+macOS and on Linux x86-64 and ARM64.
 
 The web Terminal starts disabled. It requires host developer mode and closed
 guest registration. An enabled Terminal runs commands with the host user's

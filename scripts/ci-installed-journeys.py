@@ -3,7 +3,7 @@
 import argparse
 import base64
 import errno
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import importlib.util
 import hashlib
 import itertools
@@ -28,6 +28,7 @@ from typing import NamedTuple
 
 TIMING = runpy.run_path(str(Path(__file__).with_name("ci-installed-model-timing.py")))
 UPSTREAM = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.py")))
+BOX = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py")))
 DISK_RESERVE_BYTES = 2 * 1024 ** 3
 
 
@@ -1118,6 +1119,19 @@ def engine_paths(data):
     return platform, component, info, bundle
 
 
+def greeting_log(log, destination):
+    """The log up to the second prompt: the timing evidence is the greeting's alone."""
+    lines, started = [], 0
+    for line in log.read_text(errors="replace").splitlines(keepends=True):
+        started += "local timing stage=run_started " in line
+        if started > 1:
+            break
+        lines.append(line)
+    destination.write_text("".join(lines))
+    destination.chmod(0o600)
+    return destination
+
+
 def is_installed_native(path, data):
     return any(path.is_relative_to(data / name) for name in ("bin", "libexec"))
 
@@ -1706,6 +1720,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     finite = None
     repair_runtime = None
     log = None
+    box = None
     try:
         if repair:
             repair_runtime = RepairRuntime(home, data, f"127.0.0.1:{number}", environment,
@@ -1737,8 +1752,20 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             command += ["--model-repair", str(repair_runtime.control)]
         if model:
             observer = TIMING["ModelTimingObserver"](child, data, started)
+            # The engine and provider that answer this journey's prompt are checked
+            # from outside. The finite unit is not this process's descendant, so the
+            # kernel lets the harness ask its engine, not its provider, for a call.
+            # The 1 GiB journey proves that no engine starts, so there is no box to read.
+            ui_environment = environment
+            if memory_gib != 1:
+                done = home / "engine-box.done"
+                box = BOX["BoxObserver"](child, data, record["installed_engine"]["executable_sha256"].removeprefix("sha256:"),
+                                         provider_sha, roles=(BOX["ENGINE"],) if finite else (BOX["ENGINE"], BOX["PROVIDER"]),
+                                         done=done)
+                if not finite and not repair:
+                    ui_environment = dict(environment, CI_ENGINE_BOX_DONE=str(done))
             try:
-                with observer:
+                with observer, box or nullcontext():
                     if finite:
                         browser_owner = subprocess.Popen(command, env=environment)
                         finite.outside.append(browser_owner.pid)
@@ -1758,9 +1785,14 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                                     browser_owner.wait(timeout=5)
                             finite.outside.remove(browser_owner.pid)
                     else:
-                        subprocess.run(command, env=environment, check=True)
+                        subprocess.run(command, env=ui_environment, check=True)
             finally:
                 record["model_timing"] = observer.receipt()
+                if box:
+                    record["engine_box"] = box.result()
+                    record["results"]["engine_box"] = record["engine_box"]["status"]
+                else:
+                    record["engine_box"] = {"status": "not_applicable", "reason": "this journey proves that no engine starts"}
         else:
             subprocess.run([*command, "--home-only"], env=environment, check=True)
         ui = json.loads((evidence / "home-journey.json").read_text())
@@ -1812,12 +1844,19 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                 log.close()
             if model:
                 timing = record.setdefault("model_timing", {})
-                timing["provider_stages"] = TIMING["stage_timings"](home / "journey-runtime.private.log")
-                timing["acknowledgements"] = TIMING["acknowledgement_timings"](home / "journey-runtime.private.log")
+                timing_log = home / "journey-runtime.private.log"
+                if box and not finite and not repair:
+                    timing_log = greeting_log(timing_log, home / "journey-greeting.private.log")
+                timing["provider_stages"] = TIMING["stage_timings"](timing_log)
+                timing["acknowledgements"] = TIMING["acknowledgement_timings"](timing_log)
                 timing["durations"] = (TIMING["run_metrics"](timing["provider_stages"], timing["acknowledgements"])
                                        if sys.platform == "darwin" else
                                        {"status": "unavailable_with_confined_provider_stderr"})
                 record["results"]["model_timing_observer"] = "passed" if timing.get("observer_complete") is True else "failed"
+        # A reading that failed keeps its own reason.
+        if box and not finite and not repair and record["engine_box"]["status"] == "passed" and not box.cleared():
+            record["results"]["engine_box"] = "failed"
+            record["engine_box"].update(status="failed", reason="Home left an engine folder or private copy after it stopped")
         if holder:
             record["process_cleanup"]["holder"] = holder_cleanup
             if holder_cleanup["status"] != "passed":
@@ -1851,6 +1890,8 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
         raise RuntimeError("installed Get did not prove Carrier-only package delivery")
     if model and record["results"]["model_timing_observer"] != "passed":
         raise RuntimeError("installed timing observer did not stop")
+    if model and memory_gib != 1 and record["results"].get("engine_box") != "passed":
+        raise RuntimeError("installed engine box proof is incomplete: " + record["engine_box"].get("reason", "no result"))
     if memory_gib and not finite_receipt_valid(record, memory_gib):
         raise RuntimeError("installed finite-memory journey proof is incomplete")
     if repair and any(record["results"].get(name) != "passed" for name in ("model_stop_get_different", "model_interrupted_get_retry", "model_remaining_fetch")):

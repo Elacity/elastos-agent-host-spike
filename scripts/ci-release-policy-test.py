@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check CI release/cache decisions without builds, Docker, or publication."""
+import contextlib
 import base64
 import errno
 from datetime import date
@@ -73,6 +74,10 @@ INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-ho
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
 POST_MERGE_JOBS = {"source-home-macos"}
+# The static engine box also runs on a manual run, so a branch can be proved before it merges.
+STATIC_BOX_JOBS = {"engine-box-static"}
+STATIC_BOX_GUARD = ("${{ github.event_name == 'push' || github.event_name == 'schedule' || "
+                    "github.event_name == 'workflow_dispatch' }}")
 # Jobs that run only on a pull request.
 PR_ONLY_JOBS = {"pr-substance"}
 POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'schedule' }}"
@@ -82,7 +87,8 @@ REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", 
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
-                  "cc2-macos-paths", "cc2-repro-macos")
+                  "cc2-macos-paths", "cc2-repro-macos",
+                  "engine-box-static")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -1874,7 +1880,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertTrue(upstream_assets_run(SOURCE, context, ""), job)
             elif job in INSTALLED_APP_JOBS:
                 self.assertTrue(installed_app_runs(SOURCE, job, context, ""), job)
-            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS:
+            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS | STATIC_BOX_JOBS:
                 self.assertFalse(evaluate(guard[1], context), job)
             elif guard:
                 self.assertTrue(evaluate(guard[1], context), job)
@@ -1906,6 +1912,8 @@ class ReleasePolicyTests(unittest.TestCase):
         only_spark = "${{ " + SPARK_SKIP + " }}"
         for job in POST_MERGE_JOBS:
             self.assertEqual(job_level_if(job), POST_MERGE_GUARD, job)
+        for job in STATIC_BOX_JOBS:
+            self.assertEqual(job_level_if(job), STATIC_BOX_GUARD, job)
         for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets", "cc2-repro-macos"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), only_spark, job)
         for job in INSTALLED_APP_JOBS:
@@ -1949,6 +1957,11 @@ class ReleasePolicyTests(unittest.TestCase):
             for context in (spike_push, nightly, develop, side_push, tag):
                 self.assertTrue(job_runs(job, context), (job, context["github.event_name"], context["github.ref"]))
             for context in (spark, nested, ordinary, batch, bare, sparked, merge, manual):
+                self.assertFalse(job_runs(job, context), (job, context["github.event_name"], context["github.head_ref"]))
+        for job in STATIC_BOX_JOBS:
+            for context in (spike_push, nightly, develop, side_push, tag, manual):
+                self.assertTrue(job_runs(job, context), (job, context["github.event_name"], context["github.ref"]))
+            for context in (spark, nested, ordinary, batch, bare, sparked, merge):
                 self.assertFalse(job_runs(job, context), (job, context["github.event_name"], context["github.head_ref"]))
         for job in always:
             self.assertFalse(job_runs(job, spark), job)
@@ -3307,6 +3320,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "update-hop-linux-arm64": ("update-hop-linux-arm64", "ubuntu-22.04-arm"),
             "musl-check-linux": ("musl-check-linux", "ubuntu-24.04"),
             "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
+            "engine-box-static": ("engine-box-static (${{ matrix.target }})", "${{ matrix.os }}"),
             # Anders decides whether this becomes a required check (#311 D2).
             "cargo-audit": ("cargo-audit", "ubuntu-24.04"),
             "lab-gates": ("lab-gates", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
@@ -3378,11 +3392,12 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
             "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
+            "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
@@ -3439,7 +3454,7 @@ class ReleasePolicyTests(unittest.TestCase):
         cc2 is the cc2-macos-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
-               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT")}
+               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "STATIC_BOX_EVENT", "PULL_REQUEST", "CUSTODY_EVENT")}
         needs = {job: {"result": "success", "outputs": {}} for job in REQUIRED_NEEDS}
         needs["release-upstream-paths"]["outputs"]["run"] = upstream
         if installed is not None:
@@ -3602,6 +3617,13 @@ class ReleasePolicyTests(unittest.TestCase):
                                                **{job: "skipped" for job in FULL_PROOF_JOBS | {"lint", "lab-standin"}}}, "false", 1),
             ("a full proof skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos": "skipped"}, "false", 1),
             ("macOS skipped after merge", push, {**mac, **assets}, "false", 1),
+            ("static engine box skipped on a PR", pr, {**mac, **assets, "engine-box-static": "skipped"}, "false", 0),
+            ("static engine box skipped after merge", push,
+             {**assets, "pr-substance": "skipped", "engine-box-static": "skipped"}, "false", 1),
+            ("static engine box skipped on a manual run", event_context("workflow_dispatch", "refs/heads/v-work"),
+             {**mac, **assets, "pr-substance": "skipped", "engine-box-static": "skipped"}, "false", 1),
+            ("manual run with the static engine box", event_context("workflow_dispatch", "refs/heads/v-work"),
+             {**mac, **assets, "pr-substance": "skipped"}, "false", 0),
             ("upstream assets skipped though their inputs changed", pr, {**mac, **assets}, "true", 1),
             ("a cancelled job", pr, {**mac, **assets, "lint": "cancelled"}, "false", 1),
             ("custody skipped on a PR", pr, {**mac, **assets, "custody-harness-smoke": "skipped"}, "false", 1),
@@ -4681,15 +4703,19 @@ class InstalledJourneyTests(unittest.TestCase):
             (blocks / key[-3:-1] / f"{key}.data").write_bytes(b"package root")
 
     def execute(self, home, data, evidence, available=20 * 1024 ** 3, carrier=False, consumer_holds_root=False, memory_gib=0,
-                finite=None):
+                finite=None, box="passed", cleared=True, exited=None):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         child = mock.Mock(pid=12345)
-        child.poll.return_value = None
+        child.failure = None
+        child.poll.return_value = exited
         response = mock.MagicMock()
         response.__enter__.return_value.status = 200
         self.holder = mock.Mock(return_value=(mock.Mock(pid=23456), {"holder_did": "did:key:holder"}))
         self.finite = finite or mock.Mock()
         self.sign = mock.Mock()
+        self.box = mock.MagicMock()
+        self.box.return_value.result.return_value = {"status": box, **({} if box == "passed" else {"reason": "open box"})}
+        self.box.return_value.cleared.return_value = cleared
 
         def node_journey(*args, **kwargs):
             if args[0][1] == "scripts/ci-model-package.mjs":
@@ -4719,6 +4745,7 @@ class InstalledJourneyTests(unittest.TestCase):
                     "process_rows": lambda: {},
                     "cleanup_runtime": lambda *_, **__: {"status": "passed", "before": {}, "after": {}},
                     "start_holder": self.holder, "FiniteRuntime": self.finite,
+                    "BOX": {**journey["BOX"], "BoxObserver": self.box},
                     "sign_fixture_install": self.sign, "free_port": lambda *_: 14321}):
             try:
                 journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
@@ -4820,6 +4847,58 @@ class InstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(record["installed_model_provider_sha256"],
                                  hashlib.sha256((data / "bin/model-provider").read_bytes()).hexdigest())
                 self.assertNotIn("carrier_get", record["results"])
+
+    def test_journey_fails_without_a_closed_engine_box_or_a_clean_stop(self):
+        for box, cleared, reason in (("failed", True, "open box"), ("failed", False, "open box"),
+                                     ("passed", False, "Home left an engine folder or private copy after it stopped")):
+            with self.subTest(box=box, cleared=cleared), tempfile.TemporaryDirectory() as temp:
+                home, data, evidence, _ = self.fixture(Path(temp), "linux")
+                with self.assertRaisesRegex(RuntimeError, "engine box proof is incomplete"):
+                    self.execute(home, data, evidence, box=box, cleared=cleared)
+                record = json.loads((evidence / "installed-journeys.json").read_text())
+                self.assertEqual((record["results"]["engine_box"], record["engine_box"]["reason"]), ("failed", reason))
+
+    def test_only_the_ordinary_journey_is_told_to_send_longer_prompts(self):
+        for memory_gib in (0, 1):
+            with self.subTest(memory_gib=memory_gib), tempfile.TemporaryDirectory() as temp:
+                home, data, evidence, _ = self.fixture(Path(temp), "linux")
+                (home / "journey-runtime.private.log").write_text("")
+                owner = mock.Mock(outside=[], error=None, failure=None, known={}, control=home / "finite-control")
+                owner.start.return_value = mock.Mock(pid=12345, failure=None, poll=mock.Mock(return_value=None))
+                owner.finish.return_value = {"status": "passed"}
+                # The 1 GiB unit and its browser are stand-ins. That browser has already
+                # ended: the journey waits for it for as long as it runs.
+                with contextlib.suppress(RuntimeError):
+                    self.execute(home, data, evidence, memory_gib=memory_gib, finite=mock.Mock(return_value=owner),
+                                 exited=1 if memory_gib else None)
+                record = json.loads((evidence / "installed-journeys.json").read_text())
+                if memory_gib == 1:
+                    # No engine may start there, so a missing box is not a failure.
+                    self.box.assert_not_called()
+                    self.assertEqual(record["engine_box"]["status"], "not_applicable")
+                    self.assertNotIn("engine_box", record["results"])
+                else:
+                    done = self.box.call_args.kwargs["done"]
+                    self.assertEqual(self.node.call_args.kwargs["env"]["CI_ENGINE_BOX_DONE"], str(done))
+                    self.assertNotIn("CI_ENGINE_BOX_DONE", self.gateway.call_args.kwargs["env"])
+
+    def test_timing_evidence_is_the_greetings_alone(self):
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        line = "[model-provider] local timing stage={} elapsed_ms={}\n"
+        first = line.format("run_started", 1) + "other\n" + line.format("terminal_applied", 9)
+        with tempfile.TemporaryDirectory() as temp:
+            log, copy = Path(temp) / "log", Path(temp) / "copy"
+            for more in ("", line.format("run_started", 2) + line.format("terminal_applied", 8)):
+                log.write_text(first + more)
+                self.assertEqual(journey["greeting_log"](log, copy).read_text(), first)
+                self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+
+    def test_a_runtime_that_never_starts_keeps_its_own_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, data, evidence, _ = self.fixture(Path(temp), "linux")
+            with self.assertRaisesRegex(AssertionError, "did not become healthy"):
+                self.execute(home, data, evidence, exited=1)
+            self.box.assert_not_called()
 
     def test_carrier_get_places_the_package_only_on_a_separate_holder_home(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -5325,7 +5404,7 @@ class ModelRepairJourneyTests(unittest.TestCase):
     def test_model_repair_summary_requires_current_receipt_and_every_journey_result(self):
         names = ("model_stop_get_different", "model_interrupted_get_retry", "model_remaining_fetch")
         core = ("home_screenshots", "model_package_admission", "carrier_get", "installed_runtime_reply",
-                "model_timing_observer", "process_cleanup", "disk_reserve")
+                "engine_box", "model_timing_observer", "process_cleanup", "disk_reserve")
         failures = (None, "missing", "failed_result", "candidate", "source_tree", "installed_runtime_sha256",
                     "installed_model_provider_sha256", "source_components_sha256", "installed_engine", *names, *core)
         for failure in failures:
@@ -7598,7 +7677,7 @@ class InstalledModelTimingTests(unittest.TestCase):
                               "source_components_sha256": journey["digest"](data / "components.json")}
                 row = {**identities, "candidate": "c" * 40, "source_tree": "d" * 40, "installed_engine": journey["engine_receipt"](data),
                        "installed_runtime_sha256": hashlib.sha256(runtime.read_bytes()).hexdigest(),
-                       "results": {name: "passed" for name in ["home_screenshots", "model_package_admission", "installed_runtime_reply", "model_timing_observer", "process_cleanup", "disk_reserve"]},
+                       "results": {name: "passed" for name in ["home_screenshots", "model_package_admission", "installed_runtime_reply", "engine_box", "model_timing_observer", "process_cleanup", "disk_reserve"]},
                        "model_timing": {"durations": self.timing["run_metrics"](*self.timing_fixture())}}
                 for index in range(1, 4):
                     if failure == "missing" and index == 3:
@@ -7656,7 +7735,7 @@ class InstalledModelTimingTests(unittest.TestCase):
                               "installed_model_provider_sha256": journey["digest"](data / "bin/model-provider"),
                               "source_components_sha256": journey["digest"](data / "components.json")}
                 results = {name: "passed" for name in ("home_screenshots", "model_package_admission", "installed_runtime_reply",
-                                                       "model_timing_observer", "process_cleanup", "disk_reserve")}
+                                                       "engine_box", "model_timing_observer", "process_cleanup", "disk_reserve")}
                 if carrier_get:
                     results["carrier_get"] = carrier_get
                 (root / "installed-journeys.json").write_text(json.dumps({
@@ -7790,6 +7869,7 @@ SOURCE_HOME_JOURNEY_SHARDS = {
     "installed Documents typed frame and removed web paths": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
+    "local AI engine box on an installed Home": "core",
     "installed Marketplace Get and Assistant reply": "core",
     "installed model Stop, switch and interrupted Get recovery": "core",
     "installed two-Home Community and direct messages": "two-home",
@@ -7805,6 +7885,7 @@ MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
 ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
                      "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+                     "local AI engine box on an installed Home",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
 SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
 QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")

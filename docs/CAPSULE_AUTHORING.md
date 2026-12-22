@@ -35,8 +35,12 @@ reach those apps' authority. The target limits Home to delegation and gives each
 app a separate, revocable capability. The WASM Component authoring path runs in
 Wasmtime with memory and fuel limits and Runtime Bus hostcalls.
 
-Providers run as native operating-system processes with the Runtime user's
-rights. Only the model provider is partly confined. The trusted shell helper
+Providers run as native operating-system processes under the Runtime user's
+account. On macOS, and on Linux x86_64 and aarch64, Runtime starts the
+localhost, object, chain, DID, wallet and model providers and the local AI
+engine inside an operating-system box. Each box holds only the rights compiled
+into the signed Runtime. The other native providers, such as IPFS and WebSpace,
+still have the Runtime user's rights. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.

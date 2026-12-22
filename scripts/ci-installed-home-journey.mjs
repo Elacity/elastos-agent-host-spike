@@ -2,11 +2,11 @@
 import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { appendFileSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
 import { assertJourneyEqual, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
-import { stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
+import { promptUntilBoxObserved, stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
 import { openAssistantFromMarketplace, openInstalledApp, openInstalledAssistant, readyInstalledDesktop, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome } from "./ci-installed-home-navigation.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
 const { chromium } = withBrowserLaunchRecovery(require("playwright"));
@@ -635,10 +635,33 @@ try {
     assert.equal((await phoneReply.innerText()).trim(), text);
     await page.screenshot({ path: join(evidence, "assistant-reply-phone.png"), fullPage: true });
     subcheck = null;
+    // The other journeys send long prompts of their own.
+    const boxDone = mode ? "" : process.env.CI_ENGINE_BOX_DONE ?? "";
+    let observationTurns = 0;
+    if (boxDone) {
+      stage = "engine_box_observation";
+      let desktop = false;
+      observationTurns = await promptUntilBoxObserved({
+        done: () => existsSync(boxDone),
+        wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
+        sendLongPrompt: async () => {
+          if (!desktop) {
+            await resizeInstalledHome(page, { width: 1440, height: 900 });
+            await reopenInstalledAssistant(page);
+            await assistant.locator("#agent-harness-new-chat").click();
+            await configureTokens(assistant, 1024);
+            desktop = true;
+          }
+          await assistant.locator('#agent-composer-send[data-mode="send"]').waitFor({ state: "visible", timeout: 10000 });
+          return await (await startResourceTurn(assistant, offer,
+            "Write a very long and detailed novel about a lighthouse keeper. Begin with chapter one and keep writing.", 1024)).terminal;
+        },
+      });
+    }
     if (mode === "--resource-lifecycle") await resourceLifecycle(assistant, offer, context);
     if (mode === "--model-repair") await repairJourney(assistant, offer);
     writeFileSync(join(evidence, "home-journey.json"), JSON.stringify({
-      results, disk, reply_characters: text.length, model_cid: cid, offer_id: offer,
+      results, disk, reply_characters: text.length, model_cid: cid, offer_id: offer, observation_turns: observationTurns,
       max_output_tokens: request.input.max_output_tokens, resource_turns: resourceTurns, ...(mode === "--model-repair" ? { model_repair: modelRepair } : {}),
       journey: mode === "--model-repair" ? "Real reply, Stop, Get a different pinned model and reply; interrupted Get, Home restart and retained-prefix Retry"
         : mode === "--resource-lifecycle" ? "Marketplace Get, reply, Busy, Stop, idle closure and crash recovery" : "Marketplace Get to visible Assistant reply",

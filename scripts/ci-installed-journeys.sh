@@ -109,6 +109,17 @@ PYDOCS
             python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE"
         fi
         ;;
+    engine-box)
+        # The source Home's own binaries, engine and model, in a throwaway Home.
+        case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) engine="${ELASTOS_LLAMA_AMD64_BUNDLE:?}" ;;
+            Linux-*) engine="${ELASTOS_LLAMA_ARM64_BUNDLE:?}" ;;
+            *) engine="$(python3 -c 'import json; print(next(r["source"]["checksum"].replace(":", "-") for r in json.load(open("scripts/release-upstream-recipes.json"))["recipes"] if (r["component"], r["platform"]) == ("llama-server", "darwin-arm64")))')"
+               engine="${SETUP_SOURCE_HOME_UPSTREAM_CACHE:-target-build/upstream-cache}/$engine" ;;
+        esac
+        bash scripts/ci-engine-box.sh "$DATA/bin" "$engine" \
+            "$CI_MODEL_INPUTS/SmolLM2-135M-Instruct-Q8_0.gguf" "$EVIDENCE/engine-box"
+        ;;
     home-repeat)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/engine-absent-home" --home-only
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE" --repeat 3
@@ -152,7 +163,7 @@ if not (core or messages_required):
     raise SystemExit("installed journey summary was given no journey to require")
 results = {name: "failed or not run" for name in (
     "home_screenshots", "model_package_admission", *(["carrier_get"] if carrier else []),
-    "installed_runtime_reply", "model_timing_observer", "process_cleanup", "disk_reserve")} if core else {}
+    "installed_runtime_reply", "engine_box", "model_timing_observer", "process_cleanup", "disk_reserve")} if core else {}
 elapsed = 0
 records = []
 paths = sorted(root.glob("run-*/installed-journeys.json")) or [root / "installed-journeys.json"]
@@ -218,7 +229,7 @@ if repair:
     repair_current = (current(repair_record) and engine is not None
                       and repair_record.get("installed_engine") == engine
                       and all(repair_record.get("results", {}).get(name) == "passed" for name in
-                              ("home_screenshots", "model_package_admission", "carrier_get", "installed_runtime_reply",
+                              ("home_screenshots", "model_package_admission", "carrier_get", "installed_runtime_reply", "engine_box",
                                "model_timing_observer", "process_cleanup", "disk_reserve")))
     for name in ("model_stop_get_different", "model_interrupted_get_retry", "model_remaining_fetch"):
         results[name] = ("passed" if repair_current and repair_record.get("results", {}).get(name) == "passed"
@@ -272,5 +283,5 @@ if spread["status"] == "incomplete" or any(result != "passed" for result in resu
     raise SystemExit("installed journey acceptance is incomplete")
 PY
         ;;
-    *) echo "Usage: $0 prepare|home|home-repeat|documents|model-repair|two-home-messages|summary" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare|home|home-repeat|engine-box|documents|model-repair|two-home-messages|summary" >&2; exit 2 ;;
 esac
