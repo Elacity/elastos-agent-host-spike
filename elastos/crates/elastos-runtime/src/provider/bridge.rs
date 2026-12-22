@@ -2913,6 +2913,33 @@ impl ProviderBridge {
     where
         T: Serialize + Send + 'static,
     {
+        self.send_encoded_line(
+            move || {
+                // Serialize first so the op can be named in the trace even when
+                // the request is an untyped JSON value.
+                let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
+                let op = serde_json::from_str::<serde_json::Value>(&json)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("op")
+                            .and_then(|op| op.as_str().map(str::to_string))
+                    })
+                    .unwrap_or_else(|| "?".to_string());
+                Ok((op, json))
+            },
+            dispatch_run,
+            fence,
+        )
+        .await
+    }
+
+    async fn send_encoded_line<B: AsRef<[u8]> + Send + 'static>(
+        &self,
+        encode: impl FnOnce() -> Result<(String, B), BridgeError> + Send + 'static,
+        dispatch_run: Option<String>,
+        fence: Option<super::dispatch::DispatchFence>,
+    ) -> Result<String, BridgeError> {
         let io = Arc::clone(&self.io);
         // Cancellation still detaches the whole write/drain transaction. Carry
         // only its diagnostic context across that task boundary.
@@ -2923,17 +2950,7 @@ impl ProviderBridge {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let bindings = Arc::clone(&self.hosted_run_bindings);
         tokio::spawn(async move {
-            // Serialize first so the op can be named in the trace even when
-            // the request is an untyped JSON value.
-            let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
-            let op = serde_json::from_str::<serde_json::Value>(&json)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("op")
-                        .and_then(|op| op.as_str().map(str::to_string))
-                })
-                .unwrap_or_else(|| "?".to_string());
+            let (op, json) = encode()?;
             let started = std::time::Instant::now();
             // A raw request has no timeout (media preparation and custody
             // rounds legitimately run long) and holds this bridge's I/O
@@ -3008,11 +3025,12 @@ impl ProviderBridge {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
                 io.writer
-                    .write_all(json.as_bytes())
+                    .write_all(json.as_ref())
                     .await
                     .map_err(BridgeError::Io)?;
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
                 io.writer.flush().await.map_err(BridgeError::Io)?;
+                drop(json);
                 drop(dispatch_guard);
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(run_id) = &dispatch_run {
@@ -3352,6 +3370,46 @@ impl CapsuleProvider {
     /// Get a reference to the underlying bridge for raw communication.
     pub fn bridge(&self) -> &Arc<ProviderBridge> {
         &self.bridge
+    }
+
+    /// Send a protected object directly on its confined pipe. The caller
+    /// supplies zeroizing owners for both the key and the encoded line.
+    pub async fn send_protected_object(
+        &self,
+        request: serde_json::Map<String, serde_json::Value>,
+        key: impl std::ops::Deref<Target = [u8; 32]> + Send + 'static,
+        mut line: impl std::ops::DerefMut<Target = Vec<u8>> + AsRef<[u8]> + Send + 'static,
+        fence: Option<super::dispatch::DispatchFence>,
+    ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
+        let encode = move || {
+            let op = request
+                .get("op")
+                .and_then(|op| op.as_str())
+                .unwrap_or("?")
+                .to_owned();
+            line.clear();
+            serde_json::to_writer(&mut *line, &request).map_err(BridgeError::Serde)?;
+            // Append the key last. Reserve before writing any secret so a
+            // reallocation cannot leave a partial key in a freed buffer.
+            line.pop();
+            let field = br#""_runtime_object_key":"#;
+            line.reserve(field.len() + 32 * 4 + 3);
+            if !request.is_empty() {
+                line.push(b',');
+            }
+            line.extend_from_slice(field);
+            serde_json::to_writer(&mut *line, &*key).map_err(BridgeError::Serde)?;
+            line.push(b'}');
+            Ok((op, line))
+        };
+        let response = self
+            .bridge
+            .send_encoded_line(encode, None, fence.or_else(super::dispatch::current))
+            .await
+            .map_err(|e| ProviderError::Provider(e.to_string()))?;
+        serde_json::from_str(response.trim())
+            .map_err(|e| ProviderError::Provider(BridgeError::Serde(e).to_string()))
     }
 
     /// Map a ResourceRequest to a ProviderRequest.
@@ -4534,6 +4592,50 @@ mod tests {
         let json = r#"{"status":"error","code":"read_failed","message":"No such file"}"#;
         let resp: ProviderResponse = serde_json::from_str(json).unwrap();
         assert!(matches!(resp, ProviderResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn encoded_line_owner_drops_before_reply_and_on_refusal() {
+        struct Line(Arc<std::sync::atomic::AtomicBool>);
+        impl AsRef<[u8]> for Line {
+            fn as_ref(&self) -> &[u8] {
+                br#"{"op":"read"}"#
+            }
+        }
+        impl Drop for Line {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let (client, peer) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(reader), writer);
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let encode = || {
+            let line = Line(released.clone());
+            move || Ok(("read".to_owned(), line))
+        };
+        let fence = super::super::dispatch::DispatchFence::new(|| Err("expired".into()));
+        let check = async {
+            let result = bridge.send_encoded_line(encode(), None, Some(fence)).await;
+            assert!(
+                matches!(result, Err(BridgeError::DispatchRefused(reason)) if reason == "expired")
+            );
+            assert!(released.swap(false, std::sync::atomic::Ordering::AcqRel));
+            let mut peer = tokio::io::BufReader::new(peer);
+            let reply = async {
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "{\"op\":\"read\"}\n");
+                assert!(released.load(std::sync::atomic::Ordering::Acquire));
+                peer.get_mut().write_all(b"{}\n").await.unwrap();
+            };
+            let (result, ()) = tokio::join!(bridge.send_encoded_line(encode(), None, None), reply);
+            assert_eq!(result.unwrap(), "{}\n");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), check)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

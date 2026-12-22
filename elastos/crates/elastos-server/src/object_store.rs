@@ -425,19 +425,21 @@ impl LibraryContext<'_> {
     pub(crate) fn from_envelope(
         request: &serde_json::Value,
     ) -> anyhow::Result<LibraryContext<'static>> {
-        let mut authority = crate::object_authority::ObjectAuthorityV1::from_request(request)?;
-        if let Some(raw) = request.get("_runtime_object_key") {
-            let key = zeroize::Zeroizing::new(
-                serde::Deserialize::deserialize(raw)
-                    .map_err(|_| anyhow!(PROTECTED_STORE_UNAVAILABLE))?,
-            );
-            authority.content_access(Some(&key))?;
-            authority.bound_key = Some(key);
-        }
         Ok(LibraryContext {
-            authority,
+            authority: crate::object_authority::ObjectAuthorityV1::from_request(request)?,
             store: &ENVELOPE_STORE,
         })
+    }
+
+    pub(crate) fn bind_object_key(
+        mut self,
+        key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    ) -> anyhow::Result<Self> {
+        if let Some(bytes) = key.as_deref() {
+            self.authority.content_access(Some(bytes))?;
+        }
+        self.authority.bound_key = key;
+        Ok(self)
     }
 }
 

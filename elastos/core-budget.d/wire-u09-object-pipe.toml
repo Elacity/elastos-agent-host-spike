@@ -1,0 +1,2 @@
+delta = 51
+reason = "WIRE-U09 sends protected object requests in a zeroizing buffer and releases it after flush while preserving the dispatch fence and reply drain."

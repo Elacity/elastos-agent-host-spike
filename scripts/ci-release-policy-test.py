@@ -7597,6 +7597,7 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
 # with the shard of the sharded job that now runs it. The shared setup steps repeat in
 # every shard; each of these runs in exactly one.
 SOURCE_HOME_JOURNEY_SHARDS = {
+    "installed Home object authority": "core",
     "installed Documents typed frame and removed web paths": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
@@ -7613,7 +7614,7 @@ SOURCE_HOME_SUMMARY = "summarize installed model journey"
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
                         "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
-ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
+ARM_JOURNEY_STEPS = {"installed Home object authority", "installed Documents typed frame and removed web paths",
                      "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
 SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
@@ -7690,6 +7691,27 @@ def run_installed_summary(environment):
 
 class SourceHomeShardTests(unittest.TestCase):
     """The x86 source-home journeys run as parallel shards; their union is the unsharded job."""
+
+    def test_object_authority_runs_with_installed_binaries(self):
+        name = "installed Home object authority"
+        matches = [item for item in steps("source-home-linux") if step_name(item) == name]
+        self.assertEqual(len(matches), 1)
+        step = matches[0]
+        expected = [
+            '(cd elastos && cargo build --locked --offline --release -p elastos-bundle-identity --bin bundle-cid)',
+            'bin="$RUNNER_TEMP/elastos-source-home/.local/share/elastos/bin"',
+            'python3 -B scripts/object-authority-live.py "$bin/elastos" "$bin/object-provider" "$CARGO_TARGET_DIR/release/bundle-cid"',
+        ]
+
+        def check(candidate):
+            self.assertEqual(step_name(candidate), name)
+            self.assertEqual(field(candidate, "timeout-minutes"), "5")
+            self.assertEqual(shell_commands(run_script(candidate)), expected)
+
+        check(step)
+        for token in [name, "timeout-minutes: 5", *" ".join(expected).split()]:
+            with self.subTest(token=token), self.assertRaises(AssertionError):
+                check(step.replace(token, "removed", 1))
 
     def test_each_x86_journey_step_runs_in_exactly_one_shard(self):
         validate_source_home_shards(SOURCE)

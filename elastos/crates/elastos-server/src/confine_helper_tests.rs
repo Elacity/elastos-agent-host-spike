@@ -2948,6 +2948,28 @@ async fn wrapped_home_uses_the_fenced_object_provider() -> anyhow::Result<()> {
     assert_eq!(exchange_ok(bridge, write.clone()).await, locked);
     assert!(!path.try_exists()?);
     HomeKeyVault::unlock_with_kek(&data, phrase())?;
+    // Both an explicit fence and the caller's task-local fence cover the
+    // key-bearing path. Neither refusal may leave a write or a stale reply.
+    for explicit in [true, false] {
+        let fence = elastos_runtime::provider::dispatch::DispatchFence::new(|| {
+            Err("approval expired".into())
+        });
+        let refused = async {
+            if explicit {
+                bridge.send_raw_fenced(&write, Some(fence)).await
+            } else {
+                fence.scope(bridge.send_raw(&write)).await
+            }
+        };
+        let error = tokio::time::timeout(std::time::Duration::from_secs(45), refused)
+            .await?
+            .unwrap_err();
+        assert!(
+            matches!(error, elastos_runtime::provider::ProviderError::Provider(message)
+            if message == "provider dispatch refused: approval expired")
+        );
+        assert!(!path.try_exists()?);
+    }
     let wrote = exchange_ok(bridge, write).await;
     assert_eq!(wrote["status"], "ok", "{wrote}");
     let sealed = std::fs::read(&path)?;

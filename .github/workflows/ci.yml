@@ -1794,6 +1794,15 @@ jobs:
             scripts/installed-provider-verify.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/installed-provider-verify.log"
           python3 scripts/holder-canary-fixture.py sign-install \
             "${SOURCE_HOME}" "${XDG_DATA_HOME}/elastos" "${XDG_DATA_HOME}/elastos/bin/elastos"
+      # Reuse the installed pair and the warm release target. The fixture
+      # bounds its longest child group at 180 s inside this five-minute step.
+      - name: installed Home object authority
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 5
+        run: |
+          (cd elastos && cargo build --locked --offline --release -p elastos-bundle-identity --bin bundle-cid)
+          bin="$RUNNER_TEMP/elastos-source-home/.local/share/elastos/bin"
+          python3 -B scripts/object-authority-live.py "$bin/elastos" "$bin/object-provider" "$CARGO_TARGET_DIR/release/bundle-cid"
       - name: install Playwright system libraries
         if: runner.environment == 'github-hosted'
         timeout-minutes: 13

@@ -12423,7 +12423,7 @@ type ObjectCommitTestHook = Box<dyn FnOnce(&Path)>;
 
 #[cfg(all(test, unix))]
 thread_local! {
-    static OBJECT_COMMIT_TEST_HOOK: std::cell::RefCell<Option<ObjectCommitTestHook>> =
+    pub(crate) static OBJECT_COMMIT_TEST_HOOK: std::cell::RefCell<Option<ObjectCommitTestHook>> =
         const { std::cell::RefCell::new(None) };
 }
 

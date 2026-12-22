@@ -502,11 +502,23 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     let documents = format!("{root}/Documents");
     let uri = format!("{documents}/plain.txt");
     let request = json!({"op":"read", "principal_id":principal, "uri":uri});
-    let (mut wire, _) = object_wire_request(dir.path(), request).unwrap();
-    let protected = LibraryContext::from_envelope(&wire).unwrap();
+    let (wire, dispatch) = object_wire_request(dir.path(), request).unwrap();
+    let protected = LibraryContext::from_envelope(&wire)
+        .unwrap()
+        .bind_object_key(dispatch.key)
+        .unwrap();
     assert!(object_wire_request(dir.path(), wire.clone()).is_err());
-    wire["_runtime_object_key"] = json!(vec![0u8; 32]);
-    assert!(LibraryContext::from_envelope(&wire).is_err());
+    let wrong_key = zeroize::Zeroizing::new([0; 32]);
+    let Err(error) = LibraryContext::from_envelope(&wire)
+        .unwrap()
+        .bind_object_key(Some(wrong_key))
+    else {
+        panic!("wrong key admitted");
+    };
+    assert_eq!(
+        error.to_string(),
+        "protected content requires its matching data key"
+    );
     let path = seed(dir.path(), &uri, b"plain bytes");
     let auth = make_auth_unreadable(dir.path());
     let context = LibraryContext::from_envelope(&envelope_request(
@@ -1640,15 +1652,168 @@ fn envelope_capsule_identity_survives_list_and_stat_without_auth() {
 }
 
 #[test]
+fn object_pipe_separates_only_a_complete_key() {
+    let body = json!({"op":"read", "principal_id":"person:local:ada",
+        "uri":"localhost://Users/ada/Record: 🌱.txt", "nested":{"fields":[{"value":"kept"}]}});
+    let bare = ObjectPipeRequest::parse(body.to_string()).unwrap();
+    assert_eq!(bare.body, body);
+    assert!(bare.key.is_none());
+    let mut request = body.clone();
+    request["_runtime_object_key"] = json!(vec![255u8; 32]);
+    let parsed = ObjectPipeRequest::parse(request.to_string()).unwrap();
+    assert_eq!(parsed.body, body);
+    assert!(parsed.key.as_deref() == Some(&[255; 32]));
+    for invalid in [
+        Value::Null,
+        json!(""),
+        json!(vec![0; 31]),
+        json!(vec![0; 33]),
+        json!(vec![256; 32]),
+    ] {
+        request["_runtime_object_key"] = invalid;
+        let Err(error) = ObjectPipeRequest::parse(request.to_string()) else {
+            panic!("malformed key admitted");
+        };
+        assert_eq!(
+            error,
+            json!({"status":"error","code":"library_error",
+            "message":"protected object content is not available"})
+        );
+    }
+}
+
+#[test]
+fn object_pipe_requires_authority_before_storage() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
+    let uri = format!("{root}/Documents/Record 1.txt");
+    let bare = json!({"op":"write","principal_id":principal,"uri":uri,"data":"bmV3"});
+    let (mut wire, _) = object_wire_request(dir, bare.clone()).unwrap();
+    let before = snapshot(dir);
+    let parse = |request: &Value| ObjectPipeRequest::parse(request.to_string()).unwrap();
+    let send = |request: &Value| handle_object_request(dir, parse(request), true);
+    let refused =
+        |message: &str| json!({"status":"error","code":"library_error","message":message});
+    assert_eq!(
+        send(&bare),
+        refused("object request requires a runtime authority envelope")
+    );
+    assert_eq!(
+        send(&wire),
+        refused("protected object content is not available")
+    );
+    wire["_runtime_object_key"] = json!(vec![0; 32]);
+    assert_eq!(
+        parse(&wire).handle(dir),
+        json!({"status":"error","code":"invalid_request",
+        "message":"Only the object helper accepts a Runtime object key."})
+    );
+    assert_eq!(
+        send(&wire),
+        refused("protected content requires its matching data key")
+    );
+    wire["_runtime_object_authority"]["access"] = json!({"mode":"stored_unprotected"});
+    assert_eq!(
+        send(&wire),
+        refused("stored-unprotected authority received a protected content key")
+    );
+    assert_eq!(snapshot(dir), before);
+}
+
+#[test]
+fn protected_object_request_keeps_key_out_of_json_values() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
+    let uri = format!("{root}/Documents/Record: 🌱.txt");
+    for op in ["read", "write", "stat", "roots"] {
+        let mut request = json!({"op":op,"principal_id":principal});
+        if op != "roots" {
+            request["uri"] = json!(uri);
+        }
+        if op == "write" {
+            request["data"] = json!("bmV3");
+        }
+        let (body, dispatch) = object_wire_request(dir, request)?;
+        assert_eq!(dispatch.key.is_some(), op != "roots");
+        assert!(body.get("_runtime_object_key").is_none(), "{op}");
+        let access = &body["_runtime_object_authority"]["access"];
+        assert_eq!(
+            access["mode"],
+            if op == "roots" {
+                "metadata"
+            } else {
+                "protected"
+            }
+        );
+        assert_eq!(body.get("uri").is_some(), op != "roots");
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_envelope_migration_preserves_original_and_retries() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
+    let uri = format!("{root}/Documents/old note.txt");
+    let (wire, dispatch) =
+        object_wire_request(dir, json!({"op":"read","principal_id":principal,"uri":uri}))?;
+    let context = LibraryContext::from_envelope(&wire)?.bind_object_key(dispatch.key)?;
+    make_auth_unreadable(dir);
+    let bytes = "Original: 🌱".as_bytes();
+    let path = seed(dir, &uri, bytes);
+    let before = snapshot(dir);
+    let target = path.clone();
+    crate::auth::OBJECT_COMMIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |committing| {
+            assert_eq!(committing, target);
+            assert_eq!(std::fs::read(committing).unwrap(), bytes);
+            // The replacement is synced. Lose only the staged inode before rename.
+            let parent = committing.parent().unwrap();
+            let staged = std::fs::read_dir(parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|p| p.extension().is_some_and(|suffix| suffix == "tmp"))
+                .unwrap();
+            let sealed: Value = serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+            assert_eq!(sealed["schema"], "elastos.principal-root.object/v1");
+            std::fs::remove_file(staged).unwrap();
+        }));
+    });
+    let error = context
+        .store
+        .read_file(dir, &context.authority, &uri, &path)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(snapshot(dir), before);
+    assert_eq!(std::fs::read(&path)?, bytes);
+    assert_eq!(
+        decoded(&run(dir, &context, json!({"op":"read","uri":uri}))),
+        bytes
+    );
+    assert_ne!(std::fs::read(&path)?, bytes);
+    assert_eq!(context.read(dir, &uri, &path)?, bytes);
+    Ok(())
+}
+
+#[test]
 fn envelope_migrates_only_bounded_legacy_files_without_auth() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     let principal = "person:local:ada";
     let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
     let uri = format!("{root}/Documents/legacy.txt");
-    let (wire, _) =
+    let (wire, dispatch) =
         object_wire_request(dir, json!({"op":"read","principal_id":principal,"uri":uri}))?;
-    let context = LibraryContext::from_envelope(&wire)?;
+    let context = LibraryContext::from_envelope(&wire)?.bind_object_key(dispatch.key)?;
     make_auth_unreadable(dir);
     let bytes = "Record: 🌱".as_bytes();
     let path = seed(dir, &uri, bytes);

@@ -838,13 +838,16 @@ impl ObjectProviderRequest {
     }
 }
 
+#[cfg(unix)]
+struct ObjectDispatch {
+    key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    lifecycle: Option<crate::host_lock::FileLock>,
+}
+
 /// Build the assertion only after the closed request schema rejects caller
 /// authority. The private pipe receives one root key, never the archive key.
 #[cfg(unix)]
-fn object_wire_request(
-    dir: &Path,
-    mut request: Value,
-) -> anyhow::Result<(Value, Option<crate::host_lock::FileLock>)> {
+fn object_wire_request(dir: &Path, mut request: Value) -> anyhow::Result<(Value, ObjectDispatch)> {
     use crate::auth::principal_root_data_key_from_protection as root_key;
     use crate::auth::reads::{lock_object_lifecycle, object_root};
     let typed = ObjectProviderRequest::deserialize(&request)?.require_helper_operation()?;
@@ -860,11 +863,11 @@ fn object_wire_request(
     } else {
         None
     };
+    let mut key = None;
     let access = if matches!(typed, ObjectProviderRequest::Roots { .. }) {
         json!({"mode":"metadata"})
     } else if let Some(protection) = protection {
-        let key = zeroize::Zeroizing::new(root_key(dir, &protection)?);
-        request["_runtime_object_key"] = json!(*key);
+        key = Some(zeroize::Zeroizing::new(root_key(dir, &protection)?));
         json!({"mode":"protected", "data_key_id":protection.data_key_id})
     } else {
         json!({"mode":"stored_unprotected"})
@@ -873,8 +876,11 @@ fn object_wire_request(
         "schema":"elastos.object-authority/v1", "version":1,
         "principal_id":id, "root":root.localhost_root(), "access":access
     });
-    LibraryContext::from_envelope(&request)?;
-    Ok((request, lifecycle))
+    let context = LibraryContext::from_envelope(&request)?;
+    if let Some(bytes) = key.as_deref() {
+        context.authority.content_access(Some(bytes))?;
+    }
+    Ok((request, ObjectDispatch { key, lifecycle }))
 }
 
 #[cfg(unix)]
@@ -960,12 +966,26 @@ impl Provider for ConfinedObjectProvider {
         .await
         .map_err(|e| ProviderError::Provider(e.to_string()))?;
         match prepared {
-            Ok((wire, lifecycle)) => {
+            Ok((wire, ObjectDispatch { key, lifecycle })) => {
                 let provider = self.provider.clone();
                 Self::exchange(turn, async move {
                     // Own the lock through the reply even on caller disconnect.
                     let _lifecycle = lifecycle;
-                    provider.send_raw_fenced(&wire, fence).await
+                    if let Some(key) = key {
+                        let Value::Object(body) = wire else {
+                            unreachable!("validated object request")
+                        };
+                        provider
+                            .send_protected_object(
+                                body,
+                                key,
+                                zeroize::Zeroizing::new(Vec::new()),
+                                fence,
+                            )
+                            .await
+                    } else {
+                        provider.send_raw_fenced(&wire, fence).await
+                    }
                 })
                 .await
             }
@@ -1109,19 +1129,97 @@ impl Provider for ObjectProvider {
     }
 }
 
-/// Handle one raw object provider request inside an isolated provider process.
-///
-/// The standalone provider owns principal-root object storage and Library event
-/// state. Content publish/unpublish/repair are coordinated by Runtime for now,
-/// because the current stdio provider ABI has no provider-to-provider
-/// invocation channel.
+/// The helper keeps the key out of the operation and its JSON copies.
+pub struct ObjectPipeRequest {
+    body: Value,
+    #[cfg(unix)]
+    key: Option<zeroize::Zeroizing<[u8; 32]>>,
+}
+
+impl ObjectPipeRequest {
+    pub fn parse(line: String) -> Result<Self, Value> {
+        let line = zeroize::Zeroizing::new(line);
+        let invalid = |e: serde_json::Error| provider_error("invalid_request", &e.to_string());
+        #[cfg(unix)]
+        {
+            use serde_json::value::RawValue;
+            // Borrow the array from the zeroizing line. An explicit null is
+            // an invalid key, distinct from an absent field.
+            fn present<'de, D: serde::Deserializer<'de>>(
+                d: D,
+            ) -> Result<Option<&'de RawValue>, D::Error> {
+                <&RawValue>::deserialize(d).map(Some)
+            }
+            #[derive(Deserialize)]
+            struct Fields<'a> {
+                #[serde(
+                    borrow,
+                    default,
+                    rename = "_runtime_object_key",
+                    deserialize_with = "present"
+                )]
+                key: Option<&'a RawValue>,
+                #[serde(flatten)]
+                body: Value,
+            }
+            let Fields { body, key } = serde_json::from_str(&line).map_err(invalid)?;
+            let key = if let Some(raw) = key {
+                let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+                Deserialize::deserialize_in_place(raw, &mut *bytes).map_err(|_| {
+                    provider_error(
+                        "library_error",
+                        crate::object_store::PROTECTED_STORE_UNAVAILABLE,
+                    )
+                })?;
+                Some(bytes)
+            } else {
+                None
+            };
+            Ok(Self { body, key })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {
+            body: serde_json::from_str(&line).map_err(invalid)?,
+        })
+    }
+
+    pub fn body(&self) -> &Value {
+        &self.body
+    }
+
+    pub fn handle(self, data_dir: &Path) -> Value {
+        handle_object_request(data_dir, self, elastos_identity::object_helper_process())
+    }
+}
+
+/// In-process callers supply ordinary operations. Only the pipe parser
+/// can separate a protected key from its request.
 pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> Value {
-    let helper = elastos_identity::object_helper_process();
-    let mut body = request.clone();
+    let request = ObjectPipeRequest {
+        body: request.clone(),
+        #[cfg(unix)]
+        key: None,
+    };
+    request.handle(data_dir)
+}
+
+fn handle_object_request(data_dir: &Path, request: ObjectPipeRequest, helper: bool) -> Value {
+    #[cfg(unix)]
+    if !helper && request.key.is_some() {
+        return provider_error(
+            "invalid_request",
+            "Only the object helper accepts a Runtime object key.",
+        );
+    }
+    let mut body = request.body;
+    #[cfg(unix)]
+    let context = helper.then(|| {
+        LibraryContext::from_envelope(&body)
+            .and_then(|context| context.bind_object_key(request.key))
+    });
     if helper {
         if let Some(fields) = body.as_object_mut() {
             fields.remove("_runtime_object_authority");
-            fields.remove("_runtime_object_key");
         }
     }
     let parsed = match serde_json::from_value::<ObjectProviderRequest>(body) {
@@ -1129,13 +1227,13 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
-    let result = match parsed.require_helper_operation() {
-        Err(error) => Err(error),
+    let result = parsed.require_helper_operation().and_then(|operation| {
         #[cfg(unix)]
-        Ok(operation) if helper => LibraryContext::from_envelope(request)
-            .and_then(|context| handle_library_request_in_context(data_dir, &context, operation)),
-        Ok(request) => handle_library_request(data_dir, request),
-    };
+        if let Some(context) = context {
+            return handle_library_request_in_context(data_dir, &context?, operation);
+        }
+        handle_library_request(data_dir, operation)
+    });
 
     match result {
         Ok(data) => provider_ok(data),

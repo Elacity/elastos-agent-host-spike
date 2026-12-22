@@ -4,6 +4,7 @@
 //! injects the authenticated principal and forwards typed operations to this
 //! provider process.
 
+use elastos_server::library::ObjectPipeRequest;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -21,9 +22,14 @@ impl ObjectProviderProcess {
         Self { data_dir: None }
     }
 
+    #[cfg(test)]
     fn handle(&mut self, request: Value) -> Value {
-        match request.get("op").and_then(Value::as_str) {
-            Some("init") => self.init(request.get("config").cloned().unwrap_or(Value::Null)),
+        self.handle_pipe(ObjectPipeRequest::parse(request.to_string()).unwrap())
+    }
+
+    fn handle_pipe(&mut self, request: ObjectPipeRequest) -> Value {
+        match request.body().get("op").and_then(Value::as_str) {
+            Some("init") => self.init(request.body().get("config").cloned().unwrap_or(Value::Null)),
             Some("shutdown") => response_ok(json!({
                 "provider": PROVIDER_ID,
             })),
@@ -31,7 +37,7 @@ impl ObjectProviderProcess {
                 let Some(data_dir) = &self.data_dir else {
                     return response_error("not_initialized", "object-provider is not initialized");
                 };
-                elastos_server::library::handle_object_provider_raw_request(data_dir, &request)
+                request.handle(data_dir)
             }
             None => response_error("invalid_request", "provider request missing op"),
         }
@@ -162,12 +168,13 @@ fn main() {
             continue;
         }
 
-        let request = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => request,
-            Err(err) => response_error("invalid_request", &err.to_string()),
+        let (response, is_shutdown) = match ObjectPipeRequest::parse(line) {
+            Ok(request) => {
+                let shutdown = request.body().get("op").and_then(Value::as_str) == Some("shutdown");
+                (provider.handle_pipe(request), shutdown)
+            }
+            Err(error) => (error, false),
         };
-        let is_shutdown = request.get("op").and_then(Value::as_str) == Some("shutdown");
-        let response = provider.handle(request);
         // A closed pipe means the Runtime that spawned this capsule is gone.
         // There is nobody left to answer and nothing left to do, so leave the
         // way every other capsule leaves -- quietly. Panicking here prints a
