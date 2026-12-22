@@ -96,7 +96,10 @@ fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
         let mark = match marked {
             Ok(None) => None,
             _ => {
-                if elastos_identity::load_authority_did(data_dir).is_err() {
+                if !matches!(
+                    observe_runtime_device_key_file_identity(data_dir),
+                    Ok(Some(_))
+                ) {
                     anyhow::bail!("This Home's device key cannot be read, so its audit record cannot be checked.");
                 }
                 let mark = load_audit_chain_activation_unlocked(data_dir);

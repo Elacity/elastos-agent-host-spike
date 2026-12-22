@@ -34,9 +34,32 @@ Record the command, expected result, observed result and evidence for each row. 
 
 Keep raw evidence, draft reports and open findings in the [private advisory](https://github.com/elastos/elastos-runtime-ghsa-wgx8-qf6g-cj4h) or its restricted workspace. The human owner decides disputed severity and disclosure timing.
 
+Two entries of `SECURITY.md` may stay open: a Low finding, and the Medium entry `Runtime owns Carrier admission`, which describes a boundary. The person who signs accepts each one by its exact heading.
+
 Rate broad loss of control or key exposure Critical, a material unauthorized effect High, a constrained impact Medium and a minor issue Low. Fix every Critical and High finding. Fix every Medium finding that affects security or changed code. Only Low findings and non-security Medium findings in unchanged code qualify for `AcceptedFollowUp`. Each follow-up needs a human decision and a tracking issue. Record a passing regression test for each fix.
 
 All four families submit independent reports. A family that wrote a fix recuses itself from that surface and records the exclusion. At least two other families must each give the fix a PASS on the final tree. All four cover each surface without a fix author.
+
+## The signed record
+
+The record is one JSON file. `elastos security sign-review` refuses it when a field is missing or unknown.
+
+| Field | Content |
+| --- | --- |
+| `schema` | `elastos.security-audit.record/v1` |
+| `commit` | The reviewed commit, 40 lowercase hex digits. Every report names it. |
+| `surfaces` | The five surfaces: `name`, `files` (each `path` and `sha256`, exactly the files in [the scope](SCOPE.json)) and `fix_author_family` (`null`, or the family that wrote a fix there) |
+| `reviewers` | The four families: `family`, `model`, `verdict` (`PASS`), `authored_exclusion_confirmed` (`true`), `surfaces`, `report_path` and `report_sha256` |
+| `findings` | Each finding: `id`, `severity`, `status` (`Fixed` or `AcceptedFollowUp`), `regression_test`, `tracking_issue`, `security` and `changed_code`. An entry that stays open in `SECURITY.md` uses its heading as `id`. |
+| `human_signoff` | `custodian_did`: the public key of the person who signs |
+
+The person signs on their own computer with their own key, which no AI and no build machine holds:
+
+```sh
+elastos security sign-review review.json --repo . --key my.key --out docs/security-audit/SEC-AUD-record.sig.json
+```
+
+The command first shows the commit, the reports and the findings. It signs after the person types `SIGN`. Anyone can then check the result with `elastos security verify-audit`.
 
 ## Canonical report
 

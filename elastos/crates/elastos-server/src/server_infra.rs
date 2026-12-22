@@ -1614,7 +1614,7 @@ async fn setup_server_infrastructure_impl(
         capability_store.clone(),
         audit_log.clone(),
         metrics.clone(),
-    ));
+    )?);
     let pending_store = Arc::new(capability::pending::PendingRequestStore::new(
         audit_log.clone(),
     ));
@@ -15936,7 +15936,7 @@ fn main() {
                 store,
                 Arc::new(primitives::audit::AuditLog::new()),
                 Arc::new(primitives::metrics::MetricsManager::new()),
-            );
+            ).unwrap();
             let token = manager.grant(
                 "test-capsule",
                 resource.clone(),
@@ -15966,7 +15966,7 @@ fn main() {
             store,
             Arc::new(primitives::audit::AuditLog::new()),
             Arc::new(primitives::metrics::MetricsManager::new()),
-        );
+        ).unwrap();
         let result = manager
             .validate(
                 &token,
@@ -15999,7 +15999,7 @@ fn main() {
                 store,
                 Arc::new(primitives::audit::AuditLog::new()),
                 Arc::new(primitives::metrics::MetricsManager::new()),
-            )
+            ).unwrap()
         };
         let store = serve_capability_store(data_dir.path()).await.unwrap();
         let manager = plane(store);

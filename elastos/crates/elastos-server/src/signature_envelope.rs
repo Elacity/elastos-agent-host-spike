@@ -297,51 +297,61 @@ mod tests {
 #[test]
 fn audit_requires_closed_headings() {
     use crate::audit_record::tests::{check, setup};
-    let (dir, record) = setup();
+    let (dir, mut record) = setup();
     let path = dir.path().join("SECURITY.md");
+    let low = serde_json::json!({"id":"Slow requests","severity":"Low","status":"AcceptedFollowUp",
+        "regression_test":null,"tracking_issue":"#1","security":true,"changed_code":false});
+    record["findings"].as_array_mut().unwrap().push(low);
     let verify = || check(dir.path(), &record);
-    let open = "## Open Findings\n";
+    let open = "## Open Findings\nThese findings are open.\n";
     let resolved = "## Resolved Findings\n";
     for title in [
         "Capability state and key rotation are not restart safe",
         "I/O bridge line reads are not bounded while reading",
         "Whole-object Carrier fetch replies are held in memory",
-        "Other finding",
     ] {
-        std::fs::write(&path, format!("{open}### {title}\n{resolved}")).unwrap();
+        let entry = format!("### {title}\n**Severity:** Low\n");
+        std::fs::write(&path, format!("{open}{entry}{resolved}")).unwrap();
         assert_eq!(verify().unwrap_err().0, "A required fix is still open");
-        std::fs::write(&path, format!("{open}{resolved}### {title}\n")).unwrap();
+        std::fs::write(&path, format!("{open}{resolved}{entry}")).unwrap();
         verify().unwrap();
     }
-    for entry in [
-        "- Open bug",
-        "* Open bug",
-        "+ Open bug",
-        "1. Open bug",
-        "- None",
-        "### None",
-        "None. Except one open bug.",
-        "Open finding prose",
+    let serious = "A Critical or High finding is open";
+    let unclear = "An open finding has no clear severity";
+    let unnamed = "An open finding has no heading";
+    let unsigned = "An open finding is not accepted in the signed record";
+    for (entry, outcome) in [
+        ("", None),
+        ("None.\n", None),
+        ("### Slow requests\n**Severity:** Low\n- Detail\n", None),
+        (
+            "### Slow requests\n**Severity:** Low\n# Architecture\n- Note\n",
+            None,
+        ),
+        ("### Slow requests\n**Severity:** High\n", Some(serious)),
+        (
+            "### Slow requests\n**Severity:** critical (was Low)\n",
+            Some(serious),
+        ),
+        ("### Slow requests\n**Severity:** Medium\n", Some(unsigned)),
+        ("### Other finding\n**Severity:** Low\n", Some(unsigned)),
+        ("### Slow requests\n", Some(unclear)),
+        ("### Slow requests\n**Severity:** Unknown\n", Some(unclear)),
+        (
+            "### Slow requests\n**Severity:** Low\n**Severity:** High\n",
+            Some(unclear),
+        ),
+        ("- Open bug\n", Some(unnamed)),
+        ("1. Open bug\n", Some(unnamed)),
+        ("**Severity:** Low\n", Some(unnamed)),
+        (
+            "\n## Other\n## OPEN FINDINGS ##\n- Open bug\n",
+            Some(unnamed),
+        ),
     ] {
-        std::fs::write(&path, format!("{open}{entry}\n{resolved}")).unwrap();
-        assert_eq!(
-            verify().unwrap_err().0,
-            "A required fix is still open",
-            "{entry}"
-        );
+        std::fs::write(&path, format!("{open}{entry}{resolved}")).unwrap();
+        assert_eq!(verify().err().map(|e| e.0), outcome, "{entry}");
     }
-    for empty in ["", "\n", "None\n", "None.\n", "No open findings.\n"] {
-        std::fs::write(&path, format!("{open}{empty}{resolved}")).unwrap();
-        verify().unwrap();
-    }
-    std::fs::write(&path, format!("{open}\n# Architecture\n- Note\n")).unwrap();
-    verify().unwrap();
-    std::fs::write(
-        &path,
-        format!("{open}\n{resolved}\n## OPEN FINDINGS ##\n- Open bug\n"),
-    )
-    .unwrap();
-    assert_eq!(verify().unwrap_err().0, "A required fix is still open");
     std::fs::write(&path, "").unwrap();
     assert_eq!(verify().unwrap_err().0, "Missing Open Findings section");
     std::fs::write(&path, [255]).unwrap();

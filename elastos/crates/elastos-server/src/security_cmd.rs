@@ -67,6 +67,23 @@ pub enum SecurityCommand {
         #[arg(long = "custodian", value_name = "KEY", requires = "file")]
         custodians: Vec<String>,
     },
+    /// Read a finished security review and sign it with your own key
+    ///
+    /// It shows what you are about to sign and waits for your answer. Nothing is signed when
+    /// the review does not match the source folder.
+    SignReview {
+        /// Review record to sign
+        record: PathBuf,
+        /// Source folder that the review covers
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        repo: PathBuf,
+        /// File with your signing key
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// Signed review file to write
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
 }
 
 enum HomeLockCommand {
@@ -90,6 +107,12 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
             Some(file) => run_verify_audit(&file, &repo, &custodians),
             None => run_verify_home_audit(),
         },
+        SecurityCommand::SignReview {
+            record,
+            repo,
+            key,
+            out,
+        } => run_sign_review(&record, &repo, key, &out),
     }
 }
 
@@ -147,6 +170,90 @@ fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
         "Audit envelope exceeds {max_bytes} bytes"
     );
     Ok(bytes)
+}
+
+/// The review in plain words, as the person who signs it reads it.
+fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "You are about to sign the internal security review of ElastOS.\n\n\
+         Reviewed commit: {}\n\nReports, each with the verdict PASS:\n",
+        record.commit
+    );
+    for r in &record.reviewers {
+        let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
+    }
+    text.push_str("\nAreas of the source:\n");
+    for s in &record.surfaces {
+        let _ = writeln!(text, "  {}: {} files", s.name, s.files.len());
+    }
+    let (open, fixed): (Vec<_>, Vec<_>) = record
+        .findings
+        .iter()
+        .partition(|f| f.status == "AcceptedFollowUp");
+    let _ = writeln!(text, "\nFindings that stay open ({}):", open.len());
+    for f in open {
+        let issue = f.tracking_issue.as_deref().unwrap_or("-");
+        let _ = writeln!(text, "  {}: {} (followed up in {issue})", f.severity, f.id);
+    }
+    let _ = writeln!(text, "\nFindings that are fixed ({}):", fixed.len());
+    for f in fixed {
+        let test = f.regression_test.as_deref().unwrap_or("-");
+        let _ = writeln!(text, "  {}: {} (test {test})", f.severity, f.id);
+    }
+    let _ = write!(
+        text,
+        "\nYour signature says: I read the four reports, and I accept every finding that stays open.\n\
+         This is an internal review by four AI families. It is not an outside audit.\n\
+         Signing key: {}\n",
+        record.human_signoff.custodian_did
+    );
+    text
+}
+
+fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow::Result<()> {
+    use elastos_server::audit_record::{
+        check_audit_record, sign_audit_record, verify_signed_audit_record,
+    };
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "Only a person can sign a review. Run this command yourself in a terminal window."
+    );
+    let payload = read_envelope_file(file)?;
+    let draft: serde_json::Value = serde_json::from_slice(&payload)?;
+    let signer = draft["human_signoff"]["custodian_did"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let record = check_audit_record(&payload, &signer, repo)
+        .map_err(|error| anyhow::anyhow!("Nothing was signed. {error}."))?;
+    print!(
+        "{}\nType SIGN to sign it. Anything else stops: ",
+        review_summary(&record)
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().take(64).read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "SIGN", "Nothing was signed.");
+    let key = crate::trust_cmd::load_signing_key_or_default(Some(key))?;
+    anyhow::ensure!(
+        elastos_identity::encode_signing_key_did(&key) == signer,
+        "Nothing was signed. This key is not the one that the review names."
+    );
+    let signed = sign_audit_record(&key, &record)?;
+    // The same check that everyone else runs, on the bytes that are written.
+    verify_signed_audit_record(&signed, &[&signer], repo)
+        .map_err(|error| anyhow::anyhow!("Nothing was written. {error}."))?;
+    let mut written = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .map_err(|err| anyhow::anyhow!("Cannot create '{}': {err}", out.display()))?;
+    written.write_all(&signed)?;
+    written.sync_all()?;
+    println!("Signed. The signed review is in {}.", out.display());
+    Ok(())
 }
 
 fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::Result<()> {
@@ -480,11 +587,7 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     Ok(line)
 }
 
-pub fn run_emergency(cmd: EmergencyCommand) -> anyhow::Result<()> {
-    run_emergency_at(cmd, &elastos_server::sources::default_data_dir())
-}
-
-fn run_emergency_at(cmd: EmergencyCommand, data_dir: &std::path::Path) -> anyhow::Result<()> {
+pub fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
         EmergencyCommand::Rotate { reason } => {
             use anyhow::Context;
@@ -505,7 +608,7 @@ fn run_emergency_at(cmd: EmergencyCommand, data_dir: &std::path::Path) -> anyhow
             let metrics = Arc::new(primitives::metrics::MetricsManager::new());
             let mut mgr = capability::CapabilityManager::load_or_generate(
                 data_dir, store, audit_log, metrics,
-            );
+            )?;
 
             let new_pub = mgr.rotate_signing_key(data_dir, &reason)
                 .context("Key rotation failed. Check the Home data directory and capability store before retrying.")?;
@@ -537,7 +640,7 @@ fn emergency_refuses_before_creating_a_key() {
     } else {
         "This platform cannot safely rotate the capability signing key."
     };
-    let error = run_emergency_at(
+    let error = run_emergency(
         EmergencyCommand::Rotate {
             reason: "test".into(),
         },

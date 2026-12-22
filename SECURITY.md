@@ -224,7 +224,9 @@ that the command prints, and keep them in another place.
 This record is not an independent audit. The security review of the source is a
 separate signed file, checked by the same command. No such signed review exists
 yet. [Its scope](docs/security-audit/SCOPE.json) and
-[its rules](docs/security-audit/PROTOCOL.md) are in this repository.
+[its rules](docs/security-audit/PROTOCOL.md) are in this repository. A review
+verifies only when no Critical or High finding is listed below, and when the
+person who signed it accepted every listed finding by name.
 
 ## Open Findings
 
@@ -320,8 +322,9 @@ syncs their contents, then replaces the key and syncs its directory first.
 If power fails before the epoch changes, the new key already rejects all
 old signatures. Runtime restores the previous files on a write error and
 keeps the active key and epoch until both directory syncs succeed.
-Restart the running Home to load the new key. Initial key creation can
-still use an ephemeral key if storage is unavailable.
+Restart the running Home to load the new key. Home also refuses to start
+when it cannot save its first key, or cannot read the saved one: it never
+runs with a key that exists only in memory.
 
 On Unix, the shell confirms a request to revoke all grants after Runtime
 saves the new epoch. If the store is busy, retry when the other writer
@@ -349,6 +352,8 @@ response and retry. The capability manager tests cover failed writes
 (`rotation_write_failure_preserves_authority`, `rotation_rolls_back_after_rename`),
 restart (`rotation_survives_restart`), links (`rotation_refuses_key_symlink`)
 and file permissions (`rotation_replaces_inode_with_private_file`).
+`a_key_that_cannot_be_read_or_saved_is_refused_and_left_alone` covers the
+first key.
 
 ### I/O bridge parse-size check
 

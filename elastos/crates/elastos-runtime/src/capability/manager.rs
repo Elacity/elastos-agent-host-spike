@@ -163,72 +163,32 @@ impl CapabilityManager {
         }
     }
 
-    /// Load signing key from disk, or generate and persist a new one.
+    /// Load the signing key from disk, or generate and save a new one.
     ///
-    /// This ensures capability tokens survive runtime restarts.
+    /// Capability tokens must survive a restart, so there is no key that is
+    /// only in memory: a key that cannot be read or saved is an error.
     /// The key is stored as 32 raw bytes at `{data_dir}/signing_key`.
     pub fn load_or_generate(
         data_dir: &Path,
         store: Arc<CapabilityStore>,
         audit_log: Arc<AuditLog>,
         metrics: Arc<MetricsManager>,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let key_path = data_dir.join("signing_key");
-
-        let signing_key = match std::fs::symlink_metadata(&key_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                tracing::error!(
-                    "Signing key path {:?} is a symlink; refusing to follow or replace it",
-                    key_path
-                );
-                SigningKey::generate(&mut rand10::rng())
-            }
-            Ok(metadata) if metadata.is_file() => match Self::read_signing_key_file(&key_path) {
-                Ok(key) => {
-                    tracing::info!("Loaded existing capability signing key from {:?}", key_path);
-                    key
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to read signing key from {:?}: {}. Using an ephemeral key.",
-                        key_path,
-                        e
-                    );
-                    SigningKey::generate(&mut rand10::rng())
-                }
-            },
+        let signing_key = match key_path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Self::read_signing_key_file(&key_path)
+                .map_err(|e| key_refusal(&key_path, "could not be read", e))?,
             Ok(_) => {
-                tracing::error!(
-                    "Signing key path {:?} is not a regular file; using an ephemeral key",
-                    key_path
-                );
-                SigningKey::generate(&mut rand10::rng())
+                let e = io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
+                return Err(key_refusal(&key_path, "could not be read", e));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(e) = std::fs::create_dir_all(data_dir) {
-                    tracing::warn!("Failed to create data directory {:?}: {}", data_dir, e);
-                }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Self::generate_and_persist_key(&key_path, &audit_log)
+                    .map_err(|e| key_refusal(&key_path, "could not be saved", e))?
             }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to inspect signing key at {:?}: {}. Using an ephemeral key.",
-                    key_path,
-                    e
-                );
-                SigningKey::generate(&mut rand10::rng())
-            }
+            Err(e) => return Err(key_refusal(&key_path, "could not be read", e)),
         };
-
-        let verifying_key = signing_key.verifying_key();
-
-        Self {
-            signing_key,
-            verifying_key,
-            store,
-            audit_log,
-            metrics,
-        }
+        Ok(Self::with_key(signing_key, store, audit_log, metrics))
     }
 
     fn read_signing_key_file(key_path: &Path) -> std::io::Result<SigningKey> {
@@ -239,15 +199,14 @@ impl CapabilityManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let mut file = options.open(key_path)?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        options.open(key_path)?.take(33).read_to_end(&mut bytes)?;
         if bytes.len() != 32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("signing key file has {} bytes, expected 32", bytes.len()),
+                "the file does not hold a 32-byte key",
             ));
         }
         let mut key_bytes = [0u8; 32];
@@ -255,69 +214,25 @@ impl CapabilityManager {
         Ok(SigningKey::from_bytes(&key_bytes))
     }
 
-    fn persist_signing_key_bytes(key_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        use std::io::Write as _;
-
-        if let Some(parent) = key_path.parent() {
-            let metadata = std::fs::symlink_metadata(parent)?;
-            if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "signing key parent must be a real directory",
-                ));
-            }
-        }
-        if let Ok(metadata) = std::fs::symlink_metadata(key_path) {
-            let message = if metadata.file_type().is_symlink() {
-                "signing_key must not be a symlink"
-            } else {
-                "signing_key already exists"
-            };
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                message,
-            ));
-        }
-
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(key_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    }
-
-    /// Generate a new signing key and persist it to disk
-    fn generate_and_persist_key(key_path: &Path, audit_log: &AuditLog) -> SigningKey {
+    /// Generate a new signing key and save it. The file appears complete or
+    /// not at all, and a key that another process saved first is kept.
+    fn generate_and_persist_key(key_path: &Path, audit_log: &AuditLog) -> io::Result<SigningKey> {
+        let data_dir = key_path.parent().expect("joined file path");
+        fs::create_dir_all(data_dir)?;
         let signing_key = SigningKey::generate(&mut rand10::rng());
-
-        match Self::persist_signing_key_bytes(key_path, &signing_key.to_bytes()) {
-            Ok(()) => {
-                tracing::info!(
-                    "Generated and saved new capability signing key to {:?}",
-                    key_path
-                );
+        if let Err(e) = stage(data_dir, signing_key.as_bytes())?.persist_noclobber(key_path) {
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                return Self::read_signing_key_file(key_path);
             }
-            Err(e) => {
-                tracing::error!(
-                    "Failed to persist signing key to {:?}: {}. Tokens will not survive restart.",
-                    key_path,
-                    e
-                );
-            }
+            return Err(e.error);
         }
-
+        #[cfg(unix)]
+        fs::File::open(data_dir)?.sync_all()?;
         audit_log.security_warning(
             "signing_key_generated",
             "New capability signing key generated. All previously issued tokens are invalid.",
         );
-
-        signing_key
+        Ok(signing_key)
     }
 
     /// Create a capability manager with an existing signing key
@@ -863,6 +778,14 @@ impl CapabilityManager {
             ),
         );
     }
+}
+
+fn key_refusal(path: &Path, what: &str, error: io::Error) -> io::Error {
+    let text = format!(
+        "This Home's permission key {what}: {error} ({}). Home does not run without a saved key. Check that the folder is writable and has free space. If the file is damaged, move it away while Home is stopped: Home then makes a new key, and every earlier permission ends.",
+        path.display()
+    );
+    io::Error::new(error.kind(), text)
 }
 
 #[cfg(test)]
@@ -1891,6 +1814,7 @@ mod tests {
             Arc::new(AuditLog::new()),
             Arc::new(MetricsManager::new()),
         )
+        .unwrap()
     }
 
     #[cfg(any(not(unix), elastos_unsupported_os_check))]
@@ -2112,6 +2036,52 @@ mod tests {
         assert_eq!(root.read_dir().unwrap().count(), 1);
     }
 
+    fn try_open(dir: &Path) -> io::Result<CapabilityManager> {
+        CapabilityManager::load_or_generate(
+            dir,
+            Arc::new(CapabilityStore::new()),
+            Arc::new(AuditLog::new()),
+            Arc::new(MetricsManager::new()),
+        )
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_or_saved_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("signing_key");
+        for damaged in [&b""[..], &[7; 31], &[7; 33]] {
+            fs::write(&key, damaged).unwrap();
+            let text = try_open(dir.path()).err().expect("refuse").to_string();
+            assert!(text.contains("could not be read"), "{text}");
+            assert!(text.contains("32-byte key"), "{text}");
+            assert_eq!(fs::read(&key).unwrap(), damaged);
+        }
+        fs::remove_file(&key).unwrap();
+        fs::create_dir(&key).unwrap();
+        let text = try_open(dir.path()).err().expect("refuse").to_string();
+        assert!(text.contains("not a regular file"), "{text}");
+        fs::remove_dir(&key).unwrap();
+        #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+        {
+            super::super::store::READ_ONLY_STAGE.set(true);
+            let text = try_open(dir.path()).err().expect("refuse").to_string();
+            assert!(text.contains("could not be saved"), "{text}");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+        let saved = try_open(dir.path()).unwrap().public_key_bytes();
+        assert_eq!(try_open(dir.path()).unwrap().public_key_bytes(), saved);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_key_saved_first_by_another_process_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = try_open(dir.path()).unwrap().public_key_bytes();
+        let key = dir.path().join("signing_key");
+        let kept = CapabilityManager::generate_and_persist_key(&key, &AuditLog::new()).unwrap();
+        assert_eq!(kept.verifying_key().to_bytes(), first);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn load_or_generate_refuses_signing_key_symlink() {
@@ -2121,12 +2091,13 @@ mod tests {
         let key_path = data_dir.join("signing_key");
         std::os::unix::fs::symlink(&target, &key_path).unwrap();
 
-        let _manager = CapabilityManager::load_or_generate(
+        let opened = CapabilityManager::load_or_generate(
             data_dir,
             Arc::new(CapabilityStore::new()),
             Arc::new(AuditLog::new()),
             Arc::new(MetricsManager::new()),
         );
+        assert!(opened.is_err(), "a linked key must be refused");
 
         assert!(
             !target.exists(),
@@ -2150,7 +2121,8 @@ mod tests {
             Arc::new(CapabilityStore::new()),
             Arc::new(AuditLog::new()),
             Arc::new(MetricsManager::new()),
-        );
+        )
+        .unwrap();
         let key_path = data_dir.join("signing_key");
         let bytes = std::fs::read(&key_path).unwrap();
         assert_eq!(bytes.len(), 32);

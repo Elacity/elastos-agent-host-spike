@@ -27,7 +27,7 @@ async fn persistent_internet(data: &std::path::Path) -> Arc<BrowserInternetServi
         store,
         Arc::new(AuditLog::new()),
         Arc::new(MetricsManager::new()),
-    ));
+    ).unwrap());
     Arc::new(BrowserInternetService::new(Some(manager)))
 }
 

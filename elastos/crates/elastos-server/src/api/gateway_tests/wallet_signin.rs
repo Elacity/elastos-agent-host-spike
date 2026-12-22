@@ -19,7 +19,7 @@ async fn grant_state(data: &std::path::Path, actor: &AuthSessionGrantV1) -> Gate
         store,
         Arc::new(AuditLog::new()),
         Arc::new(MetricsManager::new()),
-    ));
+    ).unwrap());
     state.browser_internet = Arc::new(BrowserInternetService::new(Some(manager)));
     allow_relay(&state, actor);
     state

@@ -24,12 +24,23 @@ const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
     "elastos/crates/elastos-server/src/api/gateway.rs",
 ];
+/// Findings that must be closed, whatever severity they carry.
+const MUST_BE_CLOSED: [&str; 3] = [
+    "capability state and key rotation are not restart safe",
+    "i/o bridge line reads are not bounded while reading",
+    "whole-object carrier fetch replies are held in memory",
+];
+/// The one security finding of medium severity that may stay open. It describes how
+/// Runtime and the programs it starts divide their work, and the signer accepts it by name.
+const HOST_PLANE_NOTE: &str = "Runtime owns Carrier admission";
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityAuditRecordV1 {
     pub schema: String,
+    /// The commit all four families reviewed, in lowercase hex.
+    pub commit: String,
     pub surfaces: [AuditedSurfaceV1; 5],
     pub reviewers: [ReviewerAttestationV1; 4],
     pub findings: Vec<AuditFindingV1>,
@@ -90,6 +101,27 @@ impl fmt::Display for AuditRecordError {
     }
 }
 impl std::error::Error for AuditRecordError {}
+
+impl SecurityAuditRecordV1 {
+    /// What a person reads before signing cannot move the cursor or hide text.
+    fn is_printable(&self) -> bool {
+        let clean = |text: &str| !text.chars().any(|c| c.is_control() || is_direction_mark(c));
+        let mut reports = self.reviewers.iter();
+        reports.all(|r| clean(&r.model) && clean(&r.report_path))
+            && self.findings.iter().all(|f| {
+                [&f.regression_test, &f.tracking_issue]
+                    .into_iter()
+                    .flatten()
+                    .chain([&f.id])
+                    .all(|text| clean(text))
+            })
+    }
+}
+
+/// Marks that reorder the text around them on a screen.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
 
 pub fn sign_audit_record(
     key: &SigningKey,
@@ -216,39 +248,70 @@ fn read(root: &Path, name: &str) -> Result<Evidence, AuditRecordError> {
     })
 }
 
-fn closed(root: &Path) -> Result<(), AuditRecordError> {
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Every entry under `## Open Findings` has a heading and one severity, is neither Critical
+/// nor High, and is accepted by name in the signed record.
+fn closed(root: &Path, findings: &[AuditFindingV1]) -> Result<(), AuditRecordError> {
     let bytes = read(root, "SECURITY.md")?.bytes;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| AuditRecordError("Invalid SECURITY.md text"))?;
     let (mut found, mut active) = (false, false);
-    for raw_line in text.lines() {
-        let line = raw_line
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(title) = line.strip_prefix("## ") {
-            active = title.trim_end_matches(['#', ' ']) == "open findings";
+    let mut open: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        let line = squeezed(line);
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("# ") || lower.starts_with("## ") {
+            active = lower.trim_matches(['#', ' ']) == "open findings";
             found |= active;
             continue;
         }
-        if line.starts_with("# ") || line == "#" || line == "##" {
-            active = false;
+        if !active {
             continue;
         }
-        if active
-            && !matches!(
-                line.as_str(),
-                "none" | "none." | "no open findings" | "no open findings."
-            )
-        {
-            return Err(AuditRecordError("A required fix is still open"));
+        let required = MUST_BE_CLOSED.iter().any(|title| lower.contains(title));
+        require(!required, "A required fix is still open")?;
+        if let Some(title) = line.strip_prefix("### ") {
+            open.push((title.trim_end_matches(['#', ' ']).to_string(), Vec::new()));
+        } else if let Some(severity) = lower.strip_prefix("**severity:**") {
+            let word = severity.split_whitespace().next().unwrap_or("");
+            let entry = open.last_mut();
+            entry
+                .ok_or(AuditRecordError("An open finding has no heading"))?
+                .1
+                .push(word.to_string());
+        } else {
+            let numbered = lower.trim_start_matches(|c: char| c.is_ascii_digit());
+            let item = lower.starts_with(['-', '*', '+'])
+                || (numbered.len() < lower.len() && numbered.starts_with(['.', ')']));
+            require(!item || !open.is_empty(), "An open finding has no heading")?;
         }
     }
-    require(found, "Missing Open Findings section")
+    require(found, "Missing Open Findings section")?;
+    for (title, severity) in open {
+        let [severity] = severity.as_slice() else {
+            return Err(AuditRecordError("An open finding has no clear severity"));
+        };
+        match severity.as_str() {
+            "critical" | "high" => {
+                return Err(AuditRecordError("A Critical or High finding is open"))
+            }
+            "medium" | "low" => (),
+            _ => return Err(AuditRecordError("An open finding has no clear severity")),
+        }
+        let accepted = findings.iter().any(|f| {
+            f.id == title
+                && f.status == "AcceptedFollowUp"
+                && f.severity.eq_ignore_ascii_case(severity)
+        });
+        require(
+            accepted,
+            "An open finding is not accepted in the signed record",
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -353,9 +416,23 @@ pub fn verify_signed_audit_record(
     let canonical = pins.iter().all(|d| decode_did_key_public(d).is_ok());
     require(!pins.is_empty() && canonical, "Invalid custodian list")?;
     require(pins.contains(&signer.as_str()), "Untrusted custodian")?;
+    check_audit_record(&payload, &signer, root)
+}
+
+/// Everything but the signature: the record that `signer` signs, or is about to
+/// sign, holds for the files under `root`.
+pub fn check_audit_record(
+    payload: &[u8],
+    signer: &str,
+    root: &Path,
+) -> Result<SecurityAuditRecordV1, AuditRecordError> {
     let record: SecurityAuditRecordV1 =
-        serde_json::from_slice(&payload).map_err(|_| AuditRecordError("Invalid audit fields"))?;
+        serde_json::from_slice(payload).map_err(|_| AuditRecordError("Invalid audit fields"))?;
     require(record.schema == SCHEMA, "Wrong audit schema")?;
+    let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    let commit = record.commit.len() == 40 && record.commit.chars().all(hex);
+    require(commit, "Invalid reviewed commit")?;
+    require(record.is_printable(), "Audit record has unprintable text")?;
     let signoff = &record.human_signoff;
     require(signer == signoff.custodian_did, "Signoff mismatch")?;
     let reviewers = &record.reviewers;
@@ -384,6 +461,8 @@ pub fn verify_signed_audit_record(
             "Reviewers share a report file",
         )?;
         require(report.digest() == r.report_sha256, "Report digest mismatch")?;
+        let named = String::from_utf8_lossy(&report.bytes).contains(&record.commit);
+        require(named, "A report does not name the reviewed commit")?;
         let known = r.surfaces.iter().all(|s| SURFACES.contains(&s.as_str()));
         require(known && !r.surfaces.is_empty(), "Invalid review scope")?;
     }
@@ -421,8 +500,8 @@ pub fn verify_signed_audit_record(
     for f in &record.findings {
         require(!f.id.trim().is_empty(), "Missing finding id")?;
         let present = |s: &Option<String>| s.as_ref().is_some_and(|v| !v.trim().is_empty());
-        let follow =
-            f.severity == "Low" || (f.severity == "Medium" && !f.security && !f.changed_code);
+        let medium = (!f.security && !f.changed_code) || f.id == HOST_PLANE_NOTE;
+        let follow = f.severity == "Low" || (f.severity == "Medium" && medium);
         match (f.status.as_str(), f.severity.as_str()) {
             ("Fixed", "Critical" | "High") => {
                 require(present(&f.regression_test), "Missing regression test")?
@@ -434,7 +513,7 @@ pub fn verify_signed_audit_record(
             _ => return Err(AuditRecordError("Finding requires a fix")),
         }
     }
-    closed(root)?;
+    closed(root, &record.findings)?;
     Ok(record)
 }
 
@@ -444,6 +523,10 @@ pub(crate) mod tests {
     use elastos_identity::encode_signing_key_did as did;
     use serde_json::{json, Value};
     use std::fs;
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    fn said(family: &str) -> String {
+        format!("{family} {COMMIT}")
+    }
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[61; 32])
     }
@@ -470,14 +553,15 @@ pub(crate) mod tests {
         fs::write(root.join(TRUSTED), trusted.to_string()).unwrap();
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
-            fs::write(root.join(&report), family).unwrap();
+            let text = said(family);
+            fs::write(root.join(&report), &text).unwrap();
             json!({"family":family,"model":"Review: v1 📋","verdict":"PASS","surfaces":SURFACES,
                 "authored_exclusion_confirmed":true,"report_path":report,
-                "report_sha256":hex::encode(Sha256::digest(family))})
+                "report_sha256":hex::encode(Sha256::digest(text))})
         });
-        let v = json!({"schema":SCHEMA,"surfaces":surfaces,"reviewers":reviewers,
+        let v = json!({"schema":SCHEMA,"commit":COMMIT,"surfaces":surfaces,"reviewers":reviewers,
             "human_signoff":{"custodian_did":did(&key())},"findings":[{"id":"A: 1","severity":"High",
-            "status":"Fixed","regression_test":"tests::case","security":true,"changed_code":true}]});
+            "status":"Fixed","regression_test":"tests::case","tracking_issue":null,"security":true,"changed_code":true}]});
         (dir, v)
     }
 
@@ -523,6 +607,21 @@ pub(crate) mod tests {
             }};
         }
         reject!("/schema", "v2" => "Wrong audit schema");
+        for commit in [
+            "",
+            "0123456789ABCDEF0123456789abcdef01234567",
+            "0123456789abcdef",
+        ] {
+            reject!("/commit", commit => "Invalid reviewed commit");
+        }
+        let other = "f".repeat(40);
+        reject!("/commit", other => "A report does not name the reviewed commit");
+        for text in ["a\u{1b}[2J", "a\nb", "a\u{202e}b"] {
+            reject!("/reviewers/1/model", text => "Audit record has unprintable text");
+            reject!("/findings/0/id", text => "Audit record has unprintable text");
+            reject!("/findings/0/regression_test", text => "Audit record has unprintable text");
+            reject!("/findings/0/tracking_issue", text => "Audit record has unprintable text");
+        }
         reject!("/human_signoff/custodian_did", "other" => "Signoff mismatch");
         reject!("/surfaces/0/name", "paid-proof" => "Incomplete audit scope");
         reject!("/surfaces/0/files", [] => "Missing audited files");
@@ -535,13 +634,13 @@ pub(crate) mod tests {
         reject!("/reviewers/0/surfaces", ["admission"] => "Incomplete independent review");
         reject!("/reviewers/0/surfaces", [] => "Invalid review scope");
         reject!("/findings/0/status", "Open" => "Finding requires a fix");
-        reject!("/findings/0/id", " \t" => "Missing finding id");
+        reject!("/findings/0/id", "  " => "Missing finding id");
         reject!("/findings/0/regression_test", " " => "Missing regression test");
         reject!("/findings/0/severity", "Unknown" => "Finding requires a fix");
         let mut critical = v.clone();
         critical["findings"][0]["severity"] = json!("Critical");
         check(dir.path(), &critical).unwrap();
-        critical["findings"][0]["regression_test"] = json!(" \t");
+        critical["findings"][0]["regression_test"] = json!("  ");
         assert_eq!(
             check(dir.path(), &critical).unwrap_err().0,
             "Missing regression test"
@@ -566,11 +665,11 @@ pub(crate) mod tests {
         let (dir, mut v) = setup();
         let root = dir.path();
         let path = format!("{REPORTS}GrökReviews 📋.md");
-        fs::write(root.join(&path), "deepseek").unwrap();
+        fs::write(root.join(&path), said("deepseek")).unwrap();
         v["reviewers"][3]["report_path"] = json!(path);
         assert_eq!(check(root, &v).unwrap().reviewers[3].report_path, path);
         let distinct = format!("{REPORTS}gro\u{308}k.md");
-        fs::write(root.join(&distinct), "grok").unwrap();
+        fs::write(root.join(&distinct), said("grok")).unwrap();
         v["reviewers"][2]["report_path"] = json!(distinct);
         let accepted = check(root, &v).unwrap();
         assert_eq!(accepted.reviewers[2].report_path, distinct);
@@ -586,8 +685,8 @@ pub(crate) mod tests {
         ] {
             let report = format!("{REPORTS}{original}");
             let alias = format!("{REPORTS}{name}");
-            fs::write(root.join(&report), "grok").unwrap();
-            fs::write(root.join(&alias), "grok").unwrap();
+            fs::write(root.join(&report), said("grok")).unwrap();
+            fs::write(root.join(&alias), said("grok")).unwrap();
             v["reviewers"][2]["report_path"] = json!(report);
             v["reviewers"][3]["report_path"] = json!(alias);
             assert_eq!(
@@ -603,10 +702,10 @@ pub(crate) mod tests {
         let (dir, mut v) = setup();
         let root = dir.path();
         let path = format!("{REPORTS}grök.md");
-        fs::write(root.join(&path), "grok").unwrap();
+        fs::write(root.join(&path), said("grok")).unwrap();
         v["reviewers"][2]["report_path"] = json!(path);
         v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
-        fs::write(root.join(REPORTS).join("deepseek.md"), "grok").unwrap();
+        fs::write(root.join(REPORTS).join("deepseek.md"), said("grok")).unwrap();
         check(root, &v).unwrap();
         for name in ["another.md", "gro\u{308}k.md"] {
             let alias = format!("{REPORTS}{name}");
@@ -757,6 +856,18 @@ pub(crate) mod tests {
         v["findings"][0]["tracking_issue"] = json!(" ");
         let err = check(dir.path(), &v).unwrap_err();
         assert_eq!(err.0, "Missing tracking issue");
+        // One entry is named as an exception, by its exact heading and only up to Medium.
+        v["findings"][0]["tracking_issue"] = json!("#22");
+        for (id, severity, ok) in [
+            (HOST_PLANE_NOTE, "Medium", true),
+            (HOST_PLANE_NOTE, "High", false),
+            ("runtime owns carrier admission", "Medium", false),
+        ] {
+            let f = &mut v["findings"][0];
+            (f["id"], f["severity"]) = (json!(id), json!(severity));
+            (f["security"], f["changed_code"]) = (json!(true), json!(true));
+            assert_eq!(check(dir.path(), &v).is_ok(), ok, "{id} {severity}");
+        }
     }
 }
 

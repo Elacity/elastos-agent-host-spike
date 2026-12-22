@@ -163,6 +163,15 @@ def rotation(home):
     home.stop()
 
 
+def unsaved_key(home):
+    """Home does not run when it cannot save its first permission key."""
+    (home.data / "signing_key").mkdir()
+    code, out, err = home.command("serve", "--addr", "127.0.0.1:0")
+    why = said(err or out)
+    assert code != 0 and "permission key could not be read" in why, f"Home runs without a saved key: {why}"
+    (home.data / "signing_key").rmdir()
+
+
 with Case("SEC-AUD") as case:
     with case.check("SEC-AUD") as proven:
         home = case.home().install()
@@ -170,6 +179,7 @@ with Case("SEC-AUD") as case:
             raise NotConnected("the installed program has no `elastos security verify-audit`, so nobody can check the "
                                "signed audit record")
         refused(home, "no audit record yet", "a Home that nobody has set up")
+        unsaved_key(home)
         home.start()
         home.enrol()
         home.allow_guests()

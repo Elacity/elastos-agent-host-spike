@@ -287,7 +287,7 @@ impl ElastosRuntime {
             capability_store.clone(),
             audit_log.clone(),
             metrics.clone(),
-        ));
+        ).map_err(|e| BuildError::Io(e.to_string()))?);
 
         // Initialize capsule manager
         let capsule_manager = Arc::new(CapsuleManager::new(

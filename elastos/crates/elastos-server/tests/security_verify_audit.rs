@@ -16,6 +16,7 @@ const SURFACES: [&str; 5] = [
     "enclave-wipe",
     "paid-proof",
 ];
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
 const REPORTS: &str = "docs/security-audit/reports/";
 const SOURCE_FILE: &str = "source 📄.rs";
@@ -59,15 +60,16 @@ impl Fixture {
         let surfaces = SURFACES.map(|name| json!({"name": name, "files": files}));
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
-            fs::write(repo.join(&report), family).unwrap();
+            let text = format!("{family} {COMMIT}");
+            fs::write(repo.join(&report), &text).unwrap();
             json!({
                 "family": family, "model": "Review: v1 📋", "verdict": "PASS",
                 "surfaces": SURFACES, "authored_exclusion_confirmed": true,
-                "report_path": report, "report_sha256": hex::encode(Sha256::digest(family)),
+                "report_path": report, "report_sha256": hex::encode(Sha256::digest(text)),
             })
         });
         let record = json!({
-            "schema": SCHEMA, "surfaces": surfaces, "reviewers": reviewers,
+            "schema": SCHEMA, "commit": COMMIT, "surfaces": surfaces, "reviewers": reviewers,
             "human_signoff": {"custodian_did": custodian_did},
             "findings": [{"id": "A: 1", "severity": "High", "status": "Fixed",
                 "regression_test": "tests::case", "security": true, "changed_code": true}],
@@ -191,7 +193,8 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
     fs::write(fx.repo.join(SOURCE_FILE), b"source").unwrap();
     fs::write(fx.repo.join(format!("{REPORTS}codex.md")), b"Codex").unwrap();
     fail(&fx.verify(), "Report digest mismatch");
-    fs::write(fx.repo.join(format!("{REPORTS}codex.md")), b"codex").unwrap();
+    let report = format!("codex {COMMIT}");
+    fs::write(fx.repo.join(format!("{REPORTS}codex.md")), report).unwrap();
     // Missing audited file.
     fs::remove_file(fx.repo.join(SOURCE_FILE)).unwrap();
     fail(&fx.verify(), "Cannot read audit evidence");
@@ -307,23 +310,143 @@ fn verify_audit_rejects_missing_surface_and_open_findings() {
     open_finding["findings"][0]["status"] = json!("Open");
     fx.write_signed(&fx.key, &open_finding, DOMAIN);
     fail(&fx.verify(), "Finding requires a fix");
-    // Open findings (any bullet, heading, or prose) and missing heading in SECURITY.md.
+    // An entry of SECURITY.md that is serious, or that the signer did not accept by name.
     fx.write_signed(&fx.key, &fx.record, DOMAIN);
-    for open_md in [
-        "## Open Findings\n- Open bug\n",
-        "## Open Findings\n* Open bug\n",
-        "## Open Findings\n+ Open bug\n",
-        "## Open Findings\n1. Open bug\n",
-        "## Open Findings\n### Other finding\n",
-        "## Open Findings\n### Capability state and key rotation are not restart safe\n",
-        "## Open Findings\nNone. Except one open bug.\n",
-        "## Open Findings\n- None\n",
-        "## OPEN FINDINGS ##\n- Open bug\n",
-        "## Open Findings\n\n## Resolved Findings\n\n## Open Findings\n- Open bug\n",
+    for (entry, why) in [
+        ("- Open bug", "An open finding has no heading"),
+        (
+            "### Capability state and key rotation are not restart safe",
+            "A required fix is still open",
+        ),
+        (
+            "### Other finding\n**Severity:** High",
+            "A Critical or High finding is open",
+        ),
+        (
+            "### Other finding\n**Severity:** Low",
+            "An open finding is not accepted in the signed record",
+        ),
     ] {
-        fs::write(fx.repo.join("SECURITY.md"), open_md).unwrap();
-        fail(&fx.verify(), "A required fix is still open");
+        let text = format!("## Open Findings\n{entry}\n");
+        fs::write(fx.repo.join("SECURITY.md"), text).unwrap();
+        fail(&fx.verify(), why);
     }
     fs::write(fx.repo.join("SECURITY.md"), "# Security\n").unwrap();
     fail(&fx.verify(), "Missing Open Findings section");
+}
+
+/// Run `sign-review` in a terminal and give `answer` when it asks: (ended well, screen).
+#[cfg(unix)]
+fn sign_in_terminal(fx: &Fixture, draft: &Path, key: &Path, answer: &str) -> (bool, String) {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two fresh descriptors. Each File takes ownership once.
+    let (mut master, slave) = unsafe {
+        let null = std::ptr::null_mut();
+        let made = libc::openpty(
+            &mut master,
+            &mut slave,
+            null,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(made, 0);
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    };
+    let mut command = sign_command(fx, draft, key);
+    command
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let (mut screen, mut chunk, mut asked) = (Vec::new(), [0; 1024], false);
+    // The terminal ends with 0 bytes on macOS and with an error on Linux.
+    while let Ok(count @ 1..) = master.read(&mut chunk) {
+        screen.extend_from_slice(&chunk[..count]);
+        if !asked && String::from_utf8_lossy(&screen).contains("Anything else stops: ") {
+            asked = true;
+            writeln!(master, "{answer}").unwrap();
+        }
+    }
+    let ended = child.wait().unwrap().success();
+    (ended, String::from_utf8_lossy(&screen).into_owned())
+}
+
+#[cfg(unix)]
+fn sign_command(fx: &Fixture, draft: &Path, key: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_elastos"));
+    command
+        .args(["security", "sign-review"])
+        .arg(draft)
+        .arg("--repo")
+        .arg(&fx.repo)
+        .arg("--key")
+        .arg(key)
+        .arg("--out")
+        .arg(fx.home.join("signed.json"))
+        .env("HOME", &fx.home)
+        .env("XDG_DATA_HOME", fx.home.join(".local/share"));
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn a_person_signs_a_review_only_after_reading_it() {
+    let mut fx = Fixture::new();
+    let open = json!({"id": "Slow requests", "severity": "Low", "status": "AcceptedFollowUp",
+        "regression_test": null, "tracking_issue": "#86", "security": true, "changed_code": false});
+    fx.record["findings"].as_array_mut().unwrap().push(open);
+    let draft = fx.home.join("draft.json");
+    let signed = fx.home.join("signed.json");
+    let (key, other) = (fx.home.join("mine.key"), fx.home.join("other.key"));
+    fs::write(&key, hex::encode(fx.key.to_bytes())).unwrap();
+    fs::write(&other, hex::encode([7; 32])).unwrap();
+    fs::write(&draft, fx.record.to_string()).unwrap();
+
+    // Without a terminal there is no person.
+    let output = sign_command(&fx, &draft, &key).output().unwrap();
+    fail(&output, "Only a person can sign a review");
+    for (key, answer, why) in [
+        (&key, "yes", "Nothing was signed."),
+        (
+            &other,
+            "SIGN",
+            "This key is not the one that the review names.",
+        ),
+    ] {
+        let (ended, screen) = sign_in_terminal(&fx, &draft, key, answer);
+        assert!(!ended && screen.contains(why), "{screen}");
+        assert!(!signed.exists());
+    }
+    // A review that does not hold is refused before the question.
+    fs::write(fx.repo.join(SOURCE_FILE), b"sourcE").unwrap();
+    let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
+    assert!(!ended && screen.contains("Source digest mismatch"));
+    assert!(!screen.contains("Type SIGN"), "{screen}");
+    fs::write(fx.repo.join(SOURCE_FILE), b"source").unwrap();
+
+    let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
+    assert!(ended, "{screen}");
+    for shown in [
+        COMMIT,
+        "deepseek (Review: v1 📋): docs/security-audit/reports/deepseek.md",
+        "Findings that stay open (1):",
+        "Low: Slow requests (followed up in #86)",
+        "High: A: 1 (test tests::case)",
+        "It is not an outside audit.",
+        fx.custodian_did.as_str(),
+    ] {
+        assert!(screen.contains(shown), "missing {shown:?}: {screen}");
+    }
+    let pin = [fx.custodian_did.as_str()];
+    ok(
+        &fx.run(&signed, Some(&fx.repo), &pin, None),
+        "signed by a person",
+    );
+    // A signed review is never replaced.
+    let before = fs::read(&signed).unwrap();
+    let (ended, _) = sign_in_terminal(&fx, &draft, &key, "SIGN");
+    assert!(!ended && fs::read(&signed).unwrap() == before);
 }

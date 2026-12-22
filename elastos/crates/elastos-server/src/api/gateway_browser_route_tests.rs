@@ -12369,7 +12369,7 @@ async fn browser_internet_stop_reports_failed_revoke_list_and_survives_restart()
         store,
         Arc::new(AuditLog::new()),
         Arc::new(MetricsManager::new()),
-    ));
+    ).unwrap());
     let mut state = internet_test_state(dir.path());
     state.browser_internet = Arc::new(BrowserInternetService::new(Some(manager)));
     let app = gateway_router(state);
@@ -12425,7 +12425,7 @@ async fn browser_internet_stop_reports_failed_revoke_list_and_survives_restart()
         store,
         Arc::new(AuditLog::new()),
         Arc::new(MetricsManager::new()),
-    ));
+    ).unwrap());
     let mut state = internet_test_state(dir.path());
     state.browser_internet = Arc::new(BrowserInternetService::new(Some(manager)));
     let app = gateway_router(state);
