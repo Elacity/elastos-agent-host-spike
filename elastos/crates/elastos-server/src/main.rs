@@ -1663,14 +1663,18 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
             let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
             let sources = sources::load_trusted_sources(&dir)?;
-            let source = sources
+            let named = sources
                 .sources
-                .iter()
-                .find(|s| s.publisher_dids.contains(&publisher))
-                .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?;
+                .into_iter()
+                .find(|s| s.publisher_dids.contains(&publisher));
+            let source = match named {
+                Some(source) => source,
+                None => elastos_server::app_install::publisher_source(&dir, &publisher)?
+                    .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?,
+            };
             let runtime = create_runtime(dir.join("storage")).await?;
             let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
-                &runtime, &dir, &publisher, source,
+                &runtime, &dir, &publisher, &source,
             )
             .await?;
             println!("{}", serde_json::json!({"sequence": sequence}));

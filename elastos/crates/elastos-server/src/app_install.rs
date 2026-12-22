@@ -48,6 +48,10 @@ pub struct InstalledAppRecord {
     /// The update the owner declined. Refresh does not offer this bundle again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_cid: Option<String>,
+    /// Where the publisher answered at the last install. A refresh asks there.
+    /// It says nothing about trust and is never used for Home's own releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_ticket: Option<String>,
     pub updated_at: u64,
 }
 
@@ -196,6 +200,43 @@ pub(crate) fn active_version(
         .map(|app| app.active_cid))
 }
 
+/// Keep the address an app was installed from with every app of its publisher.
+pub(crate) fn remember_publisher(dir: &Path, publisher_did: &str, ticket: String) -> Result<()> {
+    edit_ledger(dir, |ledger| {
+        for app in &mut ledger.apps {
+            if app.publisher_did == publisher_did {
+                app.publisher_ticket = Some(ticket.clone());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The publisher of an installed app, as a place to ask for its catalog.
+pub fn publisher_source(
+    data_dir: &Path,
+    publisher_did: &str,
+) -> Result<Option<crate::sources::TrustedSource>> {
+    let apps = list_installed_apps(data_dir)?;
+    let known = apps
+        .into_iter()
+        .filter(|app| app.publisher_did == publisher_did)
+        .find_map(|app| app.publisher_ticket);
+    Ok(known.map(|connect_ticket| crate::sources::TrustedSource {
+        name: "app-publisher".into(),
+        publisher_dids: vec![publisher_did.into()],
+        channel: String::new(),
+        discovery_uri: String::new(),
+        connect_ticket,
+        gateways: Vec::new(),
+        install_path: String::new(),
+        installed_version: String::new(),
+        head_cid: String::new(),
+        publisher_node_id: String::new(),
+        ipns_name: String::new(),
+    }))
+}
+
 /// Whether the list has a place for this app, or already holds it.
 pub(crate) fn room_for(data_dir: &Path, publisher_did: &str, app_name: &str) -> Result<()> {
     let apps = list_installed_apps(data_dir)?;
@@ -242,17 +283,6 @@ pub(crate) fn unshared_services(dir: &Path, app: &InstalledAppRecord) -> Result<
         }
     }
     Ok(services.into_iter().collect())
-}
-
-/// Who moves an app to a bundle, which decides what the ledger may do with it.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Request {
-    /// The owner asks for this bundle, even one declined before.
-    Owner,
-    /// A catalog refresh offers it. A bundle the owner declined stays declined.
-    Refresh,
-    /// The owner approves the permissions of the pending bundle.
-    Approve,
 }
 
 /// What a staged app is and asks for, to read before installing it.
@@ -348,6 +378,7 @@ pub(crate) async fn install_admitted(
         previous_cid: None,
         pending_update: None,
         declined_cid: None,
+        publisher_ticket: None,
         updated_at: crate::auth::now_ts(),
     };
     tokio::task::spawn_blocking(move || commit(&dir, app, &members, request)).await?
@@ -412,6 +443,7 @@ fn commit(
             app = old.clone();
         } else {
             app.previous_cid = Some(old.active_cid.clone());
+            app.publisher_ticket = old.publisher_ticket.clone();
             *old = app.clone();
         }
     } else {

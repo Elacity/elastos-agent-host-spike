@@ -887,8 +887,14 @@ async fn refresh_home_catalog(
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let sources = crate::sources::load_trusted_sources(&dir)?;
-        let source = sources
-            .source_named(request.source.as_deref())
+        let named = request.source.as_deref();
+        let known = match named {
+            None => crate::app_install::publisher_source(&dir, &request.publisher_did)?,
+            Some(_) => None,
+        };
+        let source = known
+            .as_ref()
+            .or_else(|| sources.source_named(named))
             .ok_or_else(|| anyhow::anyhow!("Unknown catalog source"))?;
         let runtime = app_admission_runtime(&dir).await?;
         refresh_publisher_catalog(&runtime, &dir, &request.publisher_did, source).await

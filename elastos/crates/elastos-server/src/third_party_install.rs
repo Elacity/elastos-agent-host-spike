@@ -59,6 +59,7 @@ pub async fn install_discovered_capsule(
         }
         fetched.push((bundle, folder, signature, temp));
     }
+    let ticket = carrier::known_peer_ticket(endpoint, peer).await;
     client.close().await;
     let actual = crate::marketplace_capsule_publish::preview(
         &fetched[0].0,
@@ -85,6 +86,9 @@ pub async fn install_discovered_capsule(
     }
     // The one list of installed apps. Home launches, updates and removes from it.
     let app = app_install::install_or_update_staged_app(runtime, home, &p.bundle_cid).await?;
+    if let Some(ticket) = ticket {
+        app_install::remember_publisher(home, &p.publisher_did, ticket)?;
+    }
     Ok(match app.active_cid == p.bundle_cid {
         true => InstallOutcome::Installed(app),
         false => InstallOutcome::PermissionsWaiting,

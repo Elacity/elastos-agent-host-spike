@@ -8511,6 +8511,26 @@ fn carrier_connect_ticket(endpoint: &Endpoint) -> Result<String> {
     export_connect_ticket(&local_carrier_connect_ticket(endpoint))
 }
 
+/// A ticket for a peer this Home is connected to, with the direct addresses in
+/// use. None when it knows no address, so an older ticket is not replaced.
+pub(crate) async fn known_peer_ticket(
+    endpoint: &Endpoint,
+    peer: iroh::EndpointId,
+) -> Option<String> {
+    let info = endpoint.remote_info(peer).await?;
+    let addrs = info.addrs().map(|known| known.addr().clone());
+    let addr = shared_endpoint_addr(iroh::EndpointAddr {
+        id: peer,
+        addrs: addrs.collect(),
+    });
+    if addr.addrs.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&serde_json::json!({"topic":null,"endpoints":[addr]})).ok()?;
+    let encoded = data_encoding::BASE32_NOPAD.encode(&bytes);
+    Some(encoded.to_ascii_lowercase())
+}
+
 // Local shell and named isolated fixtures retain local reachability.
 pub(crate) fn local_carrier_connect_ticket(endpoint: &Endpoint) -> String {
     let mut watcher = endpoint.watch_addr();
