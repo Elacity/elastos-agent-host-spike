@@ -1105,12 +1105,18 @@ fn model_standin_suite(
     let local_base = resolved(local_fixture.path());
     let base_of_service = base;
     let base = local_base.as_path();
-    let started = base.join("engine-started");
+    // The engine file leaves the provider's mark, or this test's own one when
+    // the test starts it.
+    let started = base.join("engine-started-by-provider");
+    let control = base.join("engine-started-by-test");
     let engine = base.join("bin").join("fake-llama-server");
     let model = base.join("models").join("fake.gguf");
     fs::create_dir_all(engine.parent().expect("engine parent")).expect("engine directory");
     fs::create_dir_all(model.parent().expect("model parent")).expect("model directory");
-    let engine_script = format!("#!/bin/sh\n: > '{}'\n", started.display());
+    let engine_script = format!(
+        "#!/bin/sh\n: > \"${{CONFINE_CONTROL_MARK:-{}}}\"\n",
+        started.display()
+    );
     let engine_bytes = engine_script.as_bytes();
     let model_bytes = b"model fixture\n";
     fs::write(&engine, engine_bytes).expect("engine fixture");
@@ -1181,16 +1187,20 @@ fn model_standin_suite(
             }),
             "{label}: the run must end for want of Home's engine: {settled}"
         );
+        (accepted, settled)
+    };
+    // Read after the provider has ended, so that a late start counts too.
+    let engine_never_started = |step: &str| {
         assert!(
             !started.exists(),
-            "{label}: the provider must not start the engine file itself"
+            "{label} ({step}): the provider must not start the engine file itself"
         );
-        (accepted, settled)
     };
     // Without a profile first: the refusal is the provider's own.
     let mut unconfined = ConfinedProvider::spawn(Command::new(binary));
     run_refused(&mut unconfined, "unconfined");
     unconfined.shutdown();
+    engine_never_started("unconfined");
 
     let mut local_provider = model_suite_start(profile, binary, base);
     let (accepted, settled) = run_refused(&mut local_provider, "confined");
@@ -1210,10 +1220,11 @@ fn model_standin_suite(
     ));
     // The files are as they were, so the engine file could have started.
     let status = Command::new(&engine)
+        .env("CONFINE_CONTROL_MARK", &control)
         .status()
         .expect("start the engine fixture");
     assert!(
-        status.success() && started.exists(),
+        status.success() && control.exists(),
         "{label}: the engine fixture must leave its mark when it does start"
     );
 
@@ -1237,6 +1248,7 @@ fn model_standin_suite(
         &recovered,
     ));
     local_provider.shutdown();
+    engine_never_started("confined");
 
     let base = base_of_service;
     record.extend(model_outside_run_read_entries(provider, base, label));

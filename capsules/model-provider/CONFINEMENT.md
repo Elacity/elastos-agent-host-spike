@@ -65,8 +65,8 @@ That test also requires the launched file's sorted non-comment lines to
 equal this oracle, and a removed `(deny network*)` fails at the post-start
 non-comment compare.
 This journey launches the stand-in text: `Launch::Profile` applies the
-generated text, hosted init creates `runs/`, and the local offer answers
-`internal_error`.
+generated text, hosted init creates `runs/`, and the local offer's init answers
+`ok` without opening its files.
 `generated_profile_denies_the_hosted_connect` launches the stand-in text, the
 stand-in counts zero connections, and this is not the Runtime's refusal.
 `standin_launch_uses_the_generated_profile` drops the storage write from the
@@ -627,7 +627,7 @@ does not grant".
   - a later normal `init` on `STORAGE_ROOT` passes `assert_serving` and
     creates `runs/`;
   - `shutdown` exits cleanly.
-  The evidence is the lab launcher's. It is a focused lab check. The shared 17-case B3 comparison is in
+  The evidence is the lab launcher's. It is a focused lab check. The shared 18-case B3 comparison is in
   `../wallet-provider/tests/confine.rs`; installed Runtime acceptance is B3-R.
 - `redirect_journal_materializes_outside_when_unconfined`: the control. The
   same fixture and the same request, without the profile, answer `status: ok`
