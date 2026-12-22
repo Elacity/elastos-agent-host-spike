@@ -1154,6 +1154,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Runtime starts Home from the program it is running itself. The path
+        // must be the installed one. Nothing checks those bytes again here.
+        row(
+            "elastos-server/src/server_infra/managed_launcher/channel.rs",
+            "spawn_home",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/server_infra/managed_launcher/channel.rs",
+            "spawn_home",
+            "spawn()",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
         row(
             "elastos-server/src/update_controller.rs",
             "command",

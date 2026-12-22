@@ -248,6 +248,13 @@ fn places() -> Vec<Place> {
             "Browser setup helper; outside capsule start",
         ),
         place(
+            "elastos-server/src/server_infra/managed_launcher/channel.rs",
+            "spawn_home",
+            "spawn()".to_string(),
+            1,
+            "Managed Home: Runtime's own installed program; no byte check at this start",
+        ),
+        place(
             "elastos-server/src/update_controller/child.rs",
             "spawn_inner",
             "spawn()".to_string(),

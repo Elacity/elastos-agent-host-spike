@@ -88,20 +88,34 @@ class Witness:
         if mac:
             env = dict(env, DYLD_INSERT_LIBRARIES=str(self.library), KEY_WITNESS_LOG=str(self.log))
             return args, env
-        return ["strace", "-f", "-qq", "-y", "-e", "trace=open,openat,openat2", "-o", str(self.log), *args], env
+        return ["strace", "-f", "-qq", "-y", "-e", "trace=open,openat,openat2,clone,clone3,fork,vfork", "-o", str(self.log), *args], env
 
     def opens(self):
         """pid -> the paths it tried to open, including refused opens."""
-        found = {}
+        found, starting, thread_of = {}, {}, {}
         for line in self.log.read_text(errors="replace").splitlines():
             pid, rest = line.split(maxsplit=1)
             if not mac:
+                # strace names the thread. Follow each start to its process.
+                start = re.match(r"(<\.\.\. )?v?(?:fork|clone3?)\b", rest)
+                if start:
+                    if not start[1]:
+                        starting[pid] = "CLONE_THREAD" in rest
+                    child = re.search(r"= (\d+)$", rest)
+                    if child and starting.pop(pid):
+                        thread_of[int(child[1])] = int(pid)
+                    continue
                 call = re.search(r'open(?:at2?)?\((?:[A-Z_]+|\d+)?(?:<([^>]*)>)?(?:, )?"([^"]*)"', rest)
                 if not call:
                     continue
                 rest = f"{call[1] or ''}/{call[2]}"
             found.setdefault(int(pid), []).append(re.sub("/+", "/", rest))
-        return found
+        processes = {}
+        for pid, paths in found.items():
+            while pid in thread_of:
+                pid = thread_of[pid]
+            processes.setdefault(pid, []).extend(paths)
+        return processes
 
 
 def keys(paths, data):
@@ -227,6 +241,10 @@ def managed_start(witness, binary, data, home):
             with contextlib.suppress(urllib.error.HTTPError):
                 urllib.request.urlopen(f"http://localhost:{PORT}{path}", timeout=120).read()
         opened = witness.opens()
+        if not mac:
+            # A thread the witness cannot place would hide what it opened.
+            threads = {int(t.name) for pid in (runtime_pid, home_pid) for t in Path(f"/proc/{pid}/task").iterdir()}
+            assert not (threads - {runtime_pid, home_pid}) & set(opened), "the witness lost track of a thread"
         assert any(p.endswith("/identity/device.key") for p in opened[runtime_pid]), \
             "the witness did not see Runtime open the key"
         assert opened.get(home_pid), "the witness did not see Home"

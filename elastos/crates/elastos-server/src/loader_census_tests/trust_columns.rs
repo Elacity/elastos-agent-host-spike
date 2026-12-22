@@ -1408,6 +1408,30 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["Command::new(", "prepared.exec_path())"].concat(),
             os_path: "",
         },
+        // The caller compares this path with the running program's own path.
+        // That names the file; it does not check its bytes.
+        TrustColumn {
+            file: "elastos-server/src/server_infra/managed_launcher/channel.rs",
+            function: "spawn_home",
+            call: "command",
+            class: "other",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::n", "ew(binary)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra/managed_launcher/channel.rs",
+            function: "spawn_home",
+            call: "spawn()",
+            class: "other",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: "command.spawn().context(\"Runtime could not start Home\")?".into(),
+            os_path: "",
+        },
         TrustColumn {
             file: "elastos-server/src/update_controller.rs",
             function: "command",
