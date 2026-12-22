@@ -89,7 +89,8 @@ runs, the Home keeps its identity, and a crashed update to next keeps all of it.
 explicit rollback to old is refused because old has no signed
 capsule records. A second rollback to an unsigned copy of old fails the signer
 check. The running Home and its installed files stay unchanged.
-check-result is the CI verdict on result.json.
+check-result is the CI verdict on result.json. It catches broken runs and mixed-up
+records, not evidence written to deceive.
 `selectors` uses m1-install/old and m2-discovery/new with the same refusal list.
 
 `holder.files` maps Home-relative destinations to inventoried public payload
@@ -3529,7 +3530,7 @@ def cli_refusal(case, command, stdout, stderr, unchanged):
         evidence = ("Signer DID mismatch" in stderr or "Envelope signer differs from the pinned maintainer DID" in stderr)
         release_reached = "Fetching release:" in stdout or "Verifying release signature" in stdout
         evidence = evidence and release_reached == (case == "wrong-signer-release") and not binary_started
-    return {"status": "passed" if command["exit"] not in (0, 124) and evidence and unchanged else "failed",
+    return {"status": "passed" if command["exit"] == 1 and evidence and unchanged else "failed",
             "boundary": boundary, "preserved": unchanged, **command}
 
 
@@ -5278,7 +5279,6 @@ CLI_CID = cli_pattern("a content id", "baf[a-z2-7]{4,}")
 CLI_TEXT = cli_rule("some text", lambda value: value.strip())
 CLI_PID = cli_rule("a process number", lambda value: 0 < value <= 0x7fffffff, int)
 CLI_COUNT = cli_rule("a duration", lambda value: value >= 0, int)
-CLI_BOOLEAN = cli_rule("true or false", lambda value: True, bool)
 CLI_PATH = cli_rule("a relative path", lambda value: re.fullmatch(r"[A-Za-z0-9._@+/-]+", value)
                     and not any(part in ("", ".", "..") for part in value.split("/")))
 
@@ -5317,22 +5317,98 @@ def cli_differences(value, wanted, path="result"):
         yield path + " is not " + json.dumps(wanted)
 
 
+CLI_HOME_RECORD = "paths.m1-install.checks.initial-home"
+
+
+def cli_at(result, path):
+    """The value at a dotted path. `@label` picks the row of a command, `~` is the initial Home."""
+    value = result
+    for key in path.replace("~", CLI_HOME_RECORD).split("."):
+        value = next(row for row in value if row["label"] == key[1:]) if key.startswith("@") else value[key]
+    return value
+
+
+def cli_ties(result):
+    """Which fields of one run must be equal, and which must differ. Every row is a name and its
+    fields; the description below says only what each field may look like by itself."""
+    linux, seeds = result["platform"].endswith("-linux"), (*CLI_REFUSALS, CLI_INSTALLER_CASE)
+    own = "cleanup.owned_processes.@"
+    replies = {**{"setup." + label: label for label in result["setup"]}, "paths.m1-install.checks.positive": "m1-install",
+               **{"paths.m1-install.checks." + case: "m1-" + case for case in CLI_REFUSALS},
+               **{"paths.m2-discovery.checks." + case: "m2-" + case for case in ("check", "apply", "repeat", "repeat-noop", *seeds)},
+               **{"paths.m2-discovery.checks." + case + "-check": "m2-check-" + case for case in ("wrong-signer-head", "wrong-signer-release")},
+               "~.undo.refused_plain_update": "undo-plain-update", "~.undo.rollback": "undo-rollback",
+               "~.undo.refused_pre_records": "undo-pre-records", "~.undo.refused_unsigned_rollback": "undo-unsigned-rollback"}
+    # The lock of a Home names the installer's own child until an update of that Home takes it.
+    installed = {"m1": ("m1-install", "m1-setup", "m1-version", "main-identity", "m2-check"),
+                 **{home: (home + "-install", home + "-setup", home + "-version", home + "-identity") for home in ("crash", "initial-home")},
+                 **{case: ("seed-" + case, "seed-setup-" + case, "seed-version-" + case, "seed-" + case + "-identity", "m2-" + case,
+                           *(("m2-check-" + case,) if case.startswith("wrong-signer-") else ())) for case in seeds},
+                 **({"ubuntu": ("ubuntu-install", "ubuntu-setup", "ubuntu-version", "ubuntu-identity")} if linux else {})}
+    updated = {"m2-apply": ("m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop"),
+               **({"ubuntu-update": ("ubuntu-update", "ubuntu-updated-version")} if linux else {})}
+
+    def locks(labels):
+        return ["coordination." + label + ".pid" for label in labels]
+    before, after = "~.user_data_zero_loss.before.revision", "~.system.stages.post-update-item.revision"
+    hosts = ("~.host", "~.system.published_system.host", "~.system.host")
+    equal = [
+        ("the tested source", ["source", "new.source", "build.source", "build.new.source", "build." + CLI_SYSTEM_PHASE + ".source",
+                               *(["build.intermediates.source"] if "intermediates" in result["build"] else [])]),
+        ("the source of the pinned release", ["old.source", "build.old.source"]),
+        ("the program of the pinned release", ["build.old.sha256", "old.binary_sha256", "~.controller_sha256"]),
+        ("the program of the new release", ["build.new.sha256", "new.binary_sha256", "~.undo.readiness.controller_sha256"]),
+        ("the preference before the update", [before, *("~.user_data_zero_loss." + name + ".revision" for name in ("rollback", "cutover", "next"))]),
+        ("the preference after the update", [after, "~.undo.account.written.revision", "~.undo.account.after_undo.revision",
+                                             "~.user_data_zero_loss.undo.revision"]),
+        ("the System Home before and after each crash", ["crash_rollback." + name + "." + key for name in ("staging", "automatic", "cold")
+                                                         for key in ("snapshot_sha256", "restored_sha256")]),
+        ("the CLI Home before and after its crash", ["crash_rollback.cli.snapshot_sha256", "crash_rollback.cli.restored_sha256"]),
+        *(("the process of " + label, [record + ".pid", own + label + ".pid"]) for record, label in replies.items()),
+        ("the first controller", ["~.controller.pid", "~.controller.group", "~.host.parent", own + "initial-home-start.pid"]),
+        ("the controller of both upgrades", ["~.system.published_system.host.parent", "~.system.host.parent", own + "cold-restored.pid"]),
+        *(("the group of " + host, [host + ".pid", host + ".group"]) for host in hosts),
+        *(("the lock of the installed " + home, locks(labels)) for home, labels in installed.items()),
+        *(("the lock of " + label, [own + label + ".pid", *locks(labels)]) for label, labels in updated.items())]
+    if "reference" in result["build"]:
+        equal.append(("the reference of a local run", ["reference", "build.reference"]))
+    different = [
+        ("the three programs", ["build.old.sha256", "build.new.sha256", "build." + CLI_SYSTEM_PHASE + ".sha256"]),
+        ("the two sources", ["source", "old.source"]),
+        ("the releases that Undo was given", ["~.undo.head_cid", "~.undo.refused_pre_records.head_cid", "~.undo.refused_unsigned_rollback.head_cid"]),
+        ("the processes of Home", ["~.controller.pid", own + "cold-restored.pid", *(host + ".pid" for host in hosts)]),
+        ("the start times of Home", ["~.controller.start", *(host + ".start" for host in hosts)]),
+        ("the starts of Home", ["~.generation", "~.undo.readiness.generation",
+                                *(["paths.m2-discovery.checks." + CLI_UBUNTU_CASE + ".home.generation"] if linux else [])]),
+        ("the two preferences", [before, after]),
+        ("the locks of the Homes", ["coordination." + labels[0] + ".pid" for labels in (*installed.values(), *updated.values())])]
+    return equal, different
+
+
+def cli_broken_ties(result):
+    equal, different = cli_ties(result)
+    for name, paths in equal:
+        values = [cli_at(result, path) for path in paths]
+        if any(value != values[0] for value in values):
+            yield name + " differs between " + ", ".join(paths)
+    for name, paths in different:
+        values = [cli_at(result, path) for path in paths]
+        if any(value in values[:index] for index, value in enumerate(values)):
+            yield name + " are not all different: " + ", ".join(paths)
+
+
 def cli_good_result(result, target, next_version):
     """One closed description of a good result: every leaf is a fixed value or a named rule.
     cli_differences refuses anything missing, unknown or different, so a record that a run
-    starts to write must be described here first. The rules that tie two records together
-    read the other one from `result`; the description of that one judges it."""
+    starts to write must be described here first. It covers what real Linux runs on both
+    processors, a Mac run and a local rehearsal write."""
     pin, build, linux = cli_previous_pin(), result["build"], result["platform"].endswith("-linux")
     home = result["paths"]["m1-install"]["checks"]["initial-home"]
     old, local = pin["version"], result["proof_scope"] == "local-rehearsal"
     source = {"commit": cli_pattern("a commit", "[0-9a-f]{40}"), "tree": cli_pattern("a tree", "[0-9a-f]{40}")}
-    same_source = {key: cli_rule("the tested source", lambda value, key=key: value == result["source"][key]) for key in source}
-    sha = {name: cli_rule("the " + name + " program", lambda value, name=name: value == build[name]["sha256"]) for name in ("old", "new")}
-    others = {"old": ("new", CLI_SYSTEM_PHASE), "new": ("old", CLI_SYSTEM_PHASE), CLI_SYSTEM_PHASE: ("old", "new")}
 
-    def program(name, version, **fields):
-        return {"version": version, "sha256": cli_rule("a program of its own", lambda value: re.fullmatch("[0-9a-f]{64}", value)
-                and value not in [build[other]["sha256"] for other in others[name]]), **fields}
+    def program(version, **fields):
+        return {"version": version, "sha256": CLI_SHA256, "source": source, **fields}
 
     # Every command by its label. A refusal ends with 1; the journey kills three on purpose.
     crash = result["crash_rollback"]
@@ -5344,11 +5420,8 @@ def cli_good_result(result, target, next_version):
     ends = {**dict.fromkeys(refused, 1), "rollback-home-start": -9, "staging-restored": -9, "cli-interrupt": -9}
     owned = {row["label"]: row for row in result["cleanup"]["owned_processes"]}
 
-    def pid(label, name="process number"):
-        return cli_rule("the " + name + " of " + label, lambda value: value > 0 and value == owned[label]["pid"], int)
-
     def reply(label, **fields):
-        return {"exit": ends.get(label, 0), "timed_out": False, "pid": pid(label), "elapsed_ms": CLI_COUNT,
+        return {"exit": ends.get(label, 0), "timed_out": False, "pid": CLI_PID, "elapsed_ms": CLI_COUNT,
                 "stdout_sha256": CLI_SHA256, "stderr_sha256": CLI_SHA256, **fields}
 
     def cleanup(labels):
@@ -5362,40 +5435,34 @@ def cli_good_result(result, target, next_version):
                 "ended": CliEach({"pid": CLI_PID, "reason": cli_rule("a known reason", lambda value: value in (
                     "gone, zombie or not owned", "process identity changed"))}, 0)}
 
-    def process(number, parent):
-        return {"pid": number, "group": cli_rule("its own group", lambda value: value > 0, int), "parent": parent,
-                "start": cli_pattern("a kernel start time", r"linux:[0-9a-f-]{36}:[0-9]+" if linux else r"macos:[0-9]+:[0-9]+")}
-
-    def grouped(row, number, parent):
-        return {**process(number, parent), "group": cli_rule("its own group", lambda value: value > 0 and value == row["pid"], int)}
+    process = {"pid": CLI_PID, "group": CLI_PID, "parent": CLI_PID,
+               "start": cli_pattern("a kernel start time", r"linux:[0-9a-f-]{36}:[0-9]+" if linux else r"macos:[0-9]+:[0-9]+")}
 
     def stage(current, offer=None, changes="", status=CLI_TEXT, same_window=False):
         return {"shown": True, "frame": True, "offer": offer is not None, "can_apply": offer is not None, "changes": changes,
                 "current_version": current, "installed_version": current, "new_version": offer or "", "same_window": same_window,
                 "status": status}
 
-    def updated(version):
-        return cli_rule("an update to " + version, lambda value: value in (f"Updated to {version}. Reload Home to finish.", "Home is up to date."))
+    def updated(name, version):
+        # A reloaded System asks for a reload of Home. A new window may only say that Home is up to date.
+        reload = f"Updated to {version}. Reload Home to finish."
+        return stage(version, status=cli_rule("an update to " + version, lambda value: value in (reload, "Home is up to date.")),
+                     same_window=cli_rule("a new window, or one that asks for a reload", lambda value: not value
+                                          or system["stages"][name]["status"] == reload, bool))
 
     install = cli_rule("the install command", lambda value: value.endswith(CLI_INSTALL_COMMAND) and "not valid" not in value)
     system = home["system"]
-    supervisor = pid("cold-restored", "controller")
+    revision = cli_rule("a saved revision", lambda value: value > 0, int)
     data = {name: {**dict.fromkeys(("same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"), True),
-                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "theme": "light" if name == "undo" else "auto",
-                   "revision": cli_rule("the saved revision", lambda value, name=name: value == (
-                       system["stages"]["post-update-item"] if name == "undo" else home["user_data_zero_loss"]["before"])["revision"] and value > 0, int)}
+                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "theme": "light" if name == "undo" else "auto", "revision": revision}
             for name in ("before", "rollback", "cutover", "next", "undo")}
-    written = {"theme": "light", "revision": cli_rule("a later revision", lambda value:
-               value > home["user_data_zero_loss"]["before"]["revision"] and value == home["undo"]["account"]["written"]["revision"], int)}
+    later = {"theme": "light", "revision": cli_rule("a later revision", lambda value: value > home["user_data_zero_loss"]["before"]["revision"], int)}
     older = {"version": old, "head_cid": CLI_CID, "release_files_unchanged": True, "home_kept": True}
-    baseline = cli_rule("the checked snapshot", lambda value: re.fullmatch("[0-9a-f]{64}", value) and value == crash["staging"]["snapshot_sha256"])
 
     def rolled_back(name):
         phases, killed, routes = CLI_CRASH_CASES[name]
-        before = CLI_SHA256 if name == "cli" else baseline
         return {"phase": cli_rule("a phase before the cutover", lambda value: value in phases), "sigkill": killed, "version": old,
-                "recovery": cli_rule("a known recovery", lambda value: value in routes), "snapshot_sha256": before,
-                "restored_sha256": cli_rule("its own snapshot", lambda value: value == crash[name]["snapshot_sha256"]),
+                "recovery": cli_rule("a known recovery", lambda value: value in routes), "snapshot_sha256": CLI_SHA256, "restored_sha256": CLI_SHA256,
                 "snapshot_sha256_matches": True, "user_data_preserved": True,
                 **({"pending_hint": True} if crash[name]["recovery"] == "offline" else {}), **({"clean_teardown": True} if name == "cli" else {})}
 
@@ -5417,11 +5484,14 @@ def cli_good_result(result, target, next_version):
 
     def refusal(label, case):
         return reply(label, status="passed", preserved=True, boundary=cli_refusal_boundary(case))
+    apps = {path.split("/")[1] for path in result["candidate_support"] if path.startswith("capsules/")}
     m1 = {"positive": reply("m1-install", status="passed"), **{case: refusal("m1-" + case, case) for case in CLI_REFUSALS}}
     m2 = {"check": reply("m2-check", status="passed"), "apply": reply("m2-apply", status="passed"),
           "repeat": reply("m2-repeat", status="passed", custody_additions=cli_rule(
-              "the archives and the ledger of the release", lambda rows: rows == sorted(set(rows)) and "capsules/install-cids.json" in rows
-              and all(row.startswith("capsules/") and CLI_PATH.test(row) for row in rows), list)),
+              "one archive and one receipt for each app of the release, and their ledger", lambda rows: rows == sorted(set(rows))
+              and len(rows) == 2 * len(apps) + 2 and sum(re.fullmatch(r"capsules/\.archives/[0-9a-f]{64}", row) is not None for row in rows) == len(apps)
+              and {"capsules/install-cids.json", "capsules/.install-cids.lock", *("capsules/." + app + ".elastos-install-cid" for app in apps)}
+              <= set(rows), list)),
           "repeat-noop": reply("m2-repeat-noop", status="passed"), **{case: refusal("m2-" + case, case) for case in seeds},
           **{case + "-check": refusal("m2-check-" + case, case) for case in ("wrong-signer-head", "wrong-signer-release")}}
     if linux:
@@ -5438,16 +5508,18 @@ def cli_good_result(result, target, next_version):
         "signer_did": cli_pattern("a publisher identity", "did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}"), "manifest_sha256": CLI_SHA256,
         "started_at": cli_pattern("a time in UTC", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\.[0-9]+)?\+00:00"), "source": source,
         "previous_release": {key: pin[key] for key in ("version", "release_cid", "release_sha256")},
-        "old": {"version": old, "source": {key: cli_rule("the pinned release's source", lambda value, key=key: value == build["old"]["source"][key])
-                                           for key in source}, "binary_sha256": sha["old"], "version_environment": None},
-        "new": {"version": target, "source": same_source, "binary_sha256": sha["new"], "version_environment": target},
-        "build": {"schema": "elastos.update-hop.build/v1", "status": "passed", "command": CLI_BUILD_COMMAND, "source": same_source, **optional,
-                  **({"proof_scope": "local-rehearsal", "reference": cli_rule("this run's reference", lambda value: value == result["reference"])}
-                     if local else {}),
+        "old": {"version": old, "source": source, "binary_sha256": CLI_SHA256, "version_environment": None},
+        "new": {"version": target, "source": source, "binary_sha256": CLI_SHA256, "version_environment": target},
+        "build": {"schema": "elastos.update-hop.build/v1", "status": "passed", "command": CLI_BUILD_COMMAND, "source": source, **optional,
+                  **({"proof_scope": "local-rehearsal", "reference": reference} if local else {}),
+                  # The Mac job adds these after its build (source-home-macos in ci.yml).
+                  **({} if linux or local else {"intermediates": {
+                      "directory": cli_pattern("the Mac build folder", "/.+/source-home-macos-build"), "initially_absent": True,
+                      "target_directory": cli_pattern("the Mac target folder", "/.+/source-home-macos-target"), "source": source}}),
                   "cleanup": cleanup(lambda labels: labels == {"old-version", "build-next", "new-version", "build-system", CLI_SYSTEM_PHASE + "-version"}),
-                  "old": program("old", old, source=source, release_sha256=pin["release_sha256"], version_environment=None),
-                  "new": program("new", target, source=same_source, version_environment=target),
-                  CLI_SYSTEM_PHASE: program(CLI_SYSTEM_PHASE, next_version, source=same_source, version_environment=next_version)},
+                  "old": program(old, release_sha256=pin["release_sha256"], version_environment=None),
+                  "new": program(target, version_environment=target),
+                  CLI_SYSTEM_PHASE: program(next_version, version_environment=next_version)},
         "candidate_support": cli_rule("the sorted files of the new release", lambda rows: len(rows) > 0 and rows == sorted(set(rows))
                                       and all(CLI_PATH.test(row) for row in rows), list),
         "transport": {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0},
@@ -5463,8 +5535,7 @@ def cli_good_result(result, target, next_version):
         "paths": {"m2-discovery": {"status": "passed", "checks": m2}, "m1-install": {"status": "passed", "checks": {**m1, "initial-home": {
             "status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home", "authenticated_health": True,
             "home_url": "http://localhost:8090/home/", "api_url": cli_pattern("a loopback address", r"http://127\.0\.0\.1:[1-9][0-9]{3,4}"),
-            "generation": CLI_GENERATION, "controller": grouped(home["controller"], pid("initial-home-start"), CLI_PID),
-            "host": grouped(home["host"], CLI_PID, pid("initial-home-start", "controller")), "controller_sha256": sha["old"],
+            "generation": CLI_GENERATION, "controller": process, "host": process, "controller_sha256": CLI_SHA256,
             **dict.fromkeys(("controller_receipt_sha256", "gateway_coords_sha256", "home_sha256", "controller_stdout_sha256",
                              "controller_stderr_sha256"), CLI_SHA256),
             "controller_exit": 0, "cleanup": {"controller_exit": 0, **released},
@@ -5472,35 +5543,31 @@ def cli_good_result(result, target, next_version):
             "interruption": {"phase": cli_rule("a phase before the cutover", lambda value: value in ("downloading", "verifying")), "cleaned": True,
                              "staged": cli_rule("a file of the new release", lambda value: cli_staged_inventory_file(value, result["candidate_support"]))},
             "system": {
-                "did_provider_started": True, "host": grouped(system["host"], CLI_PID, supervisor),
-                "published_system": {"phase": "updated", "from": old, "to": target,
-                                     "host": grouped(system["published_system"]["host"], CLI_PID, supervisor)},
+                "did_provider_started": True, "host": process,
+                "published_system": {"phase": "updated", "from": old, "to": target, "host": process},
                 "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True, "message": install},
                 "provider_warnings": {"before": CliEach(CLI_TEXT, 0), "new": [], "after": CliEach(cli_rule(
                     "a warning from before the update", lambda value: value in system["provider_warnings"]["before"]), 0)},
                 "stages": {
                     "up-to-date": stage(old, status="Home is up to date."), "new-offer": stage(old, target, "Fixture new"),
-                    "retry-offer": stage(old, target, "Fixture new"), "updated": stage(target, status=updated(target), same_window=CLI_BOOLEAN),
+                    "retry-offer": stage(old, target, "Fixture new"), "updated": updated("updated", target),
                     "tampered-offer": stage(target, next_version, "Fixture tampered-binary"),
                     "refused": stage(target, next_version, "Fixture tampered-binary", cli_rule("a new message", lambda value:
                                      value.strip() and value != system["stages"]["tampered-offer"]["status"]), True),
                     "installer-offer": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, same_window=True),
                     "installer-required": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, install, True),
                     "next-offer": stage(target, next_version, "Fixture " + CLI_SYSTEM_PHASE, same_window=True),
-                    "next-updated": stage(next_version, status=updated(next_version), same_window=CLI_BOOLEAN), "post-update-item": written}},
+                    "next-updated": updated("next-updated", next_version), "post-update-item": later}},
             "undo": {
                 "status": "passed", "from": next_version, "version": target, "head_cid": CLI_CID,
                 "refused_plain_update": reply("undo-plain-update", boundary="older than installed release"), "rollback": reply("undo-rollback"),
                 "refused_pre_records": reply("undo-pre-records", boundary=CLI_PRE_RECORDS_REFUSAL, **older),
                 "refused_unsigned_rollback": reply("undo-unsigned-rollback", boundary=CLI_UNSIGNED_REFUSAL, **older),
-                "readiness": {"generation": CLI_GENERATION, "controller_sha256": sha["new"], "authenticated_health": True},
+                "readiness": {"generation": CLI_GENERATION, "controller_sha256": CLI_SHA256, "authenticated_health": True},
                 "user_data": {"before_update": sorted(("capsules/sentinel", "config", "fixture-tools", "state", *CLI_V3_DATA)),
                               "after_update": ["state/written-after-update", cli_rule("the staged app", lambda value:
                                                value == CLI_BUNDLE_STORE + "/" + home["v3_migration"]["admission"]["cid"])]},
-                "account": {"written": {"theme": "light", "revision": cli_rule("the saved revision", lambda value:
-                                        value == system["stages"]["post-update-item"]["revision"], int)},
-                            "after_undo": {"theme": "light", "same_account": True, "revision": cli_rule("the saved revision", lambda value:
-                                           value == system["stages"]["post-update-item"]["revision"], int)}}},
+                "account": {"written": later, "after_undo": {**later, "same_account": True}}},
             "post_update_rollback": {"event": "update.rollback.automatic", "from": next_version, "to": target, "authenticated_health": True,
                                      "preserved": True, "v3_paths": list(CLI_V3_DATA), "elapsed_ms": cli_rule(
                                          "within the time for a crash", lambda value: 0 <= value <= CLI_CRASH_RETURN_SECONDS * 1000, int)},
@@ -5514,13 +5581,15 @@ def cli_good_result(result, target, next_version):
 
 
 def cli_check_good_result(result, target, next_version):
-    differences = list(cli_differences(result, cli_good_result(result, target, next_version)))
+    differences = list(cli_differences(result, cli_good_result(result, target, next_version))) or list(cli_broken_ties(result))
     need(not differences, "the result is not the described good one: " + "; ".join(differences[:8])
          + (f"; and {len(differences) - 8} more" if len(differences) > 8 else ""))
 
 
 def cli_check_result(result, platform):
-    """The verdict on a run. A damaged record is a refusal too, never a crash of the checker."""
+    """The verdict on a run: it catches broken runs and records that were mixed up. It does not
+    detect evidence written to deceive; whoever can write a whole result can write a good one.
+    A damaged record is a refusal too, never a crash of the checker."""
     try:
         return cli_judge_result(result, platform)
     except (AttributeError, IndexError, KeyError, TypeError) as error:

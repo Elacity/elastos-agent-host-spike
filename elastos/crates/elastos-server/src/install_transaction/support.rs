@@ -732,7 +732,11 @@ pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Res
     }
     let retired = scratch.with_added_extension(&journal.transaction_id);
     if scratch.exists() {
-        anyhow::ensure!(!retired.try_exists()?, "cleanup path occupied");
+        anyhow::ensure!(
+            !retired.try_exists()?,
+            "cleanup path occupied: move {} aside, then start Home again",
+            retired.display()
+        );
         fs::rename(scratch, &retired)?;
         sync_directory(&tx.data_dir)?;
     }

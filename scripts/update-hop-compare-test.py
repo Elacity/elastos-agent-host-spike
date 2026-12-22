@@ -3760,7 +3760,8 @@ class CliFixtureTests(unittest.TestCase):
             journal.unlink()
             self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
 
-    def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored"):
+    def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored",
+                   rehearsal=False):
         """A good result with every record a run writes, spelled out here and not taken
         from the checker's description. Shapes and texts follow real passing receipts."""
         # Only the default increment has no recorded target; it starts from its own pin.
@@ -3806,7 +3807,19 @@ class CliFixtureTests(unittest.TestCase):
 
         def process(pid, parent):
             return {"pid": pid, "group": pid, "parent": parent,
-                    "start": "linux:c6077142-e9b7-4fa1-9665-5bb0eca05245:264276" if linux else "macos:1797854639:264276"}
+                    "start": ("linux:c6077142-e9b7-4fa1-9665-5bb0eca05245:26" if linux else "macos:1797854639:26") + str(pid)}
+        # Which process each Home's lock names: the installer's child, then the update of that Home.
+        holders = {label: 66 for label in ("m1-install", "m1-setup", "m1-version", "main-identity", "m2-check")}
+        for index, home in enumerate(("crash", "initial-home", "ubuntu")):
+            holders.update({home + "-" + step: 70 + index for step in ("install", "setup", "version", "identity")})
+        for index, case in enumerate(seeds):
+            holders.update(dict.fromkeys(("seed-" + case, "seed-setup-" + case, "seed-version-" + case, "seed-" + case + "-identity",
+                                          "m2-" + case, "m2-check-" + case), 80 + index))
+        holders.update(dict.fromkeys(("m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop"), pids["m2-apply"]))
+        if linux:
+            holders.update(dict.fromkeys(("ubuntu-update", "ubuntu-updated-version"), pids["ubuntu-update"]))
+        reference = "local-rehearsal:" + "a" * 40 + ":evening" if rehearsal else "ci-rehearsal:50967319788:1"
+        work = "/Users/runner/work/_temp/source-home-macos-"
 
         def stage(current, offer="", changes="", status="An update is available. Home will restart after your approval.", same=False):
             return {"shown": True, "frame": True, "offer": bool(offer), "can_apply": bool(offer), "changes": changes, "current_version": current,
@@ -3834,7 +3847,7 @@ class CliFixtureTests(unittest.TestCase):
         crash["cli"].update(pending_hint=True, clean_teardown=True)
         if staging == "offline":
             crash["staging"].update(pending_hint=True)
-        older = {"version": pinned, "head_cid": "bafybeihead", "release_files_unchanged": True, "home_kept": True}
+        older = {"version": pinned, "release_files_unchanged": True, "home_kept": True}
         app, v3_data = "bafybeifixture", ["ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.hex",
                                           "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", "capsules/by-cid"]
         controller = pids["cold-restored"]
@@ -3874,30 +3887,33 @@ class CliFixtureTests(unittest.TestCase):
             "undo": {
                 "status": "passed", "version": new, "from": following, "head_cid": "bafybeinew", "rollback": reply("undo-rollback"),
                 "refused_plain_update": reply("undo-plain-update", boundary="older than installed release"),
-                "refused_pre_records": reply("undo-pre-records", **older,
+                "refused_pre_records": reply("undo-pre-records", **older, head_cid="bafybeipublished",
                                              boundary="update required: this Home's release predates signed capsule records"),
-                "refused_unsigned_rollback": reply("undo-unsigned-rollback", **older, boundary="Missing signer_did in envelope"),
+                "refused_unsigned_rollback": reply("undo-unsigned-rollback", **older, head_cid="bafybeiunsigned", boundary="Missing signer_did in envelope"),
                 "readiness": {"generation": "9" * 32, "controller_sha256": "b" * 64, "authenticated_health": True},
                 "user_data": {"before_update": sorted(["capsules/sentinel", "config", "fixture-tools", "state", *v3_data]),
                               "after_update": ["state/written-after-update", "capsules/by-cid/" + app]},
                 "account": {"written": {"theme": "light", "revision": 2}, "after_undo": {"theme": "light", "revision": 2, "same_account": True}}}}
         return {
             "schema": "elastos.update-hop.result/v1", "status": "passed", "platform": platform, **target, "mode": "cli-install-update",
-            "proof_kind": "real-runtime", "proof_scope": "ci-rehearsal", "signer_did": "did:key:z6MksYrZzad7EnByyws8hXBqPEvE3apwtqpj15dwebAymbZd",
+            "proof_kind": "real-runtime", "proof_scope": "local-rehearsal" if rehearsal else "ci-rehearsal", "signer_did": "did:key:z6MksYrZzad7EnByyws8hXBqPEvE3apwtqpj15dwebAymbZd",
             "approval": "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202", "channel": "canary", "source": source,
-            "reference": "ci-rehearsal:50967319788:1", "retrieval_reference": "", "started_at": "2026-12-22T04:39:26.303533+00:00",
+            "reference": reference, "retrieval_reference": "", "started_at": "2026-12-22T04:39:26.303533+00:00",
             "manifest_sha256": "e" * 64, "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
             "previous_release": {"version": pinned, "release_cid": pin["release_cid"], "release_sha256": pin["release_sha256"]},
             "old": {"version": pinned, "source": earlier, "binary_sha256": "a" * 64, "version_environment": None},
             "new": {"version": new, "source": source, "binary_sha256": "b" * 64, "version_environment": new},
             "build": {"schema": "elastos.update-hop.build/v1", "source": source, "command": command, "status": "passed", **target,
+                      **({"proof_scope": "local-rehearsal", "reference": reference} if rehearsal else {}),
+                      **({} if linux or rehearsal else {"intermediates": {"directory": work + "build", "initially_absent": True,
+                                                                          "target_directory": work + "target", "source": source}}),
                       "cleanup": {"passed": True, "errors": [], "remaining_pids": [], "ended": gone, "owned_processes": owned(
                           ("old-version", "build-next", "new-version", "build-system", "next-version"), 500)},
                       "old": {"version": pinned, "sha256": "a" * 64, "source": earlier, "release_sha256": pin["release_sha256"], "version_environment": None},
                       "new": {"version": new, "sha256": "b" * 64, "source": source, "version_environment": new},
                       "next": {"version": following, "sha256": "c" * 64, "source": source, "version_environment": following}},
             "setup": {label: reply(label, status="passed", release=release) for label, release in setups.items()},
-            "coordination": {**{label: {"addr": "offline", "pid": 66, "role": "principal-root-upgrade", "status": "released"} for label in locked},
+            "coordination": {**{label: {"addr": "offline", "pid": holders[label], "role": "principal-root-upgrade", "status": "released"} for label in locked},
                              **{"m1-" + case: {"status": "absent"} for case in refused}},
             "transport": {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0},
             "holder_output": [{"label": label, "clean": True, "stdout_sha256": "1" * 64, "stderr_sha256": "2" * 64} for label in ("holder-2", "holder-9")],
@@ -3907,7 +3923,9 @@ class CliFixtureTests(unittest.TestCase):
                                                                **{case: refusal("m1-" + case, case) for case in refused}}},
                 "m2-discovery": {"status": "passed", "checks": {
                     "check": reply("m2-check", status="passed"), "apply": reply("m2-apply", status="passed"),
-                    "repeat": reply("m2-repeat", status="passed", custody_additions=["capsules/install-cids.json"]),
+                    "repeat": reply("m2-repeat", status="passed", custody_additions=[
+                        "capsules/.archives/" + "7" * 64, "capsules/.install-cids.lock", "capsules/.library.elastos-install-cid",
+                        "capsules/install-cids.json"]),
                     "repeat-noop": reply("m2-repeat-noop", status="passed"), **{case: refusal("m2-" + case, case) for case in seeds},
                     "wrong-signer-head-check": refusal("m2-check-wrong-signer-head", "wrong-signer-head"),
                     "wrong-signer-release-check": refusal("m2-check-wrong-signer-release", "wrong-signer-release"),
@@ -3933,7 +3951,7 @@ class CliFixtureTests(unittest.TestCase):
     FREE_LEAVES = {("system", "stages", stage, "status") for stage in ("new-offer", "retry-offer", "tampered-offer", "refused", "installer-offer", "next-offer")} | {
         ("system", "stages", stage, "same_window") for stage in ("updated", "next-updated")}
     # These lists are as long as the run or the release makes them; each row is still checked.
-    FREE_ROWS = {("candidate_support.1", "left out"), ("cleanup.ended", "[]"), ("cleanup.ended.0", "left out"),
+    FREE_ROWS = {("cleanup.ended", "[]"), ("cleanup.ended.0", "left out"),
                  ("build.cleanup.ended", "[]"), ("build.cleanup.ended.0", "left out"),
                  *(("paths.m1-install.checks.initial-home.system.provider_warnings." + row, what) for row, what in (
                      ("before", "unknown row"), ("after", "[]"), ("after.0", "left out")))}
@@ -3941,6 +3959,14 @@ class CliFixtureTests(unittest.TestCase):
     def test_check_result_refuses_a_change_of_any_single_leaf(self):
         """Every leaf of a good result, changed once and by itself, makes it a bad result. So
         does every record or field that is missing, and one that nobody described."""
+        for writer in ({"platform": "aarch64-linux"}, {"platform": "aarch64-darwin"}, {"staging": "offline"}, {"rehearsal": True},
+                       {"platform": "aarch64-darwin", "rehearsal": True}):
+            other = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", **writer)
+            with self.subTest(writer=writer):
+                self.assertEqual(observer.cli_check_result(other, other["platform"])["status"], "passed")
+                other["build"]["note"] = "nobody described this"
+                with self.assertRaisesRegex(ValueError, "build.note is unknown"):
+                    observer.cli_check_result(other, other["platform"])
         good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
         self.assertEqual(observer.cli_check_result(good, "x86_64-linux")["status"], "passed")
         text = json.dumps(good)
@@ -3994,36 +4020,70 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual({(path, str(what)) for path, what in accepted}, self.FREE_ROWS)
 
     def test_check_result_ties_the_records_of_one_run_together(self):
-        """A value of the right kind that belongs to something else is refused as well."""
+        """Walk the checker's own table. A field that must equal others gets another value that is
+        valid by itself; a field that must differ gets the value of another record. The table
+        alone catches each one, and the verdict is a refusal."""
+        for platform in ("x86_64-linux", "aarch64-darwin"):
+            good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", platform=platform)
+            text = json.dumps(good)
+
+            def refused(path, value, name):
+                changed = json.loads(text)
+                folder, _, key = path.rpartition(".")
+                row = observer.cli_at(changed, folder) if folder else changed
+                self.assertNotEqual(row[key], value)
+                row[key] = value
+                described = observer.cli_good_result(changed, "3.0.0", "3.0.1")
+                with self.subTest(platform=platform, path=path, tie=name):
+                    # Valid by itself, but for the rules that compare two fields in place.
+                    self.assertLessEqual({entry.split(" is not ")[1] for entry in observer.cli_differences(changed, described)}, {"a later revision"})
+                    self.assertTrue(any(broken.startswith(name + " ") for broken in observer.cli_broken_ties(changed)))
+                    with self.assertRaises(ValueError):
+                        observer.cli_check_result(changed, platform)
+            equal, different = observer.cli_ties(good)
+            self.assertGreater(len(equal), 40)
+            for name, paths in equal:
+                self.assertGreater(len(paths), 1, name)
+                for path in paths:
+                    value = observer.cli_at(good, path)
+                    refused(path, value + 100000 if isinstance(value, int) else {"commit": "f" * 40, "tree": "f" * 40} if isinstance(value, dict)
+                            else "f" * 64 if len(value) == 64 else value + "-other", name)
+            for name, paths in different:
+                self.assertGreater(len(paths), 1, name)
+                for path in paths:
+                    for other in paths:
+                        if other != path:
+                            refused(path, observer.cli_at(good, other), name)
+
+    def test_check_result_refuses_values_that_only_their_own_record_can_judge(self):
         good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
         text = json.dumps(good)
-
-        def at(result, *path):
-            for key in path:
-                result = result[key]
-            return result
-        home = ("paths", "m1-install", "checks", "initial-home")
-        rows = {row["label"]: index for index, row in enumerate(good["cleanup"]["owned_processes"])}
-        for path, value in (
-                ((*home, "host", "parent"), 4242), ((*home, "controller", "pid"), 4242), ((*home, "host", "group"), 4242),
-                ((*home, "system", "host", "parent"), 4242), ((*home, "controller_sha256"), "b" * 64), (("new", "binary_sha256"), "9" * 64),
-                ((*home, "undo", "readiness", "controller_sha256"), "a" * 64), (("build", "new", "sha256"), "a" * 64),
-                (("build", "old", "release_sha256"), "9" * 64), (("previous_release", "release_cid"), "bafyother"),
-                (("build", "new", "source", "commit"), "c" * 40), (("old", "source", "tree"), "e" * 40),
-                (("crash_rollback", "cold", "snapshot_sha256"), "9" * 64), (("crash_rollback", "cli", "restored_sha256"), "9" * 64),
-                ((*home, "undo", "account", "after_undo", "revision"), 3), ((*home, "user_data_zero_loss", "next", "revision"), 2),
-                ((*home, "undo", "user_data", "after_update", 1), "capsules/by-cid/bafyother"), ((*home, "interruption", "staged"), "bin/other"),
-                ((*home, "system", "provider_warnings", "after", 0), "a new warning"), (("setup", "m1-setup", "pid"), 4242),
-                (("holder_output", 0, "label"), "holder-3"), (("cleanup", "owned_processes", rows["m2-wrong-version"], "exit"), 101),
-                (("cleanup", "owned_processes", rows["cli-interrupt"], "exit"), 0), (("cleanup", "owned_processes", rows["ubuntu-home"], "exit"), -9),
-                (("cleanup", "owned_processes", rows["home-system"], "label"), "another"), ((*home, "undo", "rollback", "pid"), 4242),
-                (("paths", "m2-discovery", "checks", "wrong-version", "exit"), 101), (("setup", "initial-home-setup", "timed_out"), True)):
+        stages, repeat = "~.system.stages.", "paths.m2-discovery.checks.repeat"
+        additions = good["paths"]["m2-discovery"]["checks"]["repeat"]["custody_additions"]
+        for changes in (
+                {repeat: {"custody_additions": sorted([*additions, "capsules/sentinel/data"])}},
+                {repeat: {"custody_additions": [entry.replace(".library.", ".sentinel.") for entry in additions]}},
+                {repeat: {"custody_additions": additions[1:]}},
+                {stages + "updated": {"status": "Home is up to date.", "same_window": True}},
+                {stages + "next-updated": {"status": "Home is up to date.", "same_window": True}},
+                {stages + "updated": {"status": "Updated to 3.0.1. Reload Home to finish."}},
+                {"~.undo.user_data": {"after_update": ["state/written-after-update", "capsules/by-cid/bafybeiother"]}},
+                {"~.interruption": {"staged": "bin/other"}}, {"~.system.provider_warnings": {"after": ["a new warning"]}},
+                {"cleanup.owned_processes.@m2-wrong-version": {"exit": 101}, "paths.m2-discovery.checks.wrong-version": {"exit": 101}},
+                {"cleanup.owned_processes.@cli-interrupt": {"exit": 0}}, {"cleanup.owned_processes.@ubuntu-home": {"exit": -9}},
+                {"cleanup.owned_processes.@home-system": {"label": "another"}}, {"setup.m1-setup": {"timed_out": True}},
+                {"previous_release": {"release_cid": "bafyother"}}, {"build.old": {"release_sha256": "9" * 64}}):
             changed = json.loads(text)
-            self.assertIn(path[-1], at(changed, *path[:-1]) if isinstance(at(changed, *path[:-1]), dict) else range(len(at(changed, *path[:-1]))))
-            self.assertIs(type(at(good, *path)), type(value))
-            at(changed, *path[:-1])[path[-1]] = value
-            with self.subTest(path=path, value=value), self.assertRaisesRegex(ValueError, "."):
+            for path, fields in changes.items():
+                row = observer.cli_at(changed, path)
+                self.assertLessEqual(set(fields), set(row))
+                row.update(fields)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
                 observer.cli_check_result(changed, "x86_64-linux")
+        # A new System window may say only that Home is up to date.
+        changed = json.loads(text)
+        observer.cli_at(changed, stages + "updated")["status"] = "Home is up to date."
+        self.assertEqual(observer.cli_check_result(changed, "x86_64-linux")["status"], "passed")
 
     def test_check_result_requires_crash_rollback(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")

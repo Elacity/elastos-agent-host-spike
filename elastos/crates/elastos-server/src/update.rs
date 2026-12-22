@@ -2168,6 +2168,7 @@ async fn run_upgrade_with_restart(
                     .stop()
                     .await
                     .context("previous Home cleanup failed; retain recovery journal")?;
+                transaction.withdraw_ready()?;
                 // No later owner can prove a claim without a process receipt gone.
                 if transaction.restart_record()?.phase == RestartPhase::PreviousStartClaimed {
                     retire_stopped_previous_start(&transaction)?;
@@ -5675,6 +5676,7 @@ mod tests {
     }
 
     /// Undo from the fixture's 0.7.0 to its 0.6.9 without signed app records.
+    #[cfg(unix)]
     const UNDO_WITHOUT_RECORDS: &str = "This Home cannot go back from 0.7.0 to 0.6.9 with Undo. \
         That version has no signed app records, so Home cannot check its apps. Nothing was changed. \
         (update required: this Home's release predates signed capsule records)";

@@ -1678,16 +1678,28 @@ impl Controller {
             self.request = Some(request);
             self.publish("staging", "Checking the signed update.")?;
             let result = self.apply().await;
-            self.publish_apply_result(&result)?;
-            if !self.host_ready {
-                return result.map(|()| false);
-            }
-            // A pre-activation refusal keeps the current Home and recovery owner
-            // alive. Only a settled transaction can retire its consumed request.
-            if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
-                self.finish_request()?;
-            }
+            return self.settle_apply(result).await;
         }
+        Ok(true)
+    }
+
+    /// What follows one update attempt; false ends the controller's serving loop.
+    /// A refusal that settled keeps Home and this controller alive. While a
+    /// recovery is pending, also when only the last clean-up of a good Home
+    /// failed, the next start finishes it. That start needs this controller's
+    /// lease, so stop Home and end first, and only then tell the owner to run it.
+    async fn settle_apply(&mut self, result: Result<()>) -> Result<bool> {
+        let stopped = if InstallTransaction::has_pending_recovery(&self.receipt.binary) {
+            self.stop_child().await
+        } else {
+            Ok(())
+        };
+        self.publish_apply_result(&result)?;
+        stopped?;
+        if !self.host_ready {
+            return result.map(|()| false);
+        }
+        self.finish_request()?;
         Ok(true)
     }
 

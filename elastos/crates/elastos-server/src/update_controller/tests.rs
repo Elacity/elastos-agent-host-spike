@@ -3816,6 +3816,8 @@ struct RealRestartOwner {
     candidate_phase: Option<RestartPhase>,
     interrupt_at: Option<RestartPhase>,
     end_candidate: EndCandidate,
+    /// Once this phase is on disk, put something in the way of the last clean-up.
+    obstruct_at: Option<&'static str>,
 }
 
 /// When a candidate that proved itself ready ends.
@@ -3845,6 +3847,16 @@ fn end_child(controller: &Controller) -> Result<()> {
 
 impl crate::update::RestartOwner for RealRestartOwner {
     fn started_home_runs(&self) -> Result<()> {
+        if let Some(phase) = self.obstruct_at {
+            let folder = self.controller.receipt.binary.parent().unwrap();
+            let journal: serde_json::Value = serde_json::from_slice(
+                &fs::read(folder.join(".elastos.update-journal.json")).unwrap(),
+            )
+            .unwrap();
+            if journal["restart"]["phase"] == phase {
+                fs::create_dir(cleanup_obstacle(&self.controller.receipt)).unwrap();
+            }
+        }
         if self.starts == [RestartPhase::CandidateStartClaimed] {
             // The controller looks only once a record is on disk.
             let journal = self.controller.receipt.binary.parent().unwrap();
@@ -4254,6 +4266,7 @@ async fn versioned_restart_scenario(
         candidate_phase: None,
         interrupt_at: None,
         end_candidate: EndCandidate::Never,
+        obstruct_at: None,
     };
     if start_initial {
         if let Err(error) = owner.controller.start_initial().await {
@@ -5016,7 +5029,14 @@ async fn a_previous_home_without_its_record_is_stopped_and_started_again() {
             assert!(stopped.is_panic());
             unsaved();
         } else {
-            unsaved();
+            // The first try to take the record back is not saved either; the
+            // second one, after the Home is stopped, is.
+            JOURNAL_FAULTS.with(|slot| {
+                *slot.borrow_mut() = vec![
+                    (RestartPhase::PreviousReady, 0, JournalFault::SyncLost),
+                    (RestartPhase::PreviousRunning, 1, JournalFault::NotSaved),
+                ]
+            });
             let result = crate::update::run_restarting_update(
                 &fixture.data,
                 &fetch,
@@ -5033,6 +5053,11 @@ async fn a_previous_home_without_its_record_is_stopped_and_started_again() {
             assert!(!owner.controller.host_ready && owner.controller.child.is_none());
             assert_eq!(status(&fixture.data).unwrap().unwrap().phase, "failed");
             drop(owner);
+            let transaction = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+            assert_eq!(
+                transaction.restart_record().unwrap().phase,
+                RestartPhase::PreviousRunning
+            );
         }
         assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
         let mut next = retained_controller(&fixture);
@@ -5044,6 +5069,80 @@ async fn a_previous_home_without_its_record_is_stopped_and_started_again() {
         for (path, bytes) in old {
             assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
         }
+    }
+}
+
+/// Where the last clean-up of this update puts its support copies.
+fn cleanup_obstacle(receipt: &Receipt) -> PathBuf {
+    let journal = receipt.binary.parent().unwrap();
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(journal.join(".elastos.update-journal.json")).unwrap())
+            .unwrap();
+    receipt.data_dir.join(format!(
+        ".elastos.update-support.{}",
+        journal["transaction_id"].as_str().unwrap()
+    ))
+}
+
+/// Home is good, new or restored, and only the last clean-up fails. The owner is
+/// told to run `elastos home --browser`. That works: this controller has stopped
+/// Home and ended, and the next one finishes with the same release.
+#[tokio::test]
+async fn a_failed_last_cleanup_ends_the_controller_and_the_next_start_finishes() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    for (end, phase, version) in [
+        (EndCandidate::Never, "candidate_ready", "0.7.1"),
+        (EndCandidate::AtTheDecision, "previous_ready", "0.7.0"),
+    ] {
+        let RestartScenario {
+            fixture,
+            mut owner,
+            request,
+            fetch,
+            ..
+        } = ready_candidate_scenario(&heavy, end).await;
+        owner.obstruct_at = Some(phase);
+        let lease = acquire_lease(&fixture.directory).unwrap();
+        let result = crate::update::run_restarting_update(
+            &fixture.data,
+            &fetch,
+            request.head_cid,
+            &mut owner,
+        )
+        .await;
+        let cause = result.as_ref().unwrap_err().root_cause().to_string();
+        assert!(cause.contains("cleanup path occupied"), "{phase}: {cause}");
+        assert!(owner.controller.host_ready, "{phase}: Home was not good");
+        // What the serving loop does with the outcome; an error ends the controller.
+        assert!(owner.controller.settle_apply(result).await.is_err());
+        assert!(!owner.controller.host_ready && owner.controller.child.is_none());
+        let state = status(&fixture.data).unwrap().unwrap();
+        assert_eq!(state.phase, "failed", "{phase}");
+        assert!(state.message.contains("Run `elastos home --browser`"));
+        let obstacle = cleanup_obstacle(&owner.controller.receipt);
+        drop(owner);
+        drop(lease);
+
+        // The person runs that command while the folder is still in the way: it
+        // names the folder. After it is moved, the same command works.
+        let mut next = retained_controller(&fixture);
+        let error = next.reconcile_pending().await.unwrap_err().to_string();
+        assert!(
+            error.contains(&obstacle.display().to_string()),
+            "{phase}: {error}"
+        );
+        drop(next);
+        fs::remove_dir(&obstacle).unwrap();
+        let mut next = retained_controller(&fixture);
+        next.reconcile_pending().await.unwrap();
+        next.complete_reconciliation().await.unwrap();
+        assert!(next.host_ready && next.child.is_some(), "{phase}");
+        next.stop_child().await.unwrap();
+        assert_no_recovery_files(&fixture);
+        assert_eq!(
+            installed_source(&fixture.data).unwrap().installed_version,
+            version
+        );
     }
 }
 
@@ -8882,6 +8981,7 @@ async fn linked_start_controller_fixture() {
                 candidate_phase: None,
                 interrupt_at: Some(RestartPhase::CandidateReady),
                 end_candidate: EndCandidate::Never,
+                obstruct_at: None,
             };
             let stopped = tokio::spawn(async move {
                 crate::update::on_heap(|| {
