@@ -391,7 +391,9 @@ function openRegion(root, doc, app) {
     root.appendChild(body);
     restoreFrameClose(root, chrome);
   }
-  if (heading.textContent !== app) heading.textContent = app;
+  // A person reads the app's name. Its id is only for Home.
+  const title = (root.dataset && root.dataset.title) || app;
+  if (heading.textContent !== title) heading.textContent = title;
   if (!heading.id) heading.id = (root.id || "home-v2-frame") + "-name";
   root.setAttribute("aria-labelledby", heading.id);
   return body;

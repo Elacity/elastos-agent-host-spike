@@ -14,6 +14,8 @@ const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
 const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
 let step = "start";
+const told = [];
+page.on("console", (message) => told.push(`${message.type()}: ${message.text()}`));
 const shot = async (label) => {
   if (!shots) return;
   await page.waitForTimeout(600); // panels fade in
@@ -36,17 +38,13 @@ try {
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
-  const homeToken = await page.locator("#active-shell-frame").evaluate((frame) =>
-    new URLSearchParams(new URL(frame.dataset.route || frame.src, location.href).hash.slice(1)).get("home_token"));
-
-  // Home's launcher sends this message when a person picks an app there.
-  const open = async (target) => {
-    const known = new Set(page.frames());
-    await shell.evaluate((message) => parent.postMessage(message, "*"),
-      { type: "home:launch-target", requestId: `click-${target}-${Date.now()}`, target, query: {}, homeToken });
+  // Click the app's icon, as a person does, and take the frame that opens.
+  const open = async (target, label) => {
+    const live = () => page.frames().filter((one) => one.url().includes(`/apps/${target}/`) && !one.isDetached());
+    const before = new Set(live());
+    await shell.getByRole("button", { name: label }).first().click();
     for (let tries = 0; tries < 300; tries += 1) {
-      const frame = page.frames().find((one) => one.url().includes(`/apps/${target}/`) && !one.isDetached()
-        && (!known.has(one) || tries > 20));
+      const frame = live().find((one) => !before.has(one)) || (tries > 15 && live().at(-1));
       if (frame) return frame;
       await page.waitForTimeout(200);
     }
@@ -54,7 +52,7 @@ try {
   };
 
   step = "find the app in Marketplace";
-  const market = await open("marketplace");
+  const market = await open("marketplace", /Marketplace/);
   const row = market.locator("#found-apps .store-row", { hasText: name });
   await row.waitFor({ timeout: 120000 });
   await row.locator(".store-row-title").click();
@@ -79,25 +77,27 @@ try {
   await market.locator(`.store-row[data-app="${name}"]`).first().getByRole("button", { name: "Open" }).click();
 
   step = "answer its question in Inbox";
-  const inbox = await open("inbox");
-  await inbox.getByText(/notes-demo\/note\.txt/).first().waitFor({ timeout: 25000 });
+  const inbox = await open("inbox", /Inbox|Notifications/);
+  await inbox.getByText(/note\.txt/).first().waitFor({ timeout: 25000 });
   await inbox.getByRole("button", { name: "Approve" }).first().click();
   await page.locator("#home-v2-frame", { hasText: shown }).waitFor({ state: "attached", timeout: 30000 });
+  assert.equal(await page.locator("#home-v2-frame [data-frame-part=heading]").innerText(), "Notes Demo");
   await shot("4-running");
+  await page.locator("#home-v2-frame").getByRole("button", { name: "Close" }).click();
+  await shell.getByRole("button", { name: "Close inbox" }).click();
 
   step = "remove it in Marketplace";
-  const again = await open("marketplace");
-  await again.locator(`.store-row[data-app="${name}"] .store-row-title`).first().click();
-  const mine = again.locator("#detail-content");
+  await market.locator(`.store-row[data-app="${name}"] .store-row-title`).first().click();
+  const mine = market.locator("#detail-content");
   await mine.getByRole("button", { name: "Remove" }).click();
   await mine.getByRole("button", { name: "Remove this app?" }).click();
-  await again.getByText("The app is removed. Its saved data stays on this Home.").waitFor({ timeout: 60000 });
+  await market.getByText("The app is removed. Its saved data stays on this Home.").waitFor({ timeout: 60000 });
   await shot("5-removed");
   console.log("Bob finds the app, reads what it asks for, approves its publisher with his passkey, opens it, "
     + "allows its note in Inbox and removes it");
 } catch (error) {
   await shot("stopped").catch(() => {});
-  console.error(`at "${step}": ${error.stack || error}`);
+  console.error(`at "${step}": ${error.stack || error}\n${told.slice(-12).join("\n")}`);
   process.exitCode = 1;
 } finally {
   await browser.close();

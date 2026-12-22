@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-app-title-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -292,7 +292,7 @@ let refreshV2Frame = null;
 const homeV2Frame = document.getElementById("home-v2-frame");
 const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
-function showV2App(id) {
+function showV2App(id, title = "") {
   const next = typeof id === "string" ? id : "";
   const changed = next !== shownV2App;
   shownV2App = next;
@@ -300,12 +300,14 @@ function showV2App(id) {
   if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   if (shownV2App) {
     homeV2Frame.dataset.app = shownV2App;
+    homeV2Frame.dataset.title = typeof title === "string" ? title : "";
     homeV2Frame.hidden = false;
     if (typeof refreshV2Frame === "function") refreshV2Frame();
     const close = homeV2CloseButton(homeV2Frame);
     if (changed && close && typeof close.focus === "function") close.focus();
   } else {
     delete homeV2Frame.dataset.app;
+    delete homeV2Frame.dataset.title;
     homeV2Frame.hidden = true;
     if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   }
@@ -737,7 +739,7 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     capsuleId &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
-    showV2App(capsuleId);
+    showV2App(capsuleId, launched.title);
   }
   return launched;
 }
@@ -760,6 +762,11 @@ function homeGuiCanOpenBrowser() {
 
 async function openTargetFromHomeGui(target, options = {}) {
   requireHomeGuiActive("open target");
+  // An app that was installed a moment ago is not in Home's list yet. Without
+  // it the desktop would refuse to open the app.
+  if (!targetById(shellState.currentSummary, target)) {
+    await refreshShellSummary().catch((error) => console.warn("home could not refresh its apps", error));
+  }
   postToActiveShell({
     type: "home:gui-command",
     command: "open-target",
