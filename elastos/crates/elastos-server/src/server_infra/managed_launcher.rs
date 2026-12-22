@@ -18,7 +18,6 @@ use elastos_server::{
     documents::DocumentsProvider,
     gateway_cmd::{serve_managed_home, GatewayControlPlane},
     host_lock::{authorize_host_process_start, FileLock},
-    local_apps,
     managed::{credentials, AdmittedIdentity, LocalhostProfile, Peer},
     protected_content_runtime::protected_content_enabled,
     provider_claims,

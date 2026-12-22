@@ -173,19 +173,26 @@ def home_children(binary, parent=None):
             if command.startswith(f"{binary} home --browser") and (parent is None or ppid == parent)}
 
 
-def helper_runs(name, home_pid, seconds=60):
-    """The helper runs below Home, also when a watcher process sits between them."""
-    deadline = time.monotonic() + seconds
+def program(pid, command):
+    """The digest of a running helper. macOS starts a checked copy with another name."""
+    copy = re.match(r".*?/provider-copies/[^/]+/\S+", command)
+    try:
+        return fixture["sha"](Path(f"/proc/{pid}/exe") if not mac else Path(copy[0] if copy else command))
+    except OSError:
+        return None
+
+
+def helper_runs(name, data, owner, seconds=20):
+    """Exactly this process started the helper."""
+    wanted, deadline = fixture["sha"](data / "bin" / name), time.monotonic() + seconds
     while time.monotonic() < deadline:
-        parents = {pid: (ppid, command) for pid, ppid, command in tree()}
-        for pid, (_, command) in parents.items():
-            above = pid
-            while name in command and above in parents:
-                above = parents[above][0]
-                if above == home_pid:
-                    return
+        owners = {ppid for pid, ppid, command in tree()
+                  if ppid != 1 and str(data) in command and program(pid, command) == wanted}
+        if owners:
+            assert owners == {owner}, f"{name} belongs to {owners}, not {owner}"
+            return
         time.sleep(0.2)
-    raise AssertionError(f"Home did not start {name}")
+    raise AssertionError(f"nobody started {name}: {[row for row in tree() if row[1] == owner]}")
 
 
 def nothing_left(home, seconds=30):
@@ -266,7 +273,8 @@ def managed_start(witness, binary, data, home):
         owner = subprocess.run(["lsof", "-nP", "-a", "-p", str(home_pid), f"-iTCP:{PORT}", "-sTCP:LISTEN", "-t"],
                                capture_output=True, text=True).stdout.split()
         assert owner == [str(home_pid)], f"the page belongs to {owner}, not Home {home_pid}"
-        helper_runs("object-provider", home_pid)
+        helper_runs("object-provider", data, home_pid)
+        helper_runs("localhost-provider", data, runtime_pid)
         for path in ["/home/", "/api/auth/passkey/status", "/api/health"]:
             with contextlib.suppress(urllib.error.HTTPError):
                 urllib.request.urlopen(f"http://localhost:{PORT}{path}", timeout=120).read()
