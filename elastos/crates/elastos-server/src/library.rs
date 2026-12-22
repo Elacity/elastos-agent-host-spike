@@ -844,22 +844,62 @@ fn object_wire_request(dir: &Path, mut request: Value) -> anyhow::Result<Value> 
 }
 
 #[cfg(unix)]
-pub struct ConfinedObjectProvider(pub PathBuf, pub elastos_runtime::provider::CapsuleProvider);
+pub struct ConfinedObjectProvider {
+    dir: PathBuf,
+    provider: Arc<elastos_runtime::provider::CapsuleProvider>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(unix)]
+impl ConfinedObjectProvider {
+    pub fn new(dir: PathBuf, provider: elastos_runtime::provider::CapsuleProvider) -> Self {
+        Self {
+            dir,
+            provider: Arc::new(provider),
+            turn: Arc::default(),
+        }
+    }
+
+    // ProviderBridge drains an exchange even if its caller is cancelled. Keep
+    // the turn with that exchange through the reply, including on disconnect.
+    async fn exchange<T: Send + 'static>(
+        turn: tokio::sync::OwnedMutexGuard<()>,
+        work: impl std::future::Future<Output = Result<T, ProviderError>> + Send + 'static,
+    ) -> Result<T, ProviderError> {
+        use tracing::{instrument::WithSubscriber, Instrument};
+        let fence = elastos_runtime::provider::dispatch::DispatchFence::current();
+        let exchange = async move {
+            let _turn = turn;
+            match fence {
+                Some(fence) => fence.scope(work).await,
+                None => work.await,
+            }
+        };
+        tokio::spawn(exchange.in_current_span().with_current_subscriber())
+            .await
+            .map_err(|error| ProviderError::Provider(error.to_string()))?
+    }
+}
 
 #[cfg(unix)]
 #[async_trait::async_trait]
 impl Provider for ConfinedObjectProvider {
     fn name(&self) -> &'static str {
-        self.1.name()
+        self.provider.name()
     }
     fn schemes(&self) -> Vec<&'static str> {
-        self.1.schemes()
+        self.provider.schemes()
     }
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        self.1.handle(request).await
+        // Typed requests share the pipe. Their 30 s bridge deadline starts
+        // after admission. Waiting for the provider turn has no outer timer.
+        let turn = self.turn.clone().lock_owned().await;
+        let provider = self.provider.clone();
+        Self::exchange(turn, async move { provider.handle(request).await }).await
     }
     async fn shutdown(&self) -> Result<(), ProviderError> {
-        self.1.shutdown().await
+        // Shutdown can interrupt a stalled exchange without waiting for its turn.
+        self.provider.shutdown().await
     }
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
         self.send_raw_fenced(request, None).await
@@ -869,16 +909,30 @@ impl Provider for ConfinedObjectProvider {
         request: &Value,
         fence: Option<elastos_runtime::provider::dispatch::DispatchFence>,
     ) -> Result<Value, ProviderError> {
-        let dir = self.0.clone();
+        // Take the provider turn before reading authority. Auth releases the
+        // directory and vault locks before bridge I/O and the dispatch fence.
+        // Raw exchanges have no internal deadline. Waiters hold no root key.
+        let turn = self.turn.clone().lock_owned().await;
+        let dir = self.dir.clone();
         let request = request.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            crate::auth_state_files::OBJECT_READ
-                .sync_scope((), || object_wire_request(&dir, request))
+        // Blocking work also outlives cancellation. Return its turn with the
+        // result so a disconnected caller cannot leave parallel key reads.
+        let (turn, prepared) = tokio::task::spawn_blocking(move || {
+            let prepared = crate::auth_state_files::OBJECT_READ
+                .sync_scope((), || object_wire_request(&dir, request));
+            (turn, prepared)
         })
         .await
         .map_err(|e| ProviderError::Provider(e.to_string()))?;
         match prepared {
-            Ok(wire) => self.1.send_raw_fenced(&wire, fence).await,
+            Ok(wire) => {
+                let provider = self.provider.clone();
+                Self::exchange(
+                    turn,
+                    async move { provider.send_raw_fenced(&wire, fence).await },
+                )
+                .await
+            }
             Err(error) => Ok(provider_error_from("object_authority_refused", &error)),
         }
     }

@@ -1836,10 +1836,11 @@ async fn setup_server_infrastructure_impl(
                             let object_provider =
                                 provider::CapsuleProvider::with_scheme(bridge, "object");
                             #[cfg(unix)]
-                            let object_provider = elastos_server::library::ConfinedObjectProvider(
-                                data_dir.clone(),
-                                object_provider,
-                            );
+                            let object_provider =
+                                elastos_server::library::ConfinedObjectProvider::new(
+                                    data_dir.clone(),
+                                    object_provider,
+                                );
                             let object_provider: Arc<dyn provider::Provider> =
                                 Arc::new(object_provider);
                             if let Err(e) = provider_registry

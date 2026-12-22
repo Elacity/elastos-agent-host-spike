@@ -74,7 +74,7 @@ async fn spawn_confined_for_test(
         component.trim_end_matches("-provider"),
     );
     Ok(fixture::TestProvider(if component == "object-provider" {
-        std::sync::Arc::new(crate::library::ConfinedObjectProvider(
+        std::sync::Arc::new(crate::library::ConfinedObjectProvider::new(
             data.to_owned(),
             provider,
         ))
@@ -2967,4 +2967,123 @@ async fn wrapped_home_uses_the_fenced_object_provider() -> anyhow::Result<()> {
     assert!(!key.try_exists()?);
     bridge.shutdown().await.unwrap();
     Ok(())
+}
+
+#[cfg(all(
+    feature = "passphrase-unlock",
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[test]
+fn queued_object_requests_recheck_home_lock() -> anyhow::Result<()> {
+    use crate::home_key_custody::{wrap, HomeKeyVault};
+    use elastos_runtime::provider::{dispatch::DispatchFence, ResourceAction, ResourceRequest};
+    use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Notify, time::timeout};
+
+    let heavy = crate::test_support::enter_heavy_test_blocking();
+    let (hold, data) = helper_data_root();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(&data, principal).localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data)?;
+    let phrase = zeroize::Zeroizing::new(String::from("test Home passphrase"));
+    wrap(&data, phrase, || Ok(principal.to_owned()))?;
+    let uri = format!("{root}/Queued note.txt");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(&data, &uri).unwrap();
+    let write = json!({"op":"write","principal_id":principal,"uri":uri,"data":"aGVsbG8="});
+    let read = json!({"op":"read","principal_id":principal,"uri":uri});
+    let roots = json!({"op":"roots","principal_id":principal});
+    let locked =
+        json!({"status":"error","code":"object_authority_refused","message":"home_locked"});
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let object = spawn_object(
+                &heavy,
+                &hold,
+                &provider_binary("object-provider"),
+                &data,
+                &did,
+            )
+            .await;
+            let bridge = object.bridge();
+            for (typed, cancel) in [(false, false), (false, true), (true, true)] {
+                HomeKeyVault::unlock_for_test(&data)?;
+                // The fence holds bridge I/O for at most 10 s. The typed bridge has
+                // a 30 s deadline. The whole exchange has 45 s, including the drain.
+                timeout(Duration::from_secs(45), async {
+                    let entered = Arc::new(Notify::new());
+                    let release = Arc::new(Notify::new());
+                    let fence = DispatchFence::new(|| Ok(())).with_async_check({
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        move || {
+                            let release = release.clone();
+                            entered.notify_one();
+                            Box::pin(async move {
+                                timeout(Duration::from_secs(10), release.notified())
+                                    .await
+                                    .map_err(|_| "test dispatch gate timed out".to_owned())
+                            })
+                        }
+                    });
+                    let mut first = Box::pin(async {
+                        if typed {
+                            let request = ResourceRequest {
+                                uri: uri.clone(),
+                                _scheme: "object".into(),
+                                path: "Queued note.txt".into(),
+                                _capsule_id: "library".into(),
+                                action: ResourceAction::Read,
+                                content: None,
+                                recursive: false,
+                            };
+                            fence
+                                .scope(bridge.handle(request))
+                                .await
+                                .map(|_| json!(null))
+                        } else {
+                            bridge.send_raw_fenced(&roots, Some(fence)).await
+                        }
+                    });
+                    tokio::select! {
+                        _ = entered.notified() => {}
+                        _ = &mut first => panic!("first request missed the dispatch fence"),
+                    }
+                    let mut queued_write = bridge.send_raw(&write);
+                    let mut queued_read = bridge.send_raw_fenced(&read, None);
+                    let first = (!cancel).then_some(first);
+                    assert!(futures_util::poll!(&mut queued_write).is_pending());
+                    assert!(futures_util::poll!(&mut queued_read).is_pending());
+                    // A single worker runs this marker after any key preparation
+                    // started by the two polls. No scheduler delay is assumed.
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                    HomeKeyVault::lock(&data);
+                    release.notify_one();
+                    if let Some(first) = first {
+                        assert_eq!(first.await.unwrap()["status"], "ok");
+                    }
+                    assert_eq!(queued_write.await.unwrap(), locked);
+                    assert_eq!(queued_read.await.unwrap(), locked);
+                    assert!(!path.try_exists().unwrap());
+                })
+                .await?;
+            }
+            HomeKeyVault::unlock_for_test(&data)?;
+            assert_eq!(exchange_ok(bridge, write).await["status"], "ok");
+            assert_eq!(exchange_ok(bridge, read).await["data"]["data"], "aGVsbG8=");
+            HomeKeyVault::lock(&data);
+            bridge.shutdown().await?;
+            Ok(())
+        })
 }
