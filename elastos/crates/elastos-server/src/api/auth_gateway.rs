@@ -2070,6 +2070,14 @@ pub fn migrate_configured_principal_roots_offline(
     })
 }
 
+/// Before a terminal update or Undo activates anything.
+#[cfg(unix)]
+pub(crate) fn locked_home_allows_update(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    crate::auth::reads::locked_home_allows_update(data_dir, || {
+        configured_principal_root_upgrade_declarations(data_dir)
+    })
+}
+
 pub(crate) fn migrate_configured_principal_roots_for_update(
     data_dir: &std::path::Path,
     backup_dir: &std::path::Path,

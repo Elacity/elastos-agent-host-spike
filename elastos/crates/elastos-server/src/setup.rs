@@ -12034,6 +12034,9 @@ pub(crate) mod tests {
 
         struct Owner;
         impl crate::update::RestartOwner for Owner {
+            fn started_home_runs(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
                 Ok(())
             }
@@ -12523,6 +12526,9 @@ pub(crate) mod tests {
     async fn runtime_support_update_defers_installed_browser_image_to_engine_selection() {
         struct UnusedOwner;
         impl crate::update::RestartOwner for UnusedOwner {
+            fn started_home_runs(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
                 Ok(())
             }
@@ -12607,6 +12613,9 @@ pub(crate) mod tests {
         use std::pin::Pin;
         struct Owner;
         impl crate::update::RestartOwner for Owner {
+            fn started_home_runs(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn download_plan(&self, _completed: u64, _total: Option<u64>) -> anyhow::Result<()> {
                 Ok(())
             }
@@ -13146,6 +13155,9 @@ pub(crate) mod tests {
     async fn every_release_path_part_is_plain_and_every_fetch_checks_it() {
         struct Owner;
         impl crate::update::RestartOwner for Owner {
+            fn started_home_runs(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
                 Ok(())
             }

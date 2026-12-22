@@ -10737,11 +10737,7 @@ where
         );
     }
 
-    let preflight = preflight_declared_principal_root_upgrade(
-        data_dir,
-        &declarations,
-        PrincipalRootScanMode::Plan,
-    )?;
+    let preflight = reads::preflight_for_update(data_dir, &declarations)?;
     let notices: Vec<String> = preflight.notices.iter().map(ToString::to_string).collect();
     let plans = preflight.plans;
     if plans.is_empty() {

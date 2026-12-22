@@ -3784,13 +3784,16 @@ class CliFixtureTests(unittest.TestCase):
         # Only the default increment has no recorded target.
         target = {} if new == observer.cli_advance_version(pinned) else {"target_version": new}
         return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux", **target,
-                "build": {"status": "passed", **target, "new": {"version": new, "version_environment": new},
-                          "next": {"version": following, "version_environment": following}},
+                "build": {"status": "passed", **target, "cleanup": {"passed": True}, "old": {"version": pinned, "sha256": "a" * 64},
+                          "new": {"version": new, "version_environment": new, "sha256": "b" * 64},
+                          "next": {"version": following, "version_environment": following, "sha256": "c" * 64}},
                 "crash_rollback": crash, "cleanup": {"passed": True, "remaining_pids": []},
                 "old": {"version": pinned}, "new": {"version": new},
                 "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
                 "previous_release": {"version": pinned},
-                "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
+                "paths": {"m1-install": {"status": "passed", "checks": {**refusals, "initial-home": {
+                    "cleanup": {"controller_exit": 0, **dict.fromkeys(("reaped", "groups_absent", "ports_released",
+                                "locks_released", "coordinates_removed", "data_preserved"), True)},
                     "user_data_zero_loss": data,
                     "post_update_rollback": {"event": "update.rollback.automatic", "from": following, "to": new,
                                        "elapsed_ms": 1000, "authenticated_health": True, "preserved": True,
@@ -3814,14 +3817,14 @@ class CliFixtureTests(unittest.TestCase):
                                           "installer-required": {"current_version": new, "status": installer_status},
                                           "next-updated": {"current_version": following}}},
                     "undo": {"status": "passed", "version": new, "from": following,
-                             "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
+                             "refused_plain_update": {"exit": 1, "timed_out": False}, "rollback": {"exit": 0},
                              "refused_unsigned_rollback": {"exit": 1, "timed_out": False, "version": pinned,
                                  "boundary": "Missing signer_did in envelope",
                                  "release_files_unchanged": True, "home_kept": True},
                              "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
                                  "boundary": "update required: this Home's release predates signed capsule records",
                                  "release_files_unchanged": True, "home_kept": True}}}}},
-                          "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)),
+                          "m2-discovery": {"status": "passed", "checks": {**json.loads(json.dumps(refusals)),
                                                       **{case: {"status": "passed", "exit": 0} for case in ("apply", "repeat", "repeat-noop")},
                                                       observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
@@ -3833,6 +3836,17 @@ class CliFixtureTests(unittest.TestCase):
         for build in (None, {}, {**result["build"], "status": "failed"}):
             with self.subTest(build=build), self.assertRaisesRegex(ValueError, "missing build record"):
                 observer.cli_check_result({**result, "build": build}, "x86_64-linux")
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        for row, change, message in (
+                (result["build"], {"cleanup": {"passed": False}}, "missing build record"),
+                (result["build"], {"old": {}}, "missing build record"),
+                (result["build"]["new"], {"sha256": result["build"]["old"]["sha256"]}, "missing build record"),
+                (result["paths"]["m2-discovery"], {"status": "failed"}, "a path of the journey failed"),
+                (home["cleanup"], {"locks_released": False}, "did not stop cleanly"),
+                (home["cleanup"], {"controller_exit": 1}, "did not stop cleanly"),
+                (home["undo"]["refused_plain_update"], {"exit": 124, "timed_out": True}, "explicit Undo")):
+            with self.subTest(change=change), patch.dict(row, change), self.assertRaisesRegex(ValueError, message):
+                observer.cli_check_result(result, "x86_64-linux")
         checks = result["paths"]["m2-discovery"]["checks"]
         for case in ("apply", "repeat", "repeat-noop"):
             for row in (None, {"status": "failed", "exit": 0}, {"status": "passed", "exit": 1}):

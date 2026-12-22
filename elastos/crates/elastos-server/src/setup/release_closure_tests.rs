@@ -2398,6 +2398,9 @@ async fn a_repair_keeps_the_archives_a_home_never_had() {
 async fn an_update_closes_over_the_next_release_in_private_staging() {
     struct Owner;
     impl crate::update::RestartOwner for Owner {
+        fn started_home_runs(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
         fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
@@ -2507,6 +2510,9 @@ fn explicit_requirement(name: &str, dependency: &str, cid: &str) -> serde_json::
 
 struct IdleOwner;
 impl crate::update::RestartOwner for IdleOwner {
+    fn started_home_runs(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
         Ok(())
     }

@@ -5270,7 +5270,13 @@ def cli_check_result(result, platform):
     need(result["new"]["version"] == target, "installed release differs from the hop target version")
     # Every run copies its build record here, so a result without one proves nothing.
     build = result.get("build")
-    need(isinstance(build, dict) and build.get("status") == "passed", "missing build record")
+    need(isinstance(build, dict) and build.get("status") == "passed" and build.get("cleanup", {}).get("passed") is True
+         and len({build.get(name, {}).get("sha256") for name in ("old", "new", CLI_SYSTEM_PHASE)} - {None}) == 3, "missing build record")
+    need(all(path.get("status") == "passed" for path in result["paths"].values()), "a path of the journey failed")
+    ended = home.get("cleanup", {})
+    need(ended.get("controller_exit") == 0 and all(ended.get(key) is True for key in (
+        "reaped", "groups_absent", "ports_released", "locks_released", "coordinates_removed", "data_preserved")),
+        "the updated Home did not stop cleanly")
     need(cli_recorded_target(result, previous["version"]) == target, "result target version differs")
     cli_check_build_versions(build, target, previous["version"])
     published = home["system"].get("published_system", {})
@@ -5310,7 +5316,8 @@ def cli_check_result(result, platform):
          "the default Ubuntu account layout (umask 002, group-writable ~/.local) did not install, start and update")
     undo = home.get("undo", {})
     need(undo.get("status") == "passed" and undo.get("from") == next_version and undo["version"] == result["new"]["version"]
-         and undo["refused_plain_update"]["exit"] != 0 and undo["rollback"]["exit"] == 0,
+         and undo["refused_plain_update"]["exit"] != 0 and undo["refused_plain_update"].get("timed_out") is False
+         and undo["rollback"]["exit"] == 0,
          "the explicit Undo between releases with signed records did not pass")
     for key, boundary in (("refused_pre_records", CLI_PRE_RECORDS_REFUSAL), ("refused_unsigned_rollback", CLI_UNSIGNED_REFUSAL)):
         refusal = undo.get(key)

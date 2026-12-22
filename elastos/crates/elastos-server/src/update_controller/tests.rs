@@ -3815,9 +3815,14 @@ struct RealRestartOwner {
     candidate_exit: Option<std::process::ExitStatus>,
     candidate_phase: Option<RestartPhase>,
     interrupt_at: Option<RestartPhase>,
+    /// End the candidate after it proved itself ready.
+    end_ready_candidate: bool,
 }
 
 impl crate::update::RestartOwner for RealRestartOwner {
+    fn started_home_runs(&self) -> Result<()> {
+        self.controller.started_home_runs()
+    }
     fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
         crate::update::RestartOwner::download_plan(&self.controller, completed, total)
     }
@@ -3875,13 +3880,20 @@ impl crate::update::RestartOwner for RealRestartOwner {
                     (pid, process_start(pid).or(recorded.process_start))
                 });
             }
+            if candidate && result.is_ok() && self.end_ready_candidate {
+                let child = self.controller.child.as_ref().unwrap();
+                unsafe { libc::kill(child.pid() as i32, libc::SIGKILL) };
+                while child.observed_exit()?.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
             let ready_phase = if candidate {
                 RestartPhase::CandidateReady
             } else {
                 RestartPhase::PreviousReady
             };
             if result.is_ok() && self.interrupt_at == Some(ready_phase) {
-                crate::update::finish_ready_restart(transaction)?;
+                crate::update::finish_ready_restart(transaction, || self.started_home_runs())?;
                 panic!("fixture lost its controller at {ready_phase:?}");
             }
             result.with_context(|| fixture_home_diagnostics(&self.controller))
@@ -4207,6 +4219,7 @@ async fn versioned_restart_scenario(
         candidate_exit: None,
         candidate_phase: None,
         interrupt_at: None,
+        end_ready_candidate: false,
     };
     if start_initial {
         if let Err(error) = owner.controller.start_initial().await {
@@ -4771,10 +4784,73 @@ async fn a_home_proved_ready_just_after_the_deadline_is_rolled_back() {
     }
 }
 
+/// A new Home answers, then ends before it is recorded as good. It is not: the
+/// previous release comes back by itself.
+#[tokio::test]
+async fn a_home_that_ends_between_ready_and_recorded_is_rolled_back() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = restart_scenario(
+        &heavy,
+        |_| {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+                fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")
+            )
+        },
+        0,
+        None,
+    )
+    .await;
+    scenario.owner.end_ready_candidate = true;
+    let fixture = &scenario.fixture;
+    let result = crate::update::run_restarting_update(
+        &fixture.data,
+        &scenario.fetch,
+        scenario.request.head_cid,
+        &mut scenario.owner,
+    )
+    .await;
+    let owner = &mut scenario.owner;
+    owner.controller.publish_apply_result(&result).unwrap();
+    let restored = status(&fixture.data).unwrap().unwrap();
+    owner.controller.stop_child().await.unwrap();
+    assert!(
+        fixture.data.join("candidate-ready").exists(),
+        "the new Home never became ready, so this proves nothing"
+    );
+    assert_eq!(
+        result.unwrap_err().root_cause().to_string(),
+        "Home ended before it was recorded as ready."
+    );
+    assert_eq!(
+        owner.starts,
+        [
+            RestartPhase::CandidateStartClaimed,
+            RestartPhase::PreviousStartClaimed
+        ]
+    );
+    assert_eq!(restored.phase, "restored");
+    assert_eq!(restored.current_version, "0.7.0");
+    assert!(!InstallTransaction::has_pending_recovery(
+        &owner.controller.receipt.binary
+    ));
+    for (path, bytes) in scenario.old {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
+}
+
+#[tokio::test]
+async fn real_controller_accepts_a_new_home_ready_after_14_seconds() {
+    accepts_delayed_candidate(14).await;
+}
+
 /// A busy Jetson can need 49-79 s even for a healthy update.
 #[tokio::test]
 async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
-    let delay = 45;
+    accepts_delayed_candidate(45).await;
+}
+
+async fn accepts_delayed_candidate(delay: u64) {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
@@ -6094,6 +6170,9 @@ struct StagingRestartOwner {
 }
 
 impl crate::update::RestartOwner for StagingRestartOwner {
+    fn started_home_runs(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
         crate::update::RestartOwner::download_plan(&self.controller, completed, total)
     }
@@ -8554,6 +8633,7 @@ async fn linked_start_controller_fixture() {
                 candidate_exit: None,
                 candidate_phase: None,
                 interrupt_at: Some(RestartPhase::CandidateReady),
+                end_ready_candidate: false,
             };
             let stopped = tokio::spawn(async move {
                 crate::update::on_heap(|| {

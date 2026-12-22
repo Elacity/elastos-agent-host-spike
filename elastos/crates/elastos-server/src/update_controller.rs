@@ -1519,6 +1519,15 @@ impl Controller {
         }
     }
 
+    fn started_home_runs(&self) -> Result<()> {
+        let child = self.child.as_ref().context("Home host missing")?;
+        anyhow::ensure!(
+            child.observed_exit()?.is_none(),
+            "Home ended before it was recorded as ready."
+        );
+        Ok(())
+    }
+
     async fn stop_child(&mut self) -> Result<()> {
         // Stopping retires readiness even when later custody cleanup must be retried.
         self.host_ready = false;
@@ -1859,7 +1868,7 @@ impl Controller {
         }
         drop(offline);
         self.start_restored_previous(&transaction).await?;
-        crate::update::finish_ready_restart(&transaction)?;
+        crate::update::finish_ready_restart(&transaction, || self.started_home_runs())?;
         transaction.finish_restart()?;
         self.finish_request()?;
         Ok(())
@@ -1976,6 +1985,10 @@ impl crate::update::RestartOwner for Controller {
 
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.publish(phase, message)
+    }
+
+    fn started_home_runs(&self) -> Result<()> {
+        Controller::started_home_runs(self)
     }
 
     fn plan(
