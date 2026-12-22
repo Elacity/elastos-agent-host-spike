@@ -631,6 +631,14 @@ fn child_sandbox() {
         let module = Module::from_binary(&engine, &bytes).unwrap();
         assert_eq!(execute(module, &[]), Err("child could not start"));
     }
+    // Valid WebAssembly, with a feature that the engine of a start does not have.
+    let bytes = part(16, "(type (struct))", ok);
+    assert!(Validator::new().validate_all(&bytes).is_ok());
+    assert!(Module::from_binary(&engine, &bytes).is_err());
+    assert_eq!(
+        check_part(&bytes),
+        Err("WebAssembly that Home does not run")
+    );
     let four = "(table 65536 funcref)".repeat(4);
     assert!(run(&part(256, &four, ok), &[]).is_ok());
     let grow = "i32.const 241 memory.grow drop i64.const 0";
