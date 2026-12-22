@@ -92,6 +92,7 @@ pub(super) fn run_hermetic_cargo(
     _: &Path,
     _: Option<&Path>,
     image: BuilderImage,
+    _: &super::Modules,
 ) -> Result<Vec<u8>> {
     let library = image.wasm_std.map_or_else(String::new, |pin| {
         format!(" and the Rust {} library {}", pin.channel, pin.tree_sha256)
@@ -289,7 +290,7 @@ directory = "/vendor"
         files(root, &mut found)?;
         let mut names = found
             .iter()
-            .map(|path| Ok((build::path_text(path.strip_prefix(root)?)?, path)))
+            .map(|path| Ok((build::modules::path_text(path.strip_prefix(root)?)?, path)))
             .collect::<Result<Vec<_>>>()?;
         names.sort();
         let mut tree = Sha256::new();
@@ -447,19 +448,20 @@ directory = "/vendor"
         root: &Path,
         vendor: Option<&Path>,
         image: BuilderImage,
+        modules: &build::Modules,
     ) -> Result<Vec<u8>> {
         let workspace = root.join("workspace");
         let name = cdylib(&workspace)?;
         let mut forbidden = vec![
-            build::path_text(dir)?,
-            build::path_text(root)?,
+            build::modules::path_text(dir)?,
+            build::modules::path_text(root)?,
             build::source_root()?,
             build::home_folder()?,
         ];
         for key in ["CARGO_HOME", "RUSTUP_HOME", "TMPDIR"] {
             if let Some(path) = std::env::var_os(key).filter(|p| !p.is_empty()) {
                 let resolved = canonical_host_path(Path::new(&path))?;
-                forbidden.push(build::path_text(&resolved)?);
+                forbidden.push(build::modules::path_text(&resolved)?);
             }
         }
         let vendor = match vendor {
@@ -472,7 +474,7 @@ directory = "/vendor"
                     !root.starts_with(&path),
                     "vendor directory contains the build directory"
                 );
-                forbidden.push(build::path_text(&path)?);
+                forbidden.push(build::modules::path_text(&path)?);
                 stage(source, &dest, None, BUNDLE_WALK_BUDGET.max_total_bytes)
                     .context("cannot stage --vendor directory")?;
                 dest
@@ -493,6 +495,7 @@ directory = "/vendor"
                 dest
             }
         };
+        build::modules::check_paths(modules, &forbidden)?;
         ensure!(
             vendor.is_dir(),
             "hermetic builds require --vendor <DIR> or a vendor directory in the capsule"
@@ -555,7 +558,7 @@ directory = "/vendor"
         .into_iter()
         .chain(wasm_std)
         {
-            let path = build::path_text(&path)?;
+            let path = build::modules::path_text(&path)?;
             ensure!(!path.contains(':'), "container mount path contains a colon");
             command.arg("-v").arg(format!("{path}:{mount}"));
         }

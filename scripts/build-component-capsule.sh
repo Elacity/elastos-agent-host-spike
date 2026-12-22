@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Keep the key path out of tracing and the capsule's build environment.
+set +x
+if [[ -n "${ELASTOS_SIGN_KEY:-}${ELASTOS_PRIVATE_KEY:-}${ELASTOS_SIGNING_KEY:-}${ELASTOS_KEY:-}${SIGN_KEY:-}${PRIVATE_KEY:-}${SIGNING_KEY:-}" ]]; then
+    echo "pass the signing key in a file with ELASTOS_SIGN_KEY_FILE" >&2
+    exit 1
+fi
+if [[ ${ELASTOS_SIGN_KEY_FILE+x} && ( ! -f "${ELASTOS_SIGN_KEY_FILE:-}" || -L "${ELASTOS_SIGN_KEY_FILE:-}" ) ]]; then
+    echo "choose a regular signing key file" >&2
+    exit 1
+fi
+sign_file="${ELASTOS_SIGN_KEY_FILE:-}"
+unset ELASTOS_SIGN_KEY_FILE
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CARGO_BIN="${CARGO_BIN:-cargo}"
@@ -112,10 +124,26 @@ CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 # Production builds write beside the sources. A test sets this so `cargo test`
 # can componentize without rewriting the source tree.
 OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
-mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
 COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
+fi
+if [[ -n "$sign_file" ]]; then
+    # The componentizer reads and signs the same bounded snapshot as capsule build.
+    module_name="$(python3 - "$MANIFEST" <<'PYNAME'
+import json, pathlib, re, sys
+
+name = json.loads(pathlib.Path(sys.argv[1]).read_bytes()).get("name")
+if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name)
+        and name.strip(".") == name and ".." not in name):
+    raise SystemExit("invalid capsule module name")
+print(name)
+PYNAME
+)"
+    COMPONENTIZE_ARGS+=("--sign-key-file=$sign_file" "--module-name=$module_name"
+        --capsule-modules "$CAPSULE_DIR" "$ROOT" "$RUST_SYSROOT" "$CAPSULE_TARGET_DIR" "$BUILD_ROOT")
+else
+    mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
 fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" run \
     --quiet \
