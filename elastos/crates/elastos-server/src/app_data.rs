@@ -89,13 +89,14 @@ impl AppData {
         })
     }
 
-    /// The place inside this app's own folder, in words a person can read.
+    /// The place inside this app's own folder, in words a person can read. The
+    /// app chose the rest of the path, so it stands in quotes.
     pub(crate) fn own_place(&self, address: &str) -> Option<String> {
         let rest = under_app_data(address)?.1?;
         let inside = rest.strip_prefix(self.folder.as_str())?;
         Some(match inside.strip_prefix('/') {
             None | Some("" | "*") => "its own folder".into(),
-            Some(inside) => format!("{inside} in its own folder"),
+            Some(inside) => format!("{inside:?} in its own folder"),
         })
     }
 }
@@ -149,7 +150,10 @@ mod tests {
             .unwrap();
         let folder = format!("localhost://Users/self/.AppData/{}", notes.folder);
         assert_eq!(own, format!("{folder}/a/b.txt"));
-        assert_eq!(notes.own_place(&own).unwrap(), "a/b.txt in its own folder");
+        assert_eq!(
+            notes.own_place(&own).unwrap(),
+            "\"a/b.txt\" in its own folder"
+        );
         for whole in ["notes", "notes/", "notes/*"] {
             let own = notes
                 .own_address(&format!("localhost://Users/self/.AppData/{whole}"))

@@ -1135,9 +1135,8 @@ async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
             .context("Inbox entries")?;
         let card = entries.iter().find(|entry| {
             let text = entry["body"].as_str().unwrap_or_default();
-            text.starts_with(&format!(
-                "notes-app asks to {action} note.txt in its own folder. Publisher key: "
-            ))
+            let asks = format!(") asks to {action} \"note.txt\" in its own folder.");
+            text.starts_with("notes-app (publisher key ") && text.ends_with(&asks)
         });
         if let Some(id) = card.and_then(|card| card["action_ref"]["action_id"].as_str()) {
             return Ok(id.to_string());
