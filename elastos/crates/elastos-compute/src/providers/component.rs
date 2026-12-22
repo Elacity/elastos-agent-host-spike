@@ -35,6 +35,7 @@ use crate::providers::bus2_ui::{Block, Choice, Frame, InputKind};
 use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 
 type HostAnswer = std::result::Result<String, String>;
+use super::module_instantiate::{PartRun, PART_FUEL, PART_MEMORY};
 use super::ModuleBundle;
 use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
 
@@ -5168,6 +5169,13 @@ impl v2::elastos::bus::modules::Host for ComponentState {
         let Some((b, _)) = &self.modules else {
             return Err(V2BusError::NotFound("module bundle is missing".into()));
         };
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        // Copied bytes cost the app one fuel each, as `random.fill` does.
+        if let Some(bucket) = &self.fuel_bucket {
+            bucket.lock().expect("fuel").charge_host(b.input_bytes());
+        }
         let mut dependencies = Vec::with_capacity(b.dependencies.len());
         for (name, bytes) in &b.dependencies {
             dependencies.push(ModuleInput {
@@ -5183,6 +5191,49 @@ impl v2::elastos::bus::modules::Host for ComponentState {
     }
 }
 
+/// Take one part call's share of this app's fuel and memory. `copied` bytes
+/// came in with the call and cost one fuel each.
+fn begin_part(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    copied: usize,
+) -> V2Result<(Arc<ModuleBundle>, Arc<Semaphore>, PartRun)> {
+    let mut context = store.as_context_mut();
+    let state = context.data_mut();
+    let Some((bundle, slot)) = state.modules.clone() else {
+        return Err(V2BusError::Denied(
+            "a verified module bundle is required".into(),
+        ));
+    };
+    if state.book_closed() {
+        return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+    }
+    let Some(memory) = state.guest_memory.reserve_part(PART_MEMORY) else {
+        return Err(V2BusError::Denied(
+            "the app has no memory left to run another part".into(),
+        ));
+    };
+    let (stop, cancel) = (state.stop_requested.clone(), state.cancel_requested.clone());
+    let bucket = state.fuel_bucket.clone();
+    let mut fuel = PART_FUEL;
+    if let Some(bucket) = &bucket {
+        settle_guest_burn(bucket, &mut context);
+        let mut slot = bucket.lock().expect("fuel");
+        slot.charge_host(copied as u64);
+        fuel = slot.lend_part(PART_FUEL);
+        if let Err(name) = write_fuel(&mut context, slot.lent) {
+            slot.fault = Some(name);
+        }
+    }
+    let run = PartRun {
+        bucket,
+        fuel,
+        _memory: memory,
+        stop,
+        cancel,
+    };
+    Ok((bundle, slot, run))
+}
+
 impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn instantiate(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
@@ -5190,10 +5241,30 @@ impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<Compon
         module: Vec<u8>,
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, v2::elastos::bus::types::BusError> {
-        let (bundle, slot) = accessor
-            .with(|mut a| a.get().modules.clone())
-            .ok_or_else(|| V2BusError::Denied("a verified module bundle is required".into()))?;
-        super::module_instantiate::verify_and_run(bundle, slot, name, module, input).await
+        let (begun, opened, bucket, wake) = accessor.with(|mut access| {
+            let begun = begin_part(&mut access, module.len().saturating_add(input.len()));
+            let opened = charge_access(&mut access);
+            let state = access.get();
+            (begun, opened, state.fuel_bucket.clone(), state.wake.clone())
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let result = match begun {
+            Ok((bundle, slot, run)) => {
+                let (stop, cancel) = (run.stop.clone(), run.cancel.clone());
+                tokio::select! {
+                    biased;
+                    () = wait_for_flag(&stop, &cancel, &wake) => {
+                        Err(V2BusError::Denied(BOOK_CLOSED.into()))
+                    }
+                    result = super::module_instantiate::verify_and_run(
+                        bundle, slot, run, name, module, input,
+                    ) => result,
+                }
+            }
+            Err(err) => Err(err),
+        };
+        accessor.with(|mut access| release_access(&mut access));
+        result
     }
 }
 
@@ -5616,40 +5687,12 @@ mod tests {
     }
 
     fn module_guest(child: &[u8]) -> Vec<u8> {
-        // Reuse the two-pointer async lowering and waitable set of the grant guest.
-        let source = include_str!("../../../../tests/fixtures/components/v2-grant-event.wat");
-        let (head, rest) = source.split_once("(type $request-result").unwrap();
-        let (_, body) = rest.split_once("(type $events").unwrap();
-        let (shim, rest) = body.split_once("(func $finish").unwrap();
-        let (_, tail) = rest.split_once("(core instance $guest-i").unwrap();
+        let source = include_str!("../../../../tests/fixtures/components/v2-part-call.wat");
         let bytes: String = child.iter().map(|b| format!("\\{b:02x}")).collect();
-        wat::parse_str(format!(r#"{head}
-          (type $call (func async (param "name" string) (param "module" (list u8))
-            (param "input" (list u8)) (result (result (list u8) (error $error)))))
-          (import "elastos:bus/modules@2.0.0" (instance $modules
-            (export "bus-error" (type (eq $error))) (export "instantiate" (func (type $call)))))
-          (alias export $modules "instantiate" (func $request-f))
-          (type $events{shim}
-          (data (i32.const 32) "helperA")
-          (data (i32.const 512) "{bytes}")
-          (func $finish (result i32)
-            i32.const 64 i32.load8_u if
-              i32.const 1 i32.const 68 i32.load8_u i32.const 72 i32.load i32.const 76 i32.load call $done
-            else
-              i32.const 72 i32.load i32.const 1 i32.ne if unreachable end
-              i32.const 68 i32.load i32.load8_u i32.const 66 i32.ne if unreachable end
-              i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done
-            end i32.const 0)
-          (func (export "run") (param i32) (result i32) (local $code i32)
-            call $new global.set $set
-            i32.const 0 i32.const 32 i32.store i32.const 4 i32.const 6 i32.store
-            i32.const 8 i32.const 512 i32.store i32.const 12 i32.const {} i32.store
-            i32.const 16 i32.const 38 i32.store i32.const 20 i32.const 1 i32.store
-            i32.const 0 i32.const 64 call $request local.tee $code
-            i32.const 15 i32.and i32.const 2 i32.eq if call $finish return end
-            local.get $code i32.const 4 i32.shr_u call $park)
-          (func (export "callback") (param i32 i32 i32) (result i32) call $finish))
-          (core instance $guest-i{tail}"#, child.len())).unwrap()
+        let source = source
+            .replace("PART-LENGTH", &child.len().to_string())
+            .replace("PART-BYTES", &bytes);
+        wat::parse_str(source).unwrap()
     }
 
     #[tokio::test]

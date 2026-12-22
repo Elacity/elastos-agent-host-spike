@@ -1,21 +1,53 @@
-//! A signed parent's pins authorize single-use, import-free core modules.
+//! A signed parent's pins authorize its parts: import-free core modules.
+//! A part runs once per call, in its own store, on fuel and memory taken
+//! from the app that called it, and ends when that app stops.
 use super::component::{ComponentProvider, V2BusError as Bus, COMPONENT_COMPILE_WAIT_TIMEOUT};
+use super::fuel_bucket::{FuelBucket, PartMemory};
 use elastos_module_record as record;
 #[cfg(test)]
 use record::ModuleDependency;
-use std::{collections::BTreeMap, sync::Arc};
+use record::MAX_DEPENDENCY_BYTES;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
 use tokio::sync::Semaphore;
 use wasmparser::{types::EntityType, ValType::*, Validator};
-use wasmtime::{Linker, Module, Store, StoreLimitsBuilder};
+use wasmtime::{Linker, Module, Store, StoreLimitsBuilder, UpdateDeadline};
 
-const MAX_CHILD_MODULE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CHILD_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
+const PART_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
+const PART_TABLES: usize = 4;
+const PART_TABLE_ELEMENTS: usize = 65536;
+/// What one running part can hold, taken from its app's memory limit.
+pub(super) const PART_MEMORY: usize =
+    PART_LINEAR_MEMORY + PART_TABLES * PART_TABLE_ELEMENTS * std::mem::size_of::<usize>();
+/// The most fuel one call may take from its app's bucket.
+pub(super) const PART_FUEL: u64 = 100_000_000;
+/// 2 seconds at 10 ms per tick, counted after the compiler wait.
+const PART_TICKS: u32 = 200;
 
+/// The authenticated parts of one app, read once at admission.
 pub struct ModuleBundle {
     pub(super) root: Vec<u8>,
     pub(super) trusted_creators: Vec<String>,
     pub(super) dependencies: BTreeMap<String, Vec<u8>>,
     pins: BTreeMap<String, [u8; 32]>,
+    /// Each part compiles once per app start, so calls do not hold the compiler.
+    compiled: Mutex<BTreeMap<String, Module>>,
+}
+
+impl std::fmt::Debug for ModuleBundle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModuleBundle")
+            .field("parts", &self.pins.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ModuleBundle {
@@ -39,13 +71,58 @@ impl ModuleBundle {
             trusted_creators,
             dependencies,
             pins,
+            compiled: Mutex::default(),
         })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let parts = self.dependencies.iter();
+        parts.map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+    }
+
+    /// What `inputs` copies to the guest, for its fuel charge.
+    pub(super) fn input_bytes(&self) -> u64 {
+        let parts: usize = self.dependencies.values().map(Vec::len).sum();
+        (self.root.len() + parts) as u64
+    }
+}
+
+/// The app's own limits, lent to one call of one part. Dropping it returns
+/// what is left, whichever way the call ends.
+pub(super) struct PartRun {
+    pub(super) bucket: Option<Arc<Mutex<FuelBucket>>>,
+    pub(super) fuel: u64,
+    /// Held, not read: dropping it returns the memory to the app.
+    pub(super) _memory: PartMemory,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PartRun {
+    fn drop(&mut self) {
+        if let Some(bucket) = &self.bucket {
+            bucket.lock().expect("fuel").return_part(self.fuel);
+        }
+    }
+}
+
+/// Tells the blocking thread that nobody waits for this call any more.
+struct Abandon(Arc<AtomicBool>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
 pub(super) async fn verify_and_run(
     bundle: Arc<ModuleBundle>,
     slot: Arc<Semaphore>,
+    mut run: PartRun,
     name: String,
     bytes: Vec<u8>,
     input: Vec<u8>,
@@ -54,33 +131,59 @@ pub(super) async fn verify_and_run(
     let Some(pin) = bundle.pins.get(&name) else {
         return Err(deny("dependency not declared in signed module record"));
     };
-    if bytes.is_empty() || bytes.len() > MAX_CHILD_MODULE_BYTES {
+    if bytes.is_empty() || bytes.len() > MAX_DEPENDENCY_BYTES {
         return Err(deny("dependency size must be 1 to 2097152 bytes"));
     }
     if record::content_sha256(&bytes) != *pin {
         return Err(deny("dependency hash mismatch"));
     }
-    if record::module_record_sections(&bytes).map_err(|e| deny(e.text()))? > 0 {
-        let trust: Vec<_> = bundle.trusted_creators.iter().map(String::as_str).collect();
-        record::verify_signed_wasm(&bytes, &[], &trust).map_err(|e| deny(e.text()))?;
+    if input.len() > MAX_CHILD_INPUT_BYTES {
+        return Err(deny("child input exceeds 1048576 bytes"));
     }
-    let permit = tokio::time::timeout(COMPONENT_COMPILE_WAIT_TIMEOUT, slot.acquire_owned())
-        .await
-        .map_err(|_| Bus::Timeout(format!("compiler wait expired: {name}")))?
-        .map_err(|_| Bus::Unavailable(format!("compiler is closed: {name}")))?;
-    tokio::task::spawn_blocking(move || {
-        with_compiled_child(&bytes, permit, |module| execute(module, &input))
+    // The name selects verified bytes, so it also selects their compiled form.
+    let ready = bundle.compiled.lock().expect("parts").get(&name).cloned();
+    let permit = match ready {
+        Some(_) => None,
+        None => {
+            if record::module_record_sections(&bytes).map_err(|e| deny(e.text()))? > 0 {
+                let trust: Vec<_> = bundle.trusted_creators.iter().map(String::as_str).collect();
+                record::verify_signed_wasm(&bytes, &[], &trust).map_err(|e| deny(e.text()))?;
+            }
+            let wait = tokio::time::timeout(COMPONENT_COMPILE_WAIT_TIMEOUT, slot.acquire_owned());
+            Some(
+                wait.await
+                    .map_err(|_| Bus::Timeout(format!("compiler wait expired: {name}")))?
+                    .map_err(|_| Bus::Unavailable(format!("compiler is closed: {name}")))?,
+            )
+        }
+    };
+    let abandoned = Abandon(Arc::default());
+    let abandon = abandoned.0.clone();
+    let part = name.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let module = match (ready, permit) {
+            (Some(module), _) => module,
+            (None, Some(permit)) => {
+                let module = compile_child(&bytes, permit)?;
+                let mut compiled = bundle.compiled.lock().expect("parts");
+                compiled.entry(part).or_insert(module).clone()
+            }
+            (None, None) => return Err("child compilation failed"),
+        };
+        run_child(module, &input, &mut run, abandon)
     })
-    .await
-    .map_err(|_| Bus::Unavailable(format!("module worker stopped: {name}")))?
-    .map_err(deny)
+    .await;
+    drop(abandoned);
+    result
+        .map_err(|_| Bus::Unavailable(format!("module worker stopped: {name}")))?
+        .map_err(deny)
 }
 
-fn with_compiled_child(
+/// The permit covers compilation only.
+fn compile_child(
     bytes: &[u8],
-    permit: tokio::sync::OwnedSemaphorePermit,
-    execute: impl FnOnce(Module) -> Result<Vec<u8>, &'static str>,
-) -> Result<Vec<u8>, &'static str> {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Module, &'static str> {
     let types = Validator::new()
         .validate_all(bytes)
         .map_err(|_| "invalid WebAssembly")?;
@@ -106,34 +209,61 @@ fn with_compiled_child(
         return Err("invalid memory, alloc or run export");
     }
     let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
-    let module = Module::from_binary(&engine, bytes).map_err(|_| "child compilation failed")?;
-    drop(permit);
-    execute(module)
+    Module::from_binary(&engine, bytes).map_err(|_| "child compilation failed")
 }
 
 fn input_len(len: usize) -> Result<u32, &'static str> {
     u32::try_from(len).map_err(|_| "child input exceeds 4294967295 bytes")
 }
 
-fn execute(module: Module, input: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let len = input_len(input.len())?;
-    let engine = module.engine();
+/// Run one call. The store is gone before the app's share is returned.
+fn run_child(
+    module: Module,
+    input: &[u8],
+    run: &mut PartRun,
+    abandoned: Arc<AtomicBool>,
+) -> Result<Vec<u8>, &'static str> {
     let limits = StoreLimitsBuilder::new()
-        .memory_size(16 * 1024 * 1024)
+        .memory_size(PART_LINEAR_MEMORY)
         .instances(1)
         .memories(1)
-        .tables(4)
-        .table_elements(65536)
+        .tables(PART_TABLES)
+        .table_elements(PART_TABLE_ELEMENTS)
         .trap_on_grow_failure(true)
         .build();
-    let mut store = Store::new(engine, limits);
+    let mut store = Store::new(module.engine(), limits);
     store.limiter(|limits| limits);
+    // A panic keeps the whole loan. Every ordinary end reads what is left.
+    let lent = std::mem::take(&mut run.fuel);
     store
-        .set_fuel(100_000_000)
+        .set_fuel(lent)
         .map_err(|_| "child fuel setup failed")?;
-    store.set_epoch_deadline(200); // 2 seconds at 10 ms per tick, after the 30 s compiler wait.
-    let instance = Linker::new(engine)
-        .instantiate(&mut store, &module)
+    store.set_epoch_deadline(1);
+    let (stop, cancel) = (run.stop.clone(), run.cancel.clone());
+    let mut ticks = PART_TICKS;
+    store.epoch_deadline_callback(move |_| {
+        ticks = ticks.saturating_sub(1);
+        let ended = [&stop, &cancel, &abandoned]
+            .iter()
+            .any(|flag| flag.load(Ordering::Acquire));
+        Ok(match ended || ticks == 0 {
+            true => UpdateDeadline::Interrupt,
+            false => UpdateDeadline::Continue(1),
+        })
+    });
+    let result = call_child(&mut store, &module, input);
+    run.fuel = store.get_fuel().unwrap_or(0).min(lent);
+    result
+}
+
+fn call_child(
+    mut store: &mut Store<wasmtime::StoreLimits>,
+    module: &Module,
+    input: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let len = input_len(input.len())?;
+    let instance = Linker::new(module.engine())
+        .instantiate(&mut store, module)
         .map_err(|_| "child could not start")?;
     let mem = instance
         .get_memory(&mut store, "memory")
@@ -160,6 +290,35 @@ fn execute(module: Module, input: &[u8]) -> Result<Vec<u8>, &'static str> {
         .and_then(|tail| tail.get(..len))
         .map(<[u8]>::to_vec)
         .ok_or("output outside child memory")
+}
+
+#[cfg(test)]
+impl PartRun {
+    /// One call's full share, outside any app.
+    fn alone() -> Self {
+        let memory = super::fuel_bucket::GuestMemory::default().reserve_part(PART_MEMORY);
+        Self {
+            bucket: None,
+            fuel: PART_FUEL,
+            _memory: memory.unwrap(),
+            stop: Arc::default(),
+            cancel: Arc::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn with_compiled_child(
+    bytes: &[u8],
+    permit: tokio::sync::OwnedSemaphorePermit,
+    execute: impl FnOnce(Module) -> Result<Vec<u8>, &'static str>,
+) -> Result<Vec<u8>, &'static str> {
+    execute(compile_child(bytes, permit)?)
+}
+
+#[cfg(test)]
+fn execute(module: Module, input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    run_child(module, input, &mut PartRun::alone(), Arc::default())
 }
 
 #[cfg(test)]
@@ -314,7 +473,14 @@ async fn child_admission() {
     let slot = Arc::new(Semaphore::new(0));
     let call = |name: &str, bytes: Vec<u8>| {
         let bundle = Arc::new(signed(root(), Some(&bytes)));
-        verify_and_run(bundle, slot.clone(), name.into(), bytes, vec![])
+        verify_and_run(
+            bundle,
+            slot.clone(),
+            PartRun::alone(),
+            name.into(),
+            bytes,
+            vec![],
+        )
     };
     for name in [
         "HELPER", "Helper", "helpers", "myHelper", "?", "#", "", ".", "..", "::1", "a/b",
@@ -339,7 +505,7 @@ async fn child_admission() {
     let size = "dependency size must be 1 to 2097152 bytes";
     for (bytes, why) in [
         (vec![], size),
-        (vec![0; MAX_CHILD_MODULE_BYTES + 1], size),
+        (vec![0; MAX_DEPENDENCY_BYTES + 1], size),
         (vec![1], "module is not wasm"),
         (bad, "bad signature"),
     ] {
@@ -427,4 +593,123 @@ fn child_sandbox() {
     ] {
         assert_eq!(call("", body), Err(why));
     }
+}
+
+#[cfg(test)]
+const LOOP: &str = r#"(module (memory (export "memory") 1)
+    (func (export "alloc") (param i32) (result i32) i32.const 0)
+    (func (export "run") (param i32 i32) (result i64) (loop (br 0)) unreachable))"#;
+
+#[cfg(test)]
+fn compiled(source: &str) -> Module {
+    let slot = Arc::new(Semaphore::new(1));
+    let bytes = wat::parse_str(source).unwrap();
+    compile_child(&bytes, slot.try_acquire_owned().unwrap()).unwrap()
+}
+
+/// Deleting the flag check in `run_child` leaves the loop to its two second
+/// limit, and this test fails.
+#[cfg(test)]
+#[test]
+fn a_looping_part_ends_when_its_app_stops_or_leaves() {
+    let module = compiled(LOOP);
+    for ender in ["stop", "cancel", "abandoned"] {
+        let mut run = PartRun::alone();
+        // Fuel must not be what ends this one.
+        run.fuel = u64::MAX / 2;
+        let abandoned: Arc<AtomicBool> = Arc::default();
+        let flag = match ender {
+            "stop" => run.stop.clone(),
+            "cancel" => run.cancel.clone(),
+            _ => abandoned.clone(),
+        };
+        let module = module.clone();
+        let part = std::thread::spawn(move || run_child(module, &[], &mut run, abandoned));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !part.is_finished(),
+            "{ender}: the loop runs until it is told"
+        );
+        let told = std::time::Instant::now();
+        flag.store(true, Ordering::Release);
+        assert_eq!(part.join().unwrap(), Err("child execution stopped"));
+        let limit = std::time::Duration::from_secs(1);
+        assert!(told.elapsed() < limit, "{ender}: {:?}", told.elapsed());
+    }
+}
+
+/// A part spends its app's fuel and holds its app's memory only while it runs.
+#[cfg(test)]
+#[test]
+fn a_part_pays_from_its_app_on_every_ending() {
+    use super::fuel_bucket::{GuestMemory, V2_BUCKET_CAPACITY};
+    let echo = r#"(module (memory (export "memory") 1)
+        (func (export "alloc") (param i32) (result i32) i32.const 0)
+        (func (export "run") (param i32 i32) (result i64) local.get 1 i64.extend_i32_u))"#;
+    let trap = echo.replace("local.get 1 i64.extend_i32_u", "unreachable");
+    let mut memory = GuestMemory::default();
+    for (source, all) in [(echo, false), (&trap, false), (LOOP, true)] {
+        let now = std::time::Instant::now();
+        let bucket = Arc::new(Mutex::new(FuelBucket::full(V2_BUCKET_CAPACITY, now)));
+        let fuel = bucket.lock().unwrap().lend_part(PART_FUEL);
+        assert_eq!(fuel, PART_FUEL);
+        let mut run = PartRun {
+            bucket: Some(bucket.clone()),
+            fuel,
+            _memory: memory.reserve_part(PART_MEMORY).unwrap(),
+            stop: Arc::default(),
+            cancel: Arc::default(),
+        };
+        let ended = run_child(compiled(source), b"x", &mut run, Arc::default());
+        assert_eq!(ended.is_ok(), source == echo);
+        drop(run);
+        // Half of the balance is more than one share, so a share is exact.
+        let left = bucket.lock().unwrap().lend_part(u64::MAX) * 2;
+        let spent = V2_BUCKET_CAPACITY - left;
+        assert!(spent > 0 && spent <= PART_FUEL, "{spent}");
+        assert_eq!(spent + 1 >= PART_FUEL, all, "{spent}");
+    }
+    // Seven shares fit in the app's 128 MiB. The app cannot use what they hold.
+    let held: Vec<_> = std::iter::from_fn(|| memory.reserve_part(PART_MEMORY)).collect();
+    assert_eq!(held.len(), 7);
+    let mib = 1024 * 1024;
+    use wasmtime::ResourceLimiter;
+    assert!(!memory.memory_growing(0, 3 * mib, None).unwrap());
+    drop(held);
+    assert!(memory.memory_growing(0, 120 * mib, None).unwrap());
+    assert!(memory.reserve_part(PART_MEMORY).is_none());
+}
+
+/// The second call does not need the compiler, and still refuses other bytes.
+#[cfg(test)]
+#[tokio::test]
+async fn a_part_compiles_once_per_app_start() {
+    let bytes = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+        (func (export "alloc") (param i32) (result i32) i32.const 0)
+        (func (export "run") (param i32 i32) (result i64) local.get 1 i64.extend_i32_u))"#,
+    )
+    .unwrap();
+    let bundle = Arc::new(signed(wat::parse_str("(component)").unwrap(), Some(&bytes)));
+    let slot = Arc::new(Semaphore::new(1));
+    let call = |bytes: Vec<u8>| {
+        let run = PartRun::alone();
+        verify_and_run(
+            bundle.clone(),
+            slot.clone(),
+            run,
+            "helper".into(),
+            bytes,
+            b"hi".to_vec(),
+        )
+    };
+    assert_eq!(call(bytes.clone()).await.unwrap(), b"hi");
+    slot.close();
+    for _ in 0..40 {
+        assert_eq!(call(bytes.clone()).await.unwrap(), b"hi");
+    }
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    let err = call(changed).await.unwrap_err();
+    assert!(matches!(err, Bus::Denied(s) if s == "dependency hash mismatch: helper"));
 }
