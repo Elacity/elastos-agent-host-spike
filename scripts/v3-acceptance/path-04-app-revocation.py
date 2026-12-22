@@ -108,7 +108,8 @@ def asked(home, sentence, *args, agree=True):
 def not_there(home, name):
     """Home itself says that it has no such app. Any other refusal or an error proves nothing."""
     reply = home.post("/api/apps/home/launch", {"target": name, "query": {"home_origin": home.origin}})
-    assert reply.status == 404 and "Home target not found" in reply.text, \
+    # An installed Home then looks for the name among the programs of its release.
+    assert reply.status == 403 and f"{name} is not in the signed release" in reply.text, \
         f"Home was asked for {name}, which it does not have: {reply}"
 
 

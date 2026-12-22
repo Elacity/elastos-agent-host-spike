@@ -730,7 +730,7 @@ async fn a_removal_takes_away_only_what_it_was_approved_for() -> Result<()> {
     let coords = crate::runtime_control::home_runtime_coord_path(data);
     fs::write(&coords, b"{")?;
     assert!(crate::api::gateway::end_open_removals(data).await.is_err());
-    assert_eq!(open_removals(data)?, [second.clone()]);
+    assert_eq!(open_removals(data)?, std::slice::from_ref(&second));
     assert!(list_installed_apps(data)?.is_empty());
     let _ = fs::remove_file(&coords);
     // The next start ends it, and a second one finds nothing left to do.
