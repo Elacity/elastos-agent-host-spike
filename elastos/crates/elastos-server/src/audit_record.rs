@@ -214,19 +214,30 @@ fn closed(root: &Path) -> Result<(), AuditRecordError> {
     let text =
         std::str::from_utf8(&bytes).map_err(|_| AuditRecordError("Invalid SECURITY.md text"))?;
     let (mut found, mut active) = (false, false);
-    for line in text.lines() {
-        let words = line.split_whitespace().collect::<Vec<_>>();
-        let line = words.join(" ").to_ascii_lowercase();
+    for raw_line in text.lines() {
+        let line = raw_line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if line.is_empty() {
+            continue;
+        }
         if let Some(title) = line.strip_prefix("## ") {
             active = title.trim_end_matches(['#', ' ']) == "open findings";
             found |= active;
+            continue;
         }
-        let titles = [
-            "capability state and key rotation are not restart safe",
-            "i/o bridge line reads are not bounded while reading",
-            "whole-object carrier fetch replies are held in memory",
-        ];
-        if active && titles.iter().any(|title| line.contains(title)) {
+        if line.starts_with("# ") || line == "#" || line == "##" {
+            active = false;
+            continue;
+        }
+        if active
+            && !matches!(
+                line.as_str(),
+                "none" | "none." | "no open findings" | "no open findings."
+            )
+        {
             return Err(AuditRecordError("A required fix is still open"));
         }
     }
