@@ -340,7 +340,7 @@ pub(crate) fn shared_home_bundle_and_trust_dir(data_dir: &Path) -> PathBuf {
     crate::api::gateway::home_launch_auth_data_dir(data_dir)
 }
 
-fn reserved_resident_name(name: &str) -> bool {
+pub(crate) fn reserved_resident_name(name: &str) -> bool {
     name.starts_with("home")
         || name.starts_with("wallet")
         || matches!(
@@ -5659,11 +5659,9 @@ impl Runtime {
             ));
         }
         let (manifest, bytes) = root.starts.into_component();
-        let checked =
-            tokio::task::spawn_blocking(move || ComponentProvider::check_v2_startable(&bytes))
-                .await
-                .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
-        checked.map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
+        ComponentProvider::check_v2_startable(bytes)
+            .await
+            .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
         Ok((root.accepted.signer_did, manifest))
     }
 
@@ -5980,6 +5978,18 @@ impl Runtime {
         if reserved_resident_name(name) || installed.contains(name) {
             return Err(BundleRefusal::ResidentNameReserved);
         }
+        // Every start of a bundle passes here. An installed app opens only in
+        // its active version, so an update the owner declined or has not
+        // approved, or an older version, stays closed. A bundle that was
+        // staged and never installed is the developer path, and it still opens.
+        let active = crate::app_install::active_version(&shared_dir, &accepted.signer_did, name)
+            .map_err(|error| {
+                tracing::warn!(%error, "Could not read the installed apps");
+                BundleRefusal::StartFailed("installed app list unavailable".into())
+            })?;
+        if active.is_some_and(|active| active != starts.cid().to_string()) {
+            return Err(BundleRefusal::NotActiveVersion);
+        }
         let bus_contract = starts.bus_contract();
         if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
             return Err(BundleRefusal::NotAComponent(format!(
@@ -6132,11 +6142,45 @@ impl Runtime {
             ids
         };
         ids.sort();
+        self.stop_and_settle(ids, "revoked").await
+    }
+
+    /// Stop every running version of one publisher's app, for every person,
+    /// and end the rights each one held.
+    pub async fn stop_installed_app(
+        &self,
+        publisher_did: &str,
+        app_name: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut ids: Vec<_> = {
+            let capsules = self.running_capsules.read().await;
+            let stops = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            capsules
+                .values()
+                .filter(|row| row.name == app_name)
+                .filter(|row| row.ended_at.is_none() || !row.authority_settled)
+                .filter(|row| {
+                    stops
+                        .get(&row.id)
+                        .and_then(|stop| stop.members.first())
+                        .is_some_and(|(_, signer)| signer == publisher_did)
+                })
+                .map(|row| row.id.clone())
+                .collect()
+        };
+        ids.sort();
+        self.stop_and_settle(ids, "removed").await
+    }
+
+    async fn stop_and_settle(&self, ids: Vec<String>, reason: &str) -> anyhow::Result<Vec<String>> {
         // Issue every stop before waiting out a slow worker. A failure on
         // one activation must still let the others finish their cleanup.
         let results = futures_util::future::join_all(
             ids.iter()
-                .map(|id| self.stop_capsule_with_reason(id, "revoked")),
+                .map(|id| self.stop_capsule_with_reason(id, reason)),
         )
         .await;
         let mut failure = None;
@@ -6146,7 +6190,7 @@ impl Runtime {
                 Ok(Some(row)) if row.ended_at.is_some() => {
                     self.persist_unsettled_revocation(&row.id).await
                 }
-                Ok(Some(_)) => Err(anyhow::anyhow!("revoked capsule did not stop cleanly")),
+                Ok(Some(_)) => Err(anyhow::anyhow!("{reason} capsule did not stop cleanly")),
                 Ok(None) => self.persist_unsettled_revocation(id).await,
                 Err(error) => Err(error.into()),
             };
@@ -6477,6 +6521,55 @@ impl Runtime {
         self.stop_documents_residents(principal).await
     }
 
+    /// The turn one person's opens of one signed app share. Two versions of an
+    /// app write the same saved data, so only one of them may run.
+    fn app_version_turn(
+        &self,
+        handle: &CapsuleHandle,
+        principal: Option<&str>,
+        members: &[(String, String)],
+    ) -> Option<LaunchTurn> {
+        let (_, signer) = members.first()?;
+        let app = serde_json::json!(["app-version", principal?, signer, handle.manifest.name]);
+        Some(self.resident_turn_for_principal(BridgePrincipal::turn_key_for_id(&app.to_string())))
+    }
+
+    /// Stop another version of this app before this one starts, so a stale copy
+    /// cannot save over newer data. The caller holds the app's turn. The start
+    /// is refused while the other version has not ended.
+    async fn replace_other_app_version(
+        &self,
+        handle: &CapsuleHandle,
+        principal: Option<&str>,
+        members: &[(String, String)],
+    ) -> Result<()> {
+        let (Some((cid, signer)), Some(principal)) = (members.first(), principal) else {
+            return Ok(());
+        };
+        let live = self
+            .live_residents_matching(&handle.manifest.name, |id| id == principal)
+            .await;
+        for info in live {
+            let other = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&info.id)
+                .and_then(|stop| stop.members.first().cloned())
+                .is_some_and(|(old, publisher)| publisher == *signer && old != *cid);
+            if !other {
+                continue;
+            }
+            let ended = self.stop_capsule_with_reason(&info.id, "replaced").await?;
+            if ended.is_some_and(|row| row.ended_at.is_none()) {
+                return Err(ElastosError::Compute(
+                    "The other version of this app is still closing. Try again.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn activation_is_stopping(&self, id: &str) -> bool {
         self.activation_stops
             .read()
@@ -6656,6 +6749,19 @@ impl Runtime {
             };
             self.replace_documents_resident(handle, principal_id.as_deref())
                 .await?;
+            let version_turn = match v2_resident {
+                true => self.app_version_turn(handle, principal_id.as_deref(), &members),
+                false => None,
+            };
+            let _version_guard = match version_turn.as_ref() {
+                Some(turn) => {
+                    let guard = turn.lock().await;
+                    self.replace_other_app_version(handle, principal_id.as_deref(), &members)
+                        .await?;
+                    Some(guard)
+                }
+                None => None,
+            };
             // The concurrent-open test yields here. The person's turn is still
             // held, so the other open cannot pass the resident check yet.
             #[cfg(test)]

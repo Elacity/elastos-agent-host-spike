@@ -157,7 +157,11 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
                 *names.entry(row.name.clone()).or_insert(0) += 1;
             }
             for row in &mut apps {
-                if names[&row.name] > 1 || launch_targets.contains_key(&row.name) {
+                // A start refuses Home's own names, so do not offer one here.
+                if names[&row.name] > 1
+                    || launch_targets.contains_key(&row.name)
+                    || crate::runtime::reserved_resident_name(&row.name)
+                {
                     row.launchable = false;
                     row.launch_target = None;
                 }

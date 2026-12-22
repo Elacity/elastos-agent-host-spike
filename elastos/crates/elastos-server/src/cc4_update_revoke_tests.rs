@@ -120,8 +120,8 @@ async fn server(
     (app, shell.token, caps, pending)
 }
 
-async fn open(data: &Path) -> Result<Value> {
-    let router = gateway_router(GatewayState {
+fn gateway_state(data: &Path) -> GatewayState {
+    GatewayState {
         provider_registry: None,
         collaboration_chat_product_port: None,
         collaboration_presence_product_port: None,
@@ -132,7 +132,11 @@ async fn open(data: &Path) -> Result<Value> {
         identity_manager: Default::default(),
         cache_dir: data.into(),
         data_dir: data.into(),
-    });
+    }
+}
+
+async fn open(data: &Path) -> Result<Value> {
+    let router = gateway_router(gateway_state(data));
     let grant = &auth::load_auth_state(data)?.sessions[0].grant;
     let body = json!({"request_id":"open","capsule":"home-gui","interface":"elastos.shell.gui",
         "method":"capsule.open","input":{"target":"notes-app"}});
@@ -444,6 +448,9 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
     refresh().await?;
     assert_eq!(active(), *cid);
     assert_eq!(pending(), None);
+    // A refresh that passed its first check before the denial ends here.
+    offer_staged_update(&rt, data, &wide).await?;
+    assert_eq!(pending(), None);
     install_or_update_staged_app(&rt, data, &wide).await?;
     assert_eq!(pending().unwrap().cid, wide);
     approve_pending_app_update(&rt, data, &wide).await?;
@@ -485,6 +492,203 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
     assert!(
         matches!(error, BundleRefusal::Requirement { refusal, .. } if refusal.code() == "bundle_revoked")
     );
+    Ok(())
+}
+
+async fn remove(data: &Path, did: &str, delete: bool) -> Result<(u16, Value)> {
+    let grant = &auth::load_auth_state(data)?.sessions[0].grant;
+    let body = json!({"publisher_did":did,"app_name":"notes-app","delete_saved_state":delete});
+    let request = Request::post("/api/home/apps/remove")
+        .header("host", "localhost")
+        .header("origin", "http://localhost")
+        .header("sec-fetch-site", "same-origin")
+        .header("referer", "http://localhost/home/")
+        .header("x-elastos-home-token", test_app_token(data, "home", grant)?)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))?;
+    let response = gateway_router(gateway_state(data)).oneshot(request).await?;
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+#[tokio::test]
+async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _other, source) = homes(remote, data).await?;
+    let did = key.did();
+    let refresh = || {
+        Box::pin(CATALOG_LOOPBACK.scope(
+            remote.into(),
+            refresh_publisher_catalog(&rt, data, did, &source),
+        ))
+    };
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &old).await?;
+    let old = &old.bundle_cid;
+    let next = publish(remote, "0.2.0", false)?.bundle_cid;
+    let user = auth::load_auth_state(data)?.sessions[0]
+        .grant
+        .principal_id
+        .clone();
+    let who = || Some(BridgePrincipal::for_test(&user));
+    let (_app, _shell, caps, pending) = server(&rt, data, None).await;
+
+    // Runtime ends the running copy and the right it was given.
+    let (running, _) = rt.start_resident_by_bundle(data, old, who()).await?;
+    let id = running.id.to_string();
+    wait_capsule_running(&rt, &id).await;
+    let resource = ResourceId::new("elastos://content/notes");
+    let ask = pending
+        .create_request(SessionId::from_string(&id), resource.clone(), Action::Read)
+        .await;
+    let token = caps.grant(
+        &id,
+        resource,
+        Action::Read,
+        TokenConstraints::default(),
+        None,
+    );
+    pending
+        .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
+        .await
+        .unwrap();
+    assert!(rt
+        .stop_installed_app("did:key:other", "notes-app")
+        .await?
+        .is_empty());
+    assert!(caps.can_still_validate(&token).await);
+    assert_eq!(
+        rt.stop_installed_app(did, "notes-app").await?,
+        [id.as_str()]
+    );
+    let row = rt.get_capsule(&id).await.unwrap();
+    assert_eq!(row.cause.as_deref(), Some("stopped: removed"));
+    assert!(!caps.can_still_validate(&token).await);
+
+    // Home takes it off the list and keeps the owner's saved data.
+    state(data, true)?;
+    let (status, body) = remove(data, did, false).await?;
+    assert_eq!(
+        (status, &body["saved_state"]),
+        (200, &json!("kept")),
+        "{body}"
+    );
+    assert!(list_installed_apps(data)?.is_empty());
+    state(data, false)?;
+    assert_eq!(
+        remove(data, did, false).await?.1["code"],
+        "app_not_installed"
+    );
+    // A refresh, even one already downloading, does not bring it back.
+    refresh().await?;
+    let sig = data.join("next.sig");
+    let entry = crate::app_catalog::verify_catalog_envelope(&fs::read(
+        publisher_root_path(remote).join("app-catalog.json"),
+    )?)?;
+    fs::write(&sig, &entry.entries[0].bundle_signature_json)?;
+    stage_bundle(&rt, data, &remote.join("0.2.0"), &sig).await?;
+    offer_staged_update(&rt, data, &next).await?;
+    assert!(list_installed_apps(data)?.is_empty());
+
+    // Installed again, it opens with the same data. Deleting is a choice.
+    install_or_update_staged_app(&rt, data, &next).await?;
+    state(data, false)?;
+    let root = auth::principal_localhost_root(&user);
+    let folder =
+        |name: &str| rooted_localhost_fs_path(data, &format!("{root}/.AppData/{name}")).unwrap();
+    fs::create_dir_all(folder("ElastOS"))?;
+    fs::write(folder("ElastOS").join("mine"), b"kept")?;
+    let (status, body) = remove(data, did, true).await?;
+    assert_eq!(
+        (status, &body["saved_state"]),
+        (200, &json!("deleted")),
+        "{body}"
+    );
+    assert!(!folder("notes-app").exists());
+    assert_eq!(fs::read(folder("ElastOS").join("mine"))?, b"kept");
+
+    // A withdrawal outlives the removal.
+    install_or_update_staged_app(&rt, data, &next).await?;
+    publish_catalog_revocation(remote, &next, "Withdrawn")?;
+    refresh().await?;
+    assert_eq!(remove(data, did, false).await?.0, 200);
+    let refused = install_or_update_staged_app(&rt, data, &next)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused.downcast_ref(), Some(BundleRefusal::Revoked { .. })),
+        "{refused:#}"
+    );
+    assert!(rt
+        .start_resident_by_bundle(data, &next, who())
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, other, _) = homes(publisher.path(), data).await?;
+    let did = key.did();
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let user = auth::load_auth_state(data)?.sessions[0]
+        .grant
+        .principal_id
+        .clone();
+    let folder = |app: &str| saved_state_folder(data, &user, did, app);
+    assert!(folder("notes-app")?.ends_with(".AppData/notes-app"));
+    for name in [
+        "elastos",
+        "ElastOS",
+        "agents",
+        "localhost",
+        "library",
+        "home-gui",
+        "wallet",
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "Notes",
+    ] {
+        let refused = folder(name).unwrap_err();
+        assert_eq!(refused.to_string(), SHARED_DATA, "{name}");
+    }
+    // Another publisher's app of the same name keeps its data in that folder.
+    let mut twin = list_installed_apps(data)?.remove(0);
+    twin.publisher_did = other.did().into();
+    restore_installed_app(data, twin)?;
+    state(data, true)?;
+    let (status, body) = remove(data, did, true).await?;
+    assert_eq!(
+        (status, &body["code"]),
+        (409, &json!("saved_state_shared")),
+        "{body}"
+    );
+    assert_eq!(
+        list_installed_apps(data)?.len(),
+        2,
+        "a refusal changed the list"
+    );
+    state(data, false)?;
+    // A link in place of the folder is not followed.
+    take_installed_app(data, other.did(), "notes-app")?;
+    let path = folder("notes-app")?;
+    let elsewhere = data.join("elsewhere");
+    fs::rename(&path, &elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, &path)?;
+    assert_eq!(remove(data, did, true).await?.0, 409);
+    assert!(elsewhere.join("state.json").exists());
+    assert_eq!(list_installed_apps(data)?.len(), 1);
     Ok(())
 }
 

@@ -153,6 +153,28 @@ pub(crate) async fn enforce_revocations(
         })
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopAppRequest {
+    pub(crate) publisher_did: String,
+    pub(crate) app_name: String,
+}
+
+/// Home stops every running copy of an app it is removing.
+pub(crate) async fn stop_app(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Json(app): Json<StopAppRequest>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    runtime
+        .stop_installed_app(&app.publisher_did, &app.app_name)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not stop the app being removed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ResidentFrameQuery {
     app: String,
@@ -1560,6 +1582,9 @@ pub async fn resident_launch(
         .map_err(|err| match err {
             crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
                 (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+            }
+            err @ crate::bundle_admission::BundleRefusal::NotActiveVersion => {
+                (StatusCode::FORBIDDEN, err.to_string())
             }
             crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
                 (StatusCode::BAD_REQUEST, "cid_mismatch".into())

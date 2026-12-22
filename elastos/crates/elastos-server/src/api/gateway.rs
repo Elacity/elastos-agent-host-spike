@@ -960,6 +960,71 @@ async fn install_home_app(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppRemoveRequest {
+    publisher_did: String,
+    app_name: String,
+    #[serde(default)]
+    delete_saved_state: bool,
+}
+
+async fn remove_home_app(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(app): Json<AppRemoveRequest>,
+) -> Response {
+    let Ok(owner) = gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let removed = gateway_home_runtime::remove_home_app(
+        &state.data_dir,
+        owner.principal_id(),
+        &app.publisher_did,
+        &app.app_name,
+        app.delete_saved_state,
+    )
+    .await;
+    match removed {
+        Ok((record, deleted)) => {
+            let saved = match (app.delete_saved_state, deleted) {
+                (_, true) => "deleted",
+                (true, false) => "none",
+                (false, false) => "kept",
+            };
+            Json(serde_json::json!({"removed": record.active_cid, "saved_state": saved}))
+                .into_response()
+        }
+        Err(error) if error.to_string() == crate::app_install::SHARED_DATA => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "saved_state_shared",
+                "error": "Home cannot delete this app's data alone. Remove the app and keep its data."
+            })),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == crate::app_install::NOT_INSTALLED => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": "app_not_installed",
+                "error": "This app is not installed."
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, app = %app.app_name, "App removal did not finish");
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "app_not_removed",
+                    "error": "The app was not removed. Close it and try again."
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn list_home_apps(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
@@ -1238,6 +1303,10 @@ fn gateway_routes(
         .route(
             "/api/home/apps/install",
             post(install_home_app).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/home/apps/remove",
+            post(remove_home_app).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/home/publisher-trust/request",

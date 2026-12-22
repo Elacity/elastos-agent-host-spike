@@ -2120,23 +2120,46 @@ impl ComponentProvider {
         Ok((engine, component))
     }
 
-    /// Whether these Bus v2 bytes compile, link and export the lifecycle call
-    /// the loader makes. No guest code runs and nothing is kept.
-    pub fn check_v2_startable(bytes: &[u8]) -> Result<()> {
+    /// Whether the loader could open these Bus v2 bytes: they compile, link,
+    /// export the lifecycle call and fit the memory and table limits of a run.
+    /// The store has no fuel, so the first guest instruction ends the check
+    /// and none of the app's own code runs.
+    pub async fn check_v2_startable(bytes: Vec<u8>) -> Result<()> {
         if bytes.len() > COMPONENT_MAX_BYTES {
             return Err(ElastosError::Compute(format!(
                 "component is larger than the {COMPONENT_MAX_BYTES} byte limit"
             )));
         }
-        let (engine, component) = Self::compile_component(bytes, true)?;
+        let (engine, component) =
+            tokio::task::spawn_blocking(move || Self::compile_component(&bytes, true))
+                .await
+                .map_err(|err| {
+                    ElastosError::Compute(format!("Component check task join error: {err}"))
+                })??;
+        let refused = |err| run_error("Component does not match the v2 contract", err);
         let mut linker = Linker::<ComponentState>::new(&engine);
         v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
-        linker
+        let ready = linker
             .instantiate_pre(&component)
             .and_then(v2::ProductCapsuleV2Pre::new)
-            .map(|_| ())
-            .map_err(|err| run_error("Component does not match the v2 contract", err))
+            .map_err(refused)?;
+        let mut state = ComponentState::new(None, String::new(), None);
+        state.sealed = true;
+        let mut store = Store::new(&engine, state);
+        store.limiter(|state| &mut state.guest_memory);
+        store.set_fuel(0).map_err(refused)?;
+        store.set_epoch_deadline(u64::from(u32::MAX));
+        match ready.instantiate_async(&mut store).await {
+            Ok(_) => Ok(()),
+            // Everything before the app's own start function was accepted.
+            Err(err)
+                if err.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(refused(err)),
+        }
     }
 
     fn instantiate_component(

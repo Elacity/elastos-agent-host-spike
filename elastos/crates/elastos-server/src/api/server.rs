@@ -556,6 +556,10 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             "/api/capsules/enforce-revocations",
             post(routes::enforce_revocations),
         )
+        .route(
+            "/api/capsules/stop-app",
+            post(routes::stop_app).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/api/capsules/:id", delete(routes::stop_capsule))
         .route("/api/launch/open", post(routes::open_launch))
         .route("/api/launch/resident", post(routes::resident_launch))

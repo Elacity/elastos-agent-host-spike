@@ -163,12 +163,45 @@ pub fn list_installed_apps(data_dir: &Path) -> Result<Vec<InstalledAppRecord>> {
     Ok(read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?.apps)
 }
 
+/// The bundle Home opens for this publisher's app, if it is installed.
+pub(crate) fn active_version(
+    data_dir: &Path,
+    publisher_did: &str,
+    app_name: &str,
+) -> Result<Option<String>> {
+    Ok(list_installed_apps(data_dir)?
+        .into_iter()
+        .find(|app| app.publisher_did == publisher_did && app.app_name == app_name)
+        .map(|app| app.active_cid))
+}
+
+/// Who moves an app to a bundle, which decides what the ledger may do with it.
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    /// The owner asks for this bundle, even one declined before.
+    Owner,
+    /// A catalog refresh offers it. A bundle the owner declined stays declined.
+    Refresh,
+    /// The owner approves the permissions of the pending bundle.
+    Approve,
+}
+
 pub async fn install_or_update_staged_app(
     runtime: &Runtime,
     data_dir: &Path,
     cid: &str,
 ) -> Result<InstalledAppRecord> {
-    install(runtime, data_dir, cid, false).await
+    install(runtime, data_dir, cid, Request::Owner).await
+}
+
+/// The decision is read again under the ledger's lock, so a refresh that was
+/// already downloading cannot undo a denial made meanwhile.
+pub(crate) async fn offer_staged_update(
+    runtime: &Runtime,
+    data_dir: &Path,
+    cid: &str,
+) -> Result<InstalledAppRecord> {
+    install(runtime, data_dir, cid, Request::Refresh).await
 }
 
 /// The owner approves only the pending CID, rechecked under current trust.
@@ -177,14 +210,14 @@ pub async fn approve_pending_app_update(
     data_dir: &Path,
     cid: &str,
 ) -> Result<InstalledAppRecord> {
-    install(runtime, data_dir, cid, true).await
+    install(runtime, data_dir, cid, Request::Approve).await
 }
 
 async fn install(
     runtime: &Runtime,
     data_dir: &Path,
     cid: &str,
-    approve: bool,
+    request: Request,
 ) -> Result<InstalledAppRecord> {
     let (publisher_did, manifest) = runtime.admit_app_install(data_dir, cid).await?;
     let dir = shared_home_bundle_and_trust_dir(data_dir);
@@ -199,15 +232,16 @@ async fn install(
         declined_cid: None,
         updated_at: crate::auth::now_ts(),
     };
-    tokio::task::spawn_blocking(move || commit(&dir, app, approve)).await?
+    tokio::task::spawn_blocking(move || commit(&dir, app, request)).await?
 }
 
 #[cfg(unix)]
 static INSTALLED_APP_LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
 
 #[cfg(unix)]
-fn commit(dir: &Path, mut app: InstalledAppRecord, approve: bool) -> Result<InstalledAppRecord> {
+fn commit(dir: &Path, mut app: InstalledAppRecord, request: Request) -> Result<InstalledAppRecord> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
+    let approve = request == Request::Approve;
     let _guard = custody::home_mutex(&INSTALLED_APP_LOCKS, dir)
         .lock()
         .map_err(|_| anyhow::anyhow!("Installed app lock failed"))?;
@@ -223,6 +257,9 @@ fn commit(dir: &Path, mut app: InstalledAppRecord, approve: bool) -> Result<Inst
         .find(|old| old.publisher_did == app.publisher_did && old.app_name == app.app_name);
     if let Some(old) = current {
         if !approve && old.active_cid == app.active_cid {
+            return Ok(old.clone());
+        }
+        if request == Request::Refresh && old.declined_cid.as_ref() == Some(&app.active_cid) {
             return Ok(old.clone());
         }
         match compare_release_versions(&old.active_version, &app.active_version)? {
@@ -255,6 +292,10 @@ fn commit(dir: &Path, mut app: InstalledAppRecord, approve: bool) -> Result<Inst
         }
     } else {
         ensure!(!approve, "This app has no pending update");
+        // The owner removed the app while this refresh was downloading.
+        if request == Request::Refresh {
+            return Ok(app);
+        }
         ledger.apps.push(app.clone());
     }
     ledger.validate()?;
@@ -266,8 +307,9 @@ fn commit(dir: &Path, mut app: InstalledAppRecord, approve: bool) -> Result<Inst
     Ok(app)
 }
 
+/// Change the ledger under its locks. An error from `change` writes nothing.
 #[cfg(unix)]
-pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
+fn edit_ledger<T>(dir: &Path, change: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
     let _guard = custody::home_mutex(&INSTALLED_APP_LOCKS, dir)
         .lock()
@@ -278,7 +320,23 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
         custody::open_regular_lock_file(&path.with_extension("json.lock"), "installed apps")?;
     let _lock = FileLock::exclusive(lock)?;
     let mut ledger = read_ledger(dir)?;
-    {
+    let done = change(&mut ledger)?;
+    ledger.validate()?;
+    ensure!(
+        serde_json::to_vec_pretty(&ledger)?.len() <= MAX_LEDGER_BYTES,
+        "Installed app ledger too large"
+    );
+    custody::write_secret_json_atomic(&path, &ledger)?;
+    Ok(done)
+}
+
+#[cfg(not(unix))]
+fn edit_ledger<T>(_: &Path, _: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+    anyhow::bail!("Installed app storage unsupported")
+}
+
+pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
+    edit_ledger(dir, |ledger| {
         let Some(app) = ledger.apps.iter_mut().find(|app| {
             app.pending_update
                 .as_ref()
@@ -288,22 +346,81 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
         };
         app.pending_update = None;
         app.declined_cid = Some(cid.to_owned());
-    }
-    ledger.validate()?;
-    ensure!(
-        serde_json::to_vec_pretty(&ledger)?.len() <= MAX_LEDGER_BYTES,
-        "Installed app ledger too large"
-    );
-    custody::write_secret_json_atomic(&path, &ledger)?;
-    Ok(())
+        Ok(())
+    })
+}
+
+/// Take an app off the list. Home and Runtime both start only listed apps, so
+/// none of its versions can open after this. The record is returned, so a
+/// removal that cannot finish can put it back.
+pub(crate) fn take_installed_app(
+    dir: &Path,
+    publisher_did: &str,
+    app_name: &str,
+) -> Result<InstalledAppRecord> {
+    edit_ledger(dir, |ledger| {
+        let Some(at) = ledger
+            .apps
+            .iter()
+            .position(|app| app.publisher_did == publisher_did && app.app_name == app_name)
+        else {
+            anyhow::bail!(NOT_INSTALLED);
+        };
+        Ok(ledger.apps.remove(at))
+    })
+}
+
+/// Undo [`take_installed_app`]. A newer record of the same app stays.
+pub(crate) fn restore_installed_app(dir: &Path, app: InstalledAppRecord) -> Result<()> {
+    edit_ledger(dir, |ledger| {
+        let listed = ledger
+            .apps
+            .iter()
+            .any(|old| old.publisher_did == app.publisher_did && old.app_name == app.app_name);
+        if !listed {
+            ledger.apps.push(app);
+        }
+        Ok(())
+    })
+}
+
+pub(crate) const NOT_INSTALLED: &str = "This app is not installed";
+pub(crate) const SHARED_DATA: &str = "This app shares its data folder";
+
+/// The folder where one person's copy of an app keeps its data, when deleting
+/// it cannot touch anyone else's. Folder names ignore case on some systems, so
+/// a name Home or another app uses in any spelling is refused.
+pub(crate) fn saved_state_folder(
+    dir: &Path,
+    principal_id: &str,
+    publisher_did: &str,
+    app_name: &str,
+) -> Result<std::path::PathBuf> {
+    let plain = !app_name.is_empty()
+        && app_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let own = crate::api::capsule_inventory::installed_external_component_names(dir)
+        .ok_or_else(|| anyhow::anyhow!("installed component inventory unavailable"))?;
+    let shared = matches!(app_name, "elastos" | "localhost" | "agents")
+        || crate::runtime::reserved_resident_name(app_name)
+        || own.iter().any(|name| name.eq_ignore_ascii_case(app_name))
+        || list_installed_apps(dir)?.iter().any(|app| {
+            app.app_name.eq_ignore_ascii_case(app_name) && app.publisher_did != publisher_did
+        });
+    ensure!(plain && !shared, SHARED_DATA);
+    let root =
+        crate::auth::principal_kind_localhost_root(principal_id, crate::auth::PrincipalKind::Human);
+    let folder = elastos_common::localhost::rooted_localhost_fs_path(
+        dir,
+        &format!("{root}/.AppData/{app_name}"),
+    )
+    .ok_or_else(|| anyhow::anyhow!("This app has no data folder"))?;
+    crate::auth::ensure_no_symlink_components(dir, &folder)?;
+    Ok(folder)
 }
 
 #[cfg(not(unix))]
-pub fn clear_pending_app_update(_: &Path, _: &str) -> Result<()> {
-    anyhow::bail!("Installed app storage unsupported")
-}
-
-#[cfg(not(unix))]
-fn commit(_: &Path, _: InstalledAppRecord, _: bool) -> Result<InstalledAppRecord> {
+fn commit(_: &Path, _: InstalledAppRecord, _: Request) -> Result<InstalledAppRecord> {
     anyhow::bail!("Installed app storage unsupported")
 }

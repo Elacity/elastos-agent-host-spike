@@ -13661,26 +13661,6 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
     let data = home.data();
     let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
     install_or_update_staged_app(&home.runtime, &data, &old).await?;
-    // Valid imports and manifest, but no lifecycle call for the loader.
-    let asks =
-        serde_json::json!([{"resource":"localhost://Users/self/Documents/*", "actions":["read"]}]);
-    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", asks))?;
-    app["version"] = "0.2.0".into();
-    let source = include_str!("../../../tests/fixtures/components/v2-resident.wat")
-        .replace("\r\n", "\n")
-        .replace(
-            "\n  (export \"elastos:bus/lifecycle@2.0.0\" (instance $lifecycle)))",
-            ")",
-        );
-    assert!(!source.contains("lifecycle@2.0.0"));
-    let broken = home
-        .staged(
-            "0.2.0",
-            &app.to_string(),
-            &wat::parse_str(&source)?,
-            &publisher,
-        )
-        .await;
     let person = || {
         Some(crate::resource_bridge::BridgePrincipal::for_test(
             "person:local:notes",
@@ -13695,22 +13675,98 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
                 .await
         }
     };
-    assert_eq!(
-        start(broken.clone()).await.unwrap_err().code(),
-        "bundle_start_failed"
+    // Valid imports and manifest, but the loader cannot open either: one has
+    // no lifecycle call, the other asks for more memory than a run may have.
+    let resident =
+        include_str!("../../../tests/fixtures/components/v2-resident.wat").replace("\r\n", "\n");
+    let no_call = resident.replace(
+        "\n  (export \"elastos:bus/lifecycle@2.0.0\" (instance $lifecycle)))",
+        ")",
     );
-    let refused = install_or_update_staged_app(&home.runtime, &data, &broken)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        refused.downcast_ref::<BundleRefusal>().map(|e| e.code()),
-        Some("bundle_start_failed"),
-        "{refused:#}"
+    let too_big = resident.replace(
+        "(memory (export \"memory\") 1)",
+        "(memory (export \"memory\") 2049)",
     );
-    assert_eq!(list_installed_apps(&data)?[0].active_cid, old);
-    let (running, _) = start(old).await?;
-    wait_capsule_running(&home.runtime, running.id.as_str()).await;
-    home.runtime.stop_capsule_by_id(running.id.as_str()).await?;
+    let fits = resident.replace(
+        "(memory (export \"memory\") 1)",
+        "(memory (export \"memory\") 2000)",
+    );
+    for (version, source, opens) in [
+        ("0.2.0", no_call, false),
+        ("0.3.0", too_big, false),
+        ("0.4.0", fits, true),
+    ] {
+        assert_ne!(source, resident, "{version} fixture was not patched");
+        let asks = serde_json::json!([{"resource":"localhost://Users/self/Documents/*", "actions":["read"]}]);
+        let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", asks))?;
+        app["version"] = version.into();
+        let next = home
+            .staged(
+                version,
+                &app.to_string(),
+                &wat::parse_str(&source)?,
+                &publisher,
+            )
+            .await;
+        // It is not the active version, so nothing opens it before the install.
+        assert_eq!(
+            start(next.clone()).await.unwrap_err().code(),
+            "bundle_not_active_version"
+        );
+        let installed = install_or_update_staged_app(&home.runtime, &data, &next).await;
+        if opens {
+            assert_eq!(installed?.active_cid, next);
+            let (running, _) = start(next).await?;
+            wait_capsule_running(&home.runtime, running.id.as_str()).await;
+            home.runtime.stop_capsule_by_id(running.id.as_str()).await?;
+            continue;
+        }
+        let refused = installed.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<BundleRefusal>().map(|e| e.code()),
+            Some("bundle_start_failed"),
+            "{version}: {refused:#}"
+        );
+        assert_eq!(list_installed_apps(&data)?[0].active_cid, old);
+        let (running, _) = start(old.clone()).await?;
+        wait_capsule_running(&home.runtime, running.id.as_str()).await;
+        home.runtime.stop_capsule_by_id(running.id.as_str()).await?;
+    }
+    Ok(())
+}
+
+/// Two versions of an app save to the same place. Opening the new one closes
+/// the old one first, for that person only, and another app is left alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn opening_a_new_app_version_closes_the_old_one() -> anyhow::Result<()> {
+    let (publisher, stranger) = (key(162), key(163));
+    let home = Home::trusting(&[&publisher, &stranger]).await;
+    let data = home.data();
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let new = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
+    let same_name = stage_notes(&home, &stranger, "0.3.0", &["read"]).await;
+    let start = async |cid: &str, person: &str| -> anyhow::Result<String> {
+        let who = Some(crate::resource_bridge::BridgePrincipal::for_test(person));
+        let (handle, _) = home
+            .runtime
+            .start_resident_by_bundle(&data, cid, who)
+            .await?;
+        wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+        Ok(handle.id.to_string())
+    };
+    let (ann, bo) = ("person:local:ann", "person:local:bo");
+    let stale = start(&old, ann).await?;
+    let others = [start(&old, bo).await?, start(&same_name, ann).await?];
+    let current = start(&new, ann).await?;
+    let row = home.runtime.get_capsule(&stale).await.unwrap();
+    assert!(row.ended_at.is_some());
+    assert_eq!(row.cause.as_deref(), Some("stopped: replaced"));
+    for id in others.iter().chain([&current]) {
+        let row = home.runtime.get_capsule(id).await.unwrap();
+        assert!(row.ended_at.is_none(), "{row:?}");
+        home.runtime.stop_capsule_by_id(id).await?;
+    }
     Ok(())
 }
 

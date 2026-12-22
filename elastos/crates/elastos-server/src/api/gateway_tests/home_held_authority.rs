@@ -513,7 +513,7 @@ fn rows() -> Vec<HeldRow> {
             "home-own",
             "Home bearer",
             "Home",
-            "Home uses the shell token from the managed Home or agent Runtime to request its revocation sweep",
+            "Home uses the shell token from the managed Home or agent Runtime to stop withdrawn bundles and an app being removed",
         ),
     ),
     row(

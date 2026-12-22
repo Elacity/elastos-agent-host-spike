@@ -129,6 +129,8 @@ pub enum BundleRefusal {
     StartFailed(String),
     /// The admitted resident name belongs to a first-party or installed component.
     ResidentNameReserved,
+    /// This app is installed, and another of its versions is the active one.
+    NotActiveVersion,
     /// A requirement's name has a character outside letters, digits, `.`,
     /// `_` and `-`, or is `.` or `..`.
     RequirementNameInvalid(String),
@@ -197,6 +199,7 @@ impl BundleRefusal {
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
             BundleRefusal::ResidentNameReserved => "resident_name_reserved",
+            BundleRefusal::NotActiveVersion => "bundle_not_active_version",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
@@ -260,6 +263,9 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
             BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
             BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
+            BundleRefusal::NotActiveVersion => {
+                write!(f, "{code}: Home has another version of this app installed")
+            }
             BundleRefusal::RequirementNameInvalid(name) => write!(f, "{code}: {name:?}"),
             BundleRefusal::RequirementUnpinned(name) => write!(f, "{code}: {name}"),
             BundleRefusal::RequirementMismatch(found) => {

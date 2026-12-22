@@ -2755,15 +2755,40 @@ pub async fn record_home_revocations(
 }
 
 async fn enforce_home_revocations(data_dir: &FsPath) -> anyhow::Result<Vec<String>> {
+    stop_on_every_runtime(data_dir, HomeStop::Revoked).await
+}
+
+/// What Home asks every Runtime of this Home to stop.
+#[derive(Clone, Copy)]
+enum HomeStop<'a> {
+    Revoked,
+    App {
+        publisher_did: &'a str,
+        app_name: &'a str,
+    },
+}
+
+/// The managed Home, the agent Runtimes in this process, and one in another
+/// process. Each gets its stop even if another fails.
+async fn stop_on_every_runtime(
+    data_dir: &FsPath,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
     let planes = crate::api::agent_plane::watched_runtimes(data_dir);
     let dial_remote = planes.is_empty();
-    let agents = planes
-        .iter()
-        .map(|runtime| runtime.stop_revoked_bundles(data_dir));
+    let agents = planes.iter().map(|runtime| async move {
+        match what {
+            HomeStop::Revoked => runtime.stop_revoked_bundles(data_dir).await,
+            HomeStop::App {
+                publisher_did,
+                app_name,
+            } => runtime.stop_installed_app(publisher_did, app_name).await,
+        }
+    });
     let (home, agents, remote) = tokio::join!(
-        enforce_managed_runtime_revocations(data_dir),
+        enforce_managed_runtime_revocations(data_dir, what),
         futures_util::future::join_all(agents),
-        enforce_remote_agent_plane(data_dir, dial_remote),
+        enforce_remote_agent_plane(data_dir, dial_remote, what),
     );
     let mut stopped = home?;
     stopped.extend(remote?);
@@ -2774,7 +2799,64 @@ async fn enforce_home_revocations(data_dir: &FsPath) -> anyhow::Result<Vec<Strin
     Ok(stopped)
 }
 
-async fn enforce_remote_agent_plane(data_dir: &FsPath, dial: bool) -> anyhow::Result<Vec<String>> {
+/// The owner removes an app: its running copies stop and lose their rights,
+/// then it leaves the list. A withdrawal is kept elsewhere and still blocks the
+/// bundle if the app is installed again. Saved data stays unless the owner asks
+/// to delete theirs; other people's stays either way.
+pub(super) async fn remove_home_app(
+    data_dir: &FsPath,
+    owner: &str,
+    publisher_did: &str,
+    app_name: &str,
+    delete_saved_state: bool,
+) -> anyhow::Result<(crate::app_install::InstalledAppRecord, bool)> {
+    use crate::app_install::*;
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    anyhow::ensure!(
+        list_installed_apps(&dir)?
+            .iter()
+            .any(|app| app.publisher_did == publisher_did && app.app_name == app_name),
+        NOT_INSTALLED
+    );
+    // Decide this before anything changes.
+    let saved = match delete_saved_state {
+        true => Some(saved_state_folder(&dir, owner, publisher_did, app_name)?),
+        false => None,
+    };
+    let what = HomeStop::App {
+        publisher_did,
+        app_name,
+    };
+    stop_on_every_runtime(data_dir, what).await?;
+    let app = take_installed_app(&dir, publisher_did, app_name)?;
+    let finish = async {
+        // An open that read the list before the line above ends here.
+        stop_on_every_runtime(data_dir, what).await?;
+        if let Some(folder) = saved {
+            let deleted = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder));
+            return match deleted.await? {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            };
+        }
+        anyhow::Ok(false)
+    };
+    match finish.await {
+        Ok(deleted) => Ok((app, deleted)),
+        Err(error) => {
+            // Not finished: list it again, so the owner can retry the removal.
+            restore_installed_app(&dir, app)?;
+            Err(error)
+        }
+    }
+}
+
+async fn enforce_remote_agent_plane(
+    data_dir: &FsPath,
+    dial: bool,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
     if !dial {
         return Ok(Vec::new());
     }
@@ -2783,11 +2865,11 @@ async fn enforce_remote_agent_plane(data_dir: &FsPath, dial: bool) -> anyhow::Re
         let Some(coords) = crate::api::agent_plane::remote_plane_coords(data_dir)? else {
             return Ok(Vec::new());
         };
-        return post_enforce_revocations(&coords.api_url, &coords.attach_secret).await;
+        return post_enforce_revocations(&coords.api_url, &coords.attach_secret, what).await;
     }
     #[cfg(not(unix))]
     {
-        let _ = data_dir;
+        let _ = (data_dir, what);
         Ok(Vec::new())
     }
 }
@@ -2795,13 +2877,25 @@ async fn enforce_remote_agent_plane(data_dir: &FsPath, dial: bool) -> anyhow::Re
 async fn post_enforce_revocations(
     api_url: &str,
     attach_secret: &str,
+    what: HomeStop<'_>,
 ) -> anyhow::Result<Vec<String>> {
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
     let token = home_attach_shell(&client, api_url, attach_secret).await?;
-    Ok(client
-        .post(format!("{api_url}/api/capsules/enforce-revocations"))
+    let request = match what {
+        HomeStop::Revoked => client.post(format!("{api_url}/api/capsules/enforce-revocations")),
+        HomeStop::App {
+            publisher_did,
+            app_name,
+        } => client
+            .post(format!("{api_url}/api/capsules/stop-app"))
+            .json(&crate::api::routes::StopAppRequest {
+                publisher_did: publisher_did.into(),
+                app_name: app_name.into(),
+            }),
+    };
+    Ok(request
         .bearer_auth(token)
         .send()
         .await?
@@ -2824,8 +2918,9 @@ pub(super) fn sweep_on_gateway_start(data_dir: &FsPath) {
     });
 }
 
-pub(super) async fn enforce_managed_runtime_revocations(
+async fn enforce_managed_runtime_revocations(
     data_dir: &FsPath,
+    what: HomeStop<'_>,
 ) -> anyhow::Result<Vec<String>> {
     let Some(coords) = load_live_runtime_coords(data_dir).await else {
         anyhow::ensure!(
@@ -2838,7 +2933,7 @@ pub(super) async fn enforce_managed_runtime_revocations(
         coords.runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_HOME,
         "Expected the managed Home Runtime"
     );
-    post_enforce_revocations(&coords.api_url, &coords.attach_secret).await
+    post_enforce_revocations(&coords.api_url, &coords.attach_secret, what).await
 }
 
 pub(super) async fn home_attach_shell(

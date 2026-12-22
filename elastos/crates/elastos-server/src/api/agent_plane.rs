@@ -998,10 +998,15 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
     if crate::agents::build_allows() {
         capsules = capsules.route("/api/capsules/stop-agent", post(stop_and_settle));
     }
-    capsules = capsules.route(
-        "/api/capsules/enforce-revocations",
-        post(crate::api::routes::enforce_revocations),
-    );
+    capsules = capsules
+        .route(
+            "/api/capsules/enforce-revocations",
+            post(crate::api::routes::enforce_revocations),
+        )
+        .route(
+            "/api/capsules/stop-app",
+            post(crate::api::routes::stop_app).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        );
     let capsules = capsules
         .layer(from_fn(shell_only_middleware))
         .layer(from_fn_with_state(api_state.clone(), auth_middleware))

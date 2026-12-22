@@ -313,7 +313,7 @@ pub async fn refresh_publisher_catalog(
         }
         // A newer refresh may have completed while this one downloaded.
         let (_lock, _) = lock_cursor(&dir, cursor.clone()).await?;
-        app_install::install_or_update_staged_app(runtime, &dir, &entry.bundle_cid).await?;
+        app_install::offer_staged_update(runtime, &dir, &entry.bundle_cid).await?;
     }
     Ok(catalog.sequence)
 }

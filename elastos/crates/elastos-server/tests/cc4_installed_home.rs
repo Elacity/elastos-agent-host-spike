@@ -700,6 +700,28 @@ async fn runtime_start(dir: &Path, cid: &str) -> Result<(u16, Value)> {
     Ok((status, body))
 }
 
+/// Home's other launch route opens a staged bundle by its CID.
+async fn open_by_cid(origin: &str, dir: &Path, cid: &str) -> Result<(u16, Value)> {
+    let body = json!({"cid": cid});
+    owner(
+        origin,
+        dir,
+        "home",
+        "/api/apps/home/launch/resident",
+        Some(body),
+    )
+    .await
+}
+
+fn stays_closed(answer: (u16, Value)) -> Result<()> {
+    let reason = answer.1["error"].as_str().unwrap_or_default();
+    ensure!(
+        answer.0 == 403 && reason.contains("bundle_not_active_version"),
+        "a version that is not active opened: {answer:?}"
+    );
+    Ok(())
+}
+
 fn runtime_pid(dir: &Path) -> Result<i32> {
     let coords: Value = serde_json::from_slice(&fs::read(home_runtime_coord_path(dir))?)?;
     Ok(coords["pid"].as_i64().context("Runtime pid")? as i32)
@@ -813,6 +835,12 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     );
     let live = launch_ok(&origin, &lab.dir, "notes-app", &updated.active_cid).await?;
     shows_text(&origin, &lab.dir, &live).await?;
+    let rows = runtime_rows(&lab.dir).await?;
+    let old = rows.iter().find(|row| row["id"] == id.as_str());
+    ensure!(
+        old.is_some_and(|row| row["cause"] == "stopped: replaced"),
+        "the old version kept running beside the new one: {old:?}"
+    );
     check_draft(&lab.dir)?;
     // A second app shows below that the restarted Home starts a new Runtime.
     let other = lab.stage(&app_folder(&lab.remote, "tasks-app", "0.1.0", json!({}))?)?;
@@ -871,7 +899,10 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     let head = elastos_common::localhost::publisher_root_path(&lab.remote).join("app-catalog.json");
     let hidden = lab.remote.join("hidden-archives");
     fs::rename(&artifacts, &hidden)?;
-    lab.refresh_fails()?;
+    let check_draft = save_protected_draft(&origin, dir).await?;
+    let reason = lab.refresh_fails()?;
+    ensure!(reason.contains("catalog_download_failed"), "{reason}");
+    check_draft(dir)?;
     ensure!(
         lab.active()? == lab.cid,
         "a failed download replaced the app"
@@ -885,6 +916,27 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     let (status, body) = install(&origin, dir, &lab.cid).await?;
     ensure!(status == 403, "downgrade {status} {body}");
     ensure!(lab.active()? == next, "a downgrade replaced the app");
+
+    stays_closed(open_by_cid(&origin, dir, &lab.cid).await?)?;
+
+    // A signed update that asks for more memory than a run may have cannot
+    // open. The version that works stays.
+    let broken = app_folder(&lab.remote, "notes-app", "0.2.5", json!({}))?;
+    let source = include_str!("../../../tests/fixtures/components/v2-present-text.wat");
+    let too_big = source.replace(
+        "(memory (export \"memory\") 1)",
+        "(memory (export \"memory\") 2049)",
+    );
+    ensure!(too_big != source, "the fixture was not patched");
+    fs::write(broken.join("app.component.wasm"), wat::parse_str(&too_big)?)?;
+    lab.publish(&broken)?;
+    let reason = lab.refresh_fails()?;
+    ensure!(reason.contains("bundle_start_failed"), "{reason}");
+    ensure!(
+        lab.active()? == next,
+        "an update that cannot open replaced the app"
+    );
+    launch_ok(&origin, dir, "notes-app", &next).await?;
 
     // New permissions wait for the owner in Inbox. A declined update is not
     // offered again, and an approved one runs.
@@ -908,10 +960,12 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
         ensure!(status == 200, "{action} {status} {body}");
         Ok(())
     };
-    lab.refresh(3)?;
+    lab.refresh(4)?;
     ensure!(lab.active()? == next && waiting().await?);
+    stays_closed(open_by_cid(&origin, dir, &wide).await?)?;
     decide("deny").await?;
-    lab.refresh(3)?;
+    stays_closed(open_by_cid(&origin, dir, &wide).await?)?;
+    lab.refresh(4)?;
     ensure!(!waiting().await?, "a declined update came back");
     let (status, body) = install(&origin, dir, &wide).await?;
     ensure!(
@@ -923,6 +977,46 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     ensure!(lab.active()? == wide);
     launch_ok(&origin, dir, "notes-app", &wide).await?;
 
+    // Removing the app closes it and keeps the owner's draft. Installed again
+    // it opens with that draft, and the owner can delete it with the app.
+    let remove = async |delete: bool| {
+        let body = json!({"publisher_did": lab.did, "app_name": "notes-app",
+            "delete_saved_state": delete});
+        owner(&origin, dir, "home", "/api/home/apps/remove", Some(body)).await
+    };
+    let open = launch_ok(&origin, dir, "notes-app", &wide).await?;
+    let (status, body) = remove(false).await?;
+    ensure!(
+        status == 200 && body["saved_state"] == "kept",
+        "{status} {body}"
+    );
+    let rows = runtime_rows(dir).await?;
+    ensure!(
+        rows.iter()
+            .any(|row| row["id"] == open.as_str() && row["cause"] == "stopped: removed"),
+        "the removed app kept running: {rows:?}"
+    );
+    let (status, body) = runtime_start(dir, &wide).await?;
+    ensure!(
+        status == 403,
+        "Runtime opened a removed app: {status} {body}"
+    );
+    let (_, body) = launch(&origin, dir, "notes-app").await?;
+    ensure!(body["launch_status"] != "launched", "{body}");
+    lab.refresh(4)?;
+    ensure!(lab.active().is_err(), "a refresh brought the app back");
+    check_draft(dir)?;
+    install_ok(&origin, dir, &wide).await?;
+    launch_ok(&origin, dir, "notes-app", &wide).await?;
+    check_draft(dir)?;
+    let (status, body) = remove(true).await?;
+    ensure!(
+        status == 200 && body["saved_state"] == "deleted",
+        "{status} {body}"
+    );
+    ensure!(check_draft(dir).is_err(), "the draft was not deleted");
+    install_ok(&origin, dir, &wide).await?;
+
     // Withdrawing a pinned helper blocks the app that pins it. An older
     // catalog cannot bring either back.
     let pins = json!({"requires":[{"name":"notes-app","kind":"capsule","cid":next}]});
@@ -931,7 +1025,7 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     launch_ok(&origin, dir, "tasks-app", &root).await?;
     let replay = fs::read(&head)?;
     lab.revoke(&next)?;
-    lab.refresh(4)?;
+    lab.refresh(5)?;
     let stopped = |rows: Vec<Value>| {
         rows.iter()
             .any(|row| row["bundle_cid"] == root.as_str() && row["cause"] == "revoked")
@@ -961,6 +1055,17 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     fs::write(&store, saved)?;
     let (status, body) = runtime_start(dir, &wide).await?;
     ensure!(status == 200, "{status} {body}");
+
+    // A withdrawn app stays blocked after it is removed and installed again.
+    lab.revoke(&wide)?;
+    lab.refresh(6)?;
+    let (status, body) = remove(false).await?;
+    ensure!(status == 200, "{status} {body}");
+    let (status, body) = install(&origin, dir, &wide).await?;
+    ensure!(
+        status == 403 && body["error"] == "bundle_revoked",
+        "{status} {body}"
+    );
     Ok(())
 }
 
