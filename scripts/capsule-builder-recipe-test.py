@@ -63,6 +63,12 @@ class BuilderRecipe(unittest.TestCase):
         self.assertTrue(valid_builder_image(self.pin),
                         "Expected not-built with null or built with registry/name@sha256:<64 hex digits>")
 
+    def test_builder_is_the_official_base_and_its_library_is_pinned(self):
+        # The base image is used as published. Its missing wasm32 library comes from the
+        # local Rust install, so its content is pinned here.
+        self.assertEqual(self.pin["builder_image"], "docker.io/library/rust@" + self.pin["base_image_digest"])
+        self.assertRegex(self.pin["wasm_std_tree_sha256"], r"^[0-9a-f]{64}\Z")
+
     def test_builder_image_states(self):
         ref = "registry.example.org/elastos/capsule-builder"
         pinned = f"{ref}@sha256:" + "ab" * 32
