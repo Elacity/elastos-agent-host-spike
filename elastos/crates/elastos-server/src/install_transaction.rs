@@ -2505,6 +2505,13 @@ pub(crate) mod tests {
         }
 
         fn assert_previous(&self, writer: &InstallTransaction, absent_metadata: bool) {
+            // Recovery can publish the backup that prepare wrote. Run the whole
+            // case in one child so a sibling test cannot inherit that writer. Run the whole
+            // case in one child so a sibling test cannot inherit that writer.
+            assert!(
+                std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+                "Run recovery in an isolated child before starting the restored Runtime"
+            );
             for id in ReleaseFile::ALL {
                 let path = &writer.destinations[&id];
                 if absent_metadata
@@ -2515,15 +2522,7 @@ pub(crate) mod tests {
                     assert_eq!(fs::read(path).unwrap(), previous(id));
                 }
             }
-            // Recovery can publish an inode written by this test process.
-            let probe = tempfile::tempdir().unwrap();
-            let previous = probe.path().join("elastos");
-            crate::test_support::write_from_child(
-                &previous,
-                fs::read(&writer.binary).unwrap(),
-                fs::metadata(&writer.binary).unwrap().mode() & 0o777,
-            );
-            let output = std::process::Command::new(&previous)
+            let output = std::process::Command::new(&writer.binary)
                 .arg("--version")
                 .output()
                 .unwrap();
@@ -3327,6 +3326,11 @@ pub(crate) mod tests {
 
     #[test]
     fn every_late_file_failure_restores_complete_previous_release() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::every_late_file_failure_restores_complete_previous_release",
+        ) {
+            return;
+        }
         for absent in [false, true] {
             for fault in ReleaseFile::ALL {
                 let fixture = Fixture::new();
@@ -3359,6 +3363,11 @@ pub(crate) mod tests {
 
     #[test]
     fn next_writer_recovers_each_interrupted_activation_prefix() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::next_writer_recovers_each_interrupted_activation_prefix",
+        ) {
+            return;
+        }
         for count in 0..=ReleaseFile::ALL.len() {
             let fixture = Fixture::new();
             let writer = fixture.writer();
@@ -3476,6 +3485,11 @@ pub(crate) mod tests {
 
     #[test]
     fn malformed_identity_and_foreign_scratch_are_retained() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::malformed_identity_and_foreign_scratch_are_retained",
+        ) {
+            return;
+        }
         let fixture = Fixture::new();
         let writer = fixture.writer();
         fixture.old_files(&writer, false);
@@ -3503,6 +3517,11 @@ pub(crate) mod tests {
 
     #[test]
     fn next_writer_recovers_partial_staging_and_prepared_release() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::next_writer_recovers_partial_staging_and_prepared_release",
+        ) {
+            return;
+        }
         for partial_directory in [None, Some(STAGE), Some(ROLLBACK)] {
             let fixture = Fixture::new();
             let writer = fixture.writer();
@@ -3788,6 +3807,11 @@ pub(crate) mod tests {
 
     #[test]
     fn next_writer_resumes_interrupted_recovery_prefix() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::next_writer_resumes_interrupted_recovery_prefix",
+        ) {
+            return;
+        }
         let fixture = Fixture::new();
         let writer = fixture.writer();
         fixture.old_files(&writer, false);
@@ -3819,6 +3843,11 @@ pub(crate) mod tests {
 
     #[test]
     fn unchanged_live_originals_do_not_authorize_discarding_foreign_finalized_scratch() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::unchanged_live_originals_do_not_authorize_discarding_foreign_finalized_scratch",
+        ) {
+            return;
+        }
         for directory in [STAGE, ROLLBACK] {
             let fixture = Fixture::new();
             let writer = fixture.writer();
@@ -3838,6 +3867,11 @@ pub(crate) mod tests {
 
     #[test]
     fn same_binary_bytes_with_changed_mode_restore_previous_executable() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::same_binary_bytes_with_changed_mode_restore_previous_executable",
+        ) {
+            return;
+        }
         let fixture = Fixture::new();
         let writer = fixture.writer();
         fixture.old_files(&writer, false);
@@ -3863,20 +3897,40 @@ pub(crate) mod tests {
 
     #[test]
     fn low_disk_during_staging_preserves_live_install_and_next_update_completes() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::low_disk_during_staging_preserves_live_install_and_next_update_completes",
+        ) {
+            return;
+        }
         assert_low_disk_recovers(None);
     }
 
     #[test]
     fn low_disk_during_backup_copy_preserves_live_install_and_next_update_completes() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::low_disk_during_backup_copy_preserves_live_install_and_next_update_completes",
+        ) {
+            return;
+        }
         assert_low_disk_recovers(Some(ROLLBACK));
     }
 
     #[test]
     fn low_disk_during_chunk_write_preserves_live_install_and_next_update_completes() {
+        if !crate::binaries::run_isolated(
+            "install_transaction::tests::low_disk_during_chunk_write_preserves_live_install_and_next_update_completes",
+        ) {
+            return;
+        }
         assert_low_disk_recovers(Some(STAGE));
     }
 
     fn assert_low_disk_recovers(directory: Option<&str>) {
+        // The successful update publishes the executable that prepare staged.
+        assert!(
+            std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+            "Run the low disk update in an isolated child before starting the new Runtime"
+        );
         let fixture = Fixture::new();
         let writer = fixture.writer();
         fixture.old_files(&writer, false);
@@ -3948,15 +4002,7 @@ pub(crate) mod tests {
         for (id, bytes) in next {
             assert_eq!(fs::read(&resumed.destinations[&id]).unwrap(), bytes);
         }
-        // Recovery can publish an inode written by this test process.
-        let probe = tempfile::tempdir().unwrap();
-        let updated = probe.path().join("elastos");
-        crate::test_support::write_from_child(
-            &updated,
-            fs::read(&fixture.binary).unwrap(),
-            fs::metadata(&fixture.binary).unwrap().mode() & 0o777,
-        );
-        let version = std::process::Command::new(&updated)
+        let version = std::process::Command::new(&fixture.binary)
             .arg("--version")
             .output()
             .unwrap();

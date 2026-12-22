@@ -2744,25 +2744,16 @@ mod tests {
 
     #[cfg(unix)]
     fn start_signed_provider(data: &Path, name: &str) -> String {
+        // Keep sync, its thread-local hooks and the signed launch in one
+        // child. A sibling test could otherwise inherit the provider writer.
+        assert!(
+            std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+            "Run provider sync and launch in an isolated child"
+        );
         let path = data.join("bin").join(name);
         let prepared = crate::setup::verify_installed_component_start(data, name, &path)
             .expect("signed release admission");
         let checksum = prepared.signed_checksum().unwrap().to_string();
-        // Sync copied the program in this process. On Linux, run a fresh
-        // inode with the same verified bytes and projected permissions.
-        #[cfg(target_os = "linux")]
-        let prepared = {
-            let dir = tempfile::tempdir().unwrap();
-            let copy = dir.path().join(name);
-            crate::test_support::write_from_child(
-                &copy,
-                std::fs::read(prepared.exec_path()).unwrap(),
-                projected_mode(&path),
-            );
-            // The held descriptor survives removal of the temporary path.
-            crate::setup::verified_executable::VerifiedExecutable::prepare(&copy, &checksum)
-                .unwrap()
-        };
         let marker = data.join(format!(".{name}.started"));
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);
@@ -2810,6 +2801,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_home_child_starts_localhost_provider_and_did_provider() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::signed_home_child_starts_localhost_provider_and_did_provider",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         assert!(parent.data.join("bin/shell").is_file());
         let child = sync_managed_child(&parent.data);
@@ -2854,6 +2850,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_home_child_follows_the_consumed_release_not_a_stale_publisher_copy() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::signed_home_child_follows_the_consumed_release_not_a_stale_publisher_copy",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         parent.publish_consumed();
         let (head, release) = parent.release_pair_at_version("0.6.0");
@@ -2893,6 +2894,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_home_child_refuses_a_changed_helper() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::signed_home_child_refuses_a_changed_helper",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         let child = sync_managed_child(&parent.data);
         let path = child.join("bin/localhost-provider");
@@ -2916,6 +2922,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_home_child_refuses_an_older_release() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::signed_home_child_refuses_an_older_release",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         let (head, release) = parent.release_pair_at_version("0.6.0");
         // Door-removal plant: the same older pair admits when the source
@@ -2942,6 +2953,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_home_child_replaces_a_leftover_older_release() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::signed_home_child_replaces_a_leftover_older_release",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         let (head, release) = parent.release_pair_at_version("0.6.0");
         let child = sync_managed_child(&parent.data);
@@ -3067,6 +3083,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_home_child_keeps_the_head_from_the_verified_read() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::signed_home_child_keeps_the_head_from_the_verified_read",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         let head_path = elastos_common::localhost::publisher_release_head_path(&parent.data);
         let original = std::fs::read(&head_path).unwrap();
@@ -3123,6 +3144,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn crash_leftover_refuses_until_sync_and_the_installation_dir_is_fsynced() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::crash_leftover_refuses_until_sync_and_the_installation_dir_is_fsynced",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         parent.publish_consumed();
         let capture = crate::installed_release::tests::SyncCapture::start();
@@ -3153,6 +3179,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn running_child_refuses_the_next_helper_after_an_update_until_ensure_restarts_it() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::running_child_refuses_the_next_helper_after_an_update_until_ensure_restarts_it",
+        ) {
+            return;
+        }
         let mut parent = sign_managed_provider_home();
         let child = sync_managed_child(&parent.data);
         start_signed_provider(&child, "localhost-provider");
@@ -3212,6 +3243,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pending_journal_beside_the_parent_install_refuses_the_child() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::pending_journal_beside_the_parent_install_refuses_the_child",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         let child = sync_managed_child(&parent.data);
         start_signed_provider(&child, "did-provider");
@@ -3262,6 +3298,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn parent_without_a_source_clears_the_child_projection() {
+        if !crate::binaries::run_isolated(
+            "runtime_control::tests::parent_without_a_source_clears_the_child_projection",
+        ) {
+            return;
+        }
         let parent = sign_managed_provider_home();
         let child = sync_managed_child(&parent.data);
         start_signed_provider(&child, "localhost-provider");

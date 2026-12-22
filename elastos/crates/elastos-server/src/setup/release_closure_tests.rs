@@ -4607,22 +4607,9 @@ fn supervisor_carrier_fixture_leaves_the_executable_writer_to_a_child() {
     let (body, _) = rest.split_once("\n}").expect("end of carrier fixture");
     let child = "crate::test_support::write_from_child(&path, binary, 0o755);";
     let direct = "fs::write(&path, binary)";
-    let safe = |body: &str| body.contains(child) && !body.contains(direct);
     assert!(
-        safe(body),
+        body.contains(child) && !body.contains(direct),
         "install_supervisor_capsules_with_externals must let a child write the carrier"
-    );
-    assert!(
-        !safe(&body.replace(child, direct)),
-        "direct write must fail the guard"
-    );
-    assert!(
-        !safe(&body.replace(child, "")),
-        "missing writer must fail the guard"
-    );
-    assert!(
-        !safe(&format!("{body}{direct}")),
-        "second writer must fail the guard"
     );
 }
 

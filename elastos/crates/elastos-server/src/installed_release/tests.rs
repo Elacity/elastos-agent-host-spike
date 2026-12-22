@@ -113,15 +113,14 @@ fn shell_fixtures_leave_the_executable_writer_to_a_child() {
     let source = include_str!("tests.rs");
     let child = "crate::test_support::write_from_child(&path,";
     let direct = "fs::write(&path,";
-    let safe = |body: &str| body.contains(child) && !body.contains(direct);
     for name in ["start_fixture", "source_home"] {
         let signature = format!("fn {name}(");
         let (_, rest) = source.split_once(&signature).expect("shell fixture");
         let (body, _) = rest.split_once("\n}").expect("end of shell fixture");
-        assert!(safe(body), "{name} must let a child write the shell");
-        assert!(!safe(&body.replace(child, direct)), "{name} direct write");
-        assert!(!safe(&body.replace(child, "")), "{name} missing writer");
-        assert!(!safe(&format!("{body}{direct}")), "{name} second writer");
+        assert!(
+            body.contains(child) && !body.contains(direct),
+            "{name} must let a child write the shell"
+        );
     }
 }
 
