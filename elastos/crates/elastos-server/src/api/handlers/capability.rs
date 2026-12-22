@@ -1998,7 +1998,8 @@ mod tests {
             store.clone(),
             audit_log.clone(),
             metrics,
-        ).unwrap();
+        )
+        .unwrap();
         let bytes: [u8; 32] = std::fs::read(dir.path().join("signing_key"))
             .unwrap()
             .try_into()

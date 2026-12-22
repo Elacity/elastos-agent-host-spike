@@ -14,12 +14,15 @@ async fn grant_state(data: &std::path::Path, actor: &AuthSessionGrantV1) -> Gate
             .await
             .unwrap(),
     );
-    let manager = Arc::new(CapabilityManager::load_or_generate(
-        data,
-        store,
-        Arc::new(AuditLog::new()),
-        Arc::new(MetricsManager::new()),
-    ).unwrap());
+    let manager = Arc::new(
+        CapabilityManager::load_or_generate(
+            data,
+            store,
+            Arc::new(AuditLog::new()),
+            Arc::new(MetricsManager::new()),
+        )
+        .unwrap(),
+    );
     state.browser_internet = Arc::new(BrowserInternetService::new(Some(manager)));
     allow_relay(&state, actor);
     state

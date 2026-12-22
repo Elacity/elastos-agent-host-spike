@@ -22,12 +22,15 @@ async fn persistent_internet(data: &std::path::Path) -> Arc<BrowserInternetServi
             .await
             .unwrap(),
     );
-    let manager = Arc::new(CapabilityManager::load_or_generate(
-        data,
-        store,
-        Arc::new(AuditLog::new()),
-        Arc::new(MetricsManager::new()),
-    ).unwrap());
+    let manager = Arc::new(
+        CapabilityManager::load_or_generate(
+            data,
+            store,
+            Arc::new(AuditLog::new()),
+            Arc::new(MetricsManager::new()),
+        )
+        .unwrap(),
+    );
     Arc::new(BrowserInternetService::new(Some(manager)))
 }
 

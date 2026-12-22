@@ -15936,7 +15936,8 @@ fn main() {
                 store,
                 Arc::new(primitives::audit::AuditLog::new()),
                 Arc::new(primitives::metrics::MetricsManager::new()),
-            ).unwrap();
+            )
+            .unwrap();
             let token = manager.grant(
                 "test-capsule",
                 resource.clone(),
@@ -15966,7 +15967,8 @@ fn main() {
             store,
             Arc::new(primitives::audit::AuditLog::new()),
             Arc::new(primitives::metrics::MetricsManager::new()),
-        ).unwrap();
+        )
+        .unwrap();
         let result = manager
             .validate(
                 &token,
@@ -15999,7 +16001,8 @@ fn main() {
                 store,
                 Arc::new(primitives::audit::AuditLog::new()),
                 Arc::new(primitives::metrics::MetricsManager::new()),
-            ).unwrap()
+            )
+            .unwrap()
         };
         let store = serve_capability_store(data_dir.path()).await.unwrap();
         let manager = plane(store);

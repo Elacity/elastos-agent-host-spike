@@ -282,12 +282,15 @@ impl ElastosRuntime {
         );
 
         // Initialize capability manager (loads persisted signing key or generates new one)
-        let capability_manager = Arc::new(CapabilityManager::load_or_generate(
-            &config.data_dir,
-            capability_store.clone(),
-            audit_log.clone(),
-            metrics.clone(),
-        ).map_err(|e| BuildError::Io(e.to_string()))?);
+        let capability_manager = Arc::new(
+            CapabilityManager::load_or_generate(
+                &config.data_dir,
+                capability_store.clone(),
+                audit_log.clone(),
+                metrics.clone(),
+            )
+            .map_err(|e| BuildError::Io(e.to_string()))?,
+        );
 
         // Initialize capsule manager
         let capsule_manager = Arc::new(CapsuleManager::new(
