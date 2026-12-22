@@ -980,12 +980,14 @@ async fn install_home_app(
             .into_response(),
         Err(error) => {
             tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
-            let reason = error
-                .downcast_ref::<crate::bundle_admission::BundleRefusal>()
-                .map_or("App update refused", |e| e.code());
+            let refusal = error.downcast_ref::<crate::bundle_admission::BundleRefusal>();
+            let code = refusal.map_or("App update refused", |e| e.code());
+            let told = refusal.and_then(|e| e.advice());
             (
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error":reason})),
+                Json(serde_json::json!({
+                    "code": code, "error": told.unwrap_or_else(|| code.into())
+                })),
             )
                 .into_response()
         }
@@ -2407,10 +2409,13 @@ fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
             StatusCode::INTERNAL_SERVER_ERROR,
             "App update could not be verified; the Runtime log has the cause.".into(),
         ),
-        _ => (
-            StatusCode::FORBIDDEN,
-            format!("This app update cannot be approved by this Home ({code})."),
-        ),
+        _ => {
+            let general = || format!("This app update cannot be approved by this Home ({code}).");
+            (
+                StatusCode::FORBIDDEN,
+                cause.advice().unwrap_or_else(general),
+            )
+        }
     };
     Some((status, message).into_response())
 }

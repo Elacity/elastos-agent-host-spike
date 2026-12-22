@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import http from "node:http";
+import { extname } from "node:path";
+import test from "node:test";
+import { requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+
+// What a person reads in the window when an app does not open. The page is
+// Home's own; only the answer to the launch is a fixture.
+const root = new URL("../capsules/home-gui/browser/", import.meta.url);
+const types = { ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png" };
+const advice = "The files of this app now carry another publisher's signature. Get the app again from the publisher with the key ab12-cd34. Your saved data is still there.";
+
+async function serve() {
+  const template = await readFile(new URL("home-gui-template.html", root), "utf8");
+  const page = `<!doctype html><link rel="stylesheet" href="/apps/home-gui/style.css">${template}<script type="module">
+    import * as core from "/apps/home-gui/shell-core.js?v=home-20261101d";
+    import * as windows from "/apps/home-gui/shell-windows.js?v=home-20261101d";
+    for (const node of document.querySelectorAll("[data-home-gui-hidden-by-host]")) { node.hidden = false; node.inert = false; }
+    core.shellState.currentSummary = { targets: [{ target: "notes-app", title: "Notes App" }] };
+    windows.configureWindowHooks({ clearIdentitySurface() {}, refreshLauncherIfVisible() {}, hideLauncher() {}, renderDesktop() {},
+      renderTaskbar() {}, updateTaskbarState() {}, syncMenubar() {},
+      launchTarget: async (target) => ({ target, title: target, attach_kind: "component", ...window.answer }) });
+    window.windows = windows;
+  </script>`;
+  const server = http.createServer(async (request, response) => {
+    const { pathname } = new URL(request.url, "http://localhost");
+    if (pathname === "/") return response.writeHead(200, { "content-type": "text/html" }).end(page);
+    try {
+      const file = await readFile(new URL(pathname.replace("/apps/home-gui/", ""), root));
+      response.writeHead(200, { "content-type": types[extname(pathname)] || "application/octet-stream" }).end(file);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  return server;
+}
+
+test("the window tells the owner how to get an app back, and hides technical causes", async () => {
+  const server = await serve();
+  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true });
+  try {
+    for (const [answer, expected] of [
+      [{ launch_status: "publisher_changed", launch_detail: advice }, advice],
+      [{ launch_status: "failed", launch_detail: "runtime launch failed (400): bundle_store_io" },
+        "The app did not start. Close this window and try again."],
+    ]) {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      page.setDefaultTimeout(10000);
+      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      await page.waitForFunction(() => Boolean(window.windows));
+      await page.evaluate((value) => { window.answer = value; window.windows.openTarget("notes-app"); }, answer);
+      const copy = page.locator(".window-error-copy");
+      await copy.waitFor();
+      assert.equal(await page.locator(".window-error-title").innerText(), "Could not open Notes App");
+      assert.equal(await copy.innerText(), expected);
+      const cut = await copy.evaluate((node) => node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1);
+      assert.equal(cut, false, "the sentence is cut off");
+      if (process.env.SMOKE_SCREENSHOTS) await page.screenshot({ path: `${process.env.SMOKE_SCREENSHOTS}/refusal-${answer.launch_status}.png` });
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
+});
