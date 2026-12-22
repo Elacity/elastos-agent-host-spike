@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The fast source checks: CI source-gate and the local pre-push gate both run
-# this file, so a failure shows locally before it shows in CI.
+# The fast source checks: CI (source-gate, release-proofs, production-callers) and
+# the local pre-push gate both run this file, so a failure shows locally before it
+# shows in CI.
 #   test-source-gate.sh           runs every section
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,

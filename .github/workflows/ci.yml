@@ -115,8 +115,6 @@ jobs:
         run: ./scripts/test-source-gate.sh prepush
       - name: product UI source proofs
         run: ./scripts/test-source-gate.sh product-ui
-      - name: release artifact source proofs
-        run: ./scripts/test-source-gate.sh release
       - name: lab red-team plant anchors
         run: ./scripts/test-source-gate.sh redteam
       - name: bus v2 WIT and fixture contract
@@ -124,8 +122,25 @@ jobs:
       - name: trusted code list
         run: ./scripts/test-source-gate.sh trusted
 
-  # A part of the source gate with a clock of its own: source-gate alone needs 10
-  # to 14 of its 15 minutes. Whatever waits for source-gate waits for this job too.
+  # A part of the source gate with a clock of its own: this section took 11 of the
+  # 15 minutes that source-gate has. Whatever waits for source-gate waits for this
+  # job too.
+  release-proofs:
+    name: release-proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - name: release artifact source proofs
+        run: ./scripts/test-source-gate.sh release
+
+  # Another part of the source gate with a clock of its own, on the same terms.
   # Python 3.12 of the runner image is enough; nothing here compiles.
   production-callers:
     name: production-callers
@@ -145,8 +160,8 @@ jobs:
           ./scripts/test-source-gate.sh callers
 
   # cancel-on-failure cannot run for a fork pull request (its token cannot cancel), so
-  # there the compile jobs wait here for the verdicts of source-gate and
-  # production-callers and are skipped when one fails. Every other run passes this
+  # there the compile jobs wait here for the verdicts of source-gate, release-proofs
+  # and production-callers and are skipped when one fails. Every other run passes this
   # job at once and compiles beside the gate.
   fork-gate:
     name: fork-gate
@@ -155,7 +170,7 @@ jobs:
     permissions:
       actions: read
     steps:
-      - name: wait for source-gate and production-callers on a fork pull request
+      - name: wait for source-gate and its two parts on a fork pull request
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         env:
           GH_TOKEN: ${{ github.token }}
@@ -166,12 +181,12 @@ jobs:
           jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
           while true; do
             # An unreadable listing waits again; the job timeout bounds the wait.
-            # The first verdict that is not a success, else success once both jobs have one.
-            conclusion="$(gh api "$jobs" --jq '[.jobs[] | select(.name == "source-gate" or .name == "production-callers") | .conclusion // "pending"] | (map(select(. != "success" and . != "pending"))[0]) // (if length == 2 and all(. == "success") then "success" else "pending" end)')" || conclusion=pending
+            # The first verdict that is not a success, else success once all three jobs have one.
+            conclusion="$(gh api "$jobs" --jq '[.jobs[] | select(.name == "source-gate" or .name == "release-proofs" or .name == "production-callers") | .conclusion // "pending"] | (map(select(. != "success" and . != "pending"))[0]) // (if length == 3 and all(. == "success") then "success" else "pending" end)')" || conclusion=pending
             case "$conclusion" in
               success) exit 0 ;;
               pending) sleep 15 ;;
-              *) echo "::error::source-gate or production-callers concluded $conclusion; this fork pull request's compile jobs are skipped"; exit 1 ;;
+              *) echo "::error::source-gate, release-proofs or production-callers concluded $conclusion; this fork pull request's compile jobs are skipped"; exit 1 ;;
             esac
           done
 
@@ -199,7 +214,7 @@ jobs:
     name: test-behaviour
     runs-on: ubuntu-24.04
     timeout-minutes: 50
-    needs: [source-gate, production-callers]
+    needs: [source-gate, release-proofs, production-callers]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -2230,7 +2245,7 @@ jobs:
     timeout-minutes: 235
     # cancel-on-failure never runs after merge, so the gate's verdict is what
     # spares about 80 macOS minutes when it fails; macOS is off the PR path.
-    needs: [source-gate, production-callers]
+    needs: [source-gate, release-proofs, production-callers]
     env:
       ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       # Cargo and its C dependencies target macOS 11.0, not the runner SDK.
@@ -3361,14 +3376,14 @@ jobs:
   # The one check that sums up the run, for branch protection to require: it fails
   # unless every job succeeded or was skipped by its own guard for a reason pinned
   # here. A required job that is skipped otherwise, such as test-behaviour after a
-  # failed source-gate or production-callers, would count as passed.
+  # failed source-gate or one of its two parts, would count as passed.
   # cancel-on-failure is not needed: it controls the run, and it waits for this job.
   required:
     name: required
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos]
+    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos]
     steps:
       - name: every job passed or was skipped by its own guard
         env:

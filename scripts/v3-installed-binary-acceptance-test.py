@@ -579,6 +579,37 @@ esac
             with self.subTest(sentence):
                 self.assertIn(sentence, (HERE.parent / file).read_text(), f"{file} no longer says this")
 
+    def test_path_11_needs_a_machine_that_runs_the_builder(self):
+        """A stand-in for the container engine: a machine that cannot run the image is no verdict on the program."""
+        helpers = (SOURCE / "path-11-developer-tools.py").read_text().split("\nwith Case(")[0]
+        engine = self.root / "engine/docker"
+        engine.parent.mkdir()
+        engine.write_text("""#!/bin/sh
+echo "$*" >> "$0.calls"
+case "$1 $V3_KIND" in
+  "image missing") exit 1 ;;
+  "run crashes") echo "qemu: uncaught target signal 11" >&2; exit 139 ;;
+  "run silent") exit 0 ;;
+  "run other") echo "host: aarch64-unknown-linux-gnu" ;;
+  "run "*) echo "host: x86_64-unknown-linux-gnu" ;;
+esac
+""")
+        engine.chmod(0o700)
+        for kind, state in (("works", "PASS"), ("missing", "NO RESULT"), ("crashes", "NO RESULT"),
+                            ("silent", "NO RESULT"), ("other", "NO RESULT")):
+            with self.subTest(kind):
+                calls = Path(f"{engine}.calls")
+                calls.write_text("")
+                self.assertEqual(self.one(helpers + RAN + f"""os.environ.update(PATH="{engine.parent}" + os.pathsep + os.environ["PATH"], V3_KIND="{kind}")
+  assert builder("the-image") == "{engine}"
+  proven("the builder runs")
+""")[0], state, self.private.read_text())
+                run = [line.split() for line in calls.read_text().splitlines() if line.startswith("run ")]
+                self.assertEqual(len(run), kind != "missing")
+                for words in run:  # nothing is fetched, and the container is removed by its own name
+                    self.assertIn("--pull=never", words)
+                    self.assertIn(f"rm --force {words[words.index('--name') + 1]}", calls.read_text().splitlines())
+
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
         for change in ({"commit": "d" * 40}, {"schema": "elastos.v3-acceptance/v1"}, {"harness": "b" * 64}):

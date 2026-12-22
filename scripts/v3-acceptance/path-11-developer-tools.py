@@ -7,6 +7,25 @@ import time
 
 from v3home import ROOT, Case, NoResult, NotConnected, said
 
+
+def builder(image):
+    """The container engine of this machine, once it has run the compiler of the pinned amd64 image."""
+    engine = shutil.which("docker") or shutil.which("podman")  # the order elastos uses
+    if not engine or subprocess.run([engine, "image", "inspect", image], capture_output=True).returncode:
+        raise NoResult(f"this machine needs docker or podman with {image} already fetched")
+    # A machine that cannot run the image says nothing about the product.
+    # rustc and not `true`: under QEMU small programs ran and only the compiler crashed.
+    trial = f"v3-cc2-trial-{os.getpid()}"
+    try:
+        tried = subprocess.run([engine, "run", "--rm", "--name", trial, "--pull=never", "--platform=linux/amd64",
+                                "--network=none", image, "rustc", "-vV"], capture_output=True, text=True, timeout=300)
+    finally:  # a container that hangs outlives the command that started it
+        subprocess.run([engine, "rm", "--force", trial], capture_output=True, timeout=60)
+    if tried.returncode or "host: x86_64-unknown-linux-gnu" not in tried.stdout:
+        raise NoResult(f"this machine cannot run the amd64 builder: {said(tried.stderr or tried.stdout)}")
+    return engine
+
+
 with Case("CC-1", "CC-2") as case:
     home = case.home().install().start()
     home.enrol()
@@ -36,9 +55,7 @@ with Case("CC-1", "CC-2") as case:
         if not tool.is_file() or not (tools / "macos-receipt.json").is_file():
             raise NotConnected("this commit has no cross-system build check")
         image = json.loads((tools / "builder-pin.json").read_text())["builder_image"]
-        engine = shutil.which("docker") or shutil.which("podman")  # the order elastos uses
-        if not engine or subprocess.run([engine, "image", "inspect", image], capture_output=True).returncode:
-            raise NoResult(f"this machine needs docker or podman with {image} already fetched")
+        engine = builder(image)
         home.run("init", "cc2-app", "--type", "bus2")
         app, receipt = home.folder / "cc2-app", home.folder / "cc2-receipt.json"
         subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", str(app / "Cargo.toml")],
