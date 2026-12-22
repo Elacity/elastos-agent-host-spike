@@ -4,9 +4,9 @@
 //! accepted for that helper, so it asks the owner's web access list before it
 //! hands over a request, and replaces the helper when the owner withdraws an
 //! address while a request is open.
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use elastos_runtime::provider::dispatch::DispatchFence;
 use elastos_runtime::provider::{
@@ -14,6 +14,7 @@ use elastos_runtime::provider::{
     ResourceResponse,
 };
 use serde_json::{json, Value};
+use tracing::Instrument;
 use url::Url;
 
 use crate::carrier_www::{check_allowed, refusal_text, withdrawn};
@@ -49,7 +50,7 @@ const NETWORK_OPS: [&str; 17] = [
 ];
 
 pub struct OwnerAllowedChain {
-    chain: CapsuleProvider,
+    chain: Arc<CapsuleProvider>,
     bridge: Arc<ProviderBridge>,
     home: PathBuf,
     /// Extra addresses that some requests compare their answers with.
@@ -68,7 +69,7 @@ impl OwnerAllowedChain {
         evidence.sort_unstable();
         evidence.dedup();
         Self {
-            chain: CapsuleProvider::with_scheme(bridge.clone(), "chain"),
+            chain: Arc::new(CapsuleProvider::with_scheme(bridge.clone(), "chain")),
             bridge,
             home: home.into(),
             evidence,
@@ -85,11 +86,13 @@ impl OwnerAllowedChain {
         urls.filter(|urls| !urls.is_empty())
     }
 
-    async fn allowed<T>(
+    /// Runs `send` in a task of its own. A closed page drops only its wait, so
+    /// the owner's list stays in force exactly as long as the request is open.
+    async fn allowed<T: Send + 'static>(
         &self,
         op: &str,
         network: Option<&str>,
-        send: impl std::future::Future<Output = Result<T, ProviderError>>,
+        send: impl Future<Output = Result<T, ProviderError>> + Send + 'static,
     ) -> Result<Result<T, ProviderError>, Option<Url>> {
         if LOCAL_OPS.contains(&op) {
             return Ok(send.await);
@@ -99,56 +102,22 @@ impl OwnerAllowedChain {
         if let Some(url) = urls.iter().find(|u| check_allowed(&self.home, u).is_err()) {
             return Err(Some(url.clone()));
         }
-        let mut open = OpenRequest {
-            bridge: self.bridge.clone(),
-            home: self.home.clone(),
-            urls,
-        };
-        let outcome = tokio::select! {
-            biased;
-            url = withdrawn(&open.home, &open.urls) => {
-                end_requests(&open.bridge).await;
-                Err(Some(url))
+        let (bridge, home) = (self.bridge.clone(), self.home.clone());
+        let request = async move {
+            tokio::select! {
+                biased;
+                url = withdrawn(&home, &urls) => {
+                    if let Err(error) = bridge.end_chain_requests().await {
+                        tracing::warn!(%error, "chain helper did not restart after web access ended");
+                    }
+                    Err(Some(url))
+                }
+                answer = send => Ok(answer),
             }
-            answer = send => Ok(answer),
         };
-        open.urls.clear();
-        outcome
-    }
-}
-
-async fn end_requests(bridge: &ProviderBridge) {
-    if let Err(error) = bridge.end_chain_requests().await {
-        tracing::warn!(%error, "chain helper did not restart after web access ended");
-    }
-}
-
-/// A closed page drops its wait, but the helper still finishes the request.
-/// Keep the owner's list in force for it until it must have ended.
-struct OpenRequest {
-    bridge: Arc<ProviderBridge>,
-    home: PathBuf,
-    urls: Vec<Url>,
-}
-
-const ABANDONED_REQUEST_LIMIT: Duration = Duration::from_secs(600);
-
-impl Drop for OpenRequest {
-    fn drop(&mut self) {
-        let urls = std::mem::take(&mut self.urls);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if urls.is_empty() {
-            return;
-        }
-        let (bridge, home) = (self.bridge.clone(), std::mem::take(&mut self.home));
-        runtime.spawn(async move {
-            let ended = tokio::time::timeout(ABANDONED_REQUEST_LIMIT, withdrawn(&home, &urls));
-            if ended.await.is_ok() {
-                end_requests(&bridge).await;
-            }
-        });
+        tokio::spawn(request.in_current_span())
+            .await
+            .unwrap_or_else(|error| Ok(Err(ProviderError::Provider(error.to_string()))))
     }
 }
 
@@ -179,7 +148,8 @@ fn refusal(url: Option<Url>) -> String {
 #[async_trait::async_trait]
 impl Provider for OwnerAllowedChain {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        self.allowed("", None, self.chain.handle(request))
+        let chain = self.chain.clone();
+        self.allowed("", None, async move { chain.handle(request).await })
             .await
             .unwrap_or_else(|url| Err(ProviderError::PermissionDenied(refusal(url))))
     }
@@ -203,7 +173,10 @@ impl Provider for OwnerAllowedChain {
     ) -> Result<Value, ProviderError> {
         let op = request["op"].as_str().unwrap_or_default();
         let network = request["network"].as_str();
-        let send = self.chain.send_raw_fenced(request, fence);
+        // The task does not inherit the caller's own permission check.
+        let fence = fence.or_else(DispatchFence::current);
+        let (chain, sent) = (self.chain.clone(), request.clone());
+        let send = async move { chain.send_raw_fenced(&sent, fence).await };
         self.allowed(op, network, send).await.unwrap_or_else(|url| {
             Ok(json!({
                 "status": "error",

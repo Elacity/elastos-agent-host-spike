@@ -24,7 +24,7 @@ struct WebGatewaySection {
     allowlist: Vec<RawEntry>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawEntry {
     origin: String,
@@ -44,6 +44,14 @@ pub struct AllowlistEntry {
     pub(super) gateway_did: String,
     pub(super) pins: Option<super::relay::RelayPins>,
     pub(super) peer_dids: Vec<String>,
+}
+
+impl AllowlistEntry {
+    /// Whether a source's gateway is this one. `https://host` and
+    /// `https://host:443/` are the same address.
+    pub(super) fn is_origin(&self, gateway: &str) -> bool {
+        Url::parse(gateway).is_ok_and(|url| url == self.origin)
+    }
 }
 
 const DOMAIN: &str = "elastos.web-gateway-policy.v1";
@@ -99,7 +107,7 @@ fn load_section(data_dir: &Path) -> Result<Option<WebGatewaySection>> {
 }
 
 /// The signed list with the gateways of Home's trusted sources added, for each
-/// host the owner allows. `None` when nothing is missing. A gateway answers
+/// host the owner allows. `None` when it would not change. A gateway answers
 /// for its source's publisher, so an entry names that identity.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn signed_with_trusted_gateways(
@@ -107,34 +115,60 @@ pub(crate) fn signed_with_trusted_gateways(
     allows: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<u8>>> {
     let mut section = load_section(data_dir)?.unwrap_or_default();
-    let before = section.allowlist.len();
+    let before = serde_json::to_vec(&section)?;
+    let mut trusted = Vec::new();
     for source in crate::sources::load_trusted_sources(data_dir)?.sources {
         let Ok(publisher) = source.publisher_node_id.parse::<iroh::PublicKey>() else {
             continue;
         };
-        let gateway_did = super::public_key_to_did(&publisher)?;
         for origin in crate::sources::normalize_gateways(&source.gateways) {
-            let known = |e: &RawEntry| e.origin.trim_end_matches('/').eq_ignore_ascii_case(&origin);
-            let entry = RawEntry {
-                origin: origin.clone(),
-                gateway_did: gateway_did.clone(),
+            let raw = RawEntry {
+                origin,
+                gateway_did: super::public_key_to_did(&publisher)?,
                 spki_sha256_pins: None,
                 peer_dids: Vec::new(),
             };
-            let usable = validate_entry(&entry, false).is_ok_and(|entry| allows(&entry.host));
-            if usable
-                && section.allowlist.len() < MAX_ALLOWLIST_ENTRIES
-                && !section.allowlist.iter().any(known)
-            {
-                section.allowlist.push(entry);
+            if let Ok(entry) = validate_entry(&raw, false) {
+                trusted.push((raw, entry));
             }
         }
     }
-    if section.allowlist.len() == before {
+    // Home can sign a plain entry again later. One with pins or peers is kept.
+    let plain = |raw: &RawEntry| raw.spki_sha256_pins.is_none() && raw.peer_dids.is_empty();
+    for (raw, entry) in &trusted {
+        if !allows(&entry.host) {
+            continue;
+        }
+        let same = |old: &RawEntry| entry.is_origin(&old.origin);
+        if let Some(old) = section.allowlist.iter_mut().find(|old| same(old)) {
+            // The source has a new publisher, and none names the old one here.
+            let named = trusted
+                .iter()
+                .any(|(other, _)| same(other) && other.gateway_did == old.gateway_did);
+            if plain(old) && !named {
+                old.gateway_did.clone_from(&raw.gateway_did);
+            }
+            continue;
+        }
+        if section.allowlist.len() >= MAX_ALLOWLIST_ENTRIES {
+            // Make room by dropping a gateway whose host is no longer allowed.
+            let unused = section.allowlist.iter().position(|old| {
+                plain(old) && validate_entry(old, true).is_ok_and(|old| !allows(&old.host))
+            });
+            let Some(unused) = unused else {
+                tracing::warn!(host = %entry.host, "the web gateway list is full of allowed gateways");
+                continue;
+            };
+            section.allowlist.remove(unused);
+        }
+        section.allowlist.push(raw.clone());
+    }
+    let payload = serde_json::to_vec(&section)?;
+    if payload == before {
         return Ok(None);
     }
     let (key, _) = elastos_identity::load_existing_did(data_dir)?;
-    crate::signature_envelope::sign_envelope(&key, &serde_json::to_vec(&section)?, DOMAIN).map(Some)
+    crate::signature_envelope::sign_envelope(&key, &payload, DOMAIN).map(Some)
 }
 
 fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<AllowlistEntry>> {
@@ -465,6 +499,40 @@ pub(super) mod tests {
         let signed = std::fs::read(&file)?;
         set_policy(home, true, None)?;
         assert_eq!(std::fs::read(&file)?, signed, "nothing new to sign");
+        // The same address with its default port written out is not another one.
+        let sources = |gateways: Vec<String>, publisher: &iroh::PublicKey| -> Result<()> {
+            let mut sources = crate::sources::TrustedSourcesConfig::empty();
+            sources
+                .sources
+                .push(serde_json::from_value(serde_json::json!({
+                    "name":"Test", "publisher_node_id":publisher.to_string(), "gateways":gateways
+                }))?);
+            crate::sources::save_trusted_sources(home, &sources)
+        };
+        sources(vec!["https://ONE.example:443".into()], &publisher)?;
+        set_policy(home, true, None)?;
+        assert_eq!(
+            std::fs::read(&file)?,
+            signed,
+            "one.example is already listed"
+        );
+        assert!(load_from_data_dir(home)?[0].is_origin("https://ONE.example:443"));
+        // Gateways the owner replaced make room for the ones allowed now.
+        let name = |n: usize| format!("g{n}.example");
+        for n in 0..MAX_ALLOWLIST_ENTRIES + 3 {
+            sources(vec![format!("https://{}", name(n))], &publisher)?;
+            set_policy(home, true, Some(vec![name(n)]))?;
+            assert!(hosts()?.contains(&name(n)), "{n}");
+        }
+        assert_eq!(hosts()?.len(), MAX_ALLOWLIST_ENTRIES);
+        // A source with a new publisher keeps a working gateway.
+        let last = name(MAX_ALLOWLIST_ENTRIES + 2);
+        let next = iroh::SecretKey::from_bytes(&[47; 32]).public();
+        sources(vec![format!("https://{last}")], &next)?;
+        set_policy(home, true, Some(vec![last.clone()]))?;
+        let list = load_from_data_dir(home)?;
+        let entry = list.iter().find(|entry| entry.host == last).unwrap();
+        assert_eq!(entry.gateway_did, super::super::public_key_to_did(&next)?);
         // A changed list is neither repaired nor signed again.
         std::fs::write(&file, b"{}")?;
         set_policy(home, true, None)?;

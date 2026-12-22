@@ -21281,6 +21281,17 @@ async fn web1_https_owner_journey() -> anyhow::Result<()> {
         "The web gateway signature is invalid."
     );
     std::fs::write(&path, intact)?;
+    assert_eq!(
+        fetch(home, &source).await.as_ref(),
+        Some(&source.connect_ticket)
+    );
+    // With no list at all, the owner's save alone makes the source reachable.
+    std::fs::remove_file(&path)?;
+    assert_eq!(fetch(home, &source).await, None);
+    let mut trusted = crate::sources::TrustedSourcesConfig::empty();
+    trusted.sources.push(source.clone());
+    crate::sources::save_trusted_sources(home, &trusted)?;
+    crate::carrier_www::set_policy(home, true, Some(vec!["localhost".into()]))?;
     assert_eq!(fetch(home, &source).await, Some(source.connect_ticket));
     Ok(())
 }

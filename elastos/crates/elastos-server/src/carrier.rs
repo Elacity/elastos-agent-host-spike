@@ -1324,11 +1324,7 @@ pub async fn live_source_bootstrap_ticket(
     let mut entries = load_from_data_dir(data_dir).ok()?;
     for gateway in normalize_gateways(&source.gateways) {
         let Some(entry) = entries.iter().find(|e| {
-            e.origin
-                .as_str()
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case(&gateway)
-                && did_to_public_key(&e.gateway_did) == Some(publisher)
+            e.is_origin(&gateway) && did_to_public_key(&e.gateway_did) == Some(publisher)
         }) else {
             continue;
         };
@@ -1386,8 +1382,7 @@ fn allowed_source_gateways(data_dir: &Path, source: &TrustedSource) -> Result<Ve
     let mut entries = web_gateway_policy::load_from_data_dir(data_dir)?;
     let gateways = normalize_gateways(&source.gateways);
     entries.retain(|entry| {
-        let origin = entry.origin.as_str().trim_end_matches('/');
-        let named = gateways.iter().any(|g| origin.eq_ignore_ascii_case(g));
+        let named = gateways.iter().any(|gateway| entry.is_origin(gateway));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let named = named && crate::carrier_www::check_allowed(data_dir, &entry.origin).is_ok();
         named && did_to_public_key(&entry.gateway_did) == Some(publisher)
