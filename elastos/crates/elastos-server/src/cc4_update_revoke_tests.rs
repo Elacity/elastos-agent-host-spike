@@ -767,6 +767,28 @@ async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
     };
     begin_removal(data, &removal, Some(&user))?;
     assert_eq!(finish_removal(data, &removal)?, SavedState::Kept);
+    // The same publisher's "Notes-App" is another app, with the same folder on
+    // some systems. It is not installed beside "notes-app". A list that has both
+    // already deletes neither one's data.
+    install_or_update_staged_app(&rt, data, &old.bundle_cid).await?;
+    let (members, mut manifest) = rt.admit_app_install(data, &old.bundle_cid).await?;
+    manifest.name = "Notes-App".into();
+    let owner = crate::app_install::Request::Owner(None);
+    let refused = install_admitted(data, &old.bundle_cid, (members, manifest), owner).await;
+    assert_eq!(refused.unwrap_err().to_string(), SAME_NAME);
+    let mut capital = mine.clone();
+    (capital.app_name, capital.publisher_did) = ("Notes-App".into(), did.into());
+    let alone = tempfile::tempdir()?;
+    fs::copy(
+        data.join("components.json"),
+        alone.path().join("components.json"),
+    )?;
+    let capital = list_app_for_test(alone.path(), capital)?;
+    let shared = || saved_state_folder(alone.path(), &user, did, "notes-app").unwrap_err();
+    assert_eq!(shared().to_string(), SHARED_DATA);
+    begin_removal(alone.path(), &capital, None)?;
+    finish_removal(alone.path(), &capital)?;
+    assert_eq!(shared().to_string(), SHARED_DATA);
     state(data, false)
 }
 

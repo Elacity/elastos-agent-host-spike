@@ -962,7 +962,24 @@ async fn install_home_app(
         )
             .into_response(),
         Ok(record) => Json(record).into_response(),
+        Err(error) if error.to_string() == app_install::APPS_CHANGED => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_changed",
+                "error": "Your apps changed since you asked. Ask again."
+            })),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == app_install::SAME_NAME => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_name_taken",
+                "error": app_install::SAME_NAME
+            })),
+        )
+            .into_response(),
         Err(error) => {
+            tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
             let reason = error
                 .downcast_ref::<crate::bundle_admission::BundleRefusal>()
                 .map_or("App update refused", |e| e.code());

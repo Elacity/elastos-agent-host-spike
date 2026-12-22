@@ -10,6 +10,8 @@ use std::{cmp::Ordering, collections::BTreeSet, fs, io, path::Path};
 const SCHEMA: &str = "elastos.apps.installed-ledger/v1";
 const MAX_INSTALLED_APPS: usize = 128;
 const MAX_KEPT_DATA: usize = 256;
+/// Removals that run at the same time get a record even when the rest is full.
+const MAX_RUNNING_REMOVALS: usize = 32;
 const MAX_LEDGER_BYTES: usize = 256 * 1024;
 const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
 
@@ -110,7 +112,7 @@ impl Ledger {
             "Too many installed apps"
         );
         ensure!(
-            self.kept_data.len() <= MAX_KEPT_DATA,
+            self.kept_data.len() <= MAX_KEPT_DATA + MAX_RUNNING_REMOVALS,
             "Too many removed apps"
         );
         let mut keys = BTreeSet::new();
@@ -414,6 +416,13 @@ fn commit(
         if request == Request::Refresh {
             return Ok(app);
         }
+        // On some systems both would share one folder for their saved data.
+        ensure!(
+            !ledger.apps.iter().any(|old| {
+                old.app_name != app.app_name && old.app_name.eq_ignore_ascii_case(&app.app_name)
+            }),
+            SAME_NAME
+        );
         app.install_number = next;
         // A removal of the app that is still running has lost its place.
         for kept in &mut ledger.kept_data {
@@ -480,6 +489,8 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
 
 pub(crate) const NOT_INSTALLED: &str = "This app is not installed";
 pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
+pub(crate) const SAME_NAME: &str =
+    "An installed app has the same name, with other capital letters. Remove that one first.";
 pub(crate) const SHARED_DATA: &str = "This app shares its data folder";
 
 /// What a removal did with the owner's saved data.
@@ -521,18 +532,14 @@ pub(crate) fn begin_removal(
         );
         ledger.kept_data.retain(|kept| !removal.left(kept));
         ledger.number += 1;
-        if ledger.kept_data.len() < MAX_KEPT_DATA {
-            ledger.kept_data.push(KeptData {
-                publisher_did: removal.publisher_did.clone(),
-                app_name: removal.app_name.clone(),
-                install_number: removal.install_number,
-                unfinished: true,
-                delete_for: delete_for.map(Into::into),
-                deleted_for: Vec::new(),
-            });
-        } else {
-            ledger.kept_data_incomplete = true;
-        }
+        ledger.kept_data.push(KeptData {
+            publisher_did: removal.publisher_did.clone(),
+            app_name: removal.app_name.clone(),
+            install_number: removal.install_number,
+            unfinished: true,
+            delete_for: delete_for.map(Into::into),
+            deleted_for: Vec::new(),
+        });
         Ok(ledger.apps.remove(at))
     })
 }
@@ -585,6 +592,10 @@ pub(crate) fn finish_removal(dir: &Path, removal: &Removal) -> Result<SavedState
         }
         kept.unfinished = false;
         kept.delete_for = None;
+        if ledger.kept_data.len() > MAX_KEPT_DATA {
+            ledger.kept_data.retain(|kept| !removal.left(kept));
+            ledger.kept_data_incomplete = true;
+        }
         Ok(state)
     })
 }
@@ -633,16 +644,21 @@ pub(crate) fn saved_state_folder(
     let own = crate::api::capsule_inventory::installed_external_component_names(dir)
         .ok_or_else(|| anyhow::anyhow!("installed component inventory unavailable"))?;
     let ledger = read_ledger(&shared_home_bundle_and_trust_dir(dir))?;
+    // The same app is the same publisher and exactly the same name. On some
+    // systems "Notes" and "notes" are two apps with one folder.
+    let other_app = |did: &str, name: &str| {
+        name.eq_ignore_ascii_case(app_name) && (did != publisher_did || name != app_name)
+    };
     let shared = matches!(app_name, "elastos" | "localhost" | "agents")
         || crate::runtime::reserved_resident_name(app_name)
         || own.iter().any(|name| name.eq_ignore_ascii_case(app_name))
         || ledger.kept_data_incomplete
-        || ledger.apps.iter().any(|app| {
-            app.app_name.eq_ignore_ascii_case(app_name) && app.publisher_did != publisher_did
-        })
+        || ledger
+            .apps
+            .iter()
+            .any(|app| other_app(&app.publisher_did, &app.app_name))
         || ledger.kept_data.iter().any(|kept| {
-            kept.app_name.eq_ignore_ascii_case(app_name)
-                && kept.publisher_did != publisher_did
+            other_app(&kept.publisher_did, &kept.app_name)
                 && !kept.deleted_for.iter().any(|person| person == principal_id)
         });
     ensure!(plain && !shared, SHARED_DATA);

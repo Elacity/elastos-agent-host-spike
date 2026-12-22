@@ -152,11 +152,18 @@ impl AppChange {
                 format!("Install {} {}.", app.name, app.version)
             }
             Self::Remove {
+                publisher_did,
                 app_name,
                 delete_saved_state,
                 ..
             } => {
-                let name = app_name.escape_debug();
+                let mut name = app_name.escape_debug().to_string();
+                let apps = crate::app_install::list_installed_apps(data_dir)?;
+                if apps.iter().filter(|app| app.app_name == *app_name).count() > 1 {
+                    let key = crate::crypto::decode_did_key(publisher_did)?;
+                    let key = crate::publisher_key::fingerprint(&key);
+                    name.push_str(&format!(" from the publisher with the key {key}"));
+                }
                 let data = match delete_saved_state {
                     true => "delete your saved data in it",
                     false => "keep its saved data",
@@ -384,6 +391,16 @@ fn create_request(data_dir: &Path, input: RequestBody) -> anyhow::Result<Request
     }
     valid_secret(&input.requester_secret)?;
     let change = input.change;
+    // Reading an app takes work, so a full table refuses before that.
+    if mint_table()?.records.len() >= CAPACITY {
+        let now = now_ts();
+        mint_table()?
+            .records
+            .retain(|_, record| now < record.expires_at);
+        if mint_table()?.records.len() >= CAPACITY {
+            anyhow::bail!(CAPACITY_ERROR);
+        }
+    }
     let summary = change.as_ref().map(|change| change.summary(data_dir));
     let summary = summary.transpose()?;
     let mut table = mint_table()?;
