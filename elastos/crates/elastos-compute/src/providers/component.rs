@@ -6277,7 +6277,7 @@ mod tests {
             grants.hold("notes", "localhost://WebSpaces/Notes/*", "write");
         }
         assert!(state.may_read_attachments(&[]));
-        assert!(state.may_read_attachments(&[photo.clone()]));
+        assert!(state.may_read_attachments(std::slice::from_ref(&photo)));
         assert!(!state.may_read_attachments(&[note]));
         state.grants.lock().unwrap().revoke("photos");
         assert!(!state.may_read_attachments(&[photo]));
