@@ -31,7 +31,10 @@ const UPLOAD_STAGING_WARNING =
   "An interrupted upload over 512 KiB can leave a readable copy in Home's `Runtime/ObjectUploadSessions/<id>/payload.bin`. Library cannot resume that upload, and uploading the file again leaves the old copy. Home deletes it only when a later chunked upload starts more than 24 hours after the interrupted one last received data. To remove it sooner, stop Home and delete that `<id>` folder.";
 
 const UNPUBLISH_RETENTION_WARNING =
-  "After an ordinary Library Unpublish, the readable copy stays pinned in Home's IPFS repository (`ipfs-repo`). Home has no cleanup that removes it, and no user control or documented command yet to remove an individual retained copy.";
+  "For new ordinary Library publications, Unpublish releases that publication's stored copy and requests deletion of its blocks. Other pins protect shared contents. Earlier copies and copies left after interrupted cleanup can remain. Home has no separate control or command to remove those copies.";
+
+// True until Unpublish began to release the copy that Library itself had stored.
+const FORMER_UNPUBLISH_WARNING = "Home has no cleanup that removes it";
 
 // Exact wording checks only; these do not exercise IPFS pin retention.
 function checkUnpublishRetentionWarning(document) {
@@ -45,15 +48,16 @@ test("both documents include the exact ordinary Library Unpublish retention warn
   }
 });
 
-test("the retention wording check rejects both round-eleven cleanup claims", () => {
+test("the retention wording check rejects both round-eleven cleanup claims and the former warning", () => {
   for (const wording of [
     "The pin stays until a later cleanup.",
     "the pin stays until a later cleanup removes pins nothing needs.",
+    FORMER_UNPUBLISH_WARNING,
   ]) {
     assert.throws(() => checkUnpublishRetentionWarning(wording), /retained readable-copy warning/);
     for (const path of trackedDocumentationPaths()) {
       assert.ok(!read(path).replace(/\s+/g, " ").includes(wording),
-        `${path}: rejects the listed round-eleven pin-cleanup wording`);
+        `${path}: rejects the listed former wording`);
     }
   }
 });
