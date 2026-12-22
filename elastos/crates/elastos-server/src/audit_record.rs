@@ -48,6 +48,8 @@ pub struct SecurityAuditRecordV1 {
     pub commit: String,
     pub surfaces: [AuditedSurfaceV1; 6],
     pub reviewers: Vec<ReviewerAttestationV1>,
+    /// Families that were asked and declined to review.
+    pub declined: Vec<String>,
     pub findings: Vec<AuditFindingV1>,
     pub human_signoff: HumanSignoffV1,
 }
@@ -753,6 +755,12 @@ pub fn check_audit_record(
         });
         require(known && !r.read.is_empty(), "Invalid review scope")?;
     }
+    // A family either reviews or declines, and no family is named twice.
+    let declined = record.declined.iter().all(|name| {
+        let family = FAMILIES.iter().find(|f| *f == name);
+        family.is_some_and(|f| families.insert(*f))
+    });
+    require(declined, "Invalid declined family")?;
     let surfaces = &record.surfaces;
     let names = surfaces.each_ref().map(|s| s.name.as_str());
     let complete = SURFACES.iter().all(|s| names.contains(s));
@@ -872,7 +880,7 @@ mod tests {
                 "report_path":report,
                 "report_sha256":hex::encode(Sha256::digest(text))})
         });
-        let v = json!({"schema":SCHEMA,"commit":COMMIT,"surfaces":surfaces,"reviewers":reviewers,
+        let v = json!({"schema":SCHEMA,"commit":COMMIT,"surfaces":surfaces,"reviewers":reviewers,"declined":[],
             "human_signoff":{"custodian_did":did(&key())},"findings":[{"id":"A: 1","severity":"High",
             "status":"Fixed","regression_test":"tests::case","tracking_issue":null,"security":true,"changed_code":true}]});
         (dir, v)
@@ -1436,6 +1444,20 @@ mod tests {
         ] {
             assert_eq!(with(names), Some("Invalid reviewer family"));
         }
+    }
+
+    #[test]
+    fn a_family_that_declined_is_named_and_does_not_review() {
+        let (dir, mut v) = setup();
+        let mut with = |names: Value| {
+            v["declined"] = names;
+            check(dir.path(), &v).err().map(|e| e.0)
+        };
+        assert_eq!(with(json!(["claude", "glm"])), None);
+        for names in [json!(["codex"]), json!(["glm", "glm"]), json!(["human"])] {
+            assert_eq!(with(names), Some("Invalid declined family"));
+        }
+        assert_eq!(with(json!(null)), Some("Invalid audit fields"));
     }
 
     #[test]

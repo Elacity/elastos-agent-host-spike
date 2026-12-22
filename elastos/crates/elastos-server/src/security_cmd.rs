@@ -186,6 +186,10 @@ fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) 
     for r in &record.reviewers {
         let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
     }
+    if !record.declined.is_empty() {
+        let declined = record.declined.join(", ");
+        let _ = writeln!(text, "Asked, but declined to review: {declined}");
+    }
     text.push_str("\nAreas of the source, and who read them:\n");
     for s in &record.surfaces {
         let _ = writeln!(text, "  {}: {} files", s.name, s.files.len());

@@ -73,7 +73,7 @@ impl Fixture {
             })
         });
         let record = json!({
-            "schema": SCHEMA, "commit": COMMIT, "surfaces": surfaces, "reviewers": reviewers,
+            "schema": SCHEMA, "commit": COMMIT, "surfaces": surfaces, "reviewers": reviewers, "declined": [],
             "human_signoff": {"custodian_did": custodian_did},
             "findings": [{"id": "A: 1", "severity": "High", "status": "Fixed",
                 "regression_test": "tests::case", "security": true, "changed_code": true}],
@@ -437,6 +437,7 @@ fn a_person_signs_a_review_only_after_reading_it() {
         "regression_test": null, "tracking_issue": "#86", "security": true, "changed_code": false});
     fx.record["findings"].as_array_mut().unwrap().push(open);
     fx.record["reviewers"][1]["read"][3]["written_percent"] = json!(62);
+    fx.record["declined"] = json!(["glm"]);
     let draft = fx.home.join("draft.json");
     let signed = fx.home.join("signed.json");
     let (key, other) = (fx.home.join("mine.key"), fx.home.join("other.key"));
@@ -481,6 +482,7 @@ fn a_person_signs_a_review_only_after_reading_it() {
         "deepseek (Review: v1 📋): docs/security-audit/reports/deepseek.md",
         "    codex read it, but may not judge its own work (wrote 62 %)",
         "    gemini judged it (wrote 0 %)",
+        "Asked, but declined to review: glm",
         "Not covered: messages between Homes.",
         "review by 4 AI families",
         "Findings that stay open (1):",

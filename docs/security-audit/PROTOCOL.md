@@ -53,6 +53,7 @@ The record is one JSON file. `elastos security sign-review` refuses it when a fi
 | `commit` | The reviewed commit, 40 lowercase hex digits. Every report names it. |
 | `surfaces` | The six surfaces: `name` and `files` (each `path` and `sha256`, exactly the files in [the scope](SCOPE.json)) |
 | `reviewers` | Each family that took part, once: `family`, `model`, `verdict` (`PASS`), `read`, `report_path` and `report_sha256`. `read` has one row for each surface that the family read: `surface`, `written_percent` (its share of the product code, 0 to 100, rounded up) and `repaired` (whether it wrote a fix there) |
+| `declined` | Families that were asked and declined to review, or an empty list |
 | `findings` | Each finding: `id`, `severity`, `status` (`Fixed` or `AcceptedFollowUp`), `regression_test`, `tracking_issue`, `security` and `changed_code`. An entry that stays open in `SECURITY.md` uses its heading as `id`. |
 | `human_signoff` | `custodian_did`: the public key of the person who signs |
 
