@@ -1,7 +1,7 @@
-//! One successful installed release verification for Browser catalogue reads.
-//! Real starts use `verify_installed_component_start` and always verify again.
+//! Installed release checks for catalogue presentation only.
+//! Starts and installation always verify independently.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,20 @@ pub(super) struct ReleaseKey {
 }
 
 impl ReleaseKey {
+    fn home_folder(&self, path: &Path, publisher: &Path) -> bool {
+        path.starts_with(&self.data) && path != publisher && publisher.starts_with(path)
+    }
+
+    fn publisher_stamps_stable(&self) -> bool {
+        let publisher = publisher_release_head_path(&self.data);
+        self.inputs.iter().all(|(path, state)| {
+            self.home_folder(path, &publisher)
+                || !state
+                    .as_ref()
+                    .is_some_and(FileState::in_current_coarse_tick)
+        })
+    }
+
     pub(super) fn stamps_in_current_coarse_tick(&self) -> bool {
         self.inputs
             .iter()
@@ -110,7 +124,7 @@ impl ReleaseKey {
             // files in the folders above the publisher's release. Bind those
             // folders by identity and access mode. Each release input below
             // them keeps its full stamp.
-            if path.starts_with(&self.data) && path != &publisher && publisher.starts_with(path) {
+            if self.home_folder(path, &publisher) {
                 return FileState::same_folder(state, &current);
             }
             current == *state
@@ -124,6 +138,95 @@ struct VerifiedRelease {
 }
 
 static VERIFIED: OnceLock<Mutex<Option<VerifiedRelease>>> = OnceLock::new();
+
+type Publishers = BTreeMap<String, String>;
+type PublisherSlot = Mutex<Option<(ReleaseKey, Publishers)>>;
+
+/// Keep the installed reader's strict source policy separate from the Browser
+/// probe, which can follow a linked source. Only the display names are shared.
+pub(crate) fn catalogue_release_signers(data: &Path) -> anyhow::Result<Publishers> {
+    static PUBLISHERS: PublisherSlot = Mutex::new(None);
+    verified_publishers(&PUBLISHERS, data, super::installed_release_signers)
+}
+
+fn verified_publishers(
+    cache: &PublisherSlot,
+    data: &Path,
+    verify: impl FnOnce(&Path) -> anyhow::Result<Publishers>,
+) -> anyhow::Result<Publishers> {
+    // The gateway runs this on a blocking worker. One slot, one verifier.
+    // Take the snapshot after waiting, so every waiter checks the live files.
+    // Neither startup nor the installation writer acquires this mutex.
+    let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(source) = super::installed_release_source(data)? else {
+        return Ok(Publishers::new());
+    };
+    let runtime = fs::canonicalize(&source.install_path)?;
+    if let Some((cached, publishers)) = slot.as_ref() {
+        if cached.data == data
+            && cached.runtime == runtime
+            && cached.source == serde_json::to_value(&source)?
+            && cached.publisher_stamps_stable()
+            && cached.is_current()
+        {
+            return Ok(publishers.clone());
+        }
+    }
+
+    *slot = None;
+    let before = key(data, &runtime, &source);
+    let stable = before
+        .as_ref()
+        .is_some_and(ReleaseKey::publisher_stamps_stable);
+    let publishers = verify(data)?;
+    if let Some(snapshot) = before {
+        // Home may create its start lock in the data root during this read.
+        // is_current checks that folder by identity and all signed files by stamp.
+        if !snapshot.is_current() {
+            return Ok(Publishers::new());
+        }
+        if stable {
+            *slot = Some((snapshot, publishers.clone()));
+        }
+    }
+    Ok(publishers)
+}
+
+#[cfg(test)]
+#[test]
+fn publisher_verification_discards_changed_inputs_and_skips_unstable_stamps() {
+    let home = crate::installed_release::tests::Fixture::new();
+    let data = &home.data;
+    let cache = PublisherSlot::default();
+    let names = Publishers::from([("app".into(), "did:example:publisher".into())]);
+    let manifest = data.join("components.json");
+    super::wait_until_browser_stamps_are_stable(data);
+    let result = verified_publishers(&cache, data, |_| {
+        // A second caller cannot begin its own read while this one verifies.
+        assert!(matches!(
+            cache.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        fs::write(&manifest, b"changed")?;
+        Ok(names.clone())
+    })
+    .unwrap();
+    assert!(result.is_empty());
+    assert!(cache.lock().unwrap().is_none());
+    // A future stamp reliably exercises the coarse-clock rule across a second boundary.
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    fs::File::options()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    assert_eq!(
+        verified_publishers(&cache, data, |_| Ok(names.clone())).unwrap(),
+        names
+    );
+    assert!(cache.lock().unwrap().is_none());
+}
 
 pub(super) fn file_state(path: &Path) -> Option<Option<FileState>> {
     match fs::symlink_metadata(path) {

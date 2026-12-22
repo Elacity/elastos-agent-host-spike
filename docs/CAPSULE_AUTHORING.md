@@ -245,7 +245,11 @@ lacks. `build` writes the app to `dist/bundle` and prints its CID. `sign` makes
 your publisher key the first time, adds a signed record of the program to the
 bundle, and writes `dist/bundle.sig.json`; it prints the CID of the signed app. After a
 change, run `elastos capsule build --replace`, then `sign` and `dev` again.
-Without `--replace`, `build` keeps an existing `dist/bundle`.
+Without `--replace`, `build` keeps an existing `dist/bundle`. A build lists its
+files and their SHA-256 in `dist/bundle.built.json`. `--replace` deletes the
+earlier folder only when it still is exactly that; otherwise it moves the folder
+to `dist/bundle.kept-1` and says so. A file that has the list's name and is no
+list of a build stops the build.
 
 `dev` opens the app in your browser until Ctrl-C. It admits the bundle by the
 same checks as an installed Home and trusts only the key that signed on this
@@ -258,6 +262,38 @@ private key stays out of the process that runs the app. `--no-open --json`
 prints the address and what was verified as one line.
 
 `elastos capsule sign` and `elastos capsule dev` work on macOS and Linux.
+
+#### The app library
+
+The project brings its own copy of the app library in `lib/`, so it builds
+without this repository and without a package registry entry for it. An app
+implements two functions: `screen` returns what it shows, and `on_event` gets
+what a person did. The library draws headings, texts, lists, tables, cards,
+badges, buttons, toggles, choices, tabs, questions, text fields and pictures.
+It also asks Home for a permission, reads what the permission is for, runs the
+app's parts, gives random bytes, and says who uses the app. It cannot write,
+send messages or sleep yet; the interface in `wit/` can.
+`cargo test` runs an app's own tests on your computer without Home; the starter
+has one.
+
+An app's clock starts at 0 and moves only while the app sleeps. The library has
+no sleep yet, so `now_ms` stays at 0. It is not the time of day, and it does not
+show how long something took.
+
+`lib/VERSION` names the elastos version that the copy came from. When another
+elastos builds the app and has another library, `build` says so and still uses
+the project's copy. `elastos capsule renew` replaces the copy, together with the
+interface in `wit/` and its digest in `capsule.json`. It refuses when somebody
+changed `lib/` or the interface by hand, and then changes nothing.
+
+#### An app with a part of its own
+
+`elastos capsule init my-app --with-part` starts with an app that runs a part, a
+small program of its own, from `parts/words`. `build` compiles every crate in
+`parts/`, checks it by the rule that Home applies when it runs one, and puts it
+into the app as `modules/<name>.wasm`. Home accepts parts only under a signed
+record inside the app, so `build` signs such an app with your own publisher key
+and says so. The commands stay the same.
 
 ### Install a signed app in Home
 
@@ -344,13 +380,17 @@ destination exists, choose a fresh path. The JSON result contains
 
 For cross-host builds, use Docker or Podman. The build runs in the official
 `linux/amd64` Rust image pinned in `tools/capsule-builder/builder-pin.json`.
-Apple Silicon needs support for running that platform, such as Rosetta in the
-Podman machine. The image has no `wasm32-unknown-unknown` library, so the CLI
-takes it from your own Rust 1.95.0 install and refuses it unless every file
-matches the pin. Fetch the image, the library and the locked crates first.
+A computer that is not x86-64 must be able to run amd64 programs: on a Mac with
+an Apple chip, use Rosetta in the virtual machine of Docker or Podman; on ARM
+Linux, an amd64 `binfmt` handler. We have not tested ARM Linux with QEMU alone,
+and the compiler may crash there.
+
+The image has no `wasm32-unknown-unknown` library, so the CLI takes it from your
+own Rust 1.95.0 install and refuses it unless every file matches the pin. Fetch
+the library and the locked crates first. If the image is missing, the build
+names the command that fetches it; run that, then build again.
 
 ```bash
-docker pull --platform=linux/amd64 "$(jq -r .builder_image tools/capsule-builder/builder-pin.json)"
 rustup toolchain install 1.95.0 --target wasm32-unknown-unknown
 cargo fetch --locked --manifest-path hello/Cargo.toml
 elastos capsule build --hermetic hello --out hello-hermetic --json
@@ -363,7 +403,9 @@ which must bring its own library. The builder uses `--vendor DIR`, then
 archives are checked. The container compiles with network access disabled.
 
 The bundle CID and Component SHA-256 should match for the same source on
-macOS and Linux x86_64. CI builds both halves live from the same commit and
+macOS and Linux x86_64. An app with parts holds a record that its developer's
+key signed, so there they match only for builds with the same key. CI does not
+compare an app with parts, or a build on ARM Linux, yet. CI builds both halves live from the same commit and
 compares them directly: Linux on every change, macOS on an Intel Mac when the
 build code, the pins, the starter app or the check changes, and every night.
 The rule that chooses when the macOS half runs may miss an input. It only saves
@@ -486,18 +528,26 @@ runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
 
 A Bus v2 app can bring parts: core WebAssembly modules without imports, one
 file `modules/<name>.wasm` each, up to 2 MiB a part, 8 MiB together and 32
-parts. Build with the publisher key that will also sign the bundle:
+parts. They come from `parts/<name>/`, a crate that `build` compiles, or from
+`modules/<name>.wasm`, a file that is ready. Use one of the two for a name.
+`build` checks that Home could run each of them before it signs. When a ready
+part carries a signed record of its own, `sign` and Home check that record;
+`build` does not.
 
 ```bash
-elastos keys publisher
-elastos capsule build . --sign-key-file <the path it printed>
-elastos sign-bundle dist/bundle
+elastos capsule build
+elastos capsule sign
 ```
 
+`build` signs the record with your own publisher key, which `sign` uses too.
+`--sign-key-file <path>` names another key.
+
 The build writes a signed record into the app's program. It names each part
-and its SHA-256. Home checks it at install and at every start, and names the
-part it refuses: one that changed, is missing, is not in the record, or
-carries another publisher's record. The app reads its parts with
+and its SHA-256. Home checks it when `elastos stage-bundle` installs the app and
+at every start, and names the part it refuses: one that changed, is missing, is
+not in the record, or carries a damaged record or another publisher's. An app
+that comes with a Home release is checked at its starts; until then the
+release's own signature covers its files. The app reads its parts with
 `modules.inputs`, checks them, and runs one with `modules.instantiate`. A part
 runs on its app's fuel and memory, and ends when the app stops.
 [examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.
@@ -513,7 +563,11 @@ app stops, and when the person who shared the file signs out.
 
 With the `media-surface` block an app shows one PNG, JPEG or WebP picture per
 screen, from a file it has read. The limit is 12 KiB, so a normal photo does not
-fit. It is also 2048 by 2048 pixels, and the picture may not move. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
+fit. It is also 2048 by 2048 pixels, and the picture may not move.
+Show only a picture whose file the app has read. When Home refuses one, the app
+library waits for the next event: if that says the right to this very file has
+ended, the app goes on, and otherwise the app ends with Home's reason. Until then the person sees the
+screen of before. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
 
 ## Publish with the right gate
 

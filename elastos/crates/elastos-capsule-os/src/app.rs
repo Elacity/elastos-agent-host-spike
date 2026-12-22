@@ -57,8 +57,8 @@ impl Event {
 
 /// An app: its state, its screen, and how an event changes it.
 pub trait App {
-    /// The whole screen for the state of now. It is shown at the start and after
-    /// every event.
+    /// The whole screen for the state of now. It is asked for at the start and
+    /// after every event.
     fn screen(&self) -> Result<Document, String>;
 
     /// Change the state. An error ends the app, and Home shows its text.
@@ -81,18 +81,46 @@ pub async fn run(
     bus: &mut impl Bus,
     events: &mut impl Events,
 ) -> Result<(), HostError> {
-    bus.present(&app.screen()?).await?;
+    let mut shown = app.screen()?;
+    bus.present(&shown).await?;
+    // A right can end just before the app shows its picture. Home then refuses
+    // the screen, and the app hears why with the next event. So the refusal
+    // waits for that event: only the end of this very right explains it, and
+    // anything else ends the app with Home's reason.
+    let mut refused: Option<(HostError, String)> = None;
     while let Some(event) = events.next().await {
+        let owed = refused.is_some();
+        if let Some((why, picture)) = refused.take() {
+            if !matches!(&event, Event::GrantRevoked(ended) if *ended == picture) {
+                return Err(why);
+            }
+        }
+        // Home waits for a new screen after everything a person sends. It sends
+        // these by itself, also right at the start; an app that they do not
+        // change keeps its screen, so a press under way still fits it.
+        let by_home = matches!(
+            event,
+            Event::Opened | Event::Closed | Event::Message(_) | Event::GrantRevoked(_)
+        );
         app.on_event(event, bus).await?;
-        bus.present(&app.screen()?).await?;
+        let screen = app.screen()?;
+        if owed || !by_home || screen != shown {
+            match (bus.present(&screen).await, screen.picture_grant()) {
+                (Ok(()), _) => shown = screen,
+                (Err(why @ HostError::Denied(_)), Some(picture)) => {
+                    refused = Some((why, picture.to_string()));
+                }
+                (Err(why), _) => return Err(why),
+            }
+        }
     }
-    Ok(())
+    refused.map_or(Ok(()), |(why, _)| Err(why))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{tests::drive, FakeHost};
+    use crate::fake::{drive, FakeHost};
 
     #[derive(Default)]
     struct Notes {
@@ -168,11 +196,53 @@ mod tests {
                     self.1 = bus.read_bytes(&grant, 8).await?;
                     self.0 = Some(grant);
                 }
-                Event::Cancelled(_) | Event::GrantRevoked(_) => self.0 = None,
+                Event::Cancelled(_) => self.0 = None,
+                Event::GrantRevoked(ended) if Some(&ended) == self.0.as_ref() => self.0 = None,
                 _ => {}
             }
             Ok(())
         }
+    }
+
+    /// The right ends after the app read the file and before it shows it.
+    #[test]
+    fn an_app_outlives_a_refused_picture_only_when_it_then_hears_that_its_right_ended() {
+        let ended = |grant: &str| Event::GrantRevoked(grant.into());
+        let pressed = Event::Pressed("choose".into());
+        for (next, lives) in [
+            (vec![ended("shared-file:0")], true),
+            (vec![ended("other"), ended("shared-file:0")], false),
+            (vec![pressed], false),
+            (vec![], false),
+        ] {
+            let mut host = FakeHost::new();
+            let grant = host.hand_over_a_file();
+            host.ended.push(grant.clone());
+            let action = "choose".into();
+            let mut events = vec![Event::FilePicked { action, grant }];
+            events.extend(next);
+            let result = drive(run(&mut Viewer::default(), &mut host, &mut Script(events)));
+            assert_eq!(result.is_ok(), lives, "{result:?}");
+            assert!(lives || matches!(result, Err(HostError::Denied(_))));
+            assert_eq!(host.presented().len(), 1 + usize::from(lives));
+        }
+    }
+
+    /// At sign-out several rights end at once, and the app hears of the
+    /// picture's right last. Until then its screen stays as it is.
+    #[test]
+    fn an_app_hears_of_other_rights_that_ended_and_keeps_its_screen() {
+        let mut host = FakeHost::new();
+        let grant = host.hand_over_a_file();
+        let mut app = Viewer(Some(grant.clone()), Vec::new());
+        let mut events = vec![Event::GrantRevoked("a".into())];
+        events.extend([
+            Event::GrantRevoked("b".into()),
+            Event::GrantRevoked(grant.clone()),
+        ]);
+        drive(run(&mut app, &mut host, &mut Script(events))).unwrap();
+        let shown = host.presented().iter().map(|page| page.blocks().len());
+        assert_eq!(shown.collect::<Vec<_>>(), [2, 1]);
     }
 
     #[test]
@@ -193,6 +263,21 @@ mod tests {
         assert_eq!(app.1, b"picture");
         let shown = host.presented().iter().map(|page| page.blocks().len());
         assert_eq!(shown.collect::<Vec<_>>(), [1, 1, 2, 1]);
+    }
+
+    #[test]
+    fn opening_an_app_shows_its_screen_once_and_every_input_shows_one() {
+        let mut host = FakeHost::new();
+        let text = |text: &str| Event::text_submitted("note".into(), text.into());
+        let events = vec![
+            Event::Opened,
+            Event::Message(vec![1]),
+            text(""),
+            text(""),
+            Event::Closed,
+        ];
+        drive(run(&mut Notes::default(), &mut host, &mut Script(events))).unwrap();
+        assert_eq!(host.presented().len(), 3);
     }
 
     #[test]

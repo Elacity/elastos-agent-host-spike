@@ -21,11 +21,13 @@ with Case("CC-1", "CC-2") as case:
                                "does not exist")
         built = json.loads(home.build_app(project, "--replace", "--json"))
         program = app_journey.Program(home.elastos, home.env, lambda what: home.record(home.installed(), what))
+        app_journey.check_build(program, project, built)
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
         # In the preview: no Home is needed, and the Home beside it stays as it is.
         store = home.data / "capsules/by-cid"
         before = sorted(store.rglob("*")), (home.data / "config.toml").read_bytes()
         app_journey.preview(program, project, home.data, built, signed)
+        seen = app_journey.in_browser(program, project, signed, ROOT / "scripts/app-preview-browser.mjs")
         app_journey.refusals(program, project, home.folder / "someone-else")
         assert before == (sorted(store.rglob("*")), (home.data / "config.toml").read_bytes()), "the preview changed this Home"
         # The same signed app in the installed Home.
@@ -35,18 +37,24 @@ with Case("CC-1", "CC-2") as case:
         launched = home.launch(cid)
         assert launched.status == 200, f"the new app does not start: {launched}"
         screen = home.frame(launched.json["id"], "Starter")
-        home.press(launched.json["id"], "increment", screen["revision"])
+        # The request that Home's own page sends for a press.
+        pressed = home.post("/api/apps/home/press", {"app": launched.json["id"], "action": "increment",
+                                                     "revision": screen["revision"]})
+        assert pressed.status == 204, f"the press was answered with {pressed}"
         home.frame(launched.json["id"], "Presses: 1")
         app_journey.crash(program, project)
         app_journey.change(program, project)
         took = time.monotonic() - began
         assert took < 600, f"the journey took {took:.0f} s; the limit is 10 minutes"
-        if not app_journey.record_refusal(program, project, home.data):
+        tried = app_journey.record_refusal(program, project, home.data)
+        if not seen:
+            raise NoResult("this machine has no browser for tests, so nobody looked at the preview's page")
+        if not tried:
             raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app whose "
                                "built-in record was changed cannot be tried, because this program builds none (KIT-2)")
-        proven(f"with only the installed program, a new app was created, built, signed, previewed, installed and used "
-               f"in {took:.0f} s; the preview refused an unsigned app, a changed app, another person's app and an app "
-               "with a changed record")
+        proven(f"with only the installed program, a new app was created, built, signed, previewed, seen in a browser, "
+               f"installed and used in {took:.0f} s; the preview refused an unsigned app, a changed app, another "
+               "person's app and an app with a changed record")
 
     with case.check("CC-2") as proven:
         tool, tools = ROOT / "scripts/cc2-cross-os-cid-check.sh", ROOT / "tools/capsule-builder"

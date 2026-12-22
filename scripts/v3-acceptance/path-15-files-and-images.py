@@ -1,8 +1,11 @@
 """Path 15: the app kit, files and images (KIT-1).
 
-A real app asks for a file. The person chooses one in Home, the app shows it as text or as a picture, and nothing
-else of the person's files is within its reach. As the owner and as a guest, in Home's own page at desktop and phone
-size, in an installed Home that runs `elastos gateway` with its apps in their second process.
+Files and images: a real app asks for a file. The person chooses one in Home, the app shows it as text or as a
+picture, and nothing else of the person's files is within its reach. As the owner and as a guest, in Home's own page
+at desktop and phone size, in an installed Home that runs `elastos gateway` with its apps in their second process.
+
+The kit itself, with kit_journey.py: a new project with the app library, every kind of block, a part of its own, and
+renewing the library.
 """
 import base64
 import copy
@@ -15,29 +18,36 @@ import subprocess
 import zlib
 from pathlib import Path
 
+import app_journey
+import kit_journey
 import v3home
 from v3home import ROOT, Case, NoResult, edit_manifest, one_line, script
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
-APP = "files-demo"
+APP, EVERY_BLOCK = "files-demo", "every-block"
 ASKS = [{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}]
 LIMIT_BYTES = 12 * 1024
 
 
-def png(side, noise=False):
+def png(side, noise=False, width=None, size=None):
     """A real PNG. With noise it does not compress, so its size follows its sides."""
-    rows = b"".join(b"\0" + (os.urandom(side * 3) if noise else bytes((40, 120, 200)) * side) for _ in range(side))
+    rows = b"".join(b"\0" + (os.urandom(side * 3) if noise else bytes((40, 120, 200)) * (width or side)) for _ in range(side))
 
     def part(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
-            + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
+    head = b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", width or side, side, 8, 2, 0, 0, 0))
+    data, end = part(b"IDAT", zlib.compress(rows, 9)), part(b"IEND", b"")
+    # A chunk that a picture may carry and nobody draws brings the file to exactly `size` bytes.
+    fill = part(b"fiLl", bytes(size - len(head + data + end) - 12)) if size else b""
+    return head + fill + data + end
 
 
 # "huge.png" is a small file that says it measures 65535 by 65535.
 PICTURES = ROOT / "elastos/crates/elastos-frame-rules/tests/pictures"
 FILES = {"small.png": png(24), "small.jpg": (PICTURES / "small.jpg").read_bytes(),
-         "small.webp": (PICTURES / "small.webp").read_bytes(), "large.png": png(80, noise=True), "page.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+         "small.webp": (PICTURES / "small.webp").read_bytes(), "large.png": png(80, noise=True),
+         "limit.png": png(48, noise=True, size=LIMIT_BYTES), "over.png": png(48, noise=True, size=LIMIT_BYTES + 1),
+         "wide.png": png(600, width=1600), "page.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
          "huge.png": png(24).replace(struct.pack(">II", 24, 24), struct.pack(">II", 65535, 65535))}
 
 
@@ -47,16 +57,22 @@ def make_app(home):
     project = home.folder / APP
     shutil.copyfile(ROOT / "examples/app-files/lib.rs", project / "src/lib.rs")
     edit_manifest(project, asks=ASKS)
-    home.build_app(project)
-    return project / "dist/bundle"
+    return project
 
 
-def ship_app(home):
-    """Put the app in the release this Home's publisher signs, so every person here finds it in Home."""
-    shutil.copytree(make_app(home), home.data / "capsules" / APP)
+def program(home, used=lambda what: None):
+    return app_journey.Program(home.elastos, home.env, used)
+
+
+def ship_apps(home):
+    """Put both apps in the release this Home's publisher signs, so every person here finds them in Home."""
+    for project in (make_app(home), kit_journey.make_every_block(program(home), home.folder)):
+        home.build_app(project)
+        shutil.copytree(project / "dist/bundle", home.data / "capsules" / project.name)
     path = home.data / "components.json"
     manifest = json.loads(path.read_text())
-    manifest["external"][APP] = {"install_path": f"capsules/{APP}", "platforms": {home.platform_key(): {}}}
+    for app in (APP, EVERY_BLOCK):
+        manifest["external"][app] = {"install_path": f"capsules/{app}", "platforms": {home.platform_key(): {}}}
     path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
     home.release_key = home.folder / "release.key"
 
@@ -77,15 +93,15 @@ def ship_app(home):
     home.sign_release = sign_release
 
 
-def accept_app(home):
+def accept_app(home, app):
     """Home records the exact bytes it downloads. This Home has no place to download from, so it is given the same
     folder as a bundle that the release's key signed."""
-    folder = home.data / "capsules" / APP
+    folder = home.data / "capsules" / app
     cid = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)], check=True,
                          capture_output=True, text=True).stdout.strip()
     signed = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", home.release_key,
                                  stdin=cid.encode()))
-    signature = home.folder / f"{APP}.sig.json"
+    signature = home.folder / f"{app}.sig.json"
     signature.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
     accepted, why = home.stage(folder, signature)
     assert accepted, f"the app was refused: {why}"
@@ -128,11 +144,14 @@ class Person:
                                                         "data": base64.b64encode(data).decode()}, token=library)
         assert reply.status == 200 and reply.json.get("status") == "ok", f"{self.name} cannot save {name}: {reply}"
 
-    def open(self):
-        opened = self.home.ok("/api/apps/home/launch", {"target": APP, "query": {"home_origin": self.home.origin}})
+    def launch(self, app):
+        opened = self.home.ok("/api/apps/home/launch", {"target": app, "query": {"home_origin": self.home.origin}})
         assert opened.get("attach_kind") == "component" and opened.get("capsule_id"), \
-            f"{self.name} cannot open the app: {one_line(opened)}"
-        self.app = opened["capsule_id"]
+            f"{self.name} cannot open {app}: {one_line(opened)}"
+        return opened["capsule_id"]
+
+    def open(self):
+        self.app = self.launch(APP)
         return self.home.frame(self.app, "No file chosen yet.")
 
     def screen(self, want):
@@ -145,7 +164,14 @@ class Person:
     def choose(self, uri, want, screen):
         reply = self.pick({"kind": "selected", "uri": uri}, screen)
         assert reply.status == 200, f"{self.name} cannot share {uri}: {reply}"
-        return self.screen(want)
+        shown = [screen]  # the words may be those of the screen before, so wait for the next one
+
+        def next_screen():
+            shown[0] = self.home.ok(f"/api/apps/home/frame?app={self.app}")
+            return shown[0]["revision"] > screen["revision"] and want in json.dumps(shown[0], separators=(",", ":"))
+        if not self.home.until(next_screen, 60):
+            raise NoResult(f"the app never showed {want}: {one_line(shown[0])}")
+        return shown[0]
 
     def refused(self, choice, screen, status, *words, app=None):
         reply = self.pick(choice, screen, app)
@@ -193,6 +219,9 @@ def journey(person, words, others):
     for name, kind in (("small.jpg", "image/jpeg"), ("small.webp", "image/webp")):
         screen = person.choose(f"Documents/{name}", f'"mime":"{kind}"', screen)
         assert picture(screen) == (kind, FILES[name]), f"Home does not show {name}"
+    screen = person.choose("Documents/limit.png", "The file is a picture.", screen)
+    assert picture(screen)[1] == FILES["limit.png"], "Home does not show a picture of exactly 12 KiB"
+    screen = person.choose("Documents/over.png", f"media exceeds {LIMIT_BYTES} bytes", screen)
     screen = person.choose("Documents/large.png", "Home refused", screen)
     assert "media-surface" not in json.dumps(screen), "Home shows a picture over its limit"
     screen = person.choose("Documents/huge.png", "too many pixels", screen)
@@ -235,16 +264,19 @@ def browser(home, people):
                           input=json.dumps([person.for_browser() for person in people]),
                           capture_output=True, text=True, timeout=600)
     home.record(home.running, "Home's page in a browser")
+    for person in people:
+        person.home.passkey.count += 1000  # the browser counted on from the number it was given
     if "BROWSER DID NOT START" in done.stderr:
         raise NoResult(f"the browser for tests did not start: {one_line(done.stderr)}")
     assert done.returncode == 0, f"Home's page: {one_line(done.stderr)}"
-    assert done.stdout.count("PASS ") == 4, f"not every size and person was tried: {one_line(done.stdout)}"
+    assert done.stdout.count("PASS ") == 6, f"not every size and person was tried: {one_line(done.stdout)}"
 
 
 with Case("KIT-1") as case:
     with case.check("KIT-1") as proven:
-        home = case.home().install(ship_app)
-        accept_app(home)
+        home = case.home().install(ship_apps)
+        for app in (APP, EVERY_BLOCK):
+            accept_app(home, app)
         home.start()
         owner = Person(home, "Owner")
         owner.home.allow_guests()
@@ -255,7 +287,7 @@ with Case("KIT-1") as case:
             person.keep("Pictures", "private.txt", b"not for this app")
             for name, data in FILES.items():
                 person.keep("Documents", name, data)
-        assert len(FILES["small.png"]) < LIMIT_BYTES < len(FILES["large.png"])
+        assert len(FILES["limit.png"]) == LIMIT_BYTES == len(FILES["over.png"]) - 1 and len(FILES["wide.png"]) < LIMIT_BYTES
         roots = {person.name: person.home.ok("/api/apps/home/summary")["browser_state"]["localhost_root"]
                  for person, _ in people}
         assert len(set(roots.values())) == 2, "the owner and the guest have the same folder"
@@ -267,9 +299,17 @@ with Case("KIT-1") as case:
             assert "media-surface" not in seen.text, f"{other.name} sees the app of {person.name}"
             other.refused({"kind": "selected", "uri": "Documents/note.txt"}, screen, 409,
                           "the frame belongs to another principal", app=person.app)
-        for person, _ in people:
-            after_sign_out(person)
         browser(home, (owner, guest))
-        proven("as the owner and as a guest, the app got only the one file its person chose, never another file, a "
-               "folder or a name; Home showed a picture of up to 12 KiB and refused a larger one; the right ended at "
-               "sign-out; and all of it was used in Home's page at desktop and phone size")
+        # Both have the app with every block open before either uses it, so what one does could show up for the other.
+        kit_journey.in_home([(person.home, person.launch(EVERY_BLOCK)) for person, _ in people])
+        for person, _ in people:
+            person.choose("Documents/small.png", "The file is a picture.", person.home.frame(person.app))
+            after_sign_out(person)
+        # The kit last: its projects and previews need no Home, and use the program that this Home installed.
+        kit = home.folder / "kit"
+        kit.mkdir()
+        kit_journey.journey(program(home, lambda what: home.record(home.installed(), what)), kit, home.data)
+        proven("a new project used every kind of block and a part of its own, and renewed its library; the owner and a guest "
+               "each used every block in Home; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
+               "folder or a name; Home showed a picture of exactly 12 KiB and refused one byte more; the right ended at "
+               "sign-out, and the picture left the pages that were open; and all of it was used in Home's page at desktop and phone size")

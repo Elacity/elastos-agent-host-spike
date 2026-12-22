@@ -539,8 +539,13 @@ pub(crate) async fn resident_frame_picker(
     let sharer = session.and_then(|session| runtime.picker_sharer(&principal, &session));
     let issued = std::sync::OnceLock::new();
     let issue = |uri: &str| {
-        let sharer = sharer.as_ref().ok_or("sign in again to share a file")?;
-        match issued.get_or_init(|| runtime.grant_frame_file(&app, sharer, uri)) {
+        let sharer = sharer.clone().ok_or("sign in again to share a file")?;
+        let grant = issued.get_or_init(|| {
+            let grant = Arc::new(runtime.grant_frame_file(&app, &sharer, uri)?);
+            runtime.shared_files().note(&app, sharer, grant.clone());
+            Ok(grant)
+        });
+        match grant {
             Ok(grant) => grant.encode(),
             Err(reason) => Err(*reason),
         }
@@ -559,14 +564,15 @@ pub(crate) async fn resident_frame_picker(
     {
         // The guest never received this token. All delivery locks are now free.
         if let Some(Ok(grant)) = issued.into_inner() {
-            grant.revoke(reason).await;
+            runtime.shared_files().undo(&grant, reason).await;
         }
         return (StatusCode::CONFLICT, reason).into_response();
     }
-    if let (Some(Ok(grant)), Some(sharer)) = (issued.into_inner(), sharer) {
+    if matches!(pick.choice, FrameFileChoice::Selected { .. }) {
         runtime
             .shared_files()
-            .keep(&runtime.host_state(), &app, sharer, grant);
+            .end_let_go(&runtime.host_state(), Some(guests.as_ref()))
+            .await;
     }
     if let FrameFileChoice::Browse { directory, start } = pick.choice {
         return match runtime.browse_frame_files(&principal, &directory, start) {

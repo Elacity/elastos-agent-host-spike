@@ -77,7 +77,7 @@ POST_MERGE_JOBS = {"source-home-macos"}
 PR_ONLY_JOBS = {"pr-substance"}
 POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'schedule' }}"
 # Every job the required check sums up: all but itself and cancel-on-failure.
-REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
+REQUIRED_NEEDS = ("source-gate", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
@@ -1922,7 +1922,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(
             job_level_if("cc2-repro-macos"),
             "(needs.cc2-macos-paths.outputs.run == 'true') && " + SPARK_SKIP)
-        for job in ("source-gate", "test-behaviour", "cargo-audit", "lint"):
+        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertEqual(job_level_if(job), "", job)
         self.assertNotIn(SPARK_SKIP, job_level_if("cancel-on-failure"))
 
@@ -1972,7 +1972,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertTrue(upstream_assets_run(SOURCE, manual, ""))
         self.assertFalse(upstream_assets_run(SOURCE, develop, ""))
         self.assertTrue(upstream_assets_run(SOURCE, develop, "true"))
-        for job in ("source-gate", "test-behaviour", "cargo-audit", "lint"):
+        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertTrue(job_runs(job, spark), job)
         same_repo = event_context(
             "pull_request", "refs/pull/9/merge", "branch", "", "spark/lane",
@@ -3001,7 +3001,7 @@ class ReleasePolicyTests(unittest.TestCase):
         sources = {path.name: path.read_text() for path in WORKFLOWS}
         self.assertEqual(
             set(sources),
-            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml"},
+            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml", "v3-installed-paths.yml"},
         )
         validate_no_indirect_cache_writers(sources)
         node = "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4\n        with:\n"
@@ -3279,6 +3279,7 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
+            "production-callers": ("production-callers", "ubuntu-24.04"),
             "fork-gate": ("fork-gate", "ubuntu-24.04"),
             "pr-substance": ("pr-substance", "ubuntu-24.04"),
             "required": ("required", "ubuntu-24.04"),
@@ -3361,11 +3362,12 @@ class ReleasePolicyTests(unittest.TestCase):
             return result.returncode, cancels, len(polls) - len(list(queue.iterdir()))
 
     def test_compile_jobs_start_beside_the_source_gate(self):
-        # The whole job graph. Only these two wait for source-gate: test-behaviour is not a
-        # compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
+        # The whole job graph. Only these two wait for source-gate and its part with a clock of
+        # its own, production-callers: test-behaviour is not a compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
         # wait for fork-gate, which holds them only on a fork pull request.
         expected = {
-            "source-gate": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None, "test-behaviour": "source-gate",
+            "source-gate": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
+            "test-behaviour": "[source-gate, production-callers]",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
@@ -3375,23 +3377,32 @@ class ReleasePolicyTests(unittest.TestCase):
             "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
-            "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "source-home-macos": "[source-gate, production-callers]", "update-hop-linux": "[installed-app-paths, fork-gate]",
             "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "cancel-on-failure": None,
-            "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
+            "required": "[source-gate, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
-        # source-gate has no outputs to wait for, and its failure fails the run.
-        self.assertNotRegex(JOBS["source-gate"], r"(?m)^    (?:outputs|if|continue-on-error):")
-        self.assertNotIn("needs.source-gate", SOURCE)
+        # Neither has outputs to wait for, and a failure of either fails the run.
+        for job in ("source-gate", "production-callers"):
+            self.assertNotRegex(JOBS[job], r"(?m)^    (?:outputs|if|continue-on-error):")
+            self.assertNotIn(f"needs.{job}", SOURCE)
+        checkout, callers = steps("production-callers")
+        self.assertIn("actions/checkout@", checkout)
+        self.assertNotRegex(callers, r"(?m)^        (?:if|continue-on-error):")
+        self.assertIn("\n          ./scripts/test-source-gate.sh callers\n", callers)
+        self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
+        self.assertNotIn("test-source-gate.sh callers", JOBS["source-gate"])
 
-    def run_fork_gate(self, conclusions):
-        """Run fork-gate's wait against successive source-gate conclusions; return (status, polls used)."""
+    def run_fork_gate(self, conclusions, attempts=(1, 1)):
+        """Run fork-gate's wait against successive conclusions of (source-gate, production-callers), None while
+        a job runs and "absent" before it appears; return (status, polls used). The stand-in for GitHub answers only
+        the listing of the latest state of every job, whichever attempt it comes from."""
         step, = steps("fork-gate")
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
@@ -3399,12 +3410,15 @@ class ReleasePolicyTests(unittest.TestCase):
             shims, queue = root / "shims", root / "polls"
             shims.mkdir()
             queue.mkdir()
-            for index, conclusion in enumerate(conclusions):
-                (queue / f"{index:03}").write_text(json.dumps({"jobs": [
-                    {"name": "lint", "conclusion": None}, {"name": "source-gate", "conclusion": conclusion}]}))
+            for index, pair in enumerate(conclusions):
+                (queue / f"{index:03}").write_text(json.dumps({"jobs": [{"name": "lint", "conclusion": None}] + [
+                    {"name": name, "conclusion": conclusion, "run_attempt": attempt}
+                    for name, conclusion, attempt in zip(("source-gate", "production-callers"), pair, attempts)
+                    if conclusion != "absent"]}))
             (shims / "sleep").write_text("#!/bin/bash\n")
             (shims / "gh").write_text(textwrap.dedent("""\
                 #!/bin/bash
+                [ "$2" = "repos/Elacity/elastos-runtime/actions/runs/7/jobs?filter=latest&per_page=100" ] || exit 9
                 next="$(ls "$POLL_DIR" | sort | sed -n 1p)"
                 [ -n "$next" ] || exit 9
                 jq -r "$4" "$POLL_DIR/$next" && rm "$POLL_DIR/$next"
@@ -3414,7 +3428,7 @@ class ReleasePolicyTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
                                     env={**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}",
                                          "GITHUB_REPOSITORY": "Elacity/elastos-runtime", "GITHUB_RUN_ID": "7",
-                                         "GITHUB_RUN_ATTEMPT": "1", "POLL_DIR": str(queue)})
+                                         "GITHUB_RUN_ATTEMPT": str(max(attempts)), "POLL_DIR": str(queue)})
             return result.returncode, len(conclusions) - len(list(queue.iterdir()))
 
     def test_fork_pull_requests_compile_only_after_a_passing_source_gate(self):
@@ -3427,10 +3441,17 @@ class ReleasePolicyTests(unittest.TestCase):
                     "github.repository": "Elacity/elastos-runtime", "github.event.pull_request.head.repo.full_name": head})
                 self.assertEqual(evaluate(field(step, "if"), context), event == "pull_request" and head == "someone/fork",
                                  f"fork-gate waits only on a fork pull request ({event}, {head})")
-        self.assertEqual(self.run_fork_gate([None, None, "success"]), (0, 3))
+        good, still, absent = ("success", "success"), (None, None), ("absent", "absent")
+        # Both must succeed: one success beside a job that still runs, or is not listed yet, waits on.
+        for waiting in (absent, still, ("success", None), (None, "success"), ("success", "absent"), ("absent", "success")):
+            self.assertEqual(self.run_fork_gate([still, waiting, good]), (0, 3), waiting)
         for conclusion in ("failure", "timed_out", "cancelled", "skipped"):
-            self.assertEqual(self.run_fork_gate([None, conclusion, "success"]), (1, 2),
-                             f"a source-gate {conclusion} must stop a fork pull request's compile jobs")
+            for pair in ((conclusion, None), (None, conclusion), (conclusion, "success"), ("success", conclusion)):
+                self.assertEqual(self.run_fork_gate([still, pair, good]), (1, 2),
+                                 f"{pair} must stop a fork pull request's compile jobs")
+        # "Re-run failed jobs": one passed in the first attempt and is not run again, the other passes in the second.
+        for attempts, waiting in (((1, 2), ("success", None)), ((2, 1), (None, "success"))):
+            self.assertEqual(self.run_fork_gate([waiting, good], attempts), (0, 2), attempts)
 
     def run_required(self, context, results, upstream="false", installed="true", archive=None, cc2=None):
         """Run the required job's check as Actions would for this context; return its exit status.
@@ -3598,6 +3619,9 @@ class ReleasePolicyTests(unittest.TestCase):
             ("a comment-only PR", pr, {**mac, **assets, "pr-substance": "failure"}, "false", 1),
             ("pr-substance skipped on a PR", pr, {**mac, **assets, "pr-substance": "skipped"}, "false", 1),
             ("failed source-gate skips test-behaviour", pr, {**mac, **assets, "source-gate": "failure", "test-behaviour": "skipped"}, "false", 1),
+            ("failed production-callers", pr, {**mac, **assets, "production-callers": "failure"}, "false", 1),
+            ("timed out production-callers", pr, {**mac, **assets, "production-callers": "timed_out"}, "false", 1),
+            ("skipped production-callers", pr, {**mac, **assets, "production-callers": "skipped"}, "false", 1),
             ("fork PR whose gate failed", pr, {**mac, **assets, "source-gate": "failure", "fork-gate": "failure",
                                                **{job: "skipped" for job in FULL_PROOF_JOBS | {"lint", "lab-standin"}}}, "false", 1),
             ("a full proof skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos": "skipped"}, "false", 1),
@@ -3952,14 +3976,15 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 2))
         # A failed source-gate cancels the compile jobs that start beside it; a watcher that
         # ignored it would see them finish and exit after two quiet polls, cancelling nothing.
-        for conclusion in ("failure", "timed_out"):
-            gate_failed = ("source-gate", "completed", conclusion)
+        for name, conclusion in ((name, conclusion) for name in ("source-gate", "production-callers")
+                                 for conclusion in ("failure", "timed_out")):
+            gate_failed = (name, "completed", conclusion)
             finished = [watch, gate_failed, ("lint", "completed", "success")]
             status, cancels, used = self.run_cancel_watcher(
                 [[watch, gate_failed, ("lint", "in_progress", None),
                   ("source-home-linux (ubuntu-24.04)", "in_progress", None)], finished, finished])
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1),
-                             f"a source-gate {conclusion} must cancel the pull request run")
+                             f"a {name} {conclusion} must cancel the pull request run")
         # A completed gate before dependent jobs appear is not the end of the run.
         done = [watch, gate, ("source-home-macos", "completed", "success"), ("lint", "completed", "cancelled")]
         status, cancels, used = self.run_cancel_watcher([[watch, gate], [watch, gate, macos], done, done])

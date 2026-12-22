@@ -1877,6 +1877,15 @@ enum PickerCase {
     ClosedPipe,
     Spent,
     SignedOut(crate::auth::RuntimePrincipalRole),
+    Many,
+}
+
+/// An app holds 32 files. The one that makes room for the next ends there and
+/// then, and the others end with the person's sign-in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_file_that_makes_room_ends_and_the_rest_end_at_sign_out() {
+    managed_picker_journey(PickerCase::Many).await;
 }
 
 #[cfg(unix)]
@@ -2282,6 +2291,84 @@ async fn managed_picker_journey(case: PickerCase) {
             answer(name, json!({"kind":"cancelled"}), next).await,
             (StatusCode::OK, r#"{"answered":true}"#.into())
         );
+    }
+
+    if matches!(case, PickerCase::Many) {
+        for _ in 0..32 {
+            present();
+            let shown = provider.read_v2_frame(Some(principal), id).await.unwrap();
+            assert_eq!(
+                answer(name, select(chosen), shown.revision).await,
+                (StatusCode::OK, r#"{"answered":true}"#.into())
+            );
+        }
+        let live = || async {
+            let rows = pending.list_requests().await;
+            assert_eq!(rows.len(), 33);
+            let mut live = 0;
+            for row in rows.iter().filter(|row| row.is_granted()) {
+                live += usize::from(
+                    manager
+                        .can_still_validate(row.granted_token().unwrap())
+                        .await,
+                );
+            }
+            live
+        };
+        assert!(!manager.can_still_validate(token).await, "the first one");
+        assert_eq!(live().await, 32);
+        assert_eq!(read().await, Err("denied: the grant is closed".into()));
+        let rows = pending.list_requests().await;
+        let kept = rows.iter().find(|row| row.is_granted()).unwrap();
+        let kept = kept.granted_token().unwrap().to_base64().unwrap();
+        let read = || provider.testing_picker_read(&handle.id, &kept, "elastos://picker/selection");
+        assert_eq!(read().await.unwrap(), chosen.as_bytes());
+        // An ordinary grant pushes out the oldest file as a newer file does.
+        let read = |token: &str| {
+            let (id, token) = (handle.id.clone(), token.to_owned());
+            let provider = provider.clone();
+            async move {
+                let selection = "elastos://picker/selection";
+                provider.testing_picker_read(&id, &token, selection).await
+            }
+        };
+        provider
+            .testing_allowed_request(&handle.id, "ordinary", "localhost://Local/a")
+            .await;
+        assert_eq!(live().await, 31, "an ordinary grant pushed out a file");
+        let mut held = Vec::new();
+        for row in pending.list_requests().await {
+            if let Some(token) = row.granted_token().filter(|_| row.is_granted()) {
+                if manager.can_still_validate(token).await {
+                    held.push(token.to_base64().unwrap());
+                }
+            }
+        }
+        let state = test_state(parent);
+        crate::auth::revoke_session_grant(
+            &state.data_dir,
+            &owner.session_id,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
+        // Many windows and the app ask at once. None is ahead of the end.
+        let (host, files) = (runtime.host_state(), runtime.shared_files());
+        let window = |at: usize| {
+            let (host, files, provider) = (&host, &files, &provider);
+            let (app, read) = (&handle.id, &read);
+            let token = &held[at];
+            async move {
+                files.end_signed_out(id, Some(host), Some(provider)).await;
+                assert!(!host.guest_holds_grant(app, token), "file {at}");
+                read(token).await
+            }
+        };
+        for ended in futures_util::future::join_all((0..held.len()).map(window)).await {
+            assert_eq!(ended, Err("denied: the grant is closed".into()));
+        }
+        assert_eq!(live().await, 0);
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        return;
     }
 
     if matches!(case, PickerCase::SignedOut(_)) {

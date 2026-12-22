@@ -9,7 +9,7 @@ use crate::host::{
     check_rooted_uri, check_utf8_text, Bus, Grant, HostError, IdentityContext, RuntimeInfo,
     SHARED_FILE,
 };
-use crate::ui::Document;
+use crate::ui::{Block, Document};
 
 #[derive(Clone, Debug, Default)]
 pub struct FakeHost {
@@ -20,10 +20,23 @@ pub struct FakeHost {
     pub bytes: Vec<u8>,
     pub deny_grants: bool,
     pub deny_present: bool,
+    /// Rights that have ended: a picture that uses one is refused.
+    pub ended: Vec<String>,
     /// What each part of the app answers.
     pub parts: BTreeMap<String, Vec<u8>>,
     grants: Vec<Grant>,
     presented: Vec<Document>,
+}
+
+/// Run a future of the app against [`FakeHost`], which answers at once.
+pub fn drive<T>(future: impl Future<Output = T>) -> T {
+    use std::task::{Context, Poll};
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("the app waits for something that FakeHost does not give"),
+    }
 }
 
 impl FakeHost {
@@ -161,27 +174,19 @@ impl FakeHost {
                 "the host refused the document".to_string(),
             ));
         }
+        let gone = |block: &Block| matches!(block, Block::Picture { grant, .. } if self.ended.contains(grant));
+        if document.blocks().iter().any(gone) {
+            return Err(HostError::Denied("the grant is closed".to_string()));
+        }
         self.presented.push(document.clone());
         Ok(())
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::host::{check_rooted_uri, check_utf8_text};
-    use crate::ui::Block;
-    use std::task::{Context, Poll};
-
-    pub(crate) fn drive<T>(future: impl Future<Output = T>) -> T {
-        let mut future = std::pin::pin!(future);
-        let waker = std::task::Waker::noop();
-        let mut context = Context::from_waker(waker);
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => value,
-            Poll::Pending => panic!("the fake host finishes in one poll"),
-        }
-    }
 
     #[test]
     fn fake_host_denies_grant_read_and_present() {

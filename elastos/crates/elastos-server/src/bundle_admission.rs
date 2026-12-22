@@ -91,6 +91,8 @@ pub enum PartRefusal {
     Missing,
     NotPinned,
     OtherSigner,
+    /// The part's own record is damaged or belongs to other bytes.
+    BadRecord,
     /// The app started without a publisher this Home accepts.
     Unsigned,
     BadFile,
@@ -232,6 +234,7 @@ impl BundleRefusal {
                 PartRefusal::Missing => "bundle_part_missing",
                 PartRefusal::NotPinned => "bundle_part_not_pinned",
                 PartRefusal::OtherSigner => "bundle_part_other_signer",
+                PartRefusal::BadRecord => "bundle_part_bad_record",
                 PartRefusal::Unsigned => "bundle_part_unsigned",
                 PartRefusal::BadFile => "bundle_part_bad_file",
                 PartRefusal::TooLarge => "bundle_part_too_large",
@@ -328,6 +331,9 @@ impl fmt::Display for BundleRefusal {
                     PartRefusal::Missing => "is missing",
                     PartRefusal::NotPinned => "is not one the app's signature names",
                     PartRefusal::OtherSigner => "was signed by someone else",
+                    PartRefusal::BadRecord => {
+                        "has a signature of its own that is damaged or does not fit it"
+                    }
                     PartRefusal::Unsigned => "has no signature this Home accepts",
                     PartRefusal::BadFile => "is not a file an app can load",
                     PartRefusal::TooLarge => {
@@ -1265,7 +1271,10 @@ pub(crate) fn admit_staged_provider(
 }
 
 /// Bundle path of the module record.
-const MODULE_RECORD_FILE: &str = "record.json";
+pub(crate) const MODULE_RECORD_FILE: &str = "record.json";
+/// Signing and admission refuse a record beside an app that has one inside.
+pub(crate) const RECORD_TWICE: &str =
+    "the app has its signed record inside; remove record.json and sign again";
 
 fn provides_is_carrier(provides: &str) -> bool {
     provides == "elastos://carrier" || provides == "elastos://carrier/*"
@@ -1289,6 +1298,81 @@ fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusa
 /// Folder of a component bundle that holds its parts, one `<name>.wasm` each.
 pub(crate) const PARTS_FOLDER: &str = "modules/";
 
+/// What an app brings beside its program: the files of its parts folder and
+/// its `record.json`, by bundle path. A start that does not keep the walk
+/// carries these on, so that it can check and load the app's parts.
+pub(crate) type AppFiles = Vec<(String, Vec<u8>)>;
+
+pub(crate) fn app_files(bundle: &CheckedBundle) -> AppFiles {
+    let files = bundle.entries().iter();
+    files
+        .filter(|entry| entry.path.starts_with(PARTS_FOLDER) || entry.path == MODULE_RECORD_FILE)
+        .map(|entry| (entry.path.clone(), entry.content.clone()))
+        .collect()
+}
+
+/// The same files of a development folder. Such a folder holds a whole project,
+/// so nothing else in it is read. A file over its own limit is read one byte
+/// past it, which [`app_parts`] and the record check then refuse.
+pub(crate) fn development_app_files(folder: &Path) -> Result<AppFiles, BundleRefusal> {
+    use std::io::Read;
+    let read = |path: &str, limit: usize| -> std::io::Result<Vec<u8>> {
+        let file = folder.join(path);
+        if !file.symlink_metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        let limit = limit as u64 + 1;
+        std::fs::File::open(file)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let store = |error: std::io::Error| BundleRefusal::Store(error.to_string());
+    let mut files = Vec::new();
+    match read(MODULE_RECORD_FILE, elastos_module_record::MAX_RECORD_BYTES) {
+        Ok(bytes) => files.push((MODULE_RECORD_FILE.to_string(), bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(store(error)),
+    }
+    // The build refuses the same two things: a folder behind a link, and more
+    // files than an app may have parts.
+    let parts = folder.join(PARTS_FOLDER.trim_end_matches('/'));
+    match parts.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(BundleRefusal::Walk {
+                code: "bundle_walk_not_regular_file",
+                detail: "modules must be a directory without links".into(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(store(error)),
+    }
+    let mut left = elastos_module_record::MAX_DEPENDENCIES_BYTES;
+    for (count, entry) in std::fs::read_dir(parts).map_err(store)?.enumerate() {
+        if count == elastos_module_record::MAX_DEPENDENCIES {
+            let why = "too many module dependencies";
+            return Err(BundleRefusal::RecordUnparsed(why.into()));
+        }
+        let name = entry.map_err(store)?.file_name();
+        let name = name.to_string_lossy().into_owned();
+        let refused = |name: &str, why| BundleRefusal::Part {
+            name: name.to_string(),
+            why,
+        };
+        let path = format!("{PARTS_FOLDER}{name}");
+        let bytes = read(&path, elastos_module_record::MAX_DEPENDENCY_BYTES)
+            .map_err(|_| refused(&name, PartRefusal::BadFile))?;
+        left = left.checked_sub(bytes.len()).ok_or_else(|| {
+            let part = name.strip_suffix(".wasm").unwrap_or(&name);
+            refused(part, PartRefusal::TooLarge)
+        })?;
+        files.push((path, bytes));
+    }
+    Ok(files)
+}
+
 /// The parts a bundle brings, by name. Every file in the parts folder is a
 /// part, so a file that cannot be one is refused.
 pub(crate) fn app_parts<'a>(
@@ -1308,7 +1392,7 @@ pub(crate) fn app_parts<'a>(
             why,
         };
         let name = match file.strip_suffix(".wasm") {
-            Some(name) if !name.is_empty() && !name.contains('/') => name,
+            Some(name) if elastos_module_record::check_dependency_name(name).is_ok() => name,
             _ => return Err(refused(file, PartRefusal::BadFile)),
         };
         let size = bytes.len();
@@ -1363,13 +1447,25 @@ pub(crate) fn admit_module_record(
 }
 
 /// A bundle that brings parts loads them or does not start.
-pub(crate) fn refuse_unsigned_parts(bundle: &CheckedBundle) -> Option<BundleRefusal> {
-    let mut files = bundle.entries().iter();
-    let file = files.find_map(|entry| entry.path.strip_prefix(PARTS_FOLDER))?;
+pub(crate) fn refuse_unsigned_parts<'a>(
+    mut paths: impl Iterator<Item = &'a str>,
+) -> Option<BundleRefusal> {
+    let file = paths.find_map(|path| path.strip_prefix(PARTS_FOLDER))?;
     Some(BundleRefusal::Part {
         name: file.strip_suffix(".wasm").unwrap_or(file).to_string(),
         why: PartRefusal::Unsigned,
     })
+}
+
+/// Who the record inside `binary` says made it. Nothing is verified yet, so a
+/// record over the size limit is not parsed.
+fn claimed_creator(binary: &[u8]) -> Option<String> {
+    let (_, record) = elastos_module_record::split_module_record(binary).ok()?;
+    if record.len() > elastos_module_record::MAX_RECORD_BYTES {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_slice(record).ok()?;
+    Some(record.get("creator_did")?.as_str()?.to_string())
 }
 
 /// The part that makes a refused bundle differ from its own record, if one
@@ -1378,10 +1474,8 @@ pub(crate) fn refuse_unsigned_parts(bundle: &CheckedBundle) -> Option<BundleRefu
 pub(crate) fn changed_part(bundle: &CheckedBundle) -> Option<BundleRefusal> {
     let manifest = record_manifest(bundle.entry(MANIFEST_FILE)).ok()?;
     let binary = bundle.entry(&manifest.entrypoint)?;
-    let (_, record) = elastos_module_record::split_module_record(binary).ok()?;
-    let record: serde_json::Value = serde_json::from_slice(record).ok()?;
-    let creator = record.get("creator_did")?.as_str()?;
-    admit_module_record(bundle, creator)
+    let creator = claimed_creator(binary)?;
+    admit_module_record(bundle, &creator)
         .err()
         .filter(|refusal| matches!(refusal, BundleRefusal::Part { .. }))
 }
@@ -1393,8 +1487,7 @@ pub(crate) fn admit_entrypoint_records(
     signer_did: &str,
 ) -> Result<Option<ModuleBundle>, BundleRefusal> {
     use elastos_module_record::{
-        split_module_record, verify_module_record, ModuleDependency, ModuleLoadError,
-        ModuleRecordError,
+        split_module_record, verify_module_record, ModuleLoadError, ModuleRecordError,
     };
     let refused = |source: &'static str| {
         move |error: ModuleRecordError| match error {
@@ -1438,7 +1531,7 @@ pub(crate) fn admit_entrypoint_records(
         return Ok(None);
     }
     record_work("split module");
-    let (module, record) = split_module_record(binary).map_err(section)?;
+    split_module_record(binary).map_err(section)?;
     record_work("verify record");
     let admitted = ModuleBundle::new(binary.to_vec(), vec![signer_did.to_string()], parts)
         .map_err(|error| match error {
@@ -1450,31 +1543,36 @@ pub(crate) fn admit_entrypoint_records(
                 part(&name, PartRefusal::NotPinned)
             }
         })?;
-    let mut pinned = Vec::new();
     for (name, bytes) in admitted.parts() {
         // The app's pin authorizes a part. A part that also carries a record
         // of its own has to carry the same publisher's.
         match elastos_module_record::module_record_sections(bytes) {
             Ok(0) => {}
             Ok(_) => {
-                elastos_module_record::verify_signed_wasm(bytes, &[], &[signer_did])
-                    .map_err(|_| part(name, PartRefusal::OtherSigner))?;
+                let signed_by =
+                    |did: &str| elastos_module_record::verify_signed_wasm(bytes, &[], &[did]);
+                if signed_by(signer_did).is_err() {
+                    // A name in a record says nothing until its signature holds.
+                    let other = claimed_creator(bytes).filter(|did| did != signer_did);
+                    let other = other.is_some_and(|did| signed_by(&did).is_ok());
+                    return Err(match other {
+                        true => part(name, PartRefusal::OtherSigner),
+                        false => part(name, PartRefusal::BadRecord),
+                    });
+                }
             }
             Err(_) => return Err(part(name, PartRefusal::BadFile)),
         }
-        pinned.push(ModuleDependency { name, bytes });
+        // The rule of a run, so nobody installs an app whose part never could.
+        if elastos_compute::providers::check_part(bytes).is_err() {
+            return Err(part(name, PartRefusal::BadFile));
+        }
     }
-    // Identical bytes share the verified signature. A different record reports
-    // its own error before the disagreement.
-    if let Some(other) = sidecar.filter(|other| *other != record) {
-        record_work("verify record");
-        verify_module_record(other, &module, &pinned, &[signer_did])
-            .map_err(refused(MODULE_RECORD_FILE))?;
-        return Err(BundleRefusal::RecordUnparsed(format!(
-            "{MODULE_RECORD_FILE} differs from the embedded module record"
-        )));
+    // The record inside is the app's record, so a second one is refused even
+    // when its bytes are the same.
+    if sidecar.is_some() {
+        return Err(BundleRefusal::RecordUnparsed(RECORD_TWICE.into()));
     }
-    drop(pinned);
     Ok((!admitted.is_empty()).then_some(admitted))
 }
 
@@ -3031,34 +3129,35 @@ pub(crate) mod tests {
         let forged = forged_record(&component);
         let valid = signed_record(&component, "demo", &key(27));
         let embedded = embed_record(component.clone(), &valid);
-        for bytes in [&component, &embedded] {
+        for (bytes, why) in [
+            (&component, "bad signature in record.json"),
+            (&embedded, RECORD_TWICE),
+        ] {
             let result = check_records(bytes, Some(&forged));
-            assert_eq!(
-                result,
-                Err(BundleRefusal::RecordUnparsed(
-                    "bad signature in record.json".into()
-                ))
-            );
+            assert_eq!(result, Err(BundleRefusal::RecordUnparsed(why.into())));
         }
     }
 
     #[test]
-    fn admit_module_record_refuses_disagreement_between_valid_records() {
+    fn admit_module_record_refuses_a_second_valid_record() {
         let component = record_component();
         let embedded = signed_record(&component, "demo", &key(27));
         let other = signed_record(&component, "another", &key(27));
-        let result = check_records(&embed_record(component, &embedded), Some(&other));
-        let reason = "record.json differs from the embedded module record";
-        assert_eq!(result, Err(BundleRefusal::RecordUnparsed(reason.into())));
+        let app = embed_record(component, &embedded);
+        for beside in [&embedded, &other] {
+            let result = check_records(&app, Some(beside));
+            let twice = BundleRefusal::RecordUnparsed(RECORD_TWICE.into());
+            assert_eq!(result, Err(twice));
+        }
     }
 
     #[test]
-    fn admit_module_record_verifies_matching_records_once() {
+    fn admit_module_record_verifies_the_record_inside_once() {
         let component = record_component();
         let record = signed_record(&component, "demo", &key(27));
         let embedded = embed_record(component, &record);
         take_signature_check_work();
-        assert_eq!(check_records(&embedded, Some(&record)), Ok(()));
+        assert_eq!(check_records(&embedded, None), Ok(()));
         assert_eq!(
             take_signature_check_work(),
             ["split module", "verify record"]
@@ -3079,14 +3178,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn admit_module_record_accepts_matching_records_and_either_or_neither() {
+    fn admit_module_record_accepts_a_record_inside_or_beside_or_neither() {
         let component = record_component();
         let record = signed_record(&component, "DemoModules_v1.2", &key(27));
         let embedded = embed_record(component.clone(), &record);
         for bytes in [&component, &embedded] {
             assert_eq!(check_records(bytes, None), Ok(()));
-            assert_eq!(check_records(bytes, Some(&record)), Ok(()));
         }
+        assert_eq!(check_records(&component, Some(&record)), Ok(()));
     }
 
     #[test]
@@ -3121,6 +3220,36 @@ pub(crate) mod tests {
             let result = check_records(&bytes, None);
             let reason = format!("{reason} in elastos.module.v1");
             assert_eq!(result, Err(BundleRefusal::RecordUnparsed(reason)));
+        }
+    }
+
+    /// Dropping the size check in `claimed_creator` parses the second record.
+    #[test]
+    fn an_unverified_record_over_the_limit_is_not_parsed() {
+        let named = |room: usize| {
+            let mut record = br#"{"creator_did":"did:key:someone"}"#.to_vec();
+            record.resize(room, b' ');
+            claimed_creator(&embed_record(record_component(), &record))
+        };
+        let limit = elastos_module_record::MAX_RECORD_BYTES;
+        assert_eq!(named(limit).as_deref(), Some("did:key:someone"));
+        assert_eq!(named(limit + 1), None);
+    }
+
+    /// A program that cannot be parsed to its end is refused at admission,
+    /// with a record and without one.
+    #[test]
+    fn a_program_that_does_not_parse_is_refused() {
+        let component = record_component();
+        let record = signed_record(&component, "demo", &key(27));
+        let embedded = embed_record(component.clone(), &record);
+        for broken in [
+            &b"\0asm"[..],
+            &component[..component.len() - 1],
+            &embedded[..embedded.len() - record.len()],
+        ] {
+            let result = check_records(broken, None);
+            assert!(matches!(result, Err(BundleRefusal::NotAComponent(_))));
         }
     }
 

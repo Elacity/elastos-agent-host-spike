@@ -22,7 +22,7 @@
   (alias export $types "bus-error" (type $error))
   (alias export $types "grant" (type $grant))
   (alias export $types "event" (type $event))
-  
+
           (type $call (func async (param "name" string) (param "module" (list u8))
             (param "input" (list u8)) (result (result (list u8) (error $error)))))
           (import "elastos:bus/modules@2.0.0" (instance $modules
@@ -84,7 +84,7 @@
     (func $park (param $handle i32) (result i32)
       local.get $handle global.get $set call $join
       global.get $set i32.const 4 i32.shl i32.const 2 i32.or)
-    
+
           (data (i32.const 32) "helperA")
           (data (i32.const 512) "PART-BYTES")
           (func $finish (result i32)
@@ -132,4 +132,3 @@
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
   (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
-

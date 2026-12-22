@@ -109,12 +109,15 @@ def checkout_commit():
 
 
 def machine_folders(temp):
-    """Every folder the build could learn from this machine: this run's own, the checkout, the home
-    folder and each folder any environment variable names, such as CARGO_HOME, RUSTUP_HOME or TMPDIR."""
-    named = [Path(value) for value in os.environ.values() if value.startswith("/") and os.path.isdir(value)]
-    places = {name for place in (temp, REPO, Path.home(), *named) for name in (str(place), str(place.resolve()))}
-    # A top folder such as /usr says nothing about a machine.
-    return sorted(name for name in places if len(Path(name).parts) > 2)
+    """Every folder the build could learn from this machine. Always: this run's own, the checkout, the
+    home folder, CARGO_HOME and RUSTUP_HOME, also a short one such as /root. Besides these, each folder
+    that any other environment variable names, but no top folder: /usr says nothing about a machine."""
+    def names(places):
+        return {name for place in places for name in (os.path.abspath(place), os.path.realpath(place))} - {"/"}
+
+    always = names([temp, REPO, Path.home(), *filter(None, map(os.environ.get, ("CARGO_HOME", "RUSTUP_HOME")))])
+    named = names(value for value in os.environ.values() if value.startswith("/") and os.path.isdir(value))
+    return sorted(always | {name for name in named if len(Path(name).parts) > 2})
 
 
 def pinned_inputs():
@@ -241,6 +244,7 @@ def refusals(args, temp, source, builder):
 
 def build(args, temp):
     args.out_receipt.unlink(missing_ok=True)  # A failed run must not leave an older receipt.
+    commit = checkout_commit()  # Before any input is read: it is compared again at the end.
     builder, pinned = pinned_inputs()
     # elastos makes its own temporary folder; keep it where the scan below knows its name.
     scratch = temp / "scratch"
@@ -259,7 +263,6 @@ def build(args, temp):
         elastos_version=subprocess.check_output([args.elastos, "--version"], text=True).strip(),
         **pinned)
     host = platform.system().lower(), platform.machine()
-    commit = checkout_commit()
     other = load_other_half(args.against, inputs, host, commit) if args.against is not None else None
     shutil.copytree(first, second)
     (second / ".DS_Store").write_bytes(b"metadata")

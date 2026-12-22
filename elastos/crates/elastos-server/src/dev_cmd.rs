@@ -133,6 +133,6 @@ fn with_next_step(error: anyhow::Error) -> anyhow::Error {
     }
     anyhow::anyhow!(
         "{error}\nThe preview shows only an app that you built and signed. In your app's folder, run:\n  \
-         elastos capsule build\n  elastos capsule sign\n  elastos capsule dev"
+         elastos capsule build --replace\n  elastos capsule sign\n  elastos capsule dev"
     )
 }

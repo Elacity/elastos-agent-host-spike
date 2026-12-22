@@ -53,6 +53,15 @@ const said = (page) => page.evaluate(() => ({
   lockScreen: !document.querySelector("#home-unlock").hidden, text: document.body.innerText.trim().slice(0, 200),
 }));
 
+async function shellToken(page) {
+  const homeToken = await page.locator("#active-shell-frame").evaluate((frame) => {
+    const hash = new URL(frame.dataset.route || frame.getAttribute("src") || "", location.href).hash;
+    return new URLSearchParams(hash.replace(/^#/, "")).get("home_token") || "";
+  });
+  assert(homeToken, "the desktop keeps its sign-in");
+  return homeToken;
+}
+
 // Home's desktop, and what its icons do.
 async function desktop({ page, answers }) {
   try {
@@ -68,11 +77,7 @@ async function desktop({ page, answers }) {
   await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   return async (target) => {
-    const homeToken = await page.locator("#active-shell-frame").evaluate((frame) => {
-      const hash = new URL(frame.dataset.route || frame.getAttribute("src") || "", location.href).hash;
-      return new URLSearchParams(hash.replace(/^#/, "")).get("home_token") || "";
-    });
-    assert(homeToken, "the desktop keeps its sign-in");
+    const homeToken = await shellToken(page);
     const answer = page.waitForResponse((r) => r.url().endsWith("/api/apps/home/launch")
       && r.request().postDataJSON().target === target);
     await shell.evaluate(([target, homeToken]) => parent.postMessage({
@@ -139,14 +144,60 @@ async function shareFiles({ page, name }, size, running) {
     await drawn.locator("img").waitFor({ state: "visible", ...wait });
     assert.equal(await drawn.locator("img").evaluate((image) => image.decode().then(() => image.naturalWidth)), 24, file);
   }
-  await choose("large.png", /Home refused: .*12288 bytes/);
-  assert.equal(await screen.locator("iframe").count(), 0, "a picture over the limit is not shown");
+  // Exactly 12 KiB is shown, and one byte more is not.
+  await choose("limit.png", "The file is a picture.");
+  await place.waitFor({ state: "visible", ...wait });
+  for (const file of ["over.png", "large.png"]) {
+    await choose(file, /Home refused: .*12288 bytes/);
+    assert.equal(await place.count(), 0, `${file} is over the limit and not shown`);
+  }
+  // A picture wider than the window, while it is on the screen: nothing scrolls sideways, and all of it is seen.
+  await choose("wide.png", "The file is a picture.");
+  await place.waitFor({ state: "visible", ...wait });
+  const drawn = page.frames().find((frame) => frame.parentFrame() === page.mainFrame() && frame.url() === "about:srcdoc");
+  const inside = await drawn.locator("img").evaluate((image) => image.decode().then(() => {
+    const [all, seen] = [document.scrollingElement, image.getBoundingClientRect()];
+    return { across: all.scrollWidth - innerWidth, down: all.scrollHeight - innerHeight,
+      right: seen.right - innerWidth, bottom: seen.bottom - innerHeight, width: seen.width, height: seen.height };
+  }));
+  assert(inside.across <= 1 && inside.down <= 1 && inside.right <= 1 && inside.bottom <= 1,
+    `the whole picture is seen: ${JSON.stringify(inside)}`);
+  assert(Math.abs(inside.width / inside.height - 1600 / 600) < 0.05, `the picture keeps its shape: ${JSON.stringify(inside)}`);
+  await fits(place, "the picture");
   const wide = await page.evaluate(() => {
     const frame = document.querySelector("#home-v2-frame");
     return frame.scrollWidth - frame.clientWidth;
   });
   assert(wide <= 1, `the app's screen does not scroll sideways: ${wide}`);
   console.log(`PASS ${name} at ${size.width}x${size.height}`);
+}
+
+// Two windows of one person show the same picture. The one that shared it signs out, and nobody touches the other.
+async function signOut(first, known, running) {
+  const second = await signIn({ ...known, count: known.count + 500 });
+  const open = await desktop(second);
+  // Each opening starts the app anew, and Home has no list of running apps yet. So the second window opens its own,
+  // and then its page is pointed at the first one's. From there on it is Home's page that reads and draws.
+  const own = (await open(app)).capsule_id;
+  await second.page.locator(`#home-v2-frame[data-app="${own}"]`).getByText("Shared file", { exact: true }).waitFor(wait);
+  await second.page.locator("#home-v2-frame").evaluate((frame, id) => { frame.dataset.app = id; }, running);
+  const picture = ({ page }) => page.locator('#home-v2-frame iframe[title="The picture you chose"]');
+  for (const window of [first, second]) await picture(window).waitFor({ state: "visible", ...wait });
+  const { page } = first;
+  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
+  const homeToken = await shellToken(page);
+  await shell.evaluate((homeToken) => parent.postMessage({ type: "home:sign-out", requestId: "leave", homeToken }, "*"), homeToken);
+  await page.locator("#home-unlock").waitFor({ state: "visible", ...wait });
+  for (const window of [first, second]) await picture(window).waitFor({ state: "hidden", timeout: 10000 });
+  try {
+    await second.page.locator("#home-v2-frame").getByText("The file is no longer shared.").waitFor({ state: "visible", timeout: 20000 });
+  } catch (error) {
+    const shown = await second.page.locator("#home-v2-frame").evaluate((frame) => ({ app: frame.dataset.app, hidden: frame.hidden, text: frame.textContent }));
+    throw new Error(`the app does not hear that the file is gone. ${running}: ${JSON.stringify(shown)}, ${
+      JSON.stringify(await said(second.page))}. Last answers: ${second.answers.slice(-8).join(", ")}`, { cause: error });
+  }
+  await second.context.close();
+  console.log(`PASS ${known.name} signs out`);
 }
 
 try {
@@ -161,6 +212,7 @@ try {
       assert.equal(opened.attach_kind, "component", JSON.stringify(opened));
       assert.equal(opened.launch_status, "launched", JSON.stringify(opened));
       await shareFiles(person, size, opened.capsule_id);
+      if (size === sizes.phone) await signOut(person, known, opened.capsule_id);
     }
     await person.context.close();
   }
