@@ -106,6 +106,8 @@ pub async fn browser_helper_running(config: &serde_json::Value, platform: &str) 
             Ok(Ok(_))
         );
     }
+    #[cfg(not(unix))]
+    let _ = config;
     false
 }
 

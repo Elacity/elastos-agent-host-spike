@@ -62,15 +62,15 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CORE-3 launches Home Components in that worker | not yet wired — Home still uses the in-process loader and resident thread (U08) | No worker selection in Home |
 | KIT-1 reads the resident frame for its principal | wired `resident_frame_body` at `elastos/crates/elastos-server/src/api/routes.rs:169` | Yes |
 | KIT-1 delivers text, changes and button presses to a resident | wired `submit_v2_frame` at `elastos/crates/elastos-server/src/api/routes.rs:332` | Yes. Change and press use `api/routes.rs:390,430`. |
-| APP-1 maps archive operations to read and write permissions | wired `provider_operation_action` at `elastos/crates/elastos-server/src/resource_bridge.rs:2776` | Yes. Mappings in `provider_resource.rs:461-479`. |
-| APP-3 serves the Assistant workspace through the Bus | wired `bus_assistant_workspace` at `elastos/crates/elastos-server/src/resource_bridge.rs:3105` | Yes. The Assistant UI remains a web projection. |
+| APP-1 maps archive operations to read and write permissions | wired `provider_operation_action` at `elastos/crates/elastos-server/src/resource_bridge.rs:3731` | Yes. Mappings in `provider_resource.rs:461-479`. |
+| APP-3 serves the Assistant workspace through the Bus | wired `bus_assistant_workspace` at `elastos/crates/elastos-server/src/resource_bridge.rs:4060` | Yes. The Assistant UI remains a web projection. |
 | Home binds the launch token to the executable actor | wired `require_carried_home_launch_token` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:263` | Yes |
 | PAID-1 installs the access adapter when Runtime gets its provider registry | wired `set_access_gate` at `elastos/crates/elastos-server/src/runtime.rs:2814` | Yes |
 | PAID-1 checks ownership before compilation with `Runtime::check_capsule_access` | not yet wired — `bundle_admission.rs:1785` excludes `access` and launch skips the check (U13) | Yes for the method at `runtime.rs:2654` and proof types. No proof delivery to guests. |
 | Protected playback prepares a signed receipt for the first segment | wired `prepare_runtime_viewer_play_receipt` at `elastos/crates/elastos-server/src/protected_content_runtime/viewer.rs:3717` | Yes for Runtime. Content and custody helpers require explicit installation. |
 | ID-1 checks whether the build permits agent launches | wired `require_build` at `elastos/crates/elastos-server/src/agent_admission.rs:265` | Yes. The default build refuses at `agents.rs:143-145,1653-1654`. |
 | ID-1 checks a stored signing key after the feature check | wired `verify_agent_signing_key` at `elastos/crates/elastos-server/src/agent_admission.rs:314` | Yes on Unix. Reaching this call requires `prototype-agents`, off by default. |
-| ID-1 passes `actor_did` from `AdmissionContext` to the guest and binds principal grants | not yet wired — `agent_admission.rs:121` discards the DID and the ordinary grant passes `None` (U14) | Yes for the field and optional token support in `elastos-runtime/src/capability/manager.rs:359` |
+| ID-1 passes `actor_did` from `AdmissionContext` to the guest and binds principal grants | not yet wired — `agent_admission.rs:121` discards the DID and the ordinary grant passes `None` (U14) | Yes for the field and optional token support in `elastos-runtime/src/capability/manager.rs:277` |
 | ID-1 signs outgoing messages with `sign_agent_envelope` | not yet wired — `agent_signing_key.rs:445` checks the function type without invoking it (U14) | Yes for the helper at `agent_signing_key.rs:417`. Non-Unix builds refuse signing. |
 | SEC-ENC recovers abandoned slots under the host lock | wired `recover_abandoned_enclaves` at `elastos/crates/elastos-server/src/host_lock.rs:208` | Yes on supported hosts |
 | SEC-ENC creates the host guard and `EnclaveManager` | wired `start_host_enclaves` at `elastos/crates/elastos-server/src/gateway_cmd.rs:119` | Yes. Also `gateway_cmd.rs:217` and primary `serve_cmd.rs:62`. Constructor at `enclave/mod.rs:27`. |
@@ -88,7 +88,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | WEB-1 checks the optional host policy for hosted model calls | wired `check_allowed` at `elastos/crates/elastos-server/src/api/model_provider_egress.rs:510` | Yes on Linux and macOS. Only macOS starts this listener (`server_infra.rs:2051-2053`). An absent policy adds no restriction (`carrier_www.rs:130-156`). |
 | BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2271` | Yes. This reads local TOML. |
 | WEB-1 requires an owner-approved, signed gateway policy | not yet wired — startup checks configuration without a signed envelope (U16) | No signature requirement |
-| Peer service checks the installed capsule before starting its helper | wired `verify_installed_release_capsule` at `elastos/crates/elastos-server/src/carrier_service.rs:65` | Yes |
+| Peer service checks the installed capsule before starting its helper | wired `verify_installed_release_capsule` at `elastos/crates/elastos-server/src/carrier_service.rs:285` | Yes |
 | Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2400` | Yes for classification. Dynamic loading is deferred beyond this release. |
 | SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:2816` | Yes |
 | SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:160` |
@@ -101,7 +101,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CC-1 signs a bundle CID with the publisher key | wired `sign_bundle` at `elastos/crates/elastos-server/src/trust_cmd.rs:60` | Yes |
 | KIT-1 and KIT-2 scaffold the guest SDK and sign embedded records in a reproducible build | not yet wired — the builder uses the single Bus v2 WIT file at `build_cmd.rs:15` and signs only the bundle in a separate command (U17) | No. The guest SDK, builder image and module record crate are separate. |
 | CC-1 serves the embedded preview through `dev_loader_router` | not yet wired — the CLI has no preview server to mount the router (U18) | Yes for the loader at `dev_loader.rs:48,99` via `lib.rs:93` |
-| SEC-AUD verifies a signed internal review with `verify_signed_audit_record` | not yet wired — neither the security CLI nor release checks invoke the verifier (U21) | Yes for the verifier at `audit_record.rs:468` via `lib.rs:13` |
+| SEC-AUD verifies a signed internal review with `verify_signed_audit_record` | wired `verify_signed_audit_record` at `elastos/crates/elastos-server/src/security_cmd.rs:282` | Yes. `elastos security verify-audit` runs it. No signed review exists yet. |
 
 PERF-1 measures performance (`scripts/perf1-gate.py`), E2E-1 records journeys
 (`scripts/lib/e2e-journey-common.mjs`), and DEMO-RONG checks release claims

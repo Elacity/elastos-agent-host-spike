@@ -1,0 +1,73 @@
+{
+  "admission": [
+    "elastos/crates/elastos-bundle-identity-windows-handle/src/lib.rs",
+    "elastos/crates/elastos-bundle-identity/src/bin/bundle-cid.rs", "elastos/crates/elastos-bundle-identity/src/lib.rs", "elastos/crates/elastos-bundle-identity/src/release_folder.rs",
+    "elastos/crates/elastos-bundle-identity/src/windows_walk.rs",
+    "elastos/crates/elastos-runtime/src/signature/mod.rs", "elastos/crates/elastos-runtime/src/signature/verifier.rs",
+    "elastos/crates/elastos-server/src/agent_admission.rs", "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs", "elastos/crates/elastos-server/src/api/gateway.rs",
+    "elastos/crates/elastos-server/src/bundle_admission.rs", "elastos/crates/elastos-server/src/installed_release.rs", "elastos/crates/elastos-server/src/loader_census_tests.rs",
+    "elastos/crates/elastos-server/src/loader_census_tests/trust_columns.rs", "elastos/crates/elastos-server/src/provider_install.rs", "elastos/crates/elastos-server/src/release_closure.rs",
+    "elastos/crates/elastos-server/src/runtime.rs"
+  ],
+  "confinement": [
+    "elastos/crates/elastos-common/src/worker_load.rs",
+    "elastos/crates/elastos-component-worker/src/load.rs", "elastos/crates/elastos-component-worker/src/main.rs", "elastos/crates/elastos-component-worker/src/resident.rs",
+    "elastos/crates/elastos-compute/src/providers/component/worker.rs",
+    "elastos/crates/elastos-provider-fence/src/lib.rs", "elastos/crates/elastos-provider-fence/src/process_group.rs",
+    "elastos/crates/elastos-runtime/src/provider/bridge.rs", "elastos/crates/elastos-runtime/src/provider/bridge_protocol.rs", "elastos/crates/elastos-runtime/src/provider/bridge_windows.rs",
+    "elastos/crates/elastos-runtime/src/provider/chain_resolver.rs", "elastos/crates/elastos-runtime/src/provider/checked_executable.rs", "elastos/crates/elastos-runtime/src/provider/checked_executable_windows.rs",
+    "elastos/crates/elastos-runtime/src/provider/child.rs", "elastos/crates/elastos-runtime/src/provider/child_macos.rs", "elastos/crates/elastos-runtime/src/provider/dispatch.rs",
+    "elastos/crates/elastos-runtime/src/provider/engine_owner.rs", "elastos/crates/elastos-runtime/src/provider/engine_plan.rs", "elastos/crates/elastos-runtime/src/provider/failure_record.rs",
+    "elastos/crates/elastos-runtime/src/provider/host_executable.rs", "elastos/crates/elastos-runtime/src/provider/installed_release.rs", "elastos/crates/elastos-runtime/src/provider/landlock_plan.rs",
+    "elastos/crates/elastos-runtime/src/provider/local_model_broker.rs", "elastos/crates/elastos-runtime/src/provider/macos_profile.rs", "elastos/crates/elastos-runtime/src/provider/mod.rs",
+    "elastos/crates/elastos-runtime/src/provider/model_plan.rs", "elastos/crates/elastos-runtime/src/provider/os_entry.rs", "elastos/crates/elastos-runtime/src/provider/path_allow.rs",
+    "elastos/crates/elastos-runtime/src/provider/preexec_installer.rs", "elastos/crates/elastos-runtime/src/provider/registry.rs", "elastos/crates/elastos-runtime/src/provider/release_admission.rs",
+    "elastos/crates/elastos-runtime/src/provider/rights.rs", "elastos/crates/elastos-runtime/src/provider/rights_table.rs", "elastos/crates/elastos-runtime/src/provider/root_pin.rs",
+    "elastos/crates/elastos-runtime/src/provider/seccomp_list.rs", "elastos/crates/elastos-runtime/src/provider/seccomp_program.rs",
+    "elastos/crates/elastos-server/src/confine_helper_tests.rs", "elastos/crates/elastos-server/src/server_infra.rs", "elastos/crates/elastos-server/src/server_infra/home_startup.rs",
+    "elastos/crates/elastos-server/src/server_infra/managed.rs", "elastos/crates/elastos-server/src/server_infra/managed/localhost.rs"
+  ],
+  "embedded-loader": [
+    "elastos/crates/elastos-module-record/src/lib.rs",
+    "elastos/tests/fixtures/module-record-guest/Cargo.toml", "elastos/tests/fixtures/module-record-guest/load-gate.test.mjs", "elastos/tests/fixtures/module-record-guest/signed-demo.wasm.txt",
+    "elastos/tests/fixtures/module-record-guest/src/lib.rs", "elastos/tests/fixtures/module-record-guest/src/load_fixture.rs"
+  ],
+  "enclave-wipe": [
+    "elastos/crates/elastos-server/src/enclave/key.rs", "elastos/crates/elastos-server/src/enclave/manager.rs", "elastos/crates/elastos-server/src/enclave/mod.rs",
+    "elastos/crates/elastos-server/src/enclave/recovery.rs", "elastos/crates/elastos-server/src/enclave/store.rs", "elastos/crates/elastos-server/src/enclave/wipe.rs", "elastos/crates/elastos-server/src/home_key_custody.rs"
+  ],
+  "paid-proof": [
+    "elastos/crates/elastos-protected-content-contracts/src/canonical.rs", "elastos/crates/elastos-protected-content-contracts/src/creator_mint_wire.rs", "elastos/crates/elastos-protected-content-contracts/src/custody_envelope.rs",
+    "elastos/crates/elastos-protected-content-contracts/src/custody_epoch.rs", "elastos/crates/elastos-protected-content-contracts/src/custody_pool.rs", "elastos/crates/elastos-protected-content-contracts/src/custody_provisioning.rs",
+    "elastos/crates/elastos-protected-content-contracts/src/identity.rs", "elastos/crates/elastos-protected-content-contracts/src/lib.rs", "elastos/crates/elastos-protected-content-contracts/src/node_contribution.rs",
+    "elastos/crates/elastos-protected-content-contracts/src/node_decision.rs", "elastos/crates/elastos-protected-content-contracts/src/node_set.rs", "elastos/crates/elastos-protected-content-contracts/src/policy.rs",
+    "elastos/crates/elastos-protected-content-contracts/src/pool.rs", "elastos/crates/elastos-protected-content-contracts/src/pool_mint.rs", "elastos/crates/elastos-protected-content-contracts/src/pool_rollover.rs",
+    "elastos/crates/elastos-protected-content-contracts/src/recipient_authorization.rs", "elastos/crates/elastos-protected-content-contracts/src/release_request.rs", "elastos/crates/elastos-protected-content-contracts/src/remote_seal.rs",
+    "elastos/crates/elastos-protected-content-contracts/src/replay.rs", "elastos/crates/elastos-protected-content-contracts/src/rights.rs", "elastos/crates/elastos-protected-content-contracts/src/rights_receipt.rs",
+    "elastos/crates/elastos-protected-content-contracts/src/runtime_release_operation.rs", "elastos/crates/elastos-protected-content-contracts/src/terminal_receipt.rs",
+    "elastos/crates/elastos-protected-content-custody/examples/golden_vectors.rs", "elastos/crates/elastos-protected-content-custody/src/cenc.rs", "elastos/crates/elastos-protected-content-custody/src/delivery.rs",
+    "elastos/crates/elastos-protected-content-custody/src/lib.rs", "elastos/crates/elastos-protected-content-custody/src/mint_piece.rs", "elastos/crates/elastos-protected-content-custody/src/node_share.rs",
+    "elastos/crates/elastos-protected-content-custody/src/node_store.rs", "elastos/crates/elastos-protected-content-custody/src/payload.rs", "elastos/crates/elastos-protected-content-custody/src/play.rs",
+    "elastos/crates/elastos-protected-content-custody/src/possession.rs", "elastos/crates/elastos-protected-content-custody/src/pq_hybrid.rs", "elastos/crates/elastos-protected-content-custody/src/protect.rs",
+    "elastos/crates/elastos-protected-content-custody/src/provision.rs", "elastos/crates/elastos-protected-content-custody/src/reconstruct.rs", "elastos/crates/elastos-protected-content-custody/src/release.rs",
+    "elastos/crates/elastos-protected-content-custody/src/remote_object.rs", "elastos/crates/elastos-protected-content-custody/src/remote_upload.rs", "elastos/crates/elastos-protected-content-custody/src/replay_store.rs",
+    "elastos/crates/elastos-protected-content-custody/src/secrets.rs", "elastos/crates/elastos-protected-content-custody/src/share_wrap.rs",
+    "elastos/crates/elastos-protected-content-provider-contracts/src/custody.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/decrypt.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/lib.rs",
+    "elastos/crates/elastos-protected-content-provider-contracts/src/media.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/media_dash.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/mpd.rs",
+    "elastos/crates/elastos-protected-content-provider-contracts/src/object.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/pool_custody.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/protect.rs",
+    "elastos/crates/elastos-protected-content-provider-contracts/src/protection_system/common.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/protection_system/conformance.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/protection_system/custody_data_v1.rs",
+    "elastos/crates/elastos-protected-content-provider-contracts/src/protection_system/elastos_legacy_v0.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/protection_system/elastos_pool_v1.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/protection_system/header.rs",
+    "elastos/crates/elastos-protected-content-provider-contracts/src/protection_system/mod.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/pssh.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/remote_seal_wire.rs",
+    "elastos/crates/elastos-protected-content-provider-contracts/src/remote_share.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/rights.rs", "elastos/crates/elastos-protected-content-provider-contracts/src/wire.rs",
+    "elastos/crates/elastos-protected-content-rights/src/chain.rs", "elastos/crates/elastos-protected-content-rights/src/lib.rs",
+    "elastos/crates/elastos-protected-content-runtime/src/coordinator.rs", "elastos/crates/elastos-protected-content-runtime/src/journal.rs", "elastos/crates/elastos-protected-content-runtime/src/lib.rs",
+    "elastos/crates/elastos-protected-content-runtime/src/mint.rs", "elastos/crates/elastos-protected-content-runtime/src/mint_journal.rs", "elastos/crates/elastos-protected-content-runtime/src/open.rs",
+    "elastos/crates/elastos-protected-content-runtime/src/policy_seal.rs", "elastos/crates/elastos-protected-content-runtime/src/pool_client.rs", "elastos/crates/elastos-protected-content-runtime/src/pool_session.rs",
+    "elastos/crates/elastos-protected-content-runtime/src/pool_session_values.rs", "elastos/crates/elastos-protected-content-runtime/src/remote_seal.rs", "elastos/crates/elastos-protected-content-runtime/src/remote_seal_client.rs",
+    "elastos/crates/elastos-protected-content-runtime/src/remote_seal_wire.rs",
+    "elastos/crates/elastos-server/src/access_gate.rs", "elastos/crates/elastos-server/src/protected_content_play_receipt.rs", "elastos/crates/elastos-server/src/protected_content_pool_open.rs", "elastos/crates/elastos-server/src/protected_content_runtime.rs",
+    "elastos/crates/elastos-server/src/protected_content_runtime/creator.rs", "elastos/crates/elastos-server/src/protected_content_runtime/custody.rs", "elastos/crates/elastos-server/src/protected_content_runtime/library_publish.rs",
+    "elastos/crates/elastos-server/src/protected_content_runtime/listing.rs", "elastos/crates/elastos-server/src/protected_content_runtime/remote_dash_source.rs", "elastos/crates/elastos-server/src/protected_content_runtime/unfinished_mint.rs",
+    "elastos/crates/elastos-server/src/protected_content_runtime/viewer.rs", "elastos/crates/elastos-server/src/runtime.rs"
+  ]
+}

@@ -1,0 +1,2 @@
+delta = 97
+reason = "SEC-ROTATE unit 1 stages and syncs the signing key and epoch, restores the original files on failure and serializes epoch writes across restarts."

@@ -108,7 +108,7 @@ POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'sch
 # Every job the required check sums up: all but itself and cancel-on-failure.
 REQUIRED_NEEDS = ("source-gate", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
-                  "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
+                  "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
                   "cc2-macos-paths", "cc2-repro-macos",
@@ -3366,6 +3366,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-arm64": ("engine-llama-arm64", "ubuntu-24.04-arm"),
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
+            "windows-check": ("windows-check", "windows-2025"),
             # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
             "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-elastos-agents": ("test-elastos-agents", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
@@ -3450,7 +3451,7 @@ class ReleasePolicyTests(unittest.TestCase):
         expected = {
             "source-gate": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
             "test-behaviour": "[source-gate, production-callers]",
-            "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
+            "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate", "windows-check": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
             "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, cc2-repro-linux]",
@@ -3465,7 +3466,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
             "required": "[source-gate, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
-                        "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, custody-harness-smoke, release-upstream-paths, "
+                        "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
         }

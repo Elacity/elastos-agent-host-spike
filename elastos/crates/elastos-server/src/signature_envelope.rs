@@ -297,20 +297,87 @@ mod tests {
 #[test]
 fn audit_requires_closed_headings() {
     use crate::audit_record::tests::{check, setup};
-    let (dir, record) = setup();
+    let (dir, mut record) = setup();
     let path = dir.path().join("SECURITY.md");
+    let low = serde_json::json!({"id":"Slow requests","severity":"Low","status":"AcceptedFollowUp",
+        "regression_test":null,"tracking_issue":"#1","security":true,"changed_code":false});
+    let mut boundary = low.clone();
+    boundary["id"] = "Runtime owns Carrier admission".into();
+    boundary["severity"] = "Medium".into();
+    // Calling a Medium entry "not a security finding" does not let it stay.
+    let mut medium = low.clone();
+    (medium["severity"], medium["security"]) = ("Medium".into(), false.into());
+    let findings = record["findings"].as_array_mut().unwrap();
+    findings.extend([low, boundary, medium]);
     let verify = || check(dir.path(), &record);
+    let open = "## Open Findings\nThese findings are open.\n";
+    let resolved = "## Resolved Findings\n";
     for title in [
         "Capability state and key rotation are not restart safe",
         "I/O bridge line reads are not bounded while reading",
         "Whole-object Carrier fetch replies are held in memory",
     ] {
-        let open = "## Open Findings\n### Other finding\n";
-        let resolved = "## Resolved Findings\n";
-        std::fs::write(&path, format!("{open}### {title}\n{resolved}")).unwrap();
+        let entry = format!("### {title}\n**Severity:** Low\n");
+        std::fs::write(&path, format!("{open}{entry}{resolved}")).unwrap();
         assert_eq!(verify().unwrap_err().0, "A required fix is still open");
-        std::fs::write(&path, format!("{open}{resolved}### {title}\n")).unwrap();
+        std::fs::write(&path, format!("{open}{resolved}{entry}")).unwrap();
         verify().unwrap();
+    }
+    let serious = "A Critical or High finding is open";
+    let unclear = "An open finding has no clear severity";
+    let unnamed = "An open finding has no heading";
+    let unsigned = "An open finding is not accepted in the signed record";
+    for (entry, outcome) in [
+        ("", None),
+        ("None.\n", None),
+        ("### Slow requests\n**Severity:** Low\n- Detail\n", None),
+        (
+            "### Slow requests\n**Severity:** Low\n# Architecture\n- Note\n",
+            None,
+        ),
+        ("### Slow requests\n**Severity:** High\n", Some(serious)),
+        (
+            "### Slow requests\n**Severity:** critical (was Low)\n",
+            Some(serious),
+        ),
+        (
+            "### Slow requests\n**Severity:** Medium\n",
+            Some("A Medium finding is open"),
+        ),
+        (
+            "### Runtime owns Carrier admission\n**Severity:** Medium\n",
+            None,
+        ),
+        ("### Other finding\n**Severity:** Low\n", Some(unsigned)),
+        ("### Slow requests\n", Some(unclear)),
+        ("### Slow requests\n**Severity:** Unknown\n", Some(unclear)),
+        (
+            "### Slow requests\n**Severity:** Low\n**Severity:** High\n",
+            Some(unclear),
+        ),
+        ("- Open bug\n", Some(unnamed)),
+        ("    # Code\n- Open bug\n", Some(unnamed)),
+        (" \t## Code\n- Open bug\n", Some(unnamed)),
+        ("```sh\n# Code\n```\n- Open bug\n", Some(unnamed)),
+        ("~~~\n```\n## Code\n~~~\n- Open bug\n", Some(unnamed)),
+        (
+            "````\n```\n``` sh\n## Code\n````\n- Open bug\n",
+            Some(unnamed),
+        ),
+        ("   ## Next\n- Note\n", None),
+        (
+            "<!--\n## Next\n-->\n- Open bug\n",
+            Some("Open Findings hides text in a comment"),
+        ),
+        ("1. Open bug\n", Some(unnamed)),
+        ("**Severity:** Low\n", Some(unnamed)),
+        (
+            "\n## Other\n## OPEN FINDINGS ##\n- Open bug\n",
+            Some(unnamed),
+        ),
+    ] {
+        std::fs::write(&path, format!("{open}{entry}{resolved}")).unwrap();
+        assert_eq!(verify().err().map(|e| e.0), outcome, "{entry}");
     }
     std::fs::write(&path, "").unwrap();
     assert_eq!(verify().unwrap_err().0, "Missing Open Findings section");

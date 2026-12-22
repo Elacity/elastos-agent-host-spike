@@ -629,6 +629,27 @@ fn managed_runtime_child_data_dir(child_home: &Path) -> PathBuf {
     managed_runtime_child_data_dir_for_os(child_home, std::env::consts::OS)
 }
 
+/// The Runtimes that the Home at `parent` starts for its apps: what each one runs,
+/// and its data folder. Each of them keeps its own permission key.
+pub fn managed_runtime_data_dirs(parent: &Path) -> Vec<(&'static str, PathBuf)> {
+    #[cfg(unix)]
+    return [
+        ("apps", RUNTIME_KIND_MANAGED_HOME),
+        ("identity", RUNTIME_KIND_MANAGED_IDENTITY),
+        ("chat", RUNTIME_KIND_MANAGED_CHAT),
+    ]
+    .map(|(name, kind)| {
+        let home = managed_runtime_child_home_dir(parent, kind);
+        (name, managed_runtime_child_data_dir(&home))
+    })
+    .to_vec();
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Vec::new()
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
     managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
