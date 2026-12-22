@@ -1554,7 +1554,7 @@ class ReleasePolicyTests(unittest.TestCase):
                                      ["--kill-after=20s 600", "timeout --verbose --kill-after=5s 180s"])
                 rate = "0.13%" if arm else "unavailable"
                 timing = re.findall(r"(?m)^musl helper fence: host test compile took (\d+)s \(status 0\) "
-                                    + re.escape(f"Rust cache hit rate {rate}") + "$", result.stdout)
+                                    + re.escape(f"job Rust cache hit rate {rate}") + "$", result.stdout)
                 self.assertEqual(len(timing), 1, result.stdout)
                 self.assertGreaterEqual(int(timing[0]), 1)
                 self.assertLessEqual(int(timing[0]), elapsed + 1)
@@ -1572,7 +1572,7 @@ class ReleasePolicyTests(unittest.TestCase):
             for tool, body in {
                 "rustc": "echo 'host: aarch64-unknown-linux-gnu'",
                 "sccache": 'echo "Cache hits rate (Rust) $RATE %"\n'
-                           'case "$RATE" in 99.99) exit 7 ;; 23.45) exec sleep 6 ;; esac',
+                           'case "$RATE" in 99.99) echo "timeout: sending signal" >&2; exit 7 ;; 23.45) exec sleep 6 ;; esac',
                 "cargo": 'if [ "$1" = build ]; then\n'
                          '  [ "$*" = "build --locked --release --target aarch64-unknown-linux-musl '
                          '-p $BROKEN --bin $BROKEN" ] && exit 42\n'
@@ -1599,11 +1599,15 @@ class ReleasePolicyTests(unittest.TestCase):
                              "MUSL_FENCE_LIMIT": "15s"}, capture_output=True, text=True, timeout=40)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     self.assertEqual((fixture / "started").exists(), expected == 0)
+                    if rate == "23.45":
+                        self.assertIn("musl helper fence: Rust cache statistics did not finish within 5s", result.stderr)
+                    if rate == "99.99":
+                        self.assertIn("timeout: sending signal", result.stderr)
                     if broken:
                         self.assertNotIn("building host test", result.stdout)
                     else:
                         self.assertRegex(result.stdout, rf"host test compile took \d+s \(status {expected}\) "
-                                         + re.escape(f"Rust cache hit rate {reported}") + r"\n")
+                                         + re.escape(f"job Rust cache hit rate {reported}") + r"\n")
 
     def test_musl_fence_reports_the_start_limit_apart_from_the_budget(self):
         # GNU timeout exits 124 (or 137 after --kill-after) when the 600s start limit fires.
@@ -1632,7 +1636,7 @@ class ReleasePolicyTests(unittest.TestCase):
                         ["/bin/bash", "scripts/musl-helper-fence.sh", "probe"], cwd=REPO,
                         env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
                              "CARGO_TARGET_DIR": directory, "START_STATUS": start,
-                             "MUSL_FENCE_LIMIT": "4s"}, capture_output=True, text=True, timeout=40)
+                             "RUSTC_WRAPPER": "", "MUSL_FENCE_LIMIT": "4s"}, capture_output=True, text=True, timeout=40)
                     output = result.stdout + result.stderr
                     self.assertEqual(result.returncode, expected, output)
                     self.assertIn(says, output)
@@ -1713,22 +1717,21 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(self_test.returncode, 0, self_test.stderr)
 
     def test_musl_fence_limits_nest(self):
-        # A 50-minute cold ARM64 fence exhausted the 39-minute compile cap.
-        # Reserve at least a quarter of the new cap even for a 50-minute compile.
         script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
 
         def minutes(name, expected):
             pattern = rf"(?m)^ *{name}=(\d+)m$"
             values = [int(n) for n in re.findall(pattern, script)]
             self.assertEqual(values, expected)
-            for n in values:
-                changed = script.replace(f"{name}={n}m", f"{name}=1m")
-                self.assertNotEqual([int(v) for v in re.findall(pattern, changed)], expected)
             return values
 
         x86_wall, arm_wall = minutes("FENCE_DEFAULT_LIMIT", [64, 99])
         _, arm_compile = minutes("host_compile_limit", [39, 70])
-        self.assertGreaterEqual(arm_compile * 3, 50 * 4)
+        # Cold ARM64 job 156920248064: "No cache found.", "host test compile took 2043s (status 0)".
+        # Job 157235715695 needed more than 2340s. Its 49m39s includes the helpers.
+        self.assertGreaterEqual(arm_compile * 60 * 3, 2043 * 4)  # 25% spare on the completed compile
+        self.assertGreater(arm_compile * 60, 2340)
+        watcher = int(field(JOBS["cancel-on-failure"], "timeout-minutes"))
         self.assertGreaterEqual(arm_wall, arm_compile + 15 + 11)  # helpers and start
         self.assertIn('FENCE_LIMIT="${MUSL_FENCE_LIMIT:-$FENCE_DEFAULT_LIMIT}"', script)
         self.assertNotIn(":-39m}", script)
@@ -1743,6 +1746,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertEqual((job_limit, step_limit), (["140"], ["100"]) if arm else (["90"], ["65"]))
                 self.assertLess(arm_wall if arm else x86_wall, int(step_limit[0]))
                 self.assertGreaterEqual(int(job_limit[0]), int(step_limit[0]) + 15)
+                self.assertGreaterEqual(watcher, int(job_limit[0]) + 70)  # retain the pre-change queue allowance
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),

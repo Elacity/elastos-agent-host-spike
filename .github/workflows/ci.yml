@@ -3129,8 +3129,8 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # A cold PR can wait for the first nightly cache save. Allow 70m
-        # for the host compile inside 99m, then 1m for session cleanup.
+        # A cold host compile exceeded 39m. Allow 70m inside the 99m
+        # script budget, then 1m for session cleanup before the step ends.
         timeout-minutes: 100
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
@@ -3237,7 +3237,8 @@ jobs:
   cancel-on-failure:
     name: cancel-on-failure
     runs-on: ubuntu-24.04
-    timeout-minutes: 160
+    # Keep 70m for dependencies and queueing above the 140m ARM64 job.
+    timeout-minutes: 210
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write

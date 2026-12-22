@@ -303,8 +303,8 @@ start_under='timeout --kill-after=20s "$0" "$@" || { s=$?; case "$s" in 124|137)
 FENCE_DEFAULT_LIMIT=64m
 host_compile_limit=39m
 if [[ "${1:-}" == aarch64-unknown-linux-musl ]]; then
-  # Even a 50m cold compile leaves 20m spare. The other 29m cover
-  # helper builds (11m observed), statistics and the bounded start.
+  # A cold compile exceeded 39m. The 70m cap leaves 25% spare through
+  # 52m30s. The other 29m cover helpers, statistics and the bounded start.
   FENCE_DEFAULT_LIMIT=99m
   host_compile_limit=70m
 fi
@@ -711,9 +711,11 @@ done
 # the command's whole session, so a wedged test cannot outlive this bound.
 log="$(mktemp)"
 stats=""
-trap 'rm -f "$log" "$stats"' EXIT
+stats_err=""
+trap 'rm -f "$log" "$stats" "$stats_err"' EXIT
 if [[ "${RUSTC_WRAPPER:-}" == sccache ]]; then
   stats="$(mktemp)" || stats=""
+  stats_err="$(mktemp)" || stats_err=""
 fi
 limit=180s
 status=0
@@ -740,14 +742,14 @@ status=0
   run_with_budget "$host_compile_limit" "host test compile for $target" \
     cargo test --locked -p elastos-server --lib "$@" --no-run || compile_status=$?
   elapsed=$((SECONDS - compile_started))
-  # Job-wide Rust rate, as in the final sccache report. A failed query
-  # cannot change the compile status or supply a partial reading.
+  # Keep query diagnostics out of the runner timeout parser and keep
+  # both streams on regular files so a child cannot hold the step open.
   rate=""
-  if [[ -n "$stats" ]] &&
-    run_with_budget 5s "Rust cache statistics" sccache --show-stats >"$stats" 2>/dev/null; then
+  if [[ -n "$stats" && -n "$stats_err" ]] &&
+    run_with_budget 5s "Rust cache statistics" sccache --show-stats >"$stats" 2>"$stats_err"; then
     rate="$(awk '/^Cache hits rate \(Rust\) +[0-9]+[.][0-9]+ +%$/ && $5 <= 100 {print $5 "%"; exit}' "$stats")"
   fi
-  echo "musl helper fence: host test compile took ${elapsed}s (status $compile_status) Rust cache hit rate ${rate:-unavailable}"
+  echo "musl helper fence: host test compile took ${elapsed}s (status $compile_status) job Rust cache hit rate ${rate:-unavailable}"
   if (( compile_status != 0 )); then
     exit "$compile_status"
   fi
@@ -756,6 +758,7 @@ status=0
     bash -c "$start_under" 600 \
     cargo test --locked -p elastos-server --lib "$@" -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
 ) >"$log" 2>&1 || status=$?
+if [[ -s "$stats_err" ]]; then cat "$stats_err" >&2 || true; fi
 # A regular file, not a pipe: a rustc or helper left behind by a killed cargo
 # cannot hold this step open after its deadline. Show what was written.
 cat "$log"
