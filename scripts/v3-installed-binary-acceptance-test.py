@@ -25,6 +25,15 @@ def install(case, program="elastos"):
 """
 CHECK = USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as proven:\n  '
 RAN = CHECK + 'install(c).run("version")\n  '
+# A stand-in for a Home that shows these apps, and one more after the owner has added it.
+LAUNCHER = RAN + """home, shown = c.homes[0], {shown}
+  def post(path, body):
+      if {added} == 200: shown.append(dict(target="app"))
+      return type("Reply", (), dict(status={added}))
+  home.port, home.post = 1, post
+  home.ok = lambda path, *_: dict(targets=shown) if path.endswith("summary") else dict(capsule_id="app-1")
+  assert home.open_from_launcher("app", "bafy") == "app-1"
+  """
 
 
 class TableTest(unittest.TestCase):
@@ -241,9 +250,16 @@ class TableTest(unittest.TestCase):
                              ([{"target": "app"}, {"target": "x", "id": "bafy"}], "FAIL"), ([{"target": "app"}], "PASS")):
             with self.subTest(shown):
                 self.assertEqual(self.one(
-                    RAN + f"home = c.homes[0]; home.port = 1\n  answers = {{'summary': {{'targets': {shown}}}, "
-                    "'launch': {'capsule_id': 'app-1'}}\n  home.ok = lambda path, *_: answers[path.split('/')[-1]]\n"
-                    "  assert home.open_from_launcher('app', 'bafy') == 'app-1'\n  proven('opened')\n")[0], state)
+                    LAUNCHER.format(shown=shown, added=404) + "proven('opened')\n")[0], state)
+        # Added by a request that no page sends, and then by one that a page does send.
+        for page, state in (("", "NOT CONNECTED"), ("fetch('/api/home/apps/install')", "PASS")):
+            with self.subTest(page):
+                self.assertEqual(self.one(LAUNCHER.format(shown=[], added=200) + f"""
+  (home.data / "capsules/home").mkdir(parents=True)
+  (home.data / "capsules/home/a.js").write_text({page!r})
+  if home.no_page(): raise NotConnected("no page")
+  proven("opened")
+""")[0], state)
 
     def test_a_hanging_test_is_no_result_and_leaves_nothing_running(self):
         state, private, _, _ = self.one(RAN + '''proven("fine")

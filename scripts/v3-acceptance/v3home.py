@@ -156,6 +156,9 @@ class Reply:
 
 
 class Home:
+    ADD_APP = "/api/home/apps/install"
+    added_by_request = False
+
     def __init__(self, folder, record=lambda digest, what: None):
         self.folder, self.record, self.digests = folder, record, {}
         self.data = folder / ("Library/Application Support/elastos" if sys.platform == "darwin"
@@ -484,15 +487,27 @@ class Home:
 
     def open_from_launcher(self, name, cid):
         """Open an installed app as a person does: find it among the apps Home shows, open that one. Its app id.
-        Check the screen afterwards: a name alone does not say which app was opened."""
-        shown = [entry for entry in self.ok("/api/apps/home/summary")["targets"]
-                 if entry["target"] == name or cid in json.dumps(entry)]
+        Check the screen afterwards: a name alone does not say which app was opened, and check no_page() at the end."""
+        def entries():
+            return [entry for entry in self.ok("/api/apps/home/summary")["targets"]
+                    if entry["target"] == name or cid in json.dumps(entry)]
+        shown = entries()
+        if not shown:  # the owner may have to add an installed app to Home first
+            answer = self.post(self.ADD_APP, {"cid": cid})
+            if answer.status == 200:
+                self.added_by_request, shown = True, entries()
         if not shown:
             raise NotConnected("the app is installed, but Home's launcher does not show it, so a person cannot open it")
         assert len(shown) == 1, f"Home's launcher shows the app {len(shown)} times"
         opened = self.ok("/api/apps/home/launch", {"target": shown[0]["target"], "query": {"home_origin": self.origin}})
         assert opened.get("capsule_id"), f"Home's launcher did not start the app: {one_line(opened)}"
         return opened["capsule_id"]
+
+    def no_page(self):
+        """Whether an app got into Home's launcher only by a request that none of Home's own pages sends."""
+        return self.added_by_request and not any(
+            self.ADD_APP in page.read_text(errors="replace") for page in (self.data / "capsules").rglob("*")
+            if page.suffix in (".js", ".mjs", ".html") and page.is_file())
 
     def frame(self, app, want=None, seconds=LIMIT):
         """The app's current screen, once `want` is in it."""
