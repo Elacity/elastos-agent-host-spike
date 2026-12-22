@@ -2935,7 +2935,7 @@ class ReleasePolicyTests(unittest.TestCase):
         sources = {path.name: path.read_text() for path in WORKFLOWS}
         self.assertEqual(
             set(sources),
-            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml"},
+            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "performance.yml", "release-package.yml"},
         )
         validate_no_indirect_cache_writers(sources)
         node = "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4\n        with:\n"
@@ -7602,7 +7602,6 @@ SOURCE_HOME_JOURNEY_SHARDS = {
     "prepare signed SmolLM2 fixture": "core",
     "installed Marketplace Get and Assistant reply": "core",
     "installed model Stop, switch and interrupted Get recovery": "core",
-    "installed Home stays inside its four performance limits": "core",
     "installed two-Home Community and direct messages": "two-home",
     "check out the released tag beside the candidate": "mixed-version",
     "install the released Runtime beside the candidate": "mixed-version",
@@ -7616,8 +7615,7 @@ MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
 ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
                      "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
-                     "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages",
-                     "installed Home stays inside its four performance limits"}
+                     "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
 SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
 QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")
 SHARD_EVENTS = [case[:4] for case in [*CASES, *NON_WRITER_CASES]]
