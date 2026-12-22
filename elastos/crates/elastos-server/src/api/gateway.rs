@@ -1271,7 +1271,8 @@ fn gateway_routes(
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let route = get(gateway_web_access::wallet_read).post(gateway_web_access::wallet_allow);
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let route = get(|| async { StatusCode::NOT_IMPLEMENTED });
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
+                .post(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
         .route("/api/apps/marketplace/web-access", {
@@ -1279,7 +1280,8 @@ fn gateway_routes(
             let route = get(gateway_web_access::marketplace_read)
                 .post(gateway_web_access::marketplace_allow);
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let route = get(|| async { StatusCode::NOT_IMPLEMENTED });
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
+                .post(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
         .route("/api/home/system/carrier-www", save_www.clone())

@@ -50,7 +50,7 @@ import { catalogCardControl, formatBadge } from "./src/market-card.js";
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
-import { createWebAccess } from "./web-access.js";
+import { createWebAccess, notAllowedText } from "./web-access.js";
 
 (function () {
   const params = new URLSearchParams(window.location.search);
@@ -66,8 +66,6 @@ import { createWebAccess } from "./web-access.js";
       homeToken = token;
     },
   });
-
-  const webAccess = createWebAccess({ getHomeToken: () => homeToken, parentOrigin: homeParentOrigin });
 
   const state = {
     // What Marketplace still needs from the owner's web access list, or null.
@@ -637,6 +635,7 @@ import { createWebAccess } from "./web-access.js";
       }),
       ...(state.sharedLoaded ? [loadSharedModels()] : []),
       loadPayTokens().then(render),
+      readWebAccess().then(render),
     ]);
   }
 
@@ -783,6 +782,8 @@ import { createWebAccess } from "./web-access.js";
       }
     }
   }
+
+  const webAccess = createWebAccess({ getHomeToken: () => homeToken, parentOrigin: homeParentOrigin });
 
   // A refused address and an outage look the same to a read that failed. Home
   // says which it is; when it cannot, the last answer stands.
@@ -1569,14 +1570,15 @@ import { createWebAccess } from "./web-access.js";
       }));
     }
     if (!parts.length) {
-      els.storeSections.innerHTML = emptyState(
+      els.storeSections.innerHTML = webAccessNotice() + emptyState(
         state.search ? "No results" : "No apps to show",
         state.search ? "Try a different search." : "Apps on this Home will appear here.",
         icons.search,
       );
+      bindAppActions(els.storeSections);
       return;
     }
-    els.storeSections.innerHTML = parts.join("");
+    els.storeSections.innerHTML = webAccessNotice() + parts.join("");
     bindAppActions(els.storeSections);
   }
 
@@ -1864,6 +1866,7 @@ import { createWebAccess } from "./web-access.js";
         state.search ? "Try a different search." : "Items listed on this Home appear here.",
         icons.media,
       );
+      bindAppActions(els.storeSections);
       return;
     }
     const sorted = sortExploreListings(listings);
@@ -4290,13 +4293,15 @@ import { createWebAccess } from "./web-access.js";
         if (action === "allow-web-access" && state.webAccess) {
           target.disabled = true;
           webAccess.allow(state.webAccess.hosts)
-            .then(() => Promise.all(state.mediaTab === "shops"
-              ? [loadShopsData()]
-              : [loadMediaData(), loadCatalogItems(), loadPayTokens()]))
+            .then(() => Promise.all(!state.protectedContent
+              ? [readWebAccess()]
+              : state.mediaTab === "shops"
+                ? [loadShopsData()]
+                : [loadMediaData(), loadCatalogItems(), loadPayTokens()]))
             .then(render)
-            .catch(() => {
+            .catch((error) => {
               target.disabled = false;
-              showToast("Nothing was changed. Confirm with an owner's passkey to allow this.", true);
+              showToast(notAllowedText(error), true);
             });
         }
         if (action === "retry-shops") {

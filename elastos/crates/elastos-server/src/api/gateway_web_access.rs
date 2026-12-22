@@ -170,7 +170,16 @@ fn save_notice(home: &FsPath, waiting_since: Option<u64>) -> anyhow::Result<()> 
     crate::auth::atomic_write(&home.join(NOTICE_FILE), &notice)
 }
 
-/// Runs once in the life of a Home, at the first start of a version that asks.
+/// Runs at each start of a Home that holds its own folder.
+pub(super) fn prepare(home: &FsPath) {
+    note_first_start(home);
+    // An older version saved the owner's list without the signed gateways.
+    if let Err(error) = crate::carrier_www::sign_allowed_gateways(home) {
+        tracing::warn!(%error, "the web gateway list was not updated");
+    }
+}
+
+/// Takes effect once in the life of a Home, when a version that asks starts.
 pub(super) fn note_first_start(home: &FsPath) {
     if home.join(NOTICE_FILE).symlink_metadata().is_ok() {
         return;

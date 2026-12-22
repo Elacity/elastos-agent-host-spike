@@ -206,6 +206,38 @@ fn replay_config(config: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLOW_CHOICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(test))]
+async fn slow_choice() {}
+
+/// Test seam: an armed choice is held up, so that others can overtake it.
+#[cfg(test)]
+async fn slow_choice() {
+    if SLOW_CHOICE.with(|slot| slot.replace(false)) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// The next `replace_now` is held up while it chooses the helper to stop.
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+pub(super) fn arm_slow_choice() {
+    SLOW_CHOICE.with(|slot| slot.set(true));
+}
+
 /// The next Init the helper accepts meets a restart before it is recorded.
 #[cfg(all(
     test,
@@ -531,6 +563,7 @@ impl ChainResolver {
         // started must not be killed by one who then skips the restart.
         let lock = self.restart.lock().await;
         let seen = self.generation();
+        slow_choice().await;
         let live = self.live();
         live.as_deref()
             .unwrap_or(host)
@@ -1207,18 +1240,17 @@ mod tests {
             assert_eq!(started.bridge.chain_resolver_restarts(), 1);
             let after = networks(&started.bridge).await.unwrap();
             assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
-            // Withdrawals that overlap at any point leave a helper that answers.
-            for wait in 0..12 {
-                let late = async {
-                    tokio::time::sleep(std::time::Duration::from_millis(wait * 15)).await;
-                    started.bridge.end_chain_requests().await
-                };
-                let (first, second) = tokio::join!(started.bridge.end_chain_requests(), late);
-                first.unwrap();
-                second.unwrap();
-                let after = networks(&started.bridge).await.unwrap();
-                assert_eq!(after["status"], "ok", "{wait}: {after}");
-            }
+            // One caller is held up while it chooses, and another withdraws
+            // meanwhile. The helper that is running afterwards must answer.
+            arm_slow_choice();
+            let (held_up, other) = tokio::join!(
+                started.bridge.end_chain_requests(),
+                started.bridge.end_chain_requests()
+            );
+            held_up.unwrap();
+            other.unwrap();
+            let after = networks(&started.bridge).await.unwrap();
+            assert_eq!(after["status"], "ok", "{after}");
             assert_eq!(started.bridge.chain_addresses(None).len(), 1);
             started.bridge.shutdown().await.unwrap();
         }

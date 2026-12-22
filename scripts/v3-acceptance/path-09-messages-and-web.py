@@ -136,7 +136,7 @@ def key_of(did):
 
 def web_home(case, allowed, other):
     """A new Home whose Base address is `allowed` and whose Bitcoin address is `other`."""
-    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet")))
+    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
     home = case.home("web").install()
     sources = home.data / "sources.json"
     trusted = json.loads(sources.read_text())
@@ -297,7 +297,8 @@ def web_access(case):
     if sys.platform == "darwin":  # System sets up an online model on macOS only
         hosted_model(home, home.models, other)
         hosted = " and an encrypted online model connection"
-    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; the owner saves the list in System, it survives a restart and "
+    updated_home_says_so_once(home)
+    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
             f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
 
@@ -387,6 +388,39 @@ def signed_gateways(home):
     home.start(env=home.addresses)
     sign_in(home)
     assert gateway_list(home)[1] == [GATEWAY], "the signed gateways did not survive a restart"
+    # A Home from before this list was signed has the owner's hosts and no such file.
+    home.stop()
+    file.unlink()
+    home.start(env=home.addresses)
+    sign_in(home)
+    assert gateway_list(home)[1] == [GATEWAY], "an updated Home lost a gateway that its owner already allowed"
+
+
+def updated_home_says_so_once(home):
+    """A Home from before owners were asked has an owner and no list. Its owner gets one notice, and can put it away."""
+    def notices():
+        reply = home.app("/api/apps/inbox/summary", token=home.open_app("inbox"))
+        assert reply.status == 200, f"the owner cannot read Inbox: {reply}"
+        return [entry["id"] for entry in reply.json["notifications"]["entries"] if entry["kind"] == "web_access_notice"]
+
+    assert not notices(), "a Home that was new with this version shows the notice for updated Homes"
+    home.stop()
+    for file in ("web-access-notice.json", "carrier/www-policy.json"):
+        (home.data / file).unlink()
+    home.start(env=home.addresses)
+    sign_in(home)
+    shown = notices()
+    assert len(shown) == 1, f"an updated Home does not tell its owner that apps wait for permission: {shown}"
+    for app, need in (("wallet", "balances"), ("marketplace", None)):
+        seen = home.app(f"/api/apps/{app}/web-access", token=home.open_app(app))
+        assert seen.status == 200 and seen.json["can_allow"], f"{app} cannot ask the owner of an updated Home: {seen}"
+        assert need is None or need in [row["purpose"] for row in seen.json["needs"]], f"{app} asks for nothing: {seen}"
+    put_away = home.app("/api/apps/inbox/actions", {"action_id": f"notification-dismiss:{shown[0]}"}, token=home.open_app("inbox"))
+    assert put_away.status == 200, f"the notice cannot be put away: {put_away}"
+    home.stop()
+    home.start(env=home.addresses)
+    sign_in(home)
+    assert not notices(), "the notice came back after the owner put it away"
 
 
 def hosted_model(home, allowed, other):

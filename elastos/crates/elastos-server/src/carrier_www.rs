@@ -242,15 +242,48 @@ pub(crate) fn allow_hosts_if(
     change_policy(home, add, approve)
 }
 
+fn open_folder(dir: &Path) -> anyhow::Result<File> {
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let folder = File::from(open(dir, flags, Mode::empty())?);
+    private(&folder)?;
+    Ok(folder)
+}
+
+fn policy_lock(home: &Path) -> &'static Mutex<()> {
+    static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
+    crate::auth_state_files::home_mutex(&LOCKS, home)
+}
+
+/// Signs the trusted gateways on hosts this policy allows, when any is missing.
+fn sign_gateways(home: &Path, folder: &File, policy: &Policy) -> anyhow::Result<()> {
+    use crate::carrier::web_gateway_policy as gateways;
+    if !policy.enabled {
+        return Ok(());
+    }
+    let hosts = policy.allowed_hosts.as_deref();
+    let allows = |host: &str| hosts.is_none_or(|list| list.iter().any(|h| h == host));
+    if let Some(bytes) = gateways::signed_with_trusted_gateways(home, allows)? {
+        replace_file(folder, gateways::FILE, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The same for the list the owner saved before. It allows no new host.
+pub(crate) fn sign_allowed_gateways(home: &Path) -> anyhow::Result<()> {
+    let _guard = policy_lock(home).lock().unwrap_or_else(|e| e.into_inner());
+    let dir = home.join("carrier");
+    let Some(policy) = read_policy(&dir)? else {
+        return Ok(());
+    };
+    sign_gateways(home, &open_folder(&dir)?, &policy)
+}
+
 fn change_policy(
     home: &Path,
     change: impl FnOnce(Option<Policy>) -> (bool, Option<Vec<String>>),
     approve: impl FnOnce() -> anyhow::Result<bool>,
 ) -> anyhow::Result<Option<Policy>> {
-    static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
-    let _guard = crate::auth_state_files::home_mutex(&LOCKS, home)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = policy_lock(home).lock().unwrap_or_else(|e| e.into_inner());
     let current = read_policy(&home.join("carrier")).ok().flatten();
     let (enabled, allowed_hosts) = change(current);
     let mut policy = Policy {
@@ -267,20 +300,11 @@ fn change_policy(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         other => other?,
     }
-    let flags = OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-    let folder = File::from(open(&dir, flags, Mode::empty())?);
-    private(&folder)?;
+    let folder = open_folder(&dir)?;
     // Name the gateways first: without the host permission below they stay
     // unused. A list this Home cannot read is left alone and stays refused.
-    if policy.enabled {
-        use crate::carrier::web_gateway_policy as gateways;
-        let hosts = policy.allowed_hosts.as_deref();
-        let allows = |host: &str| hosts.is_none_or(|list| list.iter().any(|h| h == host));
-        match gateways::signed_with_trusted_gateways(home, allows) {
-            Ok(Some(bytes)) => replace_file(&folder, gateways::FILE, &bytes)?,
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "the web gateway list was not updated"),
-        }
+    if let Err(error) = sign_gateways(home, &folder, &policy) {
+        tracing::warn!(%error, "the web gateway list was not updated");
     }
     replace_policy(&folder, &policy)?;
     signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));

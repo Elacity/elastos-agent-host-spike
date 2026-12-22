@@ -3,6 +3,21 @@
 export const WEB_ACCESS_REFUSED = "carrier_www_unavailable";
 const PATH = "/api/apps/wallet/web-access";
 
+const LIST_FULL = "The list of allowed addresses is full. Remove one in System > Models > Web access, then try again.";
+
+/// What to say when an address was not added.
+export function notAllowedText(error) {
+  return error?.message === LIST_FULL
+    ? LIST_FULL
+    : "Nothing was changed. Confirm with an owner's passkey to allow this.";
+}
+
+/// Throws unless Home saved the list. 409: it is already allowed.
+export function requireSaved(response) {
+  if (response.status === 400) throw new Error(LIST_FULL);
+  if (!response.ok && response.status !== 409) throw new Error("not saved");
+}
+
 export function joinNames(names) {
   const unique = [...new Set(names)];
   return unique.length < 2
@@ -69,10 +84,10 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ hosts, step_up_token: stepUpToken }),
       });
-      if (!response.ok && response.status !== 409) throw new Error("not saved");
+      requireSaved(response);
       await refresh();
-    } catch (_) {
-      showStatus("Nothing was changed. Confirm with an owner's passkey to allow this.", "error");
+    } catch (error) {
+      showStatus(notAllowedText(error), "error");
     } finally {
       button.disabled = false;
     }

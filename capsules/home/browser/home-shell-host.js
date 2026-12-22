@@ -2278,6 +2278,7 @@ window.addEventListener("message", (event) => {
     const hosts = operation === WEB_ACCESS_OPERATION ? requestedHosts(context.targetId, request) : [];
     if (!hosts) {
       console.warn("home ignored an unreadable web access request", context.targetId);
+      reply({ error: "Web access was not allowed." });
       return;
     }
     const agreed = hosts.length

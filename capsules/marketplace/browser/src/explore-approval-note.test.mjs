@@ -25,6 +25,16 @@ test("empty Explore carries the market approval note", () => {
   assert.match(emptyShelfBranch(), /marketNotice\(\)/, "the empty shelf must say the market needs approval");
 });
 
+test("a note with a button on an empty page has a button that works", () => {
+  assert.match(emptyShelfBranch(), /bindAppActions\(els\.storeSections\)/, "Allow on the empty shelf must be bound");
+  // The first page of Marketplace asks too: Media is hidden on many Homes.
+  const source = readFileSync(PAGE, "utf8");
+  const start = source.indexOf("function renderDiscoverSections()");
+  const body = source.slice(start, source.indexOf("\n  }\n", start));
+  assert.equal(body.match(/webAccessNotice\(\)/g).length, 2);
+  assert.equal(body.match(/bindAppActions\(els\.storeSections\)/g).length, 2);
+});
+
 test("the approval note is said only when the market needs approval", () => {
   const source = readFileSync(PAGE, "utf8");
   const start = source.indexOf("function marketNotice()");

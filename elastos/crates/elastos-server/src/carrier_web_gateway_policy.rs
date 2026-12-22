@@ -498,6 +498,19 @@ pub(super) mod tests {
         let signed = std::fs::read(&file)?;
         set_policy(home, true, None)?;
         assert_eq!(std::fs::read(&file)?, signed, "nothing new to sign");
+        // An older version saved the owner's list and signed no gateway. The
+        // next start signs those the list already allows, and no other.
+        use crate::carrier_www::sign_allowed_gateways;
+        set_policy(home, true, Some(vec!["one.example".into()]))?;
+        std::fs::remove_file(&file)?;
+        sign_allowed_gateways(home)?;
+        assert_eq!(hosts()?, ["one.example"]);
+        set_policy(home, false, None)?;
+        std::fs::remove_file(&file)?;
+        sign_allowed_gateways(home)?;
+        assert!(!file.exists(), "access is off");
+        set_policy(home, true, None)?;
+        std::fs::write(&file, &signed)?;
         // The same address with its default port written out is not another one.
         let sources = |gateways: Vec<String>, publisher: &iroh::PublicKey| -> Result<()> {
             let mut sources = crate::sources::TrustedSourcesConfig::empty();

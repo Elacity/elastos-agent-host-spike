@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { webAccessRequest as wallet } from "../capsules/wallet/browser/wallet-web-access.js";
+import { webAccessRequest as wallet, notAllowedText as walletText, requireSaved as walletSaved } from "../capsules/wallet/browser/wallet-web-access.js";
 import { createWalletStateLoader } from "../capsules/wallet/browser/wallet-state.js";
 import { confirmWebAccess, requestedHosts } from "../capsules/home/browser/web-access-confirm.js";
-import { webAccessRequest as market } from "../capsules/marketplace/browser/web-access.js";
+import { webAccessRequest as market, notAllowedText as marketText, requireSaved as marketSaved } from "../capsules/marketplace/browser/web-access.js";
 
 const needs = [
   { host: "base.example", purpose: "balances", network: "base-mainnet" },
@@ -103,4 +103,17 @@ test("Home shows the exact list before the passkey, and only a yes goes on", asy
   assert.equal(await press("allow"), true);
   assert.equal(await press("cancel"), false);
   assert.equal(await press(null), false);
+});
+
+test("a full list is named, instead of asking for the passkey again", () => {
+  for (const [say, saved] of [[walletText, walletSaved], [marketText, marketSaved]]) {
+    const answer = (status) => {
+      try { saved({ status, ok: status < 300 }); return ""; } catch (error) { return say(error); }
+    };
+    assert.equal(answer(204), "");
+    assert.equal(answer(409), "", "it is already allowed");
+    assert.match(answer(400), /list of allowed addresses is full\. Remove one in System > Models > Web access/);
+    assert.match(answer(403), /^Nothing was changed/);
+    assert.doesNotMatch(answer(400), /passkey/);
+  }
 });

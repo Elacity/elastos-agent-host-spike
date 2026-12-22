@@ -170,6 +170,8 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         if let Err(error) = super::gateway_agents::confirm_stopping_rows(&data_dir).await {
             eprintln!("[gateway] stopping confirm skipped: {error:#}");
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        super::gateway_web_access::prepare(&data_dir);
     }
     let home_url = format!("{gateway_api_url}/home/");
     #[cfg(unix)]
@@ -249,8 +251,6 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         on_ready(&home_url);
     }
     let update_notice = super::gateway_update_notice::start(data_dir.clone());
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    super::gateway_web_access::note_first_start(&data_dir);
     let connections = axum_server::Handle::new();
     let server = axum_server::Server::<SocketAddr>::from_listener(listener)
         .handle(connections.clone())

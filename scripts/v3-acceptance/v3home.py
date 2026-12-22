@@ -24,6 +24,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+if not __debug__:
+    raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
+
 ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # the tree under test
 LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wrong: running out is NO RESULT
 PAGES = ("home", "home-gui", "system", "inbox")
@@ -70,25 +73,41 @@ class Case:
     """Collects one result for each check of a path and prints the lines the runner reads."""
 
     def __init__(self, *checks):
-        self.open, self.homes = list(checks), []
+        self.open, self.homes, self.current, self.rows = list(checks), [], None, {}
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit("the runner stopped this test"))  # homes still stop
 
     def say(self, check, state, reason):
+        if check in self.rows:  # a second block may not hide what the first one found, nor the other way round
+            state, reason = "NO RESULT", f"the test gave two results: {self.rows[check]} and {(state, reason)}"
+        self.rows[check] = (state, one_line(reason))
         if check in self.open:
             self.open.remove(check)
-            print(f"RESULT\t{check}\t{state}\t{one_line(reason)}", flush=True)
+
+    def used(self, digest, what):
+        """Record that an installed program did something, and which one. Without this a PASS does not count."""
+        with (Path(os.environ["V3_WORK"]) / "program-used").open("a") as log:
+            log.write(f"{self.current or '-'}\t{digest}\t{one_line(what, 80)}\n")
 
     @contextlib.contextmanager
     def check(self, check):
-        """One check. FAIL means the product did the wrong thing, so only a failed `assert` says it."""
+        """One check. FAIL means the product did the wrong thing, so only a failed `assert` says it.
+
+        proven() only notes the proof: the PASS is given when the whole check has ended without an error."""
+        proofs, self.current = [], check
         try:
-            yield lambda reason: self.say(check, "PASS", reason)
-            self.say(check, "NO RESULT", "the test ended without proving anything")
+            yield proofs.append
+            if len(proofs) == 1:
+                self.say(check, "PASS", proofs[0])
+            else:
+                self.say(check, "NO RESULT", "the test proved nothing" if not proofs else "the test gave two proofs")
         except NotConnected as why:
             self.say(check, "NOT CONNECTED", why)
         except AssertionError as wrong:
             self.say(check, "FAIL", wrong)
         except Exception as error:  # noqa: BLE001 - a broken test or a wait that ran out still gets its row
             self.say(check, "NO RESULT", f"{type(error).__name__}: {error}")
+        finally:
+            self.current = None
 
     def __enter__(self):
         return self
@@ -96,14 +115,18 @@ class Case:
     def __exit__(self, kind, error, _trace):
         for home in self.homes:
             home.stop()
+        # An error outside the checks, such as a last look at the end, takes every PASS of this file back.
         state = "FAIL" if kind and issubclass(kind, AssertionError) else "NO RESULT"
+        why = f"the test stopped outside a check: {kind.__name__}: {error}" if kind else "the test said nothing"
         for check in list(self.open):
-            self.say(check, state, f"the test stopped before this check: {kind.__name__}: {error}" if kind
-                     else "the test said nothing about this check")
+            self.say(check, state, why)
+        for check, (found, reason) in self.rows.items():
+            found, reason = (state, one_line(why)) if kind and found == "PASS" else (found, reason)
+            print(f"RESULT\t{check}\t{found}\t{reason}", flush=True)
         return kind is None or issubclass(kind, Exception)
 
     def home(self, name="home"):
-        home = Home(Path(os.environ["V3_WORK"]) / name)
+        home = Home(Path(os.environ["V3_WORK"]) / name, self.used)
         self.homes.append(home)
         return home
 
@@ -133,12 +156,15 @@ class Reply:
 
 
 class Home:
-    def __init__(self, folder):
-        self.folder = folder
+    ADD_APP = "/api/home/apps/install"
+    added_by_request = False
+
+    def __init__(self, folder, record=lambda digest, what: None):
+        self.folder, self.record, self.digests = folder, record, {}
         self.data = folder / ("Library/Application Support/elastos" if sys.platform == "darwin"
                               else ".local/share/elastos")
         self.elastos = self.data / "bin/elastos"
-        self.process = self.port = self.passkey = None
+        self.process = self.port = self.passkey = self.running = None
         self.token = self.system_token = ""
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted = [], [], set()
@@ -222,12 +248,27 @@ class Home:
         script("holder-canary-fixture").sign_install(
             self.folder, self.data, self.elastos, lambda _home: self.env, freeze_installed=True, bundle_cid_bin=helper)
 
+    def installed(self):
+        facts = self.elastos.stat()
+        key = (facts.st_ino, facts.st_size, facts.st_mtime_ns)
+        if key not in self.digests:
+            self.digests[key] = sha(self.elastos)
+        return self.digests[key]
+
     # -- commands ---------------------------------------------------------------------------------
     def command(self, *args, stdin=b"", timeout=LIMIT, cwd=None):
         """Run the installed `elastos`: (exit code, output, errors)."""
+        program = self.installed()
         done = subprocess.run([str(self.elastos), *map(str, args)], input=stdin, capture_output=True,
                               env=self.env, cwd=cwd or self.folder, timeout=timeout)
-        return done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+        out, err = done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+        self.record(program, f"command {' '.join(map(str, args[:2]))}")
+        # A crash is never an answer, least of all a correct refusal.
+        name = f"`elastos {' '.join(map(str, args[:2]))}`"
+        if done.returncode == -signal.SIGKILL:
+            raise NoResult(f"{name} was killed from outside, as a machine short of memory does")
+        assert done.returncode >= 0 and "panicked at" not in err, f"{name} crashed: {said(err)}"
+        return done.returncode, out, err
 
     def run(self, *args, **options):
         code, out, err = self.command(*args, **options)
@@ -251,10 +292,13 @@ class Home:
             self.port = probe.getsockname()[1]
         self.log = self.folder / "home.log"
         arguments = arguments or ("gateway", "--addr", f"127.0.0.1:{self.port}")
+        self.running = self.installed()  # an update may replace the file while this program goes on running
         with self.log.open("ab") as log:
             self.process = subprocess.Popen([str(self.elastos), *map(str, arguments)], stdout=log, stderr=log,
                                             env=dict(self.env, **(env or {})), cwd=self.folder,
                                             start_new_session=True)
+        with (Path(os.environ["V3_WORK"]) / "sessions").open("a") as sessions:  # what the runner must stop
+            sessions.write(f"{self.process.pid}\n")
         deadline = time.monotonic() + LIMIT
         while time.monotonic() < deadline:
             assert self.process.poll() is None, f"Home stopped while starting: {self.last_log()}"
@@ -320,7 +364,9 @@ class Home:
             assert not self.process or self.process.poll() is None, f"Home stopped: {self.last_log()}"
             raise
         with answer:
-            return Reply(answer.status, answer.read(), answer.headers)
+            reply = Reply(answer.status, answer.read(), answer.headers)
+        self.record(self.running, f"request {path.split('?')[0]}")
+        return reply
 
     def get(self, path, **options):
         return self.send(path, **options)
@@ -370,10 +416,16 @@ class Home:
             "response": self.passkey.sign(begin["options"]["publicKey"], self.origin)})["step_up_token"]
 
     # -- apps -------------------------------------------------------------------------------------
-    def new_app(self, name="notes-demo"):
-        """`elastos capsule init` and `capsule build`: (project folder, bundle folder)."""
+    def new_app(self, name="notes-demo", title=None):
+        """`elastos capsule init` and `capsule build`: (project folder, bundle folder). With a `title` of its own
+        the app's screen shows which app is running."""
         self.run("capsule", "init", name)
         project = self.folder / name
+        if title:
+            code = (project / "src/lib.rs").read_text()
+            if code.count('"Starter"') != 1:
+                raise NoResult("the new app's title is not where this test looks for it")
+            (project / "src/lib.rs").write_text(code.replace('"Starter"', json.dumps(title)))
         self.build_app(project)
         return project, project / "dist/bundle"
 
@@ -406,7 +458,8 @@ class Home:
         return True, found.group(1) if found else one_line(out)
 
     def install_app(self, bundle, name="notes-demo"):
-        """Sign, approve the publisher, install: (accepted, cid or the refusal)."""
+        """Sign, approve the publisher, install: (accepted, cid or the refusal). A refusal can come from any of
+        these steps; to prove one particular refusal use refused()."""
         out = bundle.parent / "bundle.sig.json"
         with contextlib.suppress(FileNotFoundError):
             out.unlink()
@@ -418,8 +471,43 @@ class Home:
             self.trust_publisher(signed, name)
         return self.stage(bundle, out)
 
+    def refused(self, bundle, signature, *codes, at_launch=False):
+        """Prove that Home itself refuses this app, for one of these reasons (its refusal codes)."""
+        accepted, why = self.stage(bundle, signature)
+        if accepted and at_launch:  # some conditions are only checked when the app starts
+            answer = self.launch(why)
+            accepted, why = answer.status == 200, str(answer)
+        assert not accepted, f"an app that must be refused ({' or '.join(codes)}) was let in"
+        found = re.findall(r"\bbundle_[a-z_]+\b", why)
+        assert set(found) & set(codes), f"refused, but not for {' or '.join(codes)}: {why}"
+
     def launch(self, cid):
+        """Start an app by its content ID, as a developer does. A person opens it with open_from_launcher()."""
         return self.post("/api/apps/home/launch/resident", {"cid": cid})
+
+    def open_from_launcher(self, name, cid):
+        """Open an installed app as a person does: find it among the apps Home shows, open that one. Its app id.
+        Check the screen afterwards: a name alone does not say which app was opened, and check no_page() at the end."""
+        def entries():
+            return [entry for entry in self.ok("/api/apps/home/summary")["targets"]
+                    if entry["target"] == name or cid in json.dumps(entry)]
+        shown = entries()
+        if not shown:  # the owner may have to add an installed app to Home first
+            answer = self.post(self.ADD_APP, {"cid": cid})
+            if answer.status == 200:
+                self.added_by_request, shown = True, entries()
+        if not shown:
+            raise NotConnected("the app is installed, but Home's launcher does not show it, so a person cannot open it")
+        assert len(shown) == 1, f"Home's launcher shows the app {len(shown)} times"
+        opened = self.ok("/api/apps/home/launch", {"target": shown[0]["target"], "query": {"home_origin": self.origin}})
+        assert opened.get("capsule_id"), f"Home's launcher did not start the app: {one_line(opened)}"
+        return opened["capsule_id"]
+
+    def no_page(self):
+        """Whether an app got into Home's launcher only by a request that none of Home's own pages sends."""
+        return self.added_by_request and not any(
+            self.ADD_APP in page.read_text(errors="replace") for page in (self.data / "capsules").rglob("*")
+            if page.suffix in (".js", ".mjs", ".html") and page.is_file())
 
     def frame(self, app, want=None, seconds=LIMIT):
         """The app's current screen, once `want` is in it."""

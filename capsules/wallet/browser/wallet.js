@@ -857,7 +857,7 @@ function renderHero(accounts) {
   const missingPrices = accounts.filter((account) => account.balanceAvailable && account.amount > 0 && !account.priceAvailable).length;
   const unchecked = currentBalanceRows.length > 0 && accounts.some((account) => account.balanceIncomplete);
   if (unchecked) {
-    balanceStateNode.textContent = accounts.some((account) => account.balanceAvailable)
+    balanceStateNode.textContent = currentBalanceRows.some((row) => row.available)
       ? "Some balances could not be checked. The total is incomplete."
       : "Balances could not be checked.";
   } else if (missingPrices > 0) {
