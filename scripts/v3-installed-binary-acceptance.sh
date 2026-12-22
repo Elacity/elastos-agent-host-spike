@@ -44,7 +44,13 @@ if [[ -z "$bin" ]]; then
   # What git says before the build. run.py compares it with what git says before and after the tests.
   V3_COMMIT="$(V3_BUILT=1 V3_TREE="$tree" python3 "$root/scripts/v3-acceptance/run.py" --source)"
   export V3_COMMIT
-  build() { (cd "$tree/$1" && CARGO_TARGET_DIR="$target" cargo build --locked --release "${@:2}"); }
+  # The programs of this build only: the files Cargo names itself, in a folder that starts empty.
+  mkdir -p "$target"
+  bin="$(mktemp -d "$target/v3-programs-XXXXXX")"
+  build() {
+    (cd "$tree/$1" && CARGO_TARGET_DIR="$target" cargo build --locked --release \
+      --message-format=json-render-diagnostics "${@:2}") | python3 "$root/scripts/v3-acceptance/run.py" --collect "$bin"
+  }
   build elastos -p elastos-bundle-identity --bin bundle-cid
   # The shipped program with its default features, then every helper components.json gives a Home.
   build elastos -p elastos-server --bin elastos
@@ -54,7 +60,7 @@ for name, entry in json.load(open(sys.argv[1]))["external"].items():
     if entry.get("provider_runtime"): print(name)' "$tree/components.json"); do
     if [[ -f "$tree/capsules/$provider/Cargo.toml" ]]; then build "capsules/$provider"; fi
   done
-  bin="$target/release" built=1
+  built=1
 fi
 [[ -x "$bin/bundle-cid" ]] || { echo "bundle-cid is missing in $bin; build it with -p elastos-bundle-identity" >&2; exit 2; }
 [[ -x "$bin/elastos" ]] || { echo "elastos is missing in $bin" >&2; exit 2; }

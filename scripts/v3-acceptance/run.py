@@ -126,7 +126,10 @@ def run_path(number, files, work, expected=None):
     if len(files) != 1:
         why = "no acceptance test is plugged in for this path" if not files else "more than one test file for this path"
         return {check: ("NOT CONNECTED" if not files else "NO RESULT", why) for check in checks}
-    command = [sys.executable, str(files[0])]
+    # Always with the v3home.py beside this runner, also when a branch has an older copy beside its own test.
+    command = [sys.executable, "-c", "import runpy, sys; here, own, test = sys.argv[1:]; sys.path[:1] = [here]; "
+               "import v3home; sys.path[:1] = [own]; sys.argv = [test]; runpy.run_path(test, run_name='__main__')",
+               str(HERE), str(files[0].parent), str(files[0])]
     # PYTHONOPTIMIZE would remove every assertion and leave the PASS, so no Python setting is passed on.
     env = {name: value for name, value in os.environ.items() if not name.startswith(("PYTHON", "GIT_"))}
     env.update(V3_WORK=str(work), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(HERE))
@@ -211,7 +214,29 @@ def source(tree):
     return commit
 
 
+def collect(folder):
+    """Put the programs that Cargo says it just built into this folder, under their own names, and nothing else.
+    Cargo's words come on standard input, so a file that an older build left somewhere is never taken for a new one."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for line in sys.stdin:
+        built = json.loads(line) if line.startswith("{") else {}
+        if built.get("reason") == "compiler-artifact" and built.get("executable"):
+            place = folder / built["target"]["name"]
+            place.unlink(missing_ok=True)
+            os.link(built["executable"], place)
+
+
+def drop(folder):
+    """Remove the links that collect() made, and their folder. Never anything else, and nothing below it."""
+    if os.environ.get("V3_BUILT") == "1" and folder.name.startswith("v3-programs-") and not folder.is_symlink():
+        for link in folder.iterdir():
+            link.unlink()
+        folder.rmdir()
+
+
 def main():
+    if sys.argv[1:2] == ["--collect"]:
+        return collect(Path(sys.argv[2]))
     if sys.argv[1:] == ["--source"]:  # asked before the build
         print(source(Path(os.environ.get("V3_TREE") or ROOT)))
         return 0
@@ -243,7 +268,9 @@ def main():
         began = time.monotonic()
         work = Path(tempfile.mkdtemp(prefix=f"p{number}-", dir=base))
         files, whose = test_files(number, options.tests, tree)
-        asked = digest(files[0]) if len(files) == 1 else None
+        one = len(files) == 1
+        asked = {"test_file": f"scripts/v3-acceptance/{files[0].name}" if one else None,
+                 "test_sha256": digest(files[0]) if one else None}
         found = run_path(number, files, work, expected)
         if options.private and (work / "test.log").is_file():
             private.append(f"--- path {number} log, last lines\n" + "\n".join(
@@ -253,7 +280,7 @@ def main():
             state, reason = found[check]
             private.insert(sum(row["path"] in chosen for row in rows), f"{check:<10} {state:<14} {reason}")
             rows.append(dict(check=check, path=number, title=title, state=state, ran=bool(files), test=whose,
-                             test_sha256=asked, reason=NEUTRAL.get(state, reason)))
+                             reason=NEUTRAL.get(state, reason), **asked))
         print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
               ", ".join(f"{check} {found[check][0]}" for check in checks), file=sys.stderr, flush=True)
     if os.environ.get("V3_BUILT") == "1" and not commit == source(tree) == os.environ.get("V3_COMMIT"):
@@ -265,6 +292,7 @@ def main():
             if row["state"] == "PASS":
                 row.update(state="NO RESULT", reason=NEUTRAL["NO RESULT"])
         private.insert(0, "the built program changed while the tests ran, so no PASS counts")
+    drop(program.parent)
     ran = [row for row in rows if row["ran"]]
     count = {state: sum(row["state"] == state for row in ran) for state in STATES}
     result = {"schema": SCHEMA, "harness": harness(), "commit": commit,

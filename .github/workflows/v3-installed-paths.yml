@@ -8,8 +8,10 @@ name: v3 checks in the installed program
 # for the same commit: scripts/v3-acceptance/combine.py puts both together.
 #
 # It reports and blocks nothing: it is not a required check and no pull request
-# waits for it. When every path is connected, add --require-all below and move
-# the job into ci.yml's required list.
+# waits for it, so a change of the product alone does not start it before it is
+# on the branch above. The next step, once the core has landed: run it for every
+# product change on Linux x86-64, Linux ARM64 and macOS ARM64, put the results
+# together with combine.py --require-all, and make that a required check.
 on:
   push:
     branches: [spike/agent-host]

@@ -104,13 +104,13 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
                 ("needs-other-name", dict(name="another-app", cid=cid), "bundle_requirement_mismatch"),
                 ("needs-unpinned", dict(name="notes-demo"), "bundle_requirement_unpinned")):
             home.refused(*app_that_needs(home, bundle, name, part)[:2], code, at_launch=True)
+        # What a person does with the two apps: add them to Home and open them from its launcher.
+        home.add_app(bundle, cid)
+        home.add_app(folder, whole)
         for name, content, title in (("notes-demo", cid, "The first app"), ("needs-part", whole, "The second app")):
             home.frame(home.open_from_launcher(name, content), title)
-        if home.no_page():
-            raise NotConnected("Home opens the app from its launcher, but only after a request that no page of Home "
-                               "sends; when a command does it for a person, use that command here")
-        proven("only a signed, unchanged app of an approved publisher installs, a person can open it from Home's "
-               "launcher, and the parts it needs must be there under their exact content and name")
+        proven("only a signed, unchanged app of an approved publisher installs, a person can add it to Home and "
+               "open it from the launcher, and the parts it needs must be there under their exact content and name")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")

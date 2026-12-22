@@ -27,7 +27,8 @@ may only shrink: a listed case that is fixed must be removed, and `--base REF` r
 Limits, on purpose. The graph is read by name, not by the compiler, so CONNECTED means "no proof that it is
 cut off" and never that a check works. It cannot know the type of x in `x.lock()`, follow a value, or decide
 a condition such as `cfg!(test) && ready`; a function that is only named (`let _f: fn() = idle;`) can look
-called; and it does not see a call that exists and never runs. Answering those needs the compiler or a trace
+called; and it does not see a call that exists and never runs, such as one in the `else` of
+`if !cfg!(test)`. Answering those needs the compiler or a trace
 of the running program. It finds what was forgotten, not what was hidden on purpose: a change of the config
 or of the allow-list is for the reviewer to read. Only scripts/v3-installed-binary-acceptance.sh, passed on
 macOS and Linux, closes a check.
