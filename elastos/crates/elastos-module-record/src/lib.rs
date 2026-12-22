@@ -793,7 +793,8 @@ fn check_shape(raw: &OwnedRecord) -> Result<CheckedRecord, ModuleRecordError> {
     })
 }
 
-fn check_name(name: &str) -> Result<(), ModuleRecordError> {
+/// Whether a record can hold this name for a module or one of its parts.
+pub fn check_name(name: &str) -> Result<(), ModuleRecordError> {
     let letters = name
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_' || byte == b'-');
