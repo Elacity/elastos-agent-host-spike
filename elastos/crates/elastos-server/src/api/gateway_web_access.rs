@@ -113,7 +113,7 @@ async fn read(state: GatewayState, headers: HeaderMap, app: &str) -> Response {
 /// also when somebody else allowed some of them in the meantime.
 async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow) -> Response {
     let home = &state.data_dir;
-    let launch = || {
+    let owner_page = || {
         require_home_launch_token_binding(home, &headers, &[app])
             .ok()
             .filter(|launch| is_owner(home, &launch.context))
@@ -122,12 +122,12 @@ async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow)
     let named =
         |host: &String| needs.iter().any(|need| need.host == *host) || allows_host(home, host);
     // One answer for every refusal: a page learns nothing about the list.
-    if launch().is_none() || allow.hosts.is_empty() || !allow.hosts.iter().all(named) {
+    if owner_page().is_none() || allow.hosts.is_empty() || !allow.hosts.iter().all(named) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let intent = serde_json::json!({"hosts": allow.hosts});
     let saved = allow_hosts_if(home, allow.hosts.clone(), || {
-        let Some(launch) = launch() else {
+        let Some(launch) = owner_page() else {
             return Ok(false);
         };
         let proof = &allow.step_up_token;

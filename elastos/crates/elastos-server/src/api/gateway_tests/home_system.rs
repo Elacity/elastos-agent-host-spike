@@ -21494,10 +21494,8 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     // Access is off with an older list. Allowing one host brings none of it back.
     set_policy(home, false, Some(vec!["older.example".into()]))?;
     let (sent, again) = allow(WALLET, "wallet", &owner_wallet, PRICES).await;
-    assert_eq!(
-        (sent, again),
-        (StatusCode::NO_CONTENT, StatusCode::CONFLICT)
-    );
+    // The second press repeats a used passkey approval.
+    assert_eq!((sent, again), (StatusCode::OK, StatusCode::FORBIDDEN));
     let policy = get_policy(home)?;
     assert!(policy.enabled && allows_host(home, PRICES));
     assert_eq!(policy.allowed_hosts, Some(vec![PRICES.into()]));
