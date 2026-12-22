@@ -5363,49 +5363,68 @@ async fn the_named_command_finishes_every_interrupted_update() {
 }
 
 /// The command's own failure says how to go on, also before Home was ever opened:
-/// then no controller has left a receipt that names the program.
+/// then no controller has left a receipt that names the program. A receipt can
+/// also name the place where Home was before its owner moved the installation.
 #[tokio::test]
-async fn a_failed_update_command_says_how_to_go_on_before_home_was_ever_opened() {
+async fn a_failed_update_command_says_how_to_go_on_without_a_fitting_receipt() {
     use crate::install_transaction::{JournalFault::NotSaved, JOURNAL_FAULTS};
     let heavy = crate::test_support::enter_heavy_test().await;
-    let RestartScenario {
-        fixture,
-        mut owner,
-        request,
-        fetch,
-        ..
-    } = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
-    owner.controller.stop_child().await.unwrap();
-    fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
-    fs::remove_file(fixture.directory.join(RECEIPT)).unwrap();
-    JOURNAL_FAULTS.with(|slot| {
-        *slot.borrow_mut() = vec![("committed", 0, NotSaved), ("recovering", 0, NotSaved)]
-    });
-    let error = crate::update::run_update_for_data_dir(
-        &fixture.data,
-        &fetch,
-        None,
-        false,
-        Some(request.head_cid.clone()),
-        "0.7.0",
-        true,
-        false,
-        false,
-    )
-    .await
-    .unwrap_err();
-    JOURNAL_FAULTS.with(|slot| slot.borrow_mut().clear());
-    let sentence = recovery_instruction(&fixture.binary).unwrap();
-    assert!(
-        sentence.contains("Run `elastos update` again."),
-        "{sentence}"
-    );
-    let terminal = format!("{error:?}");
-    assert!(terminal.starts_with(&sentence), "{terminal}");
-    follow_instruction(&fixture, &fetch, &request.head_cid, &sentence)
+    for moved in [false, true] {
+        let RestartScenario {
+            fixture,
+            mut owner,
+            request,
+            fetch,
+            ..
+        } = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+        owner.controller.stop_child().await.unwrap();
+        fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
+        let binary = if moved {
+            let binary = fixture.data.join("moved-bin/installed-runtime");
+            fs::create_dir(binary.parent().unwrap()).unwrap();
+            fs::set_permissions(binary.parent().unwrap(), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            fs::copy(&fixture.binary, &binary).unwrap();
+            let mut sources = load_trusted_sources(&fixture.data).unwrap();
+            sources.sources[0].install_path = binary.to_str().unwrap().into();
+            crate::sources::save_trusted_sources(&fixture.data, &sources).unwrap();
+            binary
+        } else {
+            fs::remove_file(fixture.directory.join(RECEIPT)).unwrap();
+            fixture.binary.clone()
+        };
+        let retained = moved.then(|| fixture.binary.clone());
+        assert_eq!(installed_writer_binary(&fixture.data).unwrap(), retained);
+        JOURNAL_FAULTS.with(|slot| {
+            *slot.borrow_mut() = vec![("committed", 0, NotSaved), ("recovering", 0, NotSaved)]
+        });
+        let error = crate::update::run_update_for_data_dir(
+            &fixture.data,
+            &fetch,
+            None,
+            false,
+            Some(request.head_cid.clone()),
+            "0.7.0",
+            true,
+            false,
+            false,
+        )
         .await
-        .unwrap();
-    assert_no_recovery_files(&fixture);
+        .unwrap_err();
+        JOURNAL_FAULTS.with(|slot| slot.borrow_mut().clear());
+        let sentence = recovery_instruction(&binary).unwrap();
+        assert!(
+            sentence.contains("Run `elastos update` again."),
+            "{sentence}"
+        );
+        let terminal = format!("{error:?}");
+        assert!(terminal.starts_with(&sentence), "{terminal}");
+        follow_instruction(&fixture, &fetch, &request.head_cid, &sentence)
+            .await
+            .unwrap();
+        assert_eq!(recovery_instruction(&binary), None);
+        assert_no_recovery_files(&fixture);
+    }
 }
 
 /// The new Home ended after its release was decided, and no write is saved any
