@@ -53,15 +53,25 @@ def load():
     return round(os.getloadavg()[0], 1)
 
 
-def judge(measured, limit):
+def processor():
+    """GitHub hands out faster and slower machines under one name."""
+    if sys.platform == "darwin":
+        return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+    facts = dict(line.split(":", 1) for line in Path("/proc/cpuinfo").read_text().splitlines() if ":" in line)
+    facts = {name.strip(): value.strip() for name, value in facts.items()}
+    return facts.get("model name") or "ARM part " + facts.get("CPU part", "unknown")
+
+
+def judge(measured, limit, broken=()):
     """Each limit's verdict. The worst reading counts, except for time, where
-    one slow round on a shared machine says nothing: there the median counts."""
+    one slow round on a shared machine says nothing: there the median counts.
+    Idle memory of a Home that was not whole is too low to hold."""
     rows = {}
     for name, ceiling in limit.items():
         values = measured.get(name) or []
         counted = None if not values else statistics.median(values) if name == "open" else max(values)
         rows[name] = {"values": values, "counted": counted, "limit": ceiling,
-                      "holds": counted is not None and 0 < counted <= ceiling}
+                      "holds": counted is not None and 0 < counted <= ceiling and not (broken and name == "idle")}
     return rows
 
 
@@ -250,25 +260,29 @@ def main():
         helpers = [helper_alone(args.helper.resolve(), data / "capsules/documents/documents.component.wasm")
                    for _ in range(args.rounds)]
     helper_loads = [row["load"]["after_first_app"] for row in rounds] if "started by Home" in basis else [load()]
-    broken = sorted({name for row in rounds for name in row["not_running"]})
+    broken = [f"round {number}: {', '.join(row['not_running'])}"
+              for number, row in enumerate(rounds, 1) if row["not_running"]]
     rows = judge({"package": list(sizes.values()), "open": [row["open_ms"] for row in rounds],
                   "helper": helpers,
-                  "idle": [row["idle"]["total"] for row in rounds]}, limits())
+                  "idle": [row["idle"]["total"] for row in rounds]}, limits(), broken)
     loads = {"package": [], "open": [row["load"]["open"] for row in rounds], "helper": helper_loads,
              "idle": [row["load"]["idle"] for row in rounds]}
     receipt = {"source": installed["source"], "runtime_sha256": runtime,
-               **gate, "machine": f"{platform.system()} {platform.machine()}, {os.cpu_count()} cores",
+               **gate, "machine": f"{platform.system()} {platform.machine()}, {os.cpu_count()} cores, {processor()}",
                "helper_basis": basis, "loads": loads, "results": rows, "packages": sizes, "rounds": rounds, "not_running": broken}
     (args.evidence / "perf.json").write_text(json.dumps(receipt, indent=2) + "\n")
     for name, row in rows.items():
         unit, scale = ("ms", 1) if name == "open" else ("MiB", MIB)
         spread = ", ".join(f"{value / scale:.2f}" for value in row["values"])
         busy = f"; machine load {', '.join(map(str, loads[name]))}" if loads[name] else ""
-        print(f"{'ok  ' if row['holds'] else 'OVER'} {name}: {spread} {unit}; limit {row['limit'] / scale:g} {unit}{busy}")
+        print(f"{'ok  ' if row['holds'] else 'FAIL'} {name}: {spread} {unit}; limit {row['limit'] / scale:g} {unit}{busy}")
     print("helper: " + basis + ("" if "started by Home" in basis else ". This does not prove its limit"))
-    if broken:
-        print("Home is not whole, so its idle memory is too low to count. Not running: " + ", ".join(broken))
-    raise SystemExit(0 if all(row["holds"] for row in rows.values()) and not broken else 1)
+    print("machine: " + receipt["machine"])
+    failed = [name for name, row in rows.items() if not row["holds"]]
+    if failed:
+        why = f". Home was not whole while idle, so that reading does not count; not running in {'; '.join(broken)}" if broken else ""
+        print(f"FAILED: {', '.join(failed)}{why}")
+    raise SystemExit(1 if failed else 0)
 
 
 if __name__ == "__main__":

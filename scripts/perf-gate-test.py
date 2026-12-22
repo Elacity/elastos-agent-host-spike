@@ -53,6 +53,14 @@ class Gate(unittest.TestCase):
                 self.assertNotEqual(GATE["version"](copy), GATE["version"](), name)
                 (copy / name).write_bytes(before)
 
+    def test_idle_memory_of_a_home_that_is_not_whole_never_holds(self):
+        at = {name: [1] for name in LIMITS}
+        rows = GATE["judge"](at, LIMITS, ["round 4: localhost-provider"])
+        self.assertEqual([name for name, row in rows.items() if not row["holds"]], ["idle"])
+
+    def test_the_processor_has_a_name(self):
+        self.assertGreater(len(GATE["processor"]()), 4)
+
     def test_only_component_apps_are_weighed_with_every_file(self):
         with tempfile.TemporaryDirectory() as folder:
             data = Path(folder)

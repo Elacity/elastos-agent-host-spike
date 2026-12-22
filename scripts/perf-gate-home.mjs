@@ -43,6 +43,9 @@ async function openHome(credentials) {
     assert(waited < 120, "Home's app Runtime runs within two minutes");
     await page.waitForTimeout(1000);
   }
+  // Home can say so shortly before the request that started it has ended, and a
+  // page that closes then takes the app Runtime with it.
+  await page.waitForTimeout(2000);
   return { context, page, shell, credentials: async () => (await cdp.send("WebAuthn.getCredentials", { authenticatorId })).credentials };
 }
 
