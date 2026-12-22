@@ -1030,8 +1030,8 @@ async fn runtime_version_from_health(api_url: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// The one place that ends a Runtime which coordinates name. While a gateway
-/// owns this Home it ends only what the gateway's records name.
+/// The one place that ends a Runtime which coordinates name, and only one that
+/// this Home's gateway has on record.
 #[cfg(unix)]
 async fn terminate_managed_chat_runtime(
     data_dir: &Path,
@@ -1040,9 +1040,9 @@ async fn terminate_managed_chat_runtime(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         gateway_children::may_end(data_dir, coords_path, coords.pid),
-        "another runtime (pid {}) answers for this Home and does not fit it. This Home did not \
-         start it, so it was left running. Stop it, then try again.",
-        coords.pid
+        "another runtime (pid {pid}) answers for this Home and does not fit it. This Home has no \
+         record of starting it, so it was left running. Stop it with `kill {pid}`, then try again.",
+        pid = coords.pid
     );
     let _ = std::fs::remove_file(coords_path);
 
@@ -1794,12 +1794,18 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             }
             (false, true) => {
                 let error = found.expect_err("an outdated Runtime was reused");
-                assert!(error.to_string().contains("left running"), "{error:#}");
+                assert!(
+                    error.to_string().contains(&format!("`kill {pid}`")),
+                    "{error:#}"
+                );
                 // Asked again, Home finds the same coordinates at once.
                 assert!(coords_path.exists());
                 let again = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home");
                 let error = again.await.expect_err("an outdated Runtime was reused");
-                assert!(error.to_string().contains("left running"), "{error:#}");
+                assert!(
+                    error.to_string().contains(&format!("`kill {pid}`")),
+                    "{error:#}"
+                );
             }
         }
         server.abort();

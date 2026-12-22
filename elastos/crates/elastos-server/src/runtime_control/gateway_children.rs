@@ -358,7 +358,8 @@ struct Pending {
 
 /// The processes that this gateway's records name for `coords_path`, which says
 /// their kind, and that still have the start time they had then, so that their
-/// number was not given to another process.
+/// number was not given to another process. A record that a copied Home brought
+/// along names a path in the original's folder and does not count here.
 fn recorded(owner: &Owner, coords_path: &Path) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir(owner.directory()) else {
         return Vec::new();
@@ -369,6 +370,7 @@ fn recorded(owner: &Owner, coords_path: &Path) -> Vec<u32> {
         .filter_map(|entry| read_record(&entry.path()).ok())
         .filter(|record| {
             record.coords_path == coords_path
+                && record.coords_path.starts_with(&owner.data_dir)
                 && process_start(record.pid).as_ref() == Some(&record.process_start)
         })
         .map(|record| record.pid)
@@ -386,20 +388,11 @@ pub(super) fn own_running(data_dir: &Path, coords_path: &Path) -> Vec<u32> {
     running
 }
 
-/// Whether Home may end the Runtime `pid` that it found through `coords_path`.
-/// While a gateway owns this Home its records decide, and a gateway file that
-/// cannot be read decides nothing. Without a gateway no records are kept, and
-/// the coordinates in this Home's own folder are all there is.
+/// Whether Home may end the Runtime `pid` that it found through `coords_path`:
+/// only if its gateway's records name it. Coordinates alone prove nothing. A
+/// copied Home folder, for one, still names the Runtime of the original.
 pub(super) fn may_end(data_dir: &Path, coords_path: &Path, pid: u32) -> bool {
-    let gateway = std::fs::symlink_metadata(gateway_runtime_coord_path(data_dir));
-    if gateway.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
-        return true;
-    }
-    match Owner::read(data_dir) {
-        Ok(owner) if owner.active() => recorded(&owner, coords_path).contains(&pid),
-        Ok(_) => true,
-        Err(_) => false,
-    }
+    Owner::read(data_dir).is_ok_and(|owner| recorded(&owner, coords_path).contains(&pid))
 }
 
 fn read_record(path: &Path) -> anyhow::Result<Record> {
@@ -906,8 +899,7 @@ mod tests {
         // Without a gateway there are no records, so nothing is ours.
         let mut unrecorded = start();
         assert!(own_running(data, &home).is_empty());
-        // Nor is anything kept from being replaced, as after an update.
-        assert!(may_end(data, &home, unrecorded.id()));
+        assert!(!may_end(data, &home, unrecorded.id()));
 
         let (published, owner) = fixture_owner(data, "records");
         let record = |coords_path: &Path| {
@@ -939,11 +931,30 @@ mod tests {
         for pid in [chatting.child.id(), reused.child.id(), unrecorded.id()] {
             assert!(!may_end(data, &home, pid));
         }
+        // A copy of this folder, records and all, is another Home.
+        let copy = tempfile::tempdir().unwrap();
+        let copied = Command::new("/bin/cp")
+            .arg("-Rp")
+            .arg(data.join("."))
+            .arg(copy.path())
+            .status();
+        assert!(copied.unwrap().success());
+        let theirs = managed_runtime_coord_path(copy.path(), RUNTIME_KIND_MANAGED_HOME);
+        assert!(Owner::read(copy.path()).is_ok());
+        assert!(!may_end(copy.path(), &theirs, leftover.child.id()));
+        // Also not when the environment points the copy at the original.
+        assert!(!may_end(copy.path(), &home, leftover.child.id()));
         // A gateway file that cannot be read allows nothing.
         let gateway = gateway_runtime_coord_path(data);
         let bytes = std::fs::read(&gateway).unwrap();
         std::fs::write(&gateway, b"damaged").unwrap();
         assert!(!may_end(data, &home, leftover.child.id()));
+        // Nor does one that a gateway left behind.
+        let mut left: RuntimeCoords = serde_json::from_slice(&bytes).unwrap();
+        left.generation = "earlier".into();
+        std::fs::write(&gateway, serde_json::to_vec(&left).unwrap()).unwrap();
+        assert!(!may_end(data, &home, leftover.child.id()));
+        assert!(!may_end(data, &home, unrecorded.id()));
         std::fs::write(&gateway, bytes).unwrap();
 
         terminate_sibling_managed_runtime_children(
@@ -984,11 +995,9 @@ mod tests {
         kept.child.wait().unwrap();
         assert!(own_running(data, &home).is_empty());
         drop(published);
-        assert!(
-            !gateway.exists(),
-            "the gateway is gone, and its rule with it"
-        );
-        assert!(may_end(data, &home, unrecorded.id()));
+        assert!(!gateway.exists());
+        assert!(!may_end(data, &home, chatting.child.id()));
+        assert!(!may_end(data, &chat, chatting.child.id()));
         for child in [&mut chatting.child, &mut reused.child, &mut unrecorded] {
             child.kill().unwrap();
             child.wait().unwrap();
