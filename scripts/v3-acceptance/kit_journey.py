@@ -74,12 +74,16 @@ def with_part(program, folder):
     bundle = project / "dist/bundle"
     assert (bundle / "modules/words.wasm").is_file(), "the part is not in the app"
     assert not (project / "modules").exists(), "the build wrote into the project"
-    # A part that breaks the rule stops the build, by name.
+    # A part that breaks the rule, or does not compile, stops the build, by name.
     source = project / "parts/words/src/lib.rs"
     good = source.read_text()
-    source.write_text(good + '\nextern "C" { fn outside(); }\n#[no_mangle]\npub extern "C" fn call() { unsafe { outside() } }\n')
-    code, _, err = program.command(project, "capsule", "build", "--replace")
-    assert code != 0 and "the part words" in err and "imports" in err, app_journey.one_line(err)
+    for wrong, why in (('\nextern "C" { fn outside(); }\n#[no_mangle]\npub extern "C" fn call() { unsafe { outside() } }\n', "imports"),
+                       ("\nfn half(\n", "build failed")):
+        source.write_text(good + wrong)
+        code, _, err = program.command(project, "capsule", "build", "--replace")
+        # The tool's own last words, after everything the compiler said.
+        said = err[err.rindex("Error:"):] if "Error:" in err else ""
+        assert code != 0 and "the part words" in said and why in said, app_journey.one_line(err)
     source.write_text(good)
     return project
 

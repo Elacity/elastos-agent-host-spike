@@ -248,7 +248,8 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     };
     check_wit(&inputs)?;
     for name in parts {
-        let part = parts::check(core(&Path::new("parts").join(&name))?);
+        // A part that does not compile is named too.
+        let part = core(&Path::new("parts").join(&name)).and_then(parts::check);
         let part = part.map_err(|error| error.context(format!("the part {name}")))?;
         modules.insert(name, part);
     }
