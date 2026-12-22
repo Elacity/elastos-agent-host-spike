@@ -40,11 +40,14 @@ class Gate(unittest.TestCase):
     def test_a_changed_script_or_limit_is_another_gate(self):
         with tempfile.TemporaryDirectory() as folder:
             copy = Path(folder)
-            for name in GATE["GATE"]:
+            names = (GATE["GATE"], *GATE["PARTS"])
+            for name in names:
                 (copy / name).parent.mkdir(exist_ok=True)
                 shutil.copy(GATE["ROOT"] / name, copy / name)
             self.assertEqual(GATE["version"](copy), GATE["version"]())
-            for name in GATE["GATE"]:
+            script = (GATE["ROOT"] / "scripts/perf-gate.py").read_bytes()
+            self.assertEqual(GATE["version"]()["gate_sha256"], hashlib.sha256(script).hexdigest())
+            for name in names:
                 before = (copy / name).read_bytes()
                 (copy / name).write_bytes(before + b" ")
                 self.assertNotEqual(GATE["version"](copy), GATE["version"](), name)
