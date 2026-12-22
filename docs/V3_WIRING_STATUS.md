@@ -42,7 +42,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | KIT-2 gives a starting app its checked parts | wired `set_module_bundle` at `elastos/crates/elastos-server/src/runtime.rs:5288` | Yes. A start by CID uses `runtime.rs:5899`. |
 | APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1587` | Yes. The CLI checks Unix support at `main.rs:1584,2268`. |
 | APP-4 validates dependency pins in the manifest | wired `validate_pins` at `elastos/crates/elastos-common/src/manifest.rs:1015` | Yes |
-| NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:2358` | Yes |
+| NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:2363` | Yes |
 | NS-1 uses the same local service name for grants and dispatch | not yet wired — `provider_resource.rs:25`, Runtime token matching and provider routing still use different rules (U03) | Yes for the common alias helper. No end-to-end routing. |
 | BUS-1 checks interface pins in the common manifest parser | wired `validate_modular_wit_interfaces` at `elastos/crates/elastos-common/src/manifest.rs:1312` | Yes |
 | BUS-1 admits and links modular guests | not yet wired — staging and the import check accept `wit_interfaces`, and loading refuses it at `elastos-compute/src/providers/component.rs:2117` (U04) | No modular linker. The refusal compiles. |
@@ -67,7 +67,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | APP-3 serves the Assistant workspace through the Bus | wired `bus_assistant_workspace` at `elastos/crates/elastos-server/src/resource_bridge.rs:3105` | Yes. The Assistant UI remains a web projection. |
 | Home binds the launch token to the executable actor | wired `require_carried_home_launch_token` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:263` | Yes |
 | PAID-1 installs the access adapter when Runtime gets its provider registry | wired `set_access_gate` at `elastos/crates/elastos-server/src/runtime.rs:2829` | Yes |
-| PAID-1 checks ownership before compilation with `Runtime::check_capsule_access` | not yet wired — `bundle_admission.rs:1973` excludes `access` and launch skips the check (U13) | Yes for the method at `runtime.rs:2669` and proof types. No proof delivery to guests. |
+| PAID-1 checks ownership before compilation with `Runtime::check_capsule_access` | not yet wired — `bundle_admission.rs:1978` excludes `access` and launch skips the check (U13) | Yes for the method at `runtime.rs:2669` and proof types. No proof delivery to guests. |
 | Protected playback prepares a signed receipt for the first segment | wired `prepare_runtime_viewer_play_receipt` at `elastos/crates/elastos-server/src/protected_content_runtime/viewer.rs:3717` | Yes for Runtime. Content and custody helpers require explicit installation. |
 | ID-1 checks whether the build permits agent launches | wired `require_build` at `elastos/crates/elastos-server/src/agent_admission.rs:265` | Yes. The default build refuses at `agents.rs:143-145,1653-1654`. |
 | ID-1 checks a stored signing key after the feature check | wired `verify_agent_signing_key` at `elastos/crates/elastos-server/src/agent_admission.rs:314` | Yes on Unix. Reaching this call requires `prototype-agents`, off by default. |

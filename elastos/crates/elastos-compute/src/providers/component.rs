@@ -9496,18 +9496,18 @@ mod tests {
                 "put",
                 "assistant_workspace_revision_conflict",
                 409,
-                "Conflict",
+                "conflict",
             ),
             (
                 "put",
                 "assistant_workspace_migration_conflict",
                 409,
-                "Conflict",
+                "conflict",
             ),
-            ("put", "protected_record_kept_elsewhere", 403, "Denied"),
-            ("get", "principal_context_required", 403, "Denied"),
-            ("put", "invalid_workspace", 400, "Invalid"),
-            ("get", "workspace_unavailable", 503, "Unavailable"),
+            ("put", "protected_record_kept_elsewhere", 403, "denied"),
+            ("get", "principal_context_required", 403, "denied"),
+            ("put", "invalid_workspace", 400, "invalid"),
+            ("get", "workspace_unavailable", 503, "unavailable"),
         ] {
             let provider = ComponentProvider::new();
             provider.set_bus_hostcall(Arc::new(move |_, _, _| {
@@ -9521,10 +9521,7 @@ mod tests {
                 .await;
             provider.start(&guest).await.unwrap();
             let ending = invoke_ending(&provider, &guest).await;
-            let expected = match variant {
-                "Denied" => format!("denied: {code}: detail"),
-                _ => format!(r#"{variant}("{code}: detail")"#),
-            };
+            let expected = format!("the app ended: {variant}: {code}: detail");
             assert!(ending.ends_with(&expected), "{code}: {ending}");
         }
     }

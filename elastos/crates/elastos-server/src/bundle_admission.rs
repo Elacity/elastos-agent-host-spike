@@ -1473,12 +1473,17 @@ pub(crate) fn admit_entrypoint_records(
         match elastos_module_record::module_record_sections(bytes) {
             Ok(0) => {}
             Ok(_) => {
-                elastos_module_record::verify_signed_wasm(bytes, &[], &[signer_did])
-                    .map_err(|error| match error {
-                        ModuleRecordError::UntrustedCreator => PartRefusal::OtherSigner,
-                        _ => PartRefusal::BadRecord,
-                    })
-                    .map_err(|why| part(name, why))?;
+                let signed_by =
+                    |did: &str| elastos_module_record::verify_signed_wasm(bytes, &[], &[did]);
+                if signed_by(signer_did).is_err() {
+                    // A name in a record says nothing until its signature holds.
+                    let other = claimed_creator(bytes).filter(|did| did != signer_did);
+                    let other = other.is_some_and(|did| signed_by(&did).is_ok());
+                    return Err(match other {
+                        true => part(name, PartRefusal::OtherSigner),
+                        false => part(name, PartRefusal::BadRecord),
+                    });
+                }
             }
             Err(_) => return Err(part(name, PartRefusal::BadFile)),
         }

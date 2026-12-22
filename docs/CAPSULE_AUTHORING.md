@@ -423,9 +423,11 @@ elastos sign-bundle dist/bundle
 ```
 
 The build writes a signed record into the app's program. It names each part
-and its SHA-256. Home checks it at install and at every start, and names the
-part it refuses: one that changed, is missing, is not in the record, or
-carries another publisher's record. The app reads its parts with
+and its SHA-256. Home checks it when `elastos stage-bundle` installs the app and
+at every start, and names the part it refuses: one that changed, is missing, is
+not in the record, or carries a damaged record or another publisher's. An app
+that comes with a Home release is checked at its starts; until then the
+release's own signature covers its files. The app reads its parts with
 `modules.inputs`, checks them, and runs one with `modules.instantiate`. A part
 runs on its app's fuel and memory, and ends when the app stops.
 [examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.
