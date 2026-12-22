@@ -64,7 +64,7 @@ FULL_PROOF_JOBS = {
     "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
     "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
-    "musl-check-linux", "musl-check-linux-arm64",
+    "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux", "cc2-repro-macos",
 }
 # Jobs that build and drive the whole installed app. A pull request that changes only
 # notes and lab files skips them: installed-app-paths decides, and answers run otherwise.
@@ -77,11 +77,12 @@ POST_MERGE_JOBS = {"source-home-macos"}
 PR_ONLY_JOBS = {"pr-substance"}
 POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'schedule' }}"
 # Every job the required check sums up: all but itself and cancel-on-failure.
-REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
+REQUIRED_NEEDS = ("source-gate", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
-                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64")
+                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
+                  "cc2-macos-paths", "cc2-repro-macos")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -162,6 +163,8 @@ def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
         # archive-viewer-paths answers run on a merge queue, a manual run, and a
         # pull request whose decision step did not say run=false.
         "needs.archive-viewer-paths.outputs.run": "true",
+        # cc2-macos-paths answers run unless its rule said run=false, or after a merge.
+        "needs.cc2-macos-paths.outputs.run": "true",
     }
     context.update(extra)
     return context
@@ -1056,6 +1059,27 @@ def validate_release_builds_are_hermetic(source):
 
 
 class PlaywrightDependenciesTests(unittest.TestCase):
+    def test_installed_home_tests_reach_their_gates(self):
+        # Let Bash expand the actual suite arguments without running the suites recursively.
+        stubs = r"""
+            function exec { "$@"; }
+            bash() { :; }
+            python3() { :; }
+            node() {
+              if [[ $1 == -p ]]; then
+                if [[ $2 == *playwright-core* ]]; then echo 1.59.1; else echo 1.60.0; fi
+              elif [[ $1 == scripts/run-node-tests.mjs ]]; then printf '%s\n' "$@"; fi
+            }
+            source "$0" "$@"
+        """
+        run = runpy.run_path(str(REPO / "scripts/fixture-subprocess-timeout.py"))["run_subprocess"]
+        for command, suites in [(["scripts/test-source-gate.sh", "release"], ["launch", "failure"]),
+                                (["scripts/test-behaviour.sh"], ["navigation", "launch", "failure"])]:
+            files = run(["/bin/bash", "-c", stubs, *command], cwd=REPO, text=True,
+                        stdout=subprocess.PIPE, check=True, timeout=10).stdout.splitlines()
+            for suite in suites:
+                self.assertEqual(files.count(f"scripts/ci-installed-home-{suite}.test.mjs"), 1, (command, suite))
+
     def test_hosted_install_and_rootless_parity(self):
         for job in ("test-behaviour", "test-elastos", "test-capsules"):
             job_steps = steps(job)
@@ -1476,7 +1500,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertEqual(evaluate(expression, ctx), "pr" if journey else "shipped")
 
     def test_musl_fence_cold_host_profile_and_elapsed_time(self):
-        # Exercise both Cargo calls without a compiler cache. A different
+        # Exercise both Cargo calls with and without cache statistics. A different
         # profile on the second call triggers a rebuild under the start timer.
         for arch in ("aarch64", "x86_64"):
             with self.subTest(arch=arch), tempfile.TemporaryDirectory() as directory:
@@ -1489,17 +1513,27 @@ class ReleasePolicyTests(unittest.TestCase):
                     (release / name).touch()
                 for tool, body in {
                     "rustc": f"echo 'host: {arch}-unknown-linux-gnu'",
+                    "python3": 'echo "$2 $3" >> "$CARGO_TARGET_DIR/limits"\n'
+                               f'exec "{sys.executable}" "$@"',
+                    "sccache": '[ "$*" = --show-stats ] || exit 1\n'
+                               'echo "Cache hits rate (C/C++)    50.33 %"\n'
+                               'echo "Cache hits rate (Rust)      0.13 %"',
                     "cargo": 'printf "%s\\n" "$*" >> "$CARGO_TARGET_DIR/calls"\n'
                              'case " $* " in *" --no-run "*) sleep 1 ;;\n'
                              '  *" --exact "*) echo "musl helper fence: started" ;; esac',
-                    "timeout": 'shift 2\nexec "$@"',
+                    "timeout": 'echo "$1 $2" > "$CARGO_TARGET_DIR/start"\n'
+                               f'echo "$CARGO_TARGET_{arch.upper()}_UNKNOWN_LINUX_GNU_RUNNER" '
+                               '>> "$CARGO_TARGET_DIR/start"\nshift 2\nexec "$@"',
                 }.items():
                     shim = fixture / tool
                     shim.write_text("#!/bin/sh\n" + body + "\n")
                     shim.chmod(0o755)
                 env = {**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
-                       "CARGO_TARGET_DIR": directory, "MUSL_FENCE_LIMIT": "15s"}
+                       "CARGO_TARGET_DIR": directory}
+                env.pop("MUSL_FENCE_LIMIT", None)
                 env.pop("RUSTC_WRAPPER", None)
+                if arch == "aarch64":
+                    env["RUSTC_WRAPPER"] = "sccache"
                 started = time.monotonic()
                 result = subprocess.run(["/bin/bash", "scripts/musl-helper-fence.sh", target],
                                         cwd=REPO, env=env, capture_output=True, text=True, timeout=40)
@@ -1514,12 +1548,19 @@ class ReleasePolicyTests(unittest.TestCase):
                         host + " --no-run",
                         host + " -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence",
                     ])
-                if arch == "aarch64":
-                    timing = re.findall(r"(?m)^musl helper fence: host test compile took (\d+)s \(status 0\)$",
-                                        result.stdout)
-                    self.assertEqual(len(timing), 1, result.stdout)
-                    self.assertGreaterEqual(int(timing[0]), 1)
-                    self.assertLessEqual(int(timing[0]), elapsed + 1)
+                arm = arch == "aarch64"
+                with self.subTest(check="effective deadlines"):
+                    self.assertEqual((fixture / "limits").read_text().splitlines(), ["2100s cargo"] * 3 +
+                                     (["4200s cargo", "5s sccache"] if arm else ["2340s cargo"]) + ["2340s bash"])
+                    self.assertIn("fence budget 99m" if arm else "fence budget 64m", result.stdout)
+                    self.assertEqual((fixture / "start").read_text().splitlines(),
+                                     ["--kill-after=20s 600", "timeout --verbose --kill-after=5s 180s"])
+                rate = "0.13%" if arm else "unavailable"
+                timing = re.findall(r"(?m)^musl helper fence: host test compile took (\d+)s \(status 0\) "
+                                    + re.escape(f"job Rust cache hit rate {rate}") + "$", result.stdout)
+                self.assertEqual(len(timing), 1, result.stdout)
+                self.assertGreaterEqual(int(timing[0]), 1)
+                self.assertLessEqual(int(timing[0]), elapsed + 1)
 
     def test_musl_fence_preserves_failed_host_compile(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1533,6 +1574,8 @@ class ReleasePolicyTests(unittest.TestCase):
             # A successful start would mask the failed compile if the fence continued.
             for tool, body in {
                 "rustc": "echo 'host: aarch64-unknown-linux-gnu'",
+                "sccache": 'echo "Cache hits rate (Rust) $RATE %"\n'
+                           'case "$RATE" in 99.99) echo "timeout: sending signal" >&2; exit 7 ;; 23.45) exec sleep 6 ;; esac',
                 "cargo": 'if [ "$1" = build ]; then\n'
                          '  [ "$*" = "build --locked --release --target aarch64-unknown-linux-musl '
                          '-p $BROKEN --bin $BROKEN" ] && exit 42\n'
@@ -1544,21 +1587,30 @@ class ReleasePolicyTests(unittest.TestCase):
                 shim.chmod(0o755)
             # The fence maps a command timeout (124) to its deadline status (123).
             # Its 15s budget plus 15s TERM grace and 6s reap fit inside 40s.
-            for broken, status, expected in (("localhost-provider", 0, 42), ("object-provider", 0, 42),
-                                             ("chain-provider", 0, 42), ("", 41, 41), ("", 124, 123), ("", 0, 0)):
-                with self.subTest(broken=broken, compile_status=status):
+            # A query one second over its 5s cap, a nonzero exit or malformed
+            # output cannot mask the failure or publish a partial percentage.
+            cases = [(name, 0, 42, "", "") for name in ("localhost-provider", "object-provider", "chain-provider")]
+            cases += [("", 41, 41, rate, "unavailable") for rate in ("23.45", "99.99", "100.01", "bad")]
+            cases += [("", 124, 123, "0.00", "0.00%"), ("", 0, 0, "100.00", "100.00%")]
+            for broken, status, expected, rate, reported in cases:
+                with self.subTest(broken=broken, compile_status=status, rate=rate):
                     result = subprocess.run(
                         ["/bin/bash", "scripts/musl-helper-fence.sh", target], cwd=REPO,
                         env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
-                             "BROKEN": broken,
+                             "BROKEN": broken, "RUSTC_WRAPPER": "sccache", "RATE": rate,
                              "CARGO_TARGET_DIR": directory, "COMPILE_STATUS": str(status),
                              "MUSL_FENCE_LIMIT": "15s"}, capture_output=True, text=True, timeout=40)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     self.assertEqual((fixture / "started").exists(), expected == 0)
+                    if rate == "23.45":
+                        self.assertIn("musl helper fence: Rust cache statistics did not finish within 5s", result.stderr)
+                    if rate == "99.99":
+                        self.assertIn("timeout: sending signal", result.stderr)
                     if broken:
                         self.assertNotIn("building host test", result.stdout)
                     else:
-                        self.assertRegex(result.stdout, rf"host test compile took \d+s \(status {expected}\)")
+                        self.assertRegex(result.stdout, rf"host test compile took \d+s \(status {expected}\) "
+                                         + re.escape(f"job Rust cache hit rate {reported}") + r"\n")
 
     def test_musl_fence_reports_the_start_limit_apart_from_the_budget(self):
         # GNU timeout exits 124 (or 137 after --kill-after) when the 600s start limit fires.
@@ -1587,7 +1639,7 @@ class ReleasePolicyTests(unittest.TestCase):
                         ["/bin/bash", "scripts/musl-helper-fence.sh", "probe"], cwd=REPO,
                         env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
                              "CARGO_TARGET_DIR": directory, "START_STATUS": start,
-                             "MUSL_FENCE_LIMIT": "4s"}, capture_output=True, text=True, timeout=40)
+                             "RUSTC_WRAPPER": "", "MUSL_FENCE_LIMIT": "4s"}, capture_output=True, text=True, timeout=40)
                     output = result.stdout + result.stderr
                     self.assertEqual(result.returncode, expected, output)
                     self.assertIn(says, output)
@@ -1638,10 +1690,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(named("musl-check-linux-arm64", "check native musl release crates"),
                          "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
                          + join + "          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl\n")
-        # 65 is the backstop. The script's own 64-minute deadline kills the
+        # 100 is the backstop. The script's own 99-minute deadline kills the
         # stalled cargo's process group first (see test_musl_fence_limits_nest).
         fence_step = named("musl-check-linux-arm64", "start musl helpers under the fence")
-        self.assertIn("        timeout-minutes: 65\n", fence_step)
+        self.assertIn("        timeout-minutes: 100\n", fence_step)
         self.assertNotIn("timeout-minutes: 40\n", fence_step)
         self.assertIn("          bash scripts/musl-helper-fence.sh "
                       "aarch64-unknown-linux-musl\n", fence_step)
@@ -1668,13 +1720,22 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(self_test.returncode, 0, self_test.stderr)
 
     def test_musl_fence_limits_nest(self):
-        # On 19 Dec the arm64 fence stopped three live compiles at its 39-minute
-        # clock (1767s and 1719s left for the host test). The script clock must
-        # fire before the step's, and the step's before the job's, with room
-        # for the job's setup steps.
         script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
-        default = re.findall(r"(?m)^FENCE_DEFAULT_LIMIT=(\d+)m$", script)
-        self.assertEqual(default, ["64"])
+
+        def minutes(name, expected):
+            pattern = rf"(?m)^ *{name}=(\d+)m$"
+            values = [int(n) for n in re.findall(pattern, script)]
+            self.assertEqual(values, expected)
+            return values
+
+        x86_wall, arm_wall = minutes("FENCE_DEFAULT_LIMIT", [64, 99])
+        _, arm_compile = minutes("host_compile_limit", [39, 70])
+        # Cold ARM64 job 156920248064: "No cache found.", "host test compile took 2043s (status 0)".
+        # Job 157235715695 needed more than 2340s. Its 49m39s includes the helpers.
+        self.assertGreaterEqual(arm_compile * 60 * 3, 2043 * 4)  # 25% spare on the completed compile
+        self.assertGreater(arm_compile * 60, 2340)
+        watcher = int(field(JOBS["cancel-on-failure"], "timeout-minutes"))
+        self.assertGreaterEqual(arm_wall, arm_compile + 15 + 11)  # helpers and start
         self.assertIn('FENCE_LIMIT="${MUSL_FENCE_LIMIT:-$FENCE_DEFAULT_LIMIT}"', script)
         self.assertNotIn(":-39m}", script)
         for job in ("musl-check-linux", "musl-check-linux-arm64"):
@@ -1684,9 +1745,11 @@ class ReleasePolicyTests(unittest.TestCase):
                          if step.startswith("name: start musl helpers under the fence\n")]
                 self.assertEqual(len(fence), 1)
                 step_limit = re.findall(r"(?m)^        timeout-minutes: (\d+)$", fence[0])
-                self.assertEqual((job_limit, step_limit), (["90"], ["65"]))
-                self.assertLess(int(default[0]), int(step_limit[0]))
+                arm = job == ARM_FENCE
+                self.assertEqual((job_limit, step_limit), (["140"], ["100"]) if arm else (["90"], ["65"]))
+                self.assertLess(arm_wall if arm else x86_wall, int(step_limit[0]))
                 self.assertGreaterEqual(int(job_limit[0]), int(step_limit[0]) + 15)
+                self.assertGreaterEqual(watcher, int(job_limit[0]) + 70)  # retain the pre-change queue allowance
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -1843,7 +1906,7 @@ class ReleasePolicyTests(unittest.TestCase):
         only_spark = "${{ " + SPARK_SKIP + " }}"
         for job in POST_MERGE_JOBS:
             self.assertEqual(job_level_if(job), POST_MERGE_GUARD, job)
-        for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
+        for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets", "cc2-repro-macos"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), only_spark, job)
         for job in INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), "(needs.installed-app-paths.outputs.run != 'false') && " + SPARK_SKIP, job)
@@ -1856,7 +1919,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(
             job_level_if("release-upstream-assets"),
             "(needs.release-upstream-paths.outputs.run == 'true') && " + SPARK_SKIP)
-        for job in ("source-gate", "test-behaviour", "cargo-audit", "lint"):
+        self.assertEqual(
+            job_level_if("cc2-repro-macos"),
+            "(needs.cc2-macos-paths.outputs.run == 'true') && " + SPARK_SKIP)
+        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertEqual(job_level_if(job), "", job)
         self.assertNotIn(SPARK_SKIP, job_level_if("cancel-on-failure"))
 
@@ -1906,7 +1972,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertTrue(upstream_assets_run(SOURCE, manual, ""))
         self.assertFalse(upstream_assets_run(SOURCE, develop, ""))
         self.assertTrue(upstream_assets_run(SOURCE, develop, "true"))
-        for job in ("source-gate", "test-behaviour", "cargo-audit", "lint"):
+        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertTrue(job_runs(job, spark), job)
         same_repo = event_context(
             "pull_request", "refs/pull/9/merge", "branch", "", "spark/lane",
@@ -2935,7 +3001,7 @@ class ReleasePolicyTests(unittest.TestCase):
         sources = {path.name: path.read_text() for path in WORKFLOWS}
         self.assertEqual(
             set(sources),
-            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml"},
+            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml", "v3-installed-paths.yml"},
         )
         validate_no_indirect_cache_writers(sources)
         node = "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4\n        with:\n"
@@ -3213,6 +3279,7 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
+            "production-callers": ("production-callers", "ubuntu-24.04"),
             "fork-gate": ("fork-gate", "ubuntu-24.04"),
             "pr-substance": ("pr-substance", "ubuntu-24.04"),
             "required": ("required", "ubuntu-24.04"),
@@ -3229,6 +3296,9 @@ class ReleasePolicyTests(unittest.TestCase):
             "installed-app-paths": ("installed-app-paths", "ubuntu-24.04"),
             "archive-viewer-paths": ("archive-viewer-paths", "ubuntu-24.04"),
             "archive-viewer-parser": ("archive-viewer-parser", "ubuntu-24.04"),
+            "cc2-repro-linux": ("cc2-repro-linux", "ubuntu-24.04"),
+            "cc2-macos-paths": ("cc2-macos-paths", "ubuntu-24.04"),
+            "cc2-repro-macos": ("cc2-repro-macos", "macos-15-intel"),
             "source-home-linux": ("source-home-linux (${{ matrix.os }}, ${{ matrix.shard }})", "${{ matrix.os }}"),
             "source-home-linux-arm64": ("source-home-linux (${{ matrix.check_name || matrix.os }})", "${{ matrix.os }}"),
             "source-home-macos": ("source-home-macos", "macos-15"),
@@ -3292,36 +3362,47 @@ class ReleasePolicyTests(unittest.TestCase):
             return result.returncode, cancels, len(polls) - len(list(queue.iterdir()))
 
     def test_compile_jobs_start_beside_the_source_gate(self):
-        # The whole job graph. Only these two wait for source-gate: test-behaviour is not a
-        # compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
+        # The whole job graph. Only these two wait for source-gate and its part with a clock of
+        # its own, production-callers: test-behaviour is not a compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
         # wait for fork-gate, which holds them only on a fork pull request.
         expected = {
-            "source-gate": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None, "test-behaviour": "source-gate",
+            "source-gate": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
+            "test-behaviour": "[source-gate, production-callers]",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
-            "custody-harness-smoke": "fork-gate",
+            "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
+            "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, cc2-repro-linux]",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
             "installed-app-paths": None, "archive-viewer-paths": None,
             "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
-            "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "source-home-macos": "[source-gate, production-callers]", "update-hop-linux": "[installed-app-paths, fork-gate]",
             "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "cancel-on-failure": None,
-            "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
+            "required": "[source-gate, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
-        # source-gate has no outputs to wait for, and its failure fails the run.
-        self.assertNotRegex(JOBS["source-gate"], r"(?m)^    (?:outputs|if|continue-on-error):")
-        self.assertNotIn("needs.source-gate", SOURCE)
+        # Neither has outputs to wait for, and a failure of either fails the run.
+        for job in ("source-gate", "production-callers"):
+            self.assertNotRegex(JOBS[job], r"(?m)^    (?:outputs|if|continue-on-error):")
+            self.assertNotIn(f"needs.{job}", SOURCE)
+        checkout, callers = steps("production-callers")
+        self.assertIn("actions/checkout@", checkout)
+        self.assertNotRegex(callers, r"(?m)^        (?:if|continue-on-error):")
+        self.assertIn("\n          ./scripts/test-source-gate.sh callers\n", callers)
+        self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
+        self.assertNotIn("test-source-gate.sh callers", JOBS["source-gate"])
 
-    def run_fork_gate(self, conclusions):
-        """Run fork-gate's wait against successive source-gate conclusions; return (status, polls used)."""
+    def run_fork_gate(self, conclusions, attempts=(1, 1)):
+        """Run fork-gate's wait against successive conclusions of (source-gate, production-callers), None while
+        a job runs and "absent" before it appears; return (status, polls used). The stand-in for GitHub answers only
+        the listing of the latest state of every job, whichever attempt it comes from."""
         step, = steps("fork-gate")
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
@@ -3329,12 +3410,15 @@ class ReleasePolicyTests(unittest.TestCase):
             shims, queue = root / "shims", root / "polls"
             shims.mkdir()
             queue.mkdir()
-            for index, conclusion in enumerate(conclusions):
-                (queue / f"{index:03}").write_text(json.dumps({"jobs": [
-                    {"name": "lint", "conclusion": None}, {"name": "source-gate", "conclusion": conclusion}]}))
+            for index, pair in enumerate(conclusions):
+                (queue / f"{index:03}").write_text(json.dumps({"jobs": [{"name": "lint", "conclusion": None}] + [
+                    {"name": name, "conclusion": conclusion, "run_attempt": attempt}
+                    for name, conclusion, attempt in zip(("source-gate", "production-callers"), pair, attempts)
+                    if conclusion != "absent"]}))
             (shims / "sleep").write_text("#!/bin/bash\n")
             (shims / "gh").write_text(textwrap.dedent("""\
                 #!/bin/bash
+                [ "$2" = "repos/Elacity/elastos-runtime/actions/runs/7/jobs?filter=latest&per_page=100" ] || exit 9
                 next="$(ls "$POLL_DIR" | sort | sed -n 1p)"
                 [ -n "$next" ] || exit 9
                 jq -r "$4" "$POLL_DIR/$next" && rm "$POLL_DIR/$next"
@@ -3344,7 +3428,7 @@ class ReleasePolicyTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
                                     env={**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}",
                                          "GITHUB_REPOSITORY": "Elacity/elastos-runtime", "GITHUB_RUN_ID": "7",
-                                         "GITHUB_RUN_ATTEMPT": "1", "POLL_DIR": str(queue)})
+                                         "GITHUB_RUN_ATTEMPT": str(max(attempts)), "POLL_DIR": str(queue)})
             return result.returncode, len(conclusions) - len(list(queue.iterdir()))
 
     def test_fork_pull_requests_compile_only_after_a_passing_source_gate(self):
@@ -3357,15 +3441,23 @@ class ReleasePolicyTests(unittest.TestCase):
                     "github.repository": "Elacity/elastos-runtime", "github.event.pull_request.head.repo.full_name": head})
                 self.assertEqual(evaluate(field(step, "if"), context), event == "pull_request" and head == "someone/fork",
                                  f"fork-gate waits only on a fork pull request ({event}, {head})")
-        self.assertEqual(self.run_fork_gate([None, None, "success"]), (0, 3))
+        good, still, absent = ("success", "success"), (None, None), ("absent", "absent")
+        # Both must succeed: one success beside a job that still runs, or is not listed yet, waits on.
+        for waiting in (absent, still, ("success", None), (None, "success"), ("success", "absent"), ("absent", "success")):
+            self.assertEqual(self.run_fork_gate([still, waiting, good]), (0, 3), waiting)
         for conclusion in ("failure", "timed_out", "cancelled", "skipped"):
-            self.assertEqual(self.run_fork_gate([None, conclusion, "success"]), (1, 2),
-                             f"a source-gate {conclusion} must stop a fork pull request's compile jobs")
+            for pair in ((conclusion, None), (None, conclusion), (conclusion, "success"), ("success", conclusion)):
+                self.assertEqual(self.run_fork_gate([still, pair, good]), (1, 2),
+                                 f"{pair} must stop a fork pull request's compile jobs")
+        # "Re-run failed jobs": one passed in the first attempt and is not run again, the other passes in the second.
+        for attempts, waiting in (((1, 2), ("success", None)), ((2, 1), (None, "success"))):
+            self.assertEqual(self.run_fork_gate([waiting, good], attempts), (0, 2), attempts)
 
-    def run_required(self, context, results, upstream="false", installed="true", archive=None):
+    def run_required(self, context, results, upstream="false", installed="true", archive=None, cc2=None):
         """Run the required job's check as Actions would for this context; return its exit status.
         installed is the installed-app-paths output; None leaves the output out.
-        archive is the archive-viewer-paths output; None leaves that output out."""
+        archive is the archive-viewer-paths output; None leaves that output out.
+        cc2 is the cc2-macos-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
                for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT")}
@@ -3375,12 +3467,131 @@ class ReleasePolicyTests(unittest.TestCase):
             needs["installed-app-paths"]["outputs"]["run"] = installed
         if archive is not None:
             needs["archive-viewer-paths"]["outputs"]["run"] = archive
+        if cc2 is not None:
+            needs["cc2-macos-paths"]["outputs"]["run"] = cc2
         for job, result in results.items():
             needs[job]["result"] = result
         # The run block is its 10-space lines; the next job's leading comment follows it.
         script = textwrap.dedent(re.match(r"(?:(?: {10}[^\n]*)?\n)*", step.split("        run: |\n", 1)[1])[0])
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                               env={**os.environ, **env, "NEEDS": json.dumps(needs)}).returncode
+
+    def test_cc2_pulls_only_the_pinned_builder_and_compares_with_the_macos_receipt(self):
+        job = steps("cc2-repro-linux")
+        pull, = [step for step in job if " pull " in step]
+        build, = [step for step in job if "scripts/cc2-cross-os-cid-check.sh build" in step]
+        self.assertLess(job.index(pull), job.index(build))
+        self.assertIn("--against tools/capsule-builder/macos-receipt.json", build)
+        self.assertIn("not a live macOS build", build)
+        for step in job:
+            self.assertFalse(step_guard(step))
+            self.assertNotIn("continue-on-error:", step)
+        # elastos init refuses a name the pinned Bus v2 lockfile already holds.
+        guest, = re.findall(r'"\$cli" init (\S+) --type bus2', build)
+        locked = (REPO / "elastos/tests/fixtures/components/bus-v2/Cargo.lock").read_text(encoding="utf-8")
+        self.assertNotIn(f'name = "{guest}"', locked)
+        script = textwrap.dedent(pull.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pin = root / "tools/capsule-builder/builder-pin.json"
+            pin.parent.mkdir(parents=True)
+            # Only jq and recording shims are on PATH, even on a host with Docker.
+            (root / "jq").symlink_to(shutil.which("jq"))
+            for engine in ("podman", "docker"):
+                shim = root / engine
+                shim.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$@" >> calls\n')
+                shim.chmod(0o700)
+                ref = f"registry.example.org/elastos/{engine}-builder"
+                for image in (ref + "@sha256:" + "ab" * 32, ref + ":latest"):
+                    with self.subTest(engine=engine, image=image):
+                        pin.write_text(json.dumps({"builder_image": image}))
+                        calls = root / "calls"
+                        calls.write_text("")
+                        result = subprocess.run(["/bin/bash", "-e", "-c", script], cwd=root,
+                                                env={"PATH": directory}, capture_output=True, text=True)
+                        if image.endswith(":latest"):
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertEqual(calls.read_text(), "")
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(calls.read_text().splitlines(),
+                                             [engine, "pull", "--platform=linux/amd64", image])
+
+    def test_cc2_macos_half_waits_for_linux_and_compares_with_that_live_receipt(self):
+        job = JOBS["cc2-repro-macos"]
+        # Without a status function in its if, a job starts only when every job it needs passed,
+        # so a broken change never takes the scarce runner.
+        self.assertEqual(field(job, "needs"), "[cc2-macos-paths, cc2-repro-linux]")
+        self.assertNotRegex(field(job, "if"), r"(?:always|failure|cancelled|success)\(")
+        linux, macos = steps("cc2-repro-linux"), steps("cc2-repro-macos")
+        upload, = [step for step in linux if "actions/upload-artifact@" in step]
+        self.assertEqual(field(upload, "name"), "cc2-linux-receipt")
+        self.assertEqual(field(upload, "path"), "${{ runner.temp }}/linux-receipt.json")
+        self.assertEqual(field(upload, "if-no-files-found"), "error")
+        download, = [step for step in macos if "actions/download-artifact@" in step]
+        self.assertEqual(field(download, "name"), "cc2-linux-receipt")
+        # No run-id or token: only this run's artifact can be read.
+        self.assertNotRegex(download, r"run-id|github-token|repository|pattern")
+        build, = [step for step in macos if "scripts/cc2-cross-os-cid-check.sh build" in step]
+        self.assertIn('--against "$RUNNER_TEMP/linux/linux-receipt.json"', build)
+        self.assertNotIn("tools/capsule-builder/macos-receipt.json", build)
+        self.assertLess(macos.index(download), macos.index(build))
+        for step in macos:
+            self.assertFalse(step_guard(step))
+            self.assertNotIn("continue-on-error:", step)
+        # Every downloaded file is checked before the first one is unpacked or run.
+        fetch, = [step for step in macos if "shasum" in step]
+        names = re.findall(r"(?m)^ +get (\S+) https://", fetch)
+        self.assertEqual(len(names), 4)
+        for name in names:
+            self.assertRegex(fetch, rf"(?m)^ +[0-9a-f]{{64}}  {re.escape(name)}$")
+        self.assertRegex(fetch, r"(?m)^ +[0-9a-f]{128}  disk\.raw\.gz$")
+        last_check = fetch.rindex("SUMS\n")
+        self.assertLess(fetch.rindex(" get "), fetch.index("shasum"))
+        for use in ("install -m", "tar -xzf", "GITHUB_PATH"):
+            self.assertLess(last_check, fetch.index(use))
+
+    def test_cc2_macos_half_is_required_unless_its_rule_said_false(self):
+        pr = event_context("pull_request", "refs/pull/9/merge")
+        spark = event_context("pull_request", "refs/pull/9/merge", head_ref="spark/lane")
+        merge = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
+        push = event_context("push", "refs/heads/spike/agent-host")
+        nightly = event_context("schedule", "refs/heads/spike/agent-host")
+        base = {"source-home-macos": "skipped", "release-upstream-assets": "skipped"}
+        after = {"release-upstream-assets": "skipped", "pr-substance": "skipped"}
+        for context, results in ((pr, base), (merge, {**base, "pr-substance": "skipped"}), (nightly, after)):
+            with self.subTest(event=context["github.event_name"]):
+                self.assertEqual(self.run_required(context, results, cc2="true"), 0)
+                missing = {**results, "cc2-repro-macos": "skipped"}
+                self.assertEqual(self.run_required(context, missing, cc2="false"), 0)
+                for answer in ("true", "", "False", None):
+                    self.assertEqual(self.run_required(context, missing, cc2=answer), 1, answer)
+                for result in ("failure", "cancelled"):
+                    self.assertEqual(self.run_required(context, {**results, "cc2-repro-macos": result}, cc2="false"), 1)
+        # A paths job that failed gives no answer, so the skip it causes does not count.
+        self.assertEqual(self.run_required(pr, {**base, "cc2-repro-macos": "skipped", "cc2-macos-paths": "failure"}), 1)
+        answer = field(JOBS["cc2-macos-paths"], "run")
+        for context, decided, expected in (
+                (pr, "false", False), (pr, "true", True), (pr, "", True), (spark, "", True),
+                (merge, "false", False), (merge, "true", True), (merge, "", True),
+                (nightly, "", True), (event_context("workflow_dispatch", "refs/heads/main"), "", True), (push, "", False)):
+            with self.subTest(event=context["github.event_name"], decided=decided):
+                self.assertEqual(evaluate(answer, {**context, "steps.decide.outputs.run": decided}), expected)
+
+    def test_cc2_stale_mac_half_stops_a_release_and_only_warns_elsewhere(self):
+        command = "scripts/cc2-cross-os-cid-check.sh require-current-receipt"
+        self.assertNotIn(command, SOURCE)
+        release_jobs = jobs((WORKFLOW.parent / "release-package.yml").read_text())
+        admit = steps("admit", release_jobs)
+        checkout, = [i for i, step in enumerate(admit) if "actions/checkout@" in step]
+        check, = [i for i, step in enumerate(admit) if command in step]
+        self.assertLess(checkout, check)
+        self.assertEqual(field(admit[checkout], "ref"), "${{ inputs.source_commit }}")
+        self.assertFalse(step_guard(admit[check]))
+        self.assertNotIn("continue-on-error:", admit[check])
+        # Every other release job waits for admit, so none of them starts without the check.
+        for job in set(release_jobs) - {"admit"}:
+            self.assertIn("admit", re.findall(r"[\w-]+", field(release_jobs[job], "needs")), job)
 
     def test_every_job_is_in_required(self):
         # A job added to ci.yml must join required's needs; only the run controller stays out.
@@ -3408,6 +3619,9 @@ class ReleasePolicyTests(unittest.TestCase):
             ("a comment-only PR", pr, {**mac, **assets, "pr-substance": "failure"}, "false", 1),
             ("pr-substance skipped on a PR", pr, {**mac, **assets, "pr-substance": "skipped"}, "false", 1),
             ("failed source-gate skips test-behaviour", pr, {**mac, **assets, "source-gate": "failure", "test-behaviour": "skipped"}, "false", 1),
+            ("failed production-callers", pr, {**mac, **assets, "production-callers": "failure"}, "false", 1),
+            ("timed out production-callers", pr, {**mac, **assets, "production-callers": "timed_out"}, "false", 1),
+            ("skipped production-callers", pr, {**mac, **assets, "production-callers": "skipped"}, "false", 1),
             ("fork PR whose gate failed", pr, {**mac, **assets, "source-gate": "failure", "fork-gate": "failure",
                                                **{job: "skipped" for job in FULL_PROOF_JOBS | {"lint", "lab-standin"}}}, "false", 1),
             ("a full proof skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos": "skipped"}, "false", 1),
@@ -3694,7 +3908,7 @@ class ReleasePolicyTests(unittest.TestCase):
                          'env "${PROOF_ENV[@]}" "$CARGO_BIN" test --locked -p elastos-server --lib -- --ignored --nocapture '
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
-                         "run_with_budget 39m \"host test compile for $target\" "
+                         'run_with_budget "$host_compile_limit" "host test compile for $target" '
                          'cargo test --locked -p elastos-server --lib "$@" --no-run || compile_status=$?'),
                         ("scripts/musl-helper-fence.sh",
                          "run_with_budget 39m \"host test compile and run for $target\" "
@@ -3762,14 +3976,15 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 2))
         # A failed source-gate cancels the compile jobs that start beside it; a watcher that
         # ignored it would see them finish and exit after two quiet polls, cancelling nothing.
-        for conclusion in ("failure", "timed_out"):
-            gate_failed = ("source-gate", "completed", conclusion)
+        for name, conclusion in ((name, conclusion) for name in ("source-gate", "production-callers")
+                                 for conclusion in ("failure", "timed_out")):
+            gate_failed = (name, "completed", conclusion)
             finished = [watch, gate_failed, ("lint", "completed", "success")]
             status, cancels, used = self.run_cancel_watcher(
                 [[watch, gate_failed, ("lint", "in_progress", None),
                   ("source-home-linux (ubuntu-24.04)", "in_progress", None)], finished, finished])
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1),
-                             f"a source-gate {conclusion} must cancel the pull request run")
+                             f"a {name} {conclusion} must cancel the pull request run")
         # A completed gate before dependent jobs appear is not the end of the run.
         done = [watch, gate, ("source-home-macos", "completed", "success"), ("lint", "completed", "cancelled")]
         status, cancels, used = self.run_cancel_watcher([[watch, gate], [watch, gate, macos], done, done])
