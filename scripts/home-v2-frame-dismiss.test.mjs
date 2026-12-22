@@ -11,6 +11,12 @@ function sourceFunction(name) {
   return hostSource.slice(start, hostSource.indexOf("\n}", start) + 2);
 }
 
+function sourceConst(name) {
+  const start = hostSource.indexOf(`const ${name} =`);
+  assert.ok(start >= 0, name);
+  return hostSource.slice(start, hostSource.indexOf(";\n", start) + 2);
+}
+
 function control(tag) {
   const listeners = new Map();
   return {
@@ -187,7 +193,7 @@ async function openings() {
   close.focus = () => { if (!panel.hidden) doc.activeElement = close; };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 2));
   const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
-  const page = { panel, doc, close, targets: [{ target: "library", attach_kind: "iframe" }], launches: [], asked: [], pressed: [], status: { textContent: "" }, deadlines: [], person: "ann" };
+  const page = { context, panel, doc, close, targets: [{ target: "library", attach_kind: "iframe" }], launches: [], asked: [], pressed: [], status: { textContent: "" }, deadlines: [], person: "ann" };
   Object.assign(context, {
     launchedAppContexts: new Map(),
     HOME_GUI_SHELL_ID: "home-gui",
@@ -228,7 +234,8 @@ async function openings() {
     },
   });
   context.window.location = { origin: "http://home" };
-  vm.runInContext(`async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("shownHomeV2App")}\n${sourceFunction("readHomeV2Frame")}\nasync ${sourceFunction("pressHomeV2Frame")}\n${sourceFunction("clearLaunchedAppContexts")}`, context);
+  const windows = ["WALLET_CONNECTOR_TARGET_TITLES", "WALLET_CONNECTOR_TARGETS", "UNLISTED_WINDOW_TARGETS"];
+  vm.runInContext(`${windows.map(sourceConst).join("")}async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("shownHomeV2App")}\n${sourceFunction("readHomeV2Frame")}\nasync ${sourceFunction("pressHomeV2Frame")}\n${sourceFunction("clearLaunchedAppContexts")}`, context);
 
   // The browser's own tab events, as startHomeFrame listens to them.
   const tab = { hidden: false, listeners: [] };
@@ -499,6 +506,29 @@ opening("an app that Home still listed as a window opens no closed or older pane
   await page.open("seven");
   await page.started(5, "six");
   assert.equal(page.panel.dataset.opening, "seven");
+});
+
+opening("an app that Home never lists is a window: it takes no turn and ends no document", async (page) => {
+  // The same names as Home's own list of what it leaves out.
+  const server = (path) => readFileSync(new URL(`../elastos/crates/elastos-server/src/api/${path}`, import.meta.url), "utf8");
+  const rule = server("gateway_home_runtime.rs").match(/fn is_home_visible_target\(name: &str\) -> bool \{([^}]*)\}/)[1];
+  const names = rule.match(/[A-Z_]+_CAPSULE_ID|"[a-z-]+"/g).map((name) => name.startsWith('"')
+    ? JSON.parse(name)
+    : server("gateway.rs").match(new RegExp(`const ${name}: &str = "([a-z-]+)"`))[1]);
+  assert.equal(names.length, 5);
+  assert.deepEqual([...vm.runInContext("UNLISTED_WINDOW_TARGETS", page.context)].sort(), names.sort());
+
+  await page.request("localhost://Users/self/two.md");
+  for (const name of names) await page.request("", name);
+  assert.equal(page.launches.length, 7, "none waits for the document");
+  await page.started(1, "two");
+  assert.equal(page.panel.dataset.opening, "two");
+
+  // Closing the panel ends no window that is still on its way.
+  await page.request("", "archive-manager");
+  page.close.click();
+  assert.equal(page.launches.length, 8);
+  assert.equal(page.refused, undefined);
 });
 
 opening("a field in the request takes no document out of the order", async (page) => {

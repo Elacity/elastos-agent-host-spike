@@ -42,6 +42,21 @@ impl AdmittedRuntime {
         setup::verified_executable::VerifiedExecutable::prepare(&self.path, self.signed_checksum()?)
     }
 
+    /// Compare the check's result with the signed release that is installed now.
+    /// An update can have put another one there since the check was made. Call
+    /// this last, right before a Runtime is used.
+    pub(crate) fn ensure_still_installed(&self, data_dir: &Path) -> anyhow::Result<()> {
+        let same = match (signed_runtime_install(data_dir)?, &self.checksum) {
+            (Some((path, sha256)), Some(checked)) => {
+                path == self.path && *checked == format!("sha256:{sha256}")
+            }
+            (None, None) => setup::source_home_dev_mode(data_dir),
+            _ => false,
+        };
+        anyhow::ensure!(same, "running binary is not the installed release");
+        Ok(())
+    }
+
     pub fn signed_checksum(&self) -> anyhow::Result<&str> {
         self.checksum.as_deref().ok_or_else(|| {
             anyhow::anyhow!("no signed release digest (dev_mode start is unchecked)")
