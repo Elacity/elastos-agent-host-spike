@@ -1223,10 +1223,8 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     let [path] = own.as_slice() else {
         anyhow::bail!("expected one note: {own:?}");
     };
-    ensure!(
-        !path.ends_with("notes-app/note.txt"),
-        "the folder is named after the app alone"
-    );
+    let expected = Path::new(&app_folder_name(&lab.did)).join("note.txt");
+    ensure!(path.ends_with(&expected), "{path:?} is not in {expected:?}");
     let sealed = fs::read(path)?;
     ensure!(!sealed.windows(10).any(|bytes| bytes == b"first note"));
 

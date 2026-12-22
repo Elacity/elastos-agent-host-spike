@@ -189,23 +189,33 @@ pub fn list_installed_apps(data_dir: &Path) -> Result<Vec<InstalledAppRecord>> {
     Ok(read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?.apps)
 }
 
-/// Whether these files belong to an installed app of another publisher. A
-/// stored bundle has one signature, so a second publisher of the same files
+/// The other publisher whose installed app uses these files, if there is one.
+/// A stored bundle has one signature, so a second publisher of the same files
 /// would take that app over.
-pub(crate) fn belongs_to_another_publisher(
+pub(crate) fn installed_from_another(
     data_dir: &Path,
     cid: &str,
     publisher_did: &str,
-) -> Result<bool> {
+) -> Result<Option<String>> {
+    let apps = list_installed_apps(data_dir)?;
+    Ok(used_by_another(&apps, cid, publisher_did))
+}
+
+fn used_by_another(apps: &[InstalledAppRecord], cid: &str, publisher_did: &str) -> Option<String> {
     let uses = |app: &InstalledAppRecord| {
         let waits = app.pending_update.as_ref().map(|update| &update.cid);
-        let bundles = [Some(&app.active_cid), app.previous_cid.as_ref(), waits];
+        let bundles = [
+            Some(&app.active_cid),
+            app.previous_cid.as_ref(),
+            app.declined_cid.as_ref(),
+            waits,
+        ];
         bundles.into_iter().flatten().any(|used| used == cid)
     };
-    let apps = list_installed_apps(data_dir)?;
-    Ok(apps
-        .iter()
-        .any(|app| app.publisher_did != publisher_did && uses(app)))
+    let mut others = apps.iter().filter(|app| app.publisher_did != publisher_did);
+    others
+        .find(|app| uses(app))
+        .map(|app| app.publisher_did.clone())
 }
 
 /// The bundle Home opens for this publisher's app, and the number of that
@@ -341,7 +351,28 @@ pub(crate) async fn install_admitted(
         install_number: 0,
         updated_at: crate::auth::now_ts(),
     };
+    // Two locks, always in this order: the one under which bundles and their
+    // signatures are stored, and inside `commit` the one of the list. So the
+    // list never names a publisher that the stored files do not have.
+    let _stored = hold_stored_bundles(&dir).await?;
     tokio::task::spawn_blocking(move || commit(&dir, app, &members, request)).await?
+}
+
+/// Another process may hold the lock for a moment, so wait a little for it.
+async fn hold_stored_bundles(dir: &Path) -> Result<crate::provider_install::ProviderLifecycle> {
+    let busy = |error: &anyhow::Error| {
+        let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+        kind == Some(io::ErrorKind::WouldBlock)
+    };
+    for _ in 0..100 {
+        match crate::provider_install::lock_lifecycle(dir).await {
+            Err(error) if busy(&error) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            held => return held,
+        }
+    }
+    anyhow::bail!("Home is busy with other files. Try again.")
 }
 
 #[cfg(unix)]
@@ -366,6 +397,10 @@ fn commit(
     let _lock = FileLock::exclusive(lock)?;
     crate::runtime::check_members(members, &crate::bundle_revocation::load_revocations(dir)?)?;
     let mut ledger = read_ledger(dir)?;
+    if used_by_another(&ledger.apps, &app.active_cid, &app.publisher_did).is_some() {
+        return Err(crate::bundle_admission::BundleRefusal::InstalledFromAnotherPublisher.into());
+    }
+    crate::bundle_admission::check_stored_signers(dir, members)?;
     if let Request::Owner(Some(number)) = request {
         ensure!(ledger.number == number, APPS_CHANGED);
     }
