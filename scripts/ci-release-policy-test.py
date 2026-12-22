@@ -1751,6 +1751,13 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(order[order.index("install the musl toolchain"):],
                          ["install the musl toolchain", cap, "check native musl release crates",
                           "start musl helpers under the fence", report, remove])
+        # Run 51154903221 lost the same size of runner in lint, which compiles the lib-test for its refusal rows.
+        for name in (cap, report, remove):
+            self.assertEqual(named("lint", name), named("test-elastos", name), name)
+        self.assertIn("        run: |\n" + join, named("lint", "unsupported operating system arm"))
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lint") if step.startswith("name: ")]
+        self.assertEqual(order[order.index(cap):order.index(cap) + 5],
+                         [cap, "cargo clippy", "unsupported operating system arm", report, remove])
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
