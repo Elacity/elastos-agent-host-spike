@@ -338,6 +338,21 @@ test("a waiting terminal shows the passkey prompt and begin runs before approve"
   assert.equal(prompt.hidden, true);
 });
 
+test("the card names the one change a terminal asks for", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  routes["/api/home/cli-mint/waiting"] = () => ({ body: {
+    schema: "elastos.home.cli-mint.waiting.result/v1",
+    requests: [{ request_id: CLI_REQUEST, status: "pending", summary: "Remove notes and keep its saved data." }],
+  } });
+  await refreshHomeCliMintPrompt();
+  const copy = element("#home-cli-mint-copy").textContent;
+  assert.match(copy, /asks for one change: Remove notes and keep its saved data\. Use your passkey to allow only this/);
+  assert.doesNotMatch(copy, /launch Home apps/);
+  prompt.hidden = true;
+});
+
 test("the terminal prompt does not approve when begin fails", async () => {
   setHomeAuthorityToken("home-admin-token");
   cliMintRoutes();

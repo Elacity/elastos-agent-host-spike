@@ -313,22 +313,8 @@ async fn run_home_lock_security(_: HomeLockCommand) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
-    use elastos_server::{
-        api::{gateway, home_lock_gateway::HomeLockStatus},
-        local_http::LoopbackHttpBaseUrl,
-        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
-    };
-    let dir = elastos_server::sources::default_data_dir();
-    let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
-    let base =
-        LoopbackHttpBaseUrl::parse(coords.home_url.strip_suffix("/home/").unwrap_or_default())?;
-    let client = elastos_server::tls_provider::reqwest_client_builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    use elastos_server::api::{gateway, home_lock_gateway::HomeLockStatus};
+    let (base, client) = running_home().await?;
     let action = match cmd {
         HomeLockCommand::Status => "lock-status",
         HomeLockCommand::Lock => "lock",
@@ -364,6 +350,30 @@ async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
     let status: HomeLockStatus = response.json().await?;
     println!("{}", serde_json::to_string(&status)?);
     Ok(())
+}
+
+/// Where this person's running Home answers, and a client that goes only there.
+#[cfg(unix)]
+pub(crate) async fn running_home() -> anyhow::Result<(
+    elastos_server::local_http::LoopbackHttpBaseUrl,
+    reqwest::Client,
+)> {
+    use elastos_server::{
+        local_http::LoopbackHttpBaseUrl,
+        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
+    };
+    let dir = elastos_server::sources::default_data_dir();
+    let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
+    let base =
+        LoopbackHttpBaseUrl::parse(coords.home_url.strip_suffix("/home/").unwrap_or_default())?;
+    let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    Ok((base, client))
 }
 
 #[cfg(unix)]

@@ -1924,6 +1924,10 @@ function launchFailureError(launched) {
   } else if (detail.startsWith("runtime launch failed (")) {
     error.userMessage = "Runtime refused to open this app.";
   }
+  // Home wrote this sentence for the owner. Other details stay in the console.
+  if (launched.launch_status === "publisher_changed") {
+    error.userMessage = detail;
+  }
   return error;
 }
 

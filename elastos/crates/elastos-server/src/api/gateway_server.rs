@@ -154,6 +154,7 @@ pub(crate) async fn start_gateway_server_with_shutdown(
             "[gateway] another live gateway owns this data directory; left its plans unchanged"
         );
     } else {
+        super::sweep_on_gateway_start(&data_dir);
         // A failed append is logged and the Home still starts. The next start
         // reads the chain again and settles whatever is still open.
         if let Err(error) =

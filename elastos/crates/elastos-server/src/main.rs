@@ -2,6 +2,7 @@
 
 use elastos_server::binaries::checked_native_provider;
 
+mod app_cmd;
 mod build_cmd;
 mod capsule_cmd;
 mod capsule_publish_cmd;
@@ -123,6 +124,17 @@ fn process_group_grace(argv: &[String]) -> std::time::Duration {
         || (matches!(argv.first().map(String::as_str), None | Some("home"))
             && argv.iter().any(|arg| arg == "--browser"));
     std::time::Duration::from_secs(if host { 15 } else { 2 })
+}
+
+#[derive(Subcommand, Debug)]
+enum CatalogCommand {
+    #[command(flatten)]
+    Publisher(capsule_publish_cmd::CatalogCommand),
+    /// Fetch a trusted publisher's updates and withdrawals
+    Refresh {
+        #[arg(long)]
+        publisher: String,
+    },
 }
 
 #[derive(Parser)]
@@ -255,6 +267,10 @@ enum Commands {
         /// Path to capsule directory
         path: PathBuf,
     },
+
+    /// Publish or refresh signed app catalogs
+    #[command(subcommand)]
+    Catalog(CatalogCommand),
 
     /// Publish a signed runtime release
     #[command(name = "publish-release", hide = true)]
@@ -730,6 +746,22 @@ enum CapsuleSubcommand {
 
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
     Build(build_cmd::BuildOptions),
+
+    /// Install a staged app in the running Home, or update to it
+    Install {
+        /// The content ID that stage-bundle printed
+        cid: String,
+    },
+
+    /// Remove an installed app from the running Home and keep its saved data
+    Remove {
+        /// Name of the installed app
+        name: String,
+
+        /// Its publisher, when two installed apps have the same name
+        #[arg(long)]
+        publisher: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1603,6 +1635,26 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             return trust_cmd::run_verify(path, public_key, cid, provenance).await;
         }
 
+        Commands::Catalog(CatalogCommand::Publisher(cmd)) => {
+            return capsule_publish_cmd::run_catalog(cmd)
+        }
+        Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
+            let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
+            let sources = sources::load_trusted_sources(&dir)?;
+            let source = sources
+                .sources
+                .iter()
+                .find(|s| s.publisher_dids.contains(&publisher))
+                .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?;
+            let runtime = create_runtime(dir.join("storage")).await?;
+            let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
+                &runtime, &dir, &publisher, source,
+            )
+            .await?;
+            println!("{}", serde_json::json!({"sequence": sequence}));
+            return Ok(());
+        }
+
         Commands::Publish { path } => {
             return capsule_publish_cmd::run_publish(path).await;
         }
@@ -1827,6 +1879,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
             Some(CapsuleSubcommand::Build(options)) => {
                 build_cmd::run_with_options(options)?;
+            }
+            Some(CapsuleSubcommand::Install { cid }) => app_cmd::install(&cid).await?,
+            Some(CapsuleSubcommand::Remove { name, publisher }) => {
+                app_cmd::remove(&name, publisher).await?
             }
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
@@ -3034,6 +3090,16 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "install"]).is_err());
+        for app in [["install", "some-cid"], ["remove", "notes"]] {
+            let command = parsed(&["elastos", "capsule", app[0], app[1]])
+                .unwrap()
+                .command;
+            let Some(super::Commands::Capsule { command, name, .. }) = command else {
+                panic!("{app:?} is not a capsule command");
+            };
+            assert!(command.is_some() && name.is_none(), "{app:?}");
+        }
         assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_ok());
     }
 

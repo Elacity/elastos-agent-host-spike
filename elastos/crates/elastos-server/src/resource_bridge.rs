@@ -15631,7 +15631,11 @@ fn after() {
             expected_counts(&[
                 ("elastos-server/src/api/auth_gateway.rs", 2),
                 ("elastos-server/src/api/gateway.rs", 1),
-                ("elastos-server/src/api/gateway_home_runtime.rs", 3),
+                // The fourth Home site is the installed-app grant inside
+                // launch_runtime_backed_home_target. home_launch,
+                // append_home_launch_token, and launch_runtime_capsule
+                // are the other three. A fifth call still fails this count.
+                ("elastos-server/src/api/gateway_home_runtime.rs", 4),
                 ("elastos-server/src/api/viewer_gateway.rs", 1),
             ]),
             "projection issuer callers"

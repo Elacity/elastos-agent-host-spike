@@ -241,6 +241,7 @@ pub async fn run_serve(
 
                         let runtime_arc = session_runtime;
                         let capsule_info = elastos_server::runtime::RunningCapsuleInfo {
+                            bundle_cid: None,
                             id: handle.id.0.clone(),
                             name: handle.manifest.name.clone(),
                             status: "running".to_string(),
@@ -249,6 +250,7 @@ pub async fn run_serve(
                             session_id: handle.id.0.clone(),
                             principal: None,
                             cause: None,
+                            authority_settled: false,
                             ended_at: None,
                         };
                         runtime_arc.register_capsule(capsule_info).await;

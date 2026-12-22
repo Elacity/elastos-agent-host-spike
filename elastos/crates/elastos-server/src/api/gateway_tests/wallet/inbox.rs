@@ -233,6 +233,7 @@ fn test_capsule_capability_requests_render_as_inbox_notifications() {
             resource: "elastos://content/publish".to_string(),
             action: "execute".to_string(),
             requested_at: 42,
+            asking: Default::default(),
         }],
     );
 

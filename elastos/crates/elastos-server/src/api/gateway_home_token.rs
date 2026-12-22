@@ -1437,6 +1437,39 @@ pub(crate) fn require_home_page_or_cli_launch_context(
     Ok(context)
 }
 
+/// The actor of a terminal grant for one app change. No other route lists it,
+/// so this grant cannot open an app, lock Home or reach a wallet.
+pub(super) const APP_CHANGE_ACTOR: &str = "home-app-change";
+
+pub(super) fn from_terminal(headers: &HeaderMap) -> bool {
+    ["origin", "referer", "sec-fetch-site"]
+        .iter()
+        .all(|name| !headers.contains_key(*name))
+}
+
+/// A live terminal grant for an app change, still held by a Home owner.
+pub(super) fn require_app_change_grant(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    change: Option<&str>,
+) -> anyhow::Result<HomeLaunchTokenContext> {
+    let required = require_home_launch_token_for_any_from_with_origin(
+        data_dir,
+        headers,
+        &[APP_CHANGE_ACTOR],
+        None,
+        HomeLaunchOriginPolicy::InternalShell,
+    )?;
+    let launch = &required.launch_context;
+    if launch.authority_actor != HOME_CAPSULE_ID
+        || change.is_some_and(|change| change != launch.selected_resource)
+    {
+        anyhow::bail!("home_cli_launch_grant_mismatch");
+    }
+    require_resident_owner(data_dir, &required.context)?;
+    Ok(required.context)
+}
+
 /// Identify the verified projection before Home's general wallet authority
 /// can consider it. Only the exact launch routes consume this grant.
 pub(crate) fn verified_home_cli_launch_grant(
@@ -1565,6 +1598,11 @@ pub(super) fn require_gateway_launch_for(
     ) {
         return require_home_page_or_cli_launch_context(data_dir, headers).map(|_| ());
     }
+    if from_terminal(headers) && matches!(path, "/api/home/apps/install" | "/api/home/apps/remove")
+    {
+        // The route compares the grant with the change it is asked to make.
+        return require_app_change_grant(data_dir, headers, None).map(|_| ());
+    }
     match launch_read_page(path) {
         Some(page) => require_launch_bound_token(data_dir, headers, page, false).map(|_| ()),
         None => require_gateway_launch(data_dir, headers),
@@ -1592,7 +1630,10 @@ pub(super) fn require_gateway_launch(
     let envelope: HomeLaunchTokenEnvelope = serde_json::from_value(verified)?;
     let launch = &envelope.payload.launch_context;
     let actor = &launch.executable_actor;
-    if (actor == "home-cli" && launch.selected_resource == "home-launch") || actor == "home-shell" {
+    if (actor == "home-cli" && launch.selected_resource == "home-launch")
+        || actor == "home-shell"
+        || actor == APP_CHANGE_ACTOR
+    {
         anyhow::bail!("home_launch_grant_scope_mismatch");
     }
     let required = require_home_launch_token_for_any_from_with_origin(

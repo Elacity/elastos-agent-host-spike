@@ -45,3 +45,26 @@ pub async fn run_publish(path: PathBuf) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[derive(clap::Subcommand, Debug)]
+pub enum CatalogCommand {
+    /// Sign an app bundle and publish its archive and catalog entry
+    Publish { folder: PathBuf },
+    /// Withdraw a bundle and publish the signed reason
+    Revoke {
+        cid: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+pub fn run_catalog(cmd: CatalogCommand) -> anyhow::Result<()> {
+    use elastos_server::app_catalog::{publish_catalog_app, publish_catalog_revocation};
+    let data = elastos_server::publisher_key::publisher_key_data_dir()?;
+    let catalog = match cmd {
+        CatalogCommand::Publish { folder } => publish_catalog_app(&data, &folder)?,
+        CatalogCommand::Revoke { cid, reason } => publish_catalog_revocation(&data, &cid, &reason)?,
+    };
+    println!("{}", serde_json::to_string(&catalog)?);
+    Ok(())
+}

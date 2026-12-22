@@ -101,6 +101,8 @@ pub struct CapsuleListResponse {
 #[derive(Serialize)]
 pub struct CapsuleInfoResponse {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_cid: Option<String>,
     name: String,
     status: String,
     /// The instance's session: the id the bridge and pending store use.
@@ -122,6 +124,7 @@ pub async fn list_capsules(
         .await
         .into_iter()
         .map(|info| CapsuleInfoResponse {
+            bundle_cid: info.bundle_cid,
             id: info.id,
             name: info.name,
             status: info.status,
@@ -132,6 +135,45 @@ pub async fn list_capsules(
         .collect();
 
     Json(CapsuleListResponse { capsules })
+}
+
+/// The shell requests a sweep. Only the Home's verified store selects guests.
+pub(crate) async fn enforce_revocations(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    let dir = data_dir.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    runtime
+        .stop_revoked_bundles(&dir)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not enforce bundle revocations");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopAppRequest {
+    pub(crate) publisher_did: String,
+    pub(crate) app_name: String,
+    pub(crate) install_number: u64,
+}
+
+/// Home stops every running copy of an app it is removing.
+pub(crate) async fn stop_app(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Json(app): Json<StopAppRequest>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    runtime
+        .stop_installed_app(&app.publisher_did, &app.app_name, app.install_number)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not stop the app being removed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Deserialize)]
@@ -545,7 +587,9 @@ async fn resident_frame_body(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchRequest {
+    #[serde(default)]
     path: String,
+    bundle_cid: Option<String>,
     #[serde(default)]
     principal_id: Option<String>,
     #[serde(default)]
@@ -596,6 +640,63 @@ pub async fn launch_capsule(
     let path = std::path::Path::new(&req.path);
     reject_raw_launch_principal_id(req.principal_id.as_deref())?;
     let agents_only = agents_only.is_some_and(|Extension(AgentsOnly(enabled))| enabled);
+    if let Some(cid) = req.bundle_cid {
+        if agents_only || req.agent_id.is_some() || !req.path.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Expected only an app bundle and grant.".into(),
+            ));
+        }
+        let dir = data_dir
+            .as_deref()
+            .ok_or((StatusCode::FORBIDDEN, "Home is unavailable.".to_owned()))?;
+        let (principal, _) =
+            principal_from_capsule_name(Some(dir), &format!("bundle:{cid}"), req.launch_grant)?;
+        if principal.is_none()
+            || !crate::app_install::list_installed_apps(dir)
+                .is_ok_and(|apps| apps.iter().any(|app| app.active_cid == cid))
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Select an active app in Home.".into(),
+            ));
+        }
+        let (handle, signer) = runtime
+            .start_resident_by_bundle(dir, &cid, principal)
+            .await
+            .map_err(|error| {
+                use crate::bundle_admission::BundleRefusal;
+                let mut cause = &error;
+                while let BundleRefusal::Requirement { refusal, .. } = cause {
+                    cause = refusal;
+                }
+                match cause {
+                BundleRefusal::Revoked { reason, .. } => (StatusCode::FORBIDDEN, serde_json::json!({
+                    "code":"bundle_revoked", "error": format!("Revoked by publisher: {reason}")
+                }).to_string()),
+                BundleRefusal::PublisherChanged(_) => (StatusCode::FORBIDDEN, serde_json::json!({
+                    "code": cause.code(), "error": cause.advice()
+                }).to_string()),
+                _ => (StatusCode::BAD_REQUEST, error.code().to_owned()),
+            }
+            })?;
+        audit_log.capsule_launch(
+            &handle.id.0,
+            &handle.manifest.name,
+            Some(&cid),
+            TrustLevel::Untrusted,
+            Some(&signer.signer_did),
+        );
+        return Ok(Json(LaunchResponse {
+            id: handle.id.0.clone(),
+            name: handle.manifest.name,
+            status: crate::runtime::CAPSULE_STARTING.into(),
+            session_id: handle.id.0,
+        }));
+    }
+    if req.path.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Missing capsule path.".into()));
+    }
     let (launcher, admission, grant_name, document_uri, agent_audit) = match req.agent_id.as_deref()
     {
         None => {
@@ -641,7 +742,7 @@ pub async fn launch_capsule(
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-            crate::agent_admission::close_walked_launch(data_dir, &walked)
+            let members = crate::agent_admission::close_walked_launch(data_dir, &walked)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(any(not(unix), elastos_unsupported_os_check))]
             if !walked.manifest.requires.is_empty()
@@ -653,12 +754,15 @@ pub async fn launch_capsule(
             let host_cid = walked.bundle_cid.clone();
             let (launcher, launch_id, expires_at) =
                 agent_launch_grant(data_dir, &walked.manifest.name, agent_id, req.launch_grant)?;
-            let admission = admit_agent_launch(
+            let mut admission = admit_agent_launch(
                 Some(data_dir),
                 walked,
                 Some(launcher.principal_str()),
                 agent_id,
             )?;
+            #[cfg(any(not(unix), elastos_unsupported_os_check))]
+            let members = Vec::new();
+            admission.members = members;
             let audit = (
                 agent_id.to_string(),
                 launcher.principal_str().to_string(),
@@ -1050,6 +1154,7 @@ pub async fn stop_capsule(
                 info.status,
                 info.session_id,
                 info.cause,
+                info.bundle_cid,
                 runtime.plan_stop_decision(&id, info.ended_at.is_some()),
             )
         }
@@ -1071,6 +1176,7 @@ pub async fn stop_capsule(
                         "stopped".to_string()
                     },
                     id,
+                    None,
                     None,
                     decision,
                 )
@@ -1136,6 +1242,7 @@ fn capsule_stop_response(
     status_text: String,
     session_id: String,
     cause: Option<String>,
+    bundle_cid: Option<String>,
     decision: crate::runtime::PlanStopDecision,
 ) -> axum::response::Response {
     let status = if decision.stopping {
@@ -1144,6 +1251,7 @@ fn capsule_stop_response(
         StatusCode::OK
     };
     let answer = CapsuleInfoResponse {
+        bundle_cid,
         id: body_id,
         name,
         status: if decision.stopping {
@@ -1479,6 +1587,9 @@ pub async fn resident_launch(
             crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
                 (StatusCode::FORBIDDEN, "resident_name_reserved".into())
             }
+            err @ crate::bundle_admission::BundleRefusal::NotActiveVersion => {
+                (StatusCode::FORBIDDEN, err.to_string())
+            }
             crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
                 (StatusCode::BAD_REQUEST, "cid_mismatch".into())
             }
@@ -1723,6 +1834,7 @@ pub(crate) mod tests {
         let guest = "person:guest";
         let resolve = |app| resident_app_id(&runtime, app, guest);
         let entry = |id: &str, principal: &str, status: &str| crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: id.into(),
             name: "people".into(),
             status: status.into(),
@@ -1731,6 +1843,7 @@ pub(crate) mod tests {
             session_id: id.into(),
             principal: Some(principal.into()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         };
         for row in [
@@ -1778,6 +1891,7 @@ pub(crate) mod tests {
             .unwrap();
         let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
         let entry = |id: &str, principal: &str| crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: id.into(),
             name: "documents".into(),
             status: "running".into(),
@@ -1786,6 +1900,7 @@ pub(crate) mod tests {
             session_id: id.into(),
             principal: Some(principal.into()),
             cause: None,
+            authority_settled: false,
             ended_at: None,
         };
         runtime
@@ -2153,6 +2268,7 @@ pub(crate) mod tests {
                     Extension(Some(dir.path().to_path_buf())),
                     None,
                     Json(LaunchRequest {
+                        bundle_cid: None,
                         path: capsule_dir.to_str().unwrap().to_string(),
                         principal_id: None,
                         launch_grant: Some(grant),
@@ -2261,6 +2377,7 @@ pub(crate) mod tests {
             Extension(Some(temp.path().to_path_buf())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -2298,6 +2415,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -2356,6 +2474,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -2407,6 +2526,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -3457,7 +3577,7 @@ pub(crate) mod tests {
             use elastos_runtime::session::Session;
             let state = self.capability_state();
             let shell = Extension(Session::new_shell("shell-vm".to_string()));
-            let body = list_pending(State(state), shell).await;
+            let body = list_pending(State(state), shell, None).await;
             serde_json::to_value(body.0).unwrap()["requests"]
                 .as_array()
                 .expect("the pending view is an array")
@@ -3547,6 +3667,7 @@ pub(crate) mod tests {
                     Extension(data_dir),
                     None,
                     Json(LaunchRequest {
+                        bundle_cid: None,
                         path,
                         principal_id: None,
                         launch_grant: Some(grant),
@@ -4372,6 +4493,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -5206,6 +5328,7 @@ pub(crate) mod tests {
 
         for (end, outcome) in [(&end_a, peer.as_str()), (&end_b, "completed")] {
             assert_eq!(end.status, "failed", "{end:?}");
+            assert!(!end.authority_settled);
             let cause = end.cause.clone().expect("an end records its cause");
             assert!(cause.contains(outcome), "{cause}");
             assert!(
@@ -8554,6 +8677,7 @@ pub(crate) mod tests {
             Extension(Some(data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: forged_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -8609,6 +8733,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: home.capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -8766,6 +8891,7 @@ pub(crate) mod tests {
                 Extension(Some(data_dir.clone())),
                 None,
                 Json(LaunchRequest {
+                    bundle_cid: None,
                     path: folder.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: Some(grant.clone()),
@@ -9072,6 +9198,7 @@ pub(crate) mod tests {
                 Extension(Some(home.data_dir.clone())),
                 None,
                 Json(LaunchRequest {
+                    bundle_cid: None,
                     path: home.capsule_dir.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: None,
@@ -9728,6 +9855,7 @@ pub(crate) mod tests {
         let planted = "planted-model-session";
         home.runtime
             .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
                 id: planted.to_string(),
                 name: "planted".to_string(),
                 status: "running".to_string(),
@@ -9736,6 +9864,7 @@ pub(crate) mod tests {
                 session_id: planted.to_string(),
                 principal: Some(agent.clone()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -10684,6 +10813,7 @@ pub(crate) mod tests {
             store,
             pending,
             Some(dir.path().to_path_buf()),
+            None,
         );
         // A shell session gets past the router's auth. An empty body then
         // reaches the stop handler only when that route is mounted. An
@@ -10725,6 +10855,129 @@ pub(crate) mod tests {
                 "a build without agents ran the stop handler: {text}"
             );
         }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn gateway_sweeps_a_starting_plane_as_soon_as_coordinates_exist() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        use crate::api::agent_plane::{coords_path, publish_coords, watched_runtimes};
+        let home = ProbeLaunch::new(&["a"]).await;
+        let dir = &home.data_dir;
+        let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let publish = || publish_coords(dir, &home.runtime, "http://127.0.0.1:1", "fixture");
+        // A failed atomic rename must leave the Home ready to try again.
+        std::fs::create_dir(coords_path(dir)).unwrap();
+        assert!(publish().is_err());
+        assert!(watched_runtimes(dir).is_empty());
+        std::fs::remove_dir(coords_path(dir)).unwrap();
+
+        // The coordinates are readable, but keep_plane has not yet taken ownership.
+        let starting = publish().unwrap();
+        assert!(coords_path(dir).is_file());
+        let id = home.launch(&home.agents[0]).await.unwrap().0.id;
+        home.wait_running(&id).await;
+        let stopped = gateway::record_home_revocations(dir, &[notice])
+            .await
+            .unwrap();
+        drop(starting);
+        assert!(watched_runtimes(dir).is_empty());
+        if stopped.is_empty() {
+            home.runtime.stop_capsule_by_id(&id).await.unwrap();
+        }
+        assert_eq!(stopped, [id.as_str()]);
+        let row = home.wait_ended(&id).await;
+        assert_eq!(row.cause.as_deref(), Some("revoked"));
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn gateway_sweeps_retiring_agents_even_when_home_is_unreachable() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        for unavailable in [false, true] {
+            let home = ProbeLaunch::new(&["a", "b"]).await;
+            let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+            let publisher = crate::bundle_admission::tests::key(0x44);
+            let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+            let mut ids = Vec::new();
+            for agent in &home.agents {
+                let id = home.launch(agent).await.unwrap().0.id;
+                home.wait_running(&id).await;
+                ids.push(id);
+            }
+            ids.sort();
+            let dir = &home.data_dir;
+            crate::api::agent_plane::plant_retiring_runtime(dir, home.runtime.clone());
+            if unavailable {
+                std::fs::write(crate::runtime_control::home_runtime_coord_path(dir), "{}").unwrap();
+            }
+            let result = gateway::record_home_revocations(dir, &[notice]).await;
+            crate::api::agent_plane::release_idle_retiring(dir).await;
+            if unavailable {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), ids);
+            }
+            for id in ids {
+                let row = home.runtime.get_capsule(&id).await.unwrap();
+                assert!(row.ended_at.is_some());
+                assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+                assert_eq!(row.cause.as_deref(), Some("revoked"));
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn withdrawal_during_load_refuses_a_fast_agent_before_guest_entry() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        use futures_util::FutureExt;
+        let home = ProbeLaunch::new(&[]).await;
+        let fast = CRASH_COMPONENT.replace("unreachable", "(i32.const 0)");
+        let (dir, cid) = home.host_of("fast", &fast);
+        let agent = home.create_agent_for_host("fast", &cid);
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let pause = home.runtime.arm_live_run_await("load");
+        let watcher = home.runtime.arm_watch_pause_for_test("sees-stop");
+        watcher.release.notify_one();
+        let withdraw = async {
+            pause.entered.notified().await;
+            crate::bundle_revocation::record_revocations(&home.data_dir, &[notice]).unwrap();
+            assert!(home.runtime.list_capsules().await.is_empty());
+            pause.release.notify_one();
+        };
+        let (start, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(home.launch_from(&dir, &agent), withdraw)
+        })
+        .await
+        .expect("refusal must settle under the launch turn");
+        let Err((status, text)) = start else {
+            panic!("the fast agent started")
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&cid),
+            "{text}"
+        );
+        assert!(
+            watcher.entered.notified().now_or_never().is_none(),
+            "the guest watcher ran"
+        );
+        let rows = home.runtime.list_capsules().await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ended_at.is_some());
+        assert_eq!(rows[0].status, crate::runtime::CAPSULE_STOPPED);
+        assert_eq!(rows[0].cause.as_deref(), Some("revoked"));
+        assert!(!home.runtime.agent_live_run_held(&agent));
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
@@ -11137,6 +11390,7 @@ pub(crate) mod tests {
             Extension(Some(std::path::PathBuf::from("unused-home"))),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
@@ -11296,6 +11550,7 @@ pub(crate) mod tests {
             Extension(Some(std::path::PathBuf::from("unused-home"))),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
@@ -11547,6 +11802,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant.to_string()),
@@ -12181,6 +12437,7 @@ pub(crate) mod tests {
         let planted = format!("{}-planted", run.id);
         home.runtime
             .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
                 id: planted.clone(),
                 name: "planted".to_string(),
                 status: "running".to_string(),
@@ -12189,6 +12446,7 @@ pub(crate) mod tests {
                 session_id: planted.clone(),
                 principal: Some(agent.clone()),
                 cause: None,
+                authority_settled: false,
                 ended_at: None,
             })
             .await;
@@ -12408,6 +12666,7 @@ pub(crate) mod tests {
             "failed".to_string(),
             "session".to_string(),
             Some("failed: boom".to_string()),
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -12425,6 +12684,7 @@ pub(crate) mod tests {
             "running".to_string(),
             "session".to_string(),
             None,
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -12440,6 +12700,7 @@ pub(crate) mod tests {
             "failed".to_string(),
             "session".to_string(),
             Some("failed: boom".to_string()),
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: true,
                 unknown_steps: vec!["step-9".to_string()],
