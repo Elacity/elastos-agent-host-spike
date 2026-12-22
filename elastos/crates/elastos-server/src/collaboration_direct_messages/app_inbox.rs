@@ -350,8 +350,10 @@ fn refused((code, message): Refusal) -> Value {
 pub(crate) fn outcome_of_delivery(result: &Result<Value, ProviderError>) -> Result<(), Refusal> {
     match result {
         Ok(answer) if answer["status"] == "ok" => Ok(()),
-        Ok(answer) if answer["code"] == INBOX_FULL.0 => Err(INBOX_FULL),
-        Ok(_) => Err(NOT_ACCEPTED),
+        Ok(answer) if says(answer, INBOX_FULL) => Err(INBOX_FULL),
+        Ok(answer) if says(answer, NOT_ACCEPTED) => Err(NOT_ACCEPTED),
+        // An answer that is neither, or none inside the reply.
+        Ok(_) => Err(NO_ANSWER),
         Err(ProviderError::Io(_)) => Err(NO_ANSWER),
         Err(ProviderError::Provider(why)) => {
             let sent = ["invocation failed: ", "route failed: "]
@@ -365,6 +367,11 @@ pub(crate) fn outcome_of_delivery(result: &Result<Value, ProviderError>) -> Resu
         }
         Err(_) => Err(UNREACHABLE),
     }
+}
+
+/// Whether the other Home's inbox gave this refusal in so many words.
+fn says(answer: &Value, (code, _): Refusal) -> bool {
+    answer["status"] == "error" && answer["code"] == code
 }
 
 /// What `send` answers for a message nobody knows about. No other words come
@@ -1128,7 +1135,15 @@ mod tests {
             (Ok(json!({"status": "ok"})), Ok(())),
             (Ok(refused(INBOX_FULL)), Err(INBOX_FULL)),
             (Ok(refused(NOT_ACCEPTED)), Err(NOT_ACCEPTED)),
-            (Ok(json!("anything else")), Err(NOT_ACCEPTED)),
+            // A reply without a result, and results that say neither.
+            (Ok(Value::Null), Err(NO_ANSWER)),
+            (Ok(json!("anything else")), Err(NO_ANSWER)),
+            (Ok(json!({"status": "error"})), Err(NO_ANSWER)),
+            (Ok(json!({"code": "rejected"})), Err(NO_ANSWER)),
+            (
+                Ok(refused(("unavailable", "not ready"))),
+                Err(NO_ANSWER),
+            ),
             (
                 Err(ProviderError::Unavailable("no verified Carrier route".into())),
                 Err(UNREACHABLE),

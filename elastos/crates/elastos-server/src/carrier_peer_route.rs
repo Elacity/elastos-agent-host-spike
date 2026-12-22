@@ -442,101 +442,109 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             // from the address lookup before resolving the plain key.
             self.forget_peer_ticket(public_key, &endpoints).await;
         }
-        let client = match self
-            .connected_client(peer_endpoint, B::Addr::from(public_key), timeout_secs)
-            .await
-        {
-            Ok(client) => client,
-            Err(err) => {
-                // Keep the cause. A message that will not send is
-                // hard enough to diagnose without the Runtime
-                // throwing away the reason on its way out.
-                tracing::debug!(
-                    peer = %peer_did,
-                    error = %err,
-                    "Carrier peer connect failed"
-                );
-                // The reason names a relay whose system DNS failed;
-                // otherwise it is the plain no-route answer. A bounded
-                // Content read keeps its retryable typed I/O error.
-                let reason = self.no_route_reason(peer_endpoint).await;
-                return Err(if bounded {
-                    ProviderError::Io(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionAborted,
-                        reason,
-                    ))
-                } else {
-                    ProviderError::Unavailable(reason.to_string())
-                });
-            }
-        };
-        // A bounded Content read carries no effect, so a silent peer
-        // gets the same budget as the connect, as on ticket routes.
-        let invoke = peer_wire::exchange::<B>(&client, invocation, request);
-        let result = if bounded {
-            let wait =
-                reply_wait_ms.map_or(std::time::Duration::from_secs(timeout_secs), |wait_ms| {
-                    std::time::Duration::from_secs(timeout_secs)
-                        .min(std::time::Duration::from_millis(wait_ms))
-                });
-            match tokio::time::timeout(wait, invoke).await {
-                Ok(result) => result,
-                Err(_) => {
-                    self.forget_peer(public_key).await;
-                    return Err(ProviderError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Carrier provider answer wait passed",
-                    )));
+        let mut dialled_again = false;
+        loop {
+            let client = match self
+                .connected_client(peer_endpoint, B::Addr::from(public_key), timeout_secs)
+                .await
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    // Keep the cause. A message that will not send is
+                    // hard enough to diagnose without the Runtime
+                    // throwing away the reason on its way out.
+                    tracing::debug!(
+                        peer = %peer_did,
+                        error = %err,
+                        "Carrier peer connect failed"
+                    );
+                    // The reason names a relay whose system DNS failed;
+                    // otherwise it is the plain no-route answer. A bounded
+                    // Content read keeps its retryable typed I/O error.
+                    let reason = self.no_route_reason(peer_endpoint).await;
+                    return Err(if bounded {
+                        ProviderError::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            reason,
+                        ))
+                    } else {
+                        ProviderError::Unavailable(reason.to_string())
+                    });
                 }
-            }
-        } else if let Some(wait_ms) = reply_wait_ms {
-            // The caller bounded its wait: dropping the call closes the stream.
-            match tokio::time::timeout(std::time::Duration::from_millis(*wait_ms), invoke).await {
-                Ok(result) => result,
-                Err(_) => {
-                    self.forget_peer(public_key).await;
-                    return Err(ProviderError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Carrier provider answer wait passed",
-                    )));
-                }
-            }
-        } else {
-            invoke.await
-        };
-        match result {
-            Ok(response) => Ok(response),
-            Err(err) if !bounded && err.is::<CarrierNothingSent>() => {
-                self.forget_client(public_key, &client).await;
-                let reason = self.no_route_reason(peer_endpoint).await;
-                Err(ProviderError::Unavailable(reason.to_string()))
-            }
-            Err(err) => {
-                self.forget_peer(public_key).await;
-                tracing::debug!(
-                    peer = %peer_did,
-                    error = %err,
-                    "Carrier peer invocation failed"
-                );
-                // Only the peer's fixed decision token or the transit
-                // marker travels on; never its free text.
-                let cause = match err.downcast_ref::<CarrierProviderDecision>() {
-                    Some(decision) => decision.code,
-                    None if err.downcast_ref::<CarrierTransportFailure>().is_some() => {
-                        if bounded {
-                            return Err(ProviderError::Io(std::io::Error::new(
-                                std::io::ErrorKind::ConnectionReset,
-                                "Carrier peer stream failed in transit",
-                            )));
-                        }
-                        PEER_ROUTE_IN_TRANSIT
+            };
+            // A bounded Content read carries no effect, so a silent peer
+            // gets the same budget as the connect, as on ticket routes.
+            let invoke = peer_wire::exchange::<B>(&client, invocation, request.clone());
+            let result = if bounded {
+                let wait =
+                    reply_wait_ms.map_or(std::time::Duration::from_secs(timeout_secs), |wait_ms| {
+                        std::time::Duration::from_secs(timeout_secs)
+                            .min(std::time::Duration::from_millis(wait_ms))
+                    });
+                match tokio::time::timeout(wait, invoke).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.forget_peer(public_key).await;
+                        return Err(ProviderError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Carrier provider answer wait passed",
+                        )));
                     }
-                    None => "failed",
-                };
-                Err(ProviderError::Provider(format!(
-                    "Carrier provider invocation peer_did route failed: {cause}"
-                )))
-            }
+                }
+            } else if let Some(wait_ms) = reply_wait_ms {
+                // The caller bounded its wait: dropping the call closes the stream.
+                match tokio::time::timeout(std::time::Duration::from_millis(*wait_ms), invoke).await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.forget_peer(public_key).await;
+                        return Err(ProviderError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Carrier provider answer wait passed",
+                        )));
+                    }
+                }
+            } else {
+                invoke.await
+            };
+            return match result {
+                Ok(response) => Ok(response),
+                Err(err) if !bounded && err.is::<CarrierNothingSent>() => {
+                    self.forget_client(public_key, &client).await;
+                    // As on a ticket route, one fresh connection.
+                    if !std::mem::replace(&mut dialled_again, true) {
+                        continue;
+                    }
+                    let reason = self.no_route_reason(peer_endpoint).await;
+                    Err(ProviderError::Unavailable(reason.to_string()))
+                }
+                Err(err) => {
+                    self.forget_peer(public_key).await;
+                    tracing::debug!(
+                        peer = %peer_did,
+                        error = %err,
+                        "Carrier peer invocation failed"
+                    );
+                    // Only the peer's fixed decision token or the transit
+                    // marker travels on; never its free text.
+                    let cause = match err.downcast_ref::<CarrierProviderDecision>() {
+                        Some(decision) => decision.code,
+                        None if err.downcast_ref::<CarrierTransportFailure>().is_some() => {
+                            if bounded {
+                                return Err(ProviderError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionReset,
+                                    "Carrier peer stream failed in transit",
+                                )));
+                            }
+                            PEER_ROUTE_IN_TRANSIT
+                        }
+                        None => "failed",
+                    };
+                    Err(ProviderError::Provider(format!(
+                        "Carrier provider invocation peer_did route failed: {cause}"
+                    )))
+                }
+            };
         }
     }
 }
@@ -554,6 +562,8 @@ mod tests {
         Silent,
         Oversized,
         Refused,
+        /// A reply that says ok and holds no result.
+        Empty,
         /// What a Home answers that does not know the call.
         UnknownCall,
         /// The reply came and could not be read here.
@@ -732,6 +742,7 @@ mod tests {
                 | Answer::DropStream { .. }
                 | Answer::Unreadable
                 | Answer::NeverOpens => {}
+                Answer::Empty => reply.write_all(b"{\"ok\":true}\n").await?,
                 Answer::UnknownCall => {
                     reply
                         .write_all(b"{\"ok\":false,\"code\":\"provider_error\",\"error\":\"x\"}\n")
@@ -974,11 +985,14 @@ mod tests {
         backend: &Backend,
         endpoints: Vec<Address>,
     ) -> std::result::Result<serde_json::Value, ProviderError> {
-        Route(backend)
-            .remember_ticket_route("holder", "fixture")
-            .await
-            .unwrap();
-        backend.routes.lock().await.get_mut(&1).unwrap().endpoints = endpoints;
+        // Without an address the route goes by the plain key.
+        if !endpoints.is_empty() {
+            Route(backend)
+                .remember_ticket_route("holder", "fixture")
+                .await
+                .unwrap();
+            backend.routes.lock().await.get_mut(&1).unwrap().endpoints = endpoints;
+        }
         let request = serde_json::json!({"op": APP_DELIVER_OP, "message_id": "m-1"});
         let reply_wait_ms = Some(500);
         let invocation = ProviderInvocation {
@@ -1006,7 +1020,7 @@ mod tests {
     async fn an_apps_message_leaves_on_a_fresh_connection_when_the_old_one_is_closed() {
         use crate::collaboration_direct_messages::app_inbox::outcome_of_delivery;
         for seen in [true, false] {
-            for endpoints in [1, 3] {
+            for endpoints in [0, 1, 3] {
                 let backend = backend(Answer::Success);
                 let old = Client {
                     peer: backend.peer.clone(),
@@ -1040,11 +1054,12 @@ mod tests {
             (Answer::Unreadable, Err(NO_ANSWER)),
             (Answer::Oversized, Err(NO_ANSWER)),
             (Answer::Refused, Err(NO_ANSWER)),
+            (Answer::Empty, Err(NO_ANSWER)),
             (Answer::NeverOpens, Err(UNREACHABLE)),
         ] {
-            for reachable_from in [0, 1] {
+            for (addresses, reachable_from) in [(0, 0), (4, 0), (4, 1)] {
                 let backend = backend(answer);
-                let endpoints = (0..4)
+                let endpoints = (0..addresses)
                     .map(|path| Address {
                         key: 1,
                         reachable: path >= reachable_from,
