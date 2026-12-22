@@ -1,5 +1,5 @@
 {
- "about": "What scripts/check-production-callers.py checks. shipped: packages whose main() starts the call graph. entry_points: the v3 functions and programs that must be reachable. v3_files: files where every single function must be reachable, not only one.",
+ "about": "What scripts/check-production-callers.py checks. shipped: packages whose main() starts the call graph. entry_points: the v3 functions and programs that must be reachable. v3_files: files where every single function must be reachable, not only one. started_by: the function that starts a separate program; its owner names it when it exists.",
  "shipped": [
   "elastos/crates/elastos-server",
   "elastos/crates/elastos-component-worker",
@@ -26,12 +26,6 @@
   "capsules/availability-provider",
   "capsules/operator-drive-adapter"
  ],
- "not_shipped_crates": {
-  "elastos/crates/elastos-vz": "browser-vz-engine-supervisor is its own macOS program; setup-source-home.sh installs it",
-  "elastos/crates/elastos-bundle-identity-windows-handle": "Windows only; Windows is parked",
-  "elastos/crates/elastos-capsule-os": "linked by apps inside Wasm, not by the Runtime",
-  "elastos/crates/elastos-guest": "linked by apps inside Wasm, not by the Runtime"
- },
  "entry_points": [
   {
    "check": "CORE-2",
@@ -45,7 +39,8 @@
   },
   {
    "check": "CORE-3",
-   "binary": "elastos-component-worker"
+   "binary": "elastos-component-worker",
+   "started_by": null
   },
   {
    "check": "CORE-1",

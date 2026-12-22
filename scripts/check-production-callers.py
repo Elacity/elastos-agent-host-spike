@@ -8,7 +8,7 @@ built the way a release is built: no tests, default Cargo features only. Finding
   dead-crate       a workspace library crate that no shipped binary depends on
   unreachable-fn   a v3 function (its file is in the config's `v3_files`) that cannot be reached
   entry-point      a v3 entry point in the config that is missing, unreachable or switched off
-  fn-reference     `const _: T = some_function;` keeps the dead-code warning quiet
+  fn-reference     `const _: T = some_function;` or `let _x = path::function;`: named, never called
   discard          `let _ = self.field()` or a tuple of fields: a value read only to throw it away
   allow-dead-code  allow/expect of dead_code or unused on code that ships
   test-only-item   `#[cfg(all(test, ...))]` on a module, or on an item of a v3 file, that is no test helper
@@ -24,9 +24,10 @@ may only shrink: a listed case that is fixed must be removed, and `--base REF` r
   check-production-callers.py --why FILE:FN  how main reaches a function
   check-production-callers.py --entry-points only the v3 entry points, as a table
 
-The graph is read by name, not by the compiler. Where a name is ambiguous it assumes the call is
-real, so it can miss dead code but does not invent it. It cannot see a call that exists and never
-runs; that is what scripts/v3-installed-binary-acceptance.sh is for.
+The graph is read by name, not by the compiler. `x.lock()` counts for every reachable type that has a
+`lock`, because the type of x is not known here. So CONNECTED means "no proof that it is cut off", and
+never that a check works: it can miss dead code, but does not invent it. A call that exists and never
+runs is not seen either. Only scripts/v3-installed-binary-acceptance.sh closes a check.
 """
 import argparse
 import json
@@ -507,6 +508,10 @@ class Source:
                 continue
             if value == "let" and text[i + 1].startswith("_") and text[i + 2] == "=":
                 self.discard(tokens, i, end, item)
+                stop = self.named_only(tokens, i + 3, end, item)
+                if stop:
+                    i = stop
+                    continue
             if value == "cfg" and i + 1 < end and text[i + 1] == "!":
                 stop = close[i + 2]
                 for p in range(i + 3, stop):
@@ -516,7 +521,10 @@ class Source:
                             self.find("feature-gated", item.file, item.name, tokens.line[i],
                                       f"answers no unless built with the `{name}` feature, which the "
                                       "shipped build leaves off")
-                i = stop + 1
+                value, _ = cfg(text, i + 3, stop, self.features)
+                never = value is False and text[i - 1] == "if" and text[stop + 1] == "{" \
+                    or value is True and text[i - 2:i] == ["if", "!"] and text[stop + 1] == "{"
+                i = close[stop + 1] + 1 if never else stop + 1  # that block never runs in the shipped program
                 continue
             method = i and text[i - 1] == "."
             if method:
@@ -561,6 +569,17 @@ class Source:
                     continue
             i += 1
         return end
+
+    def named_only(self, tokens, i, end, item):
+        """let _unused = Vault::lock;  names a function without calling it. The index after it, or None."""
+        text, start = tokens.text, i
+        while i < end and (tokens.kind[i] == "word" or text[i] == "::"):
+            i += 1
+        if i >= end or text[i] != ";" or "::" not in text[start:i] or not text[i - 1][:1].islower():
+            return None
+        self.find("fn-reference", item.file, text[i - 1], tokens.line[i],
+                  "named in a `let _` that never calls it, so the compiler does not report it unused")
+        return i
 
     def discard(self, tokens, i, end, item):
         """let _ = self.actor_did();  or  let _carried = (record.name, record.signature);"""
@@ -846,10 +865,9 @@ def analyse(root, config):
     live = graph.reach(roots)
 
     # A crate that no shipped program links.
-    exempt = set(config.get("not_shipped_crates", {}))
     for folder in sorted((root / "elastos/crates").glob("*/Cargo.toml")):
         relative = folder.parent.relative_to(root).as_posix()
-        if folder.parent.resolve() not in shipped and relative not in exempt:
+        if folder.parent.resolve() not in shipped:
             source.find("dead-crate", relative, folder.parent.name, 1, "no shipped program links this crate")
 
     # A file none of whose functions is reached.
@@ -883,8 +901,13 @@ def analyse(root, config):
             name = entry["binary"]
             named = any(f'"{name}"' in literal or f"/{name}" in literal
                         for item in live for literal in source.strings.get(item, ()))
+            starter = entry.get("started_by") or {}
             if name not in components.get("external", {}):
                 why = "not in components.json, so no Home installs it"
+            elif not starter:
+                why = "no function that starts it is named in the config (started_by)"
+            elif not any(item in live for item in index.get((starter["file"], starter["fn"]), ())):
+                why = f"{starter['fn']}, which starts it, is not reached from main"
             elif not named:
                 why = "the shipped program never names it, so nothing starts it"
         else:
@@ -919,20 +942,34 @@ def read_allow(text, where):
     return entries, problems
 
 
-def base_allow(root, ref):
-    """The list at the merge base with ref, or None when that commit has none yet."""
+def base_files(root, ref):
+    """The list and the config at the merge base with ref. None for a file that commit does not have yet."""
     def git(*args):
         return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
     commit = git("rev-parse", "--verify", f"{ref}^{{commit}}")
     if commit.returncode:
         raise SystemExit(f"check-production-callers: cannot read the base commit {ref}; fetch it first")
     base = git("merge-base", commit.stdout.strip(), "HEAD").stdout.strip() or commit.stdout.strip()
-    shown = git("show", f"{base}:{ALLOW}")
-    if shown.returncode:
-        if git("cat-file", "-e", f"{base}:scripts").returncode:
-            raise SystemExit(f"check-production-callers: cannot read the tree of {base}")
-        return None
-    return json.loads(shown.stdout)["allowed"]
+    if git("cat-file", "-e", f"{base}:scripts").returncode:
+        raise SystemExit(f"check-production-callers: cannot read the tree of {base}")
+    shown = [git("show", f"{base}:{name}") for name in (ALLOW, CONFIG)]
+    return [json.loads(file.stdout) if not file.returncode else None for file in shown]
+
+
+def weaker(root, before, config):
+    """Where the config checks less than it did. Adding checks is always fine."""
+    def count(entries, check):
+        return sum(entry["check"] == check for entry in entries)
+    for check in sorted({entry["check"] for entry in before["entry_points"]}):
+        if count(config["entry_points"], check) < count(before["entry_points"], check):
+            yield f"{CONFIG}: {check} has fewer entry points than before; rename one, never drop one"
+    for file in sorted(set(before["v3_files"]) - set(config["v3_files"])):
+        if (root / file).is_file():
+            yield f"{CONFIG}: {file} is no longer in v3_files, but the file is still there"
+    components = json.loads((root / "components.json").read_text()).get("external", {})
+    for package in sorted(set(config["shipped"]) - set(before["shipped"])):
+        if Path(package).name not in components:
+            yield f"{CONFIG}: {package} is new in shipped, but components.json does not ship it"
 
 
 def main(argv=None):
@@ -978,8 +1015,9 @@ def main(argv=None):
     for key in sorted(set(allowed) - set(findings)):
         problems.append(f"{ALLOW}: `{key}` is fixed; remove its line (--prune does it; the list may only shrink)")
     if options.base:
-        before = base_allow(root, options.base)
-        for key in sorted(set(allowed) - set(before if before is not None else allowed)):
+        before, old_config = base_files(root, options.base)
+        problems += weaker(root, old_config, config) if old_config else []
+        for key in sorted(set(allowed) - set(before["allowed"] if before else allowed)):
             problems.append(f"{ALLOW}: `{key}` is a new line; connect the code instead (the list may only shrink)")
     for problem in problems:
         print(problem)

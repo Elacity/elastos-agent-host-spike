@@ -6,22 +6,23 @@
 #   1. `with Case("YOUR-CHECK") as case:` then `with case.check("YOUR-CHECK") as proven:`.
 #   2. `home = case.home().install().start(); home.enrol()` gives a signed Home with an owner and a passkey.
 #   3. Do what a user does, with the installed program only: home.run(...), home.post(...), home.launch(...).
-#   4. Call `proven("what works")` at the end: the only way to PASS, and that text is public. A failed `assert` is
-#      FAIL and must mean the product did wrong. `raise NotConnected("why")`; a wait that runs out is NO RESULT.
+#   4. Call `proven("what works")` once, at the end: the only way to PASS, and only if the installed program was used.
+#      A failed `assert` is FAIL and must mean the product did wrong. `raise NotConnected("why")`; a wait that runs
+#      out is NO RESULT. To prove a refusal use home.refused(bundle, signature, "the_refusal_code").
 #   5. Try it: scripts/v3-installed-binary-acceptance.sh --bin DIR --path 4
-#   A path file may also be .sh: print `RESULT<tab>CHECK<tab>STATE<tab>reason` for each check.
 #
 # Usage: v3-installed-binary-acceptance.sh [--tree DIR] [--bin DIR] [--path N]... [--out DIR] [--require-all]
 #   --tree DIR     the checkout to build and test (default: this one). Its own path files are used when it has them
-#   --bin DIR      release binaries that are already built (default: build them with cargo)
+#   --bin DIR      programs that are already built, for trying a test out. Nobody can tell which source made
+#                  them, so the table names no commit and closes no check (default: build them with cargo)
 #   --out DIR      where v3-acceptance.json and v3-acceptance.txt go (default: target/v3-acceptance)
 #   --private FILE what the tests saw, in full. Never commit or upload it; refused in CI
 #   --require-all  exit 1 unless every check passes. Without it the table only reports: exit 0.
 set -euo pipefail
 umask 077
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-bin="" tree="$root" out="$root/target/v3-acceptance" paths=() require=()
-usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+bin="" built=0 tree="$root" out="$root/target/v3-acceptance" paths=() require=()
+usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 while (( $# )); do
   case "$1" in
     --tree) tree="$(cd "$2" && pwd)"; shift 2 ;;
@@ -49,9 +50,9 @@ for name, entry in json.load(open(sys.argv[1]))["external"].items():
     if entry.get("provider_runtime"): print(name)' "$tree/components.json"); do
     if [[ -f "$tree/capsules/$provider/Cargo.toml" ]]; then build "capsules/$provider"; fi
   done
-  bin="$target/release"
+  bin="$target/release" built=1
 fi
 [[ -x "$bin/bundle-cid" ]] || { echo "bundle-cid is missing in $bin; build it with -p elastos-bundle-identity" >&2; exit 2; }
 [[ -x "$bin/elastos" ]] || { echo "elastos is missing in $bin" >&2; exit 2; }
-export V3_TREE="$tree" V3_BIN="$bin" V3_REAL_HOME="$HOME"
+export V3_BUILT="$built" V3_TREE="$tree" V3_BIN="$bin" V3_REAL_HOME="$HOME"
 exec python3 "$root/scripts/v3-acceptance/run.py" --out "$out" ${paths[@]+"${paths[@]}"} ${require[@]+"${require[@]}"}

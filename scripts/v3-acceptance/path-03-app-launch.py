@@ -3,7 +3,7 @@ import json
 import os
 import signal
 
-from v3home import Case, NotConnected, confined
+from v3home import Case, NoResult, NotConnected, confined
 
 with Case("CORE-3") as case:
     home = case.home().install().start()
@@ -30,7 +30,8 @@ with Case("CORE-3") as case:
         loose = [pid for pid in workers if confined(pid) is not True]
         assert not loose, "the app's worker process is not confined by the operating system"
         os.kill(workers[0], signal.SIGKILL)
-        home.until(lambda: workers[0] not in dict(home.children()))
+        if not home.until(lambda: workers[0] not in dict(home.children())):
+            raise NoResult("the stopped worker did not go away")
         assert home.get("/healthz").status == 200, "Home stopped when the app's worker was killed"
         again = home.launch(cid)
         assert again.status == 200, f"the app does not start again after its worker was killed: {again}"

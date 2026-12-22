@@ -1,6 +1,7 @@
 """Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2)."""
 import hashlib
 import json
+import re
 import shutil
 
 from v3home import ROOT, Case, NotConnected, edit_manifest
@@ -25,8 +26,14 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
             Ok(grant) => match elastos::bus::providers::invoke(InvokeRequest {
                 resource: "RESOURCE".to_string(), operation: "OPERATION".to_string(),
                 grant: Some(grant.id), params: b"{}".to_vec() }, None).await {
-                Ok((status, _, _)) => format!("service answered: {}", status.status),
                 Err(error) => format!("call refused: {error:?}"),
+                Ok((status, body, trailer)) => {
+                    let body = body.collect().await;
+                    match trailer.await {
+                        Err(error) => format!("answer refused: {error:?}"),
+                        Ok(()) => format!("service answered {}: {}", status.status, String::from_utf8_lossy(&body)),
+                    }
+                }
             },
         };
         show(text).await?;
@@ -53,14 +60,12 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     signed, signature = home.sign(bundle)
 
     with case.check("CORE-1") as proven:
-        accepted, why = home.stage(bundle, signature)
-        assert not accepted, "an app from a publisher the owner never approved was installed"
+        home.refused(bundle, signature, "bundle_signature_not_accepted", "bundle_trust_set_empty")
         home.trust_publisher(signed)
         changed = copy(bundle, "changed")
         with (changed / "notes-demo.component.wasm").open("ab") as wasm:
             wasm.write(b"\0")
-        accepted, why = home.stage(changed, signature)
-        assert not accepted, "an app changed after signing was installed"
+        home.refused(changed, signature, "bundle_signature_names_another_cid")
         accepted, cid = home.stage(bundle, signature)
         assert accepted and cid == signed["cid"], f"the signed app was refused: {cid}"
         proven("a signed app installs after the owner approves its publisher; an unapproved publisher and "
@@ -93,7 +98,9 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         launched = home.launch(cid)
         assert launched.status == 200, f"the app does not start: {launched}"
         screen = home.settle(launched.json["id"], ("refused", "answered"))
-        assert "service answered" in screen, f"the app reached no local service by its localhost:// name: {screen}"
+        # The answer itself: get_did returns the identity, and an error answer has none.
+        assert "service answered" in screen and re.search(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", screen), \
+            f"the app got no identity from the service by its localhost:// name: {screen}"
         proven("an app called a local service by its localhost://did name and got its answer")
 
     with case.check("KIT-2") as proven:
@@ -108,6 +115,7 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         content["signature"] = "00" * 64
         record.chmod(0o644)
         record.write_text(json.dumps(content))
-        accepted, why = home.install_app(forged)
-        assert not accepted, "an app with a forged module record signature was installed"
-        proven(f"a forged module record is refused: {why}")
+        # Sign as usual: only the record is wrong, so only the record may be the reason. The KIT-2 owner adds the
+        # code for a wrong record signature here.
+        home.refused(forged, home.sign(forged)[1], "bundle_record_creator_mismatch", "bundle_record_unparsed")
+        proven("an app with a forged module record is refused because of that record")

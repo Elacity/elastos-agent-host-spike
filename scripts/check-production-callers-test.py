@@ -41,7 +41,8 @@ FILES = {
     callers.CONFIG: json.dumps({
         "shipped": ["elastos/crates/server"], "v3_files": [SERVER + "src/store.rs"],
         "entry_points": [{"check": "V3-1", "file": SERVER + "src/store.rs", "fn": "Vault::lock"},
-                         {"check": "V3-2", "binary": "worker-bin"}]}),
+                         {"check": "V3-2", "binary": "worker-bin",
+                          "started_by": {"file": SERVER + "src/live.rs", "fn": "start"}}]}),
 }
 
 
@@ -88,6 +89,20 @@ class CallersTest(unittest.TestCase):
         self.plant(SERVER + "src/api.rs", "super::serve()", "server::store::Vault::open().lock()")
         self.caught("entry-point: Vault::lock")
 
+    def test_a_block_the_release_never_runs_does_not_count(self):
+        for dead in ("if cfg!(test) { Vault::open().lock(); }", 'if cfg!(feature = "off") { Vault::open().lock(); }',
+                     "if cfg!(debug_assertions) { Vault::open().lock(); }", "if !cfg!(unix) { Vault::open().lock(); }"):
+            with self.subTest(dead):
+                self.write(SERVER + "src/live.rs", FILES[SERVER + "src/live.rs"].replace("Vault::open().lock();", dead))
+                self.caught("entry-point: Vault::lock")
+        kept = 'if cfg!(test) { kept::sweep(); } else { Vault::open().lock(); }'
+        self.write(SERVER + "src/live.rs", FILES[SERVER + "src/live.rs"].replace("Vault::open().lock();", kept))
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+
+    def test_naming_a_function_is_not_calling_it(self):
+        self.plant(SERVER + "src/live.rs", "Vault::open().lock();", "Vault::open(); let _unused = Vault::lock;")
+        self.caught("entry-point: Vault::lock", "fn-reference: lock")
+
     def test_a_renamed_entry_point_is_caught(self):
         self.plant(SERVER + "src/store.rs", "pub fn lock", "pub fn close")
         self.caught("entry-point: Vault::lock: V3-1: does not exist")
@@ -98,6 +113,15 @@ class CallersTest(unittest.TestCase):
         self.write("components.json", FILES["components.json"])
         self.plant(SERVER + "src/main.rs", '"worker-bin"', '"other"')
         self.caught("the shipped program never names it")
+
+    def test_a_program_is_not_connected_by_its_name_alone(self):
+        config = json.loads(FILES[callers.CONFIG])
+        config["entry_points"][1]["started_by"] = None
+        self.write(callers.CONFIG, json.dumps(config))
+        self.caught("no function that starts it is named")
+        self.write(callers.CONFIG, FILES[callers.CONFIG])
+        self.plant(SERVER + "src/main.rs", "live::start();", "")
+        self.caught("start, which starts it, is not reached from main")
 
     def test_a_public_module_without_a_caller_is_caught(self):
         self.plant(SERVER + "src/lib.rs", "pub mod store;", "pub mod store;\npub mod island;")
@@ -165,6 +189,21 @@ class CallersTest(unittest.TestCase):
         self.assertIn("is a new line; connect the code instead", out)
         with self.assertRaises(SystemExit):
             self.check("--base", "no-such-commit")
+        self.allow()
+        self.plant(SERVER + "src/lib.rs", "\npub mod island;", "")
+        self.assertEqual(self.check("--base", "HEAD")[0], 0, self.check("--base", "HEAD")[1])
+        # The config must not get weaker either.
+        config = json.loads(FILES[callers.CONFIG])
+        for name, changed, words in (
+                ("an entry point dropped", dict(config, entry_points=config["entry_points"][1:]), "fewer entry points"),
+                ("a file dropped", dict(config, v3_files=[]), "no longer in v3_files"),
+                ("a program nobody ships", dict(config, shipped=config["shipped"] + ["elastos/crates/lib-a"]),
+                 "components.json does not ship it")):
+            with self.subTest(name):
+                self.write(callers.CONFIG, json.dumps(changed))
+                if name.startswith("a program"):
+                    self.write("elastos/crates/lib-a/src/main.rs", "fn main() {}\n")
+                self.assertIn(words, self.check("--base", "HEAD")[1])
 
 
 if __name__ == "__main__":

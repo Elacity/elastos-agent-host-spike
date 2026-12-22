@@ -24,6 +24,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+if not __debug__:
+    raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
+
 ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # the tree under test
 LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wrong: running out is NO RESULT
 PAGES = ("home", "home-gui", "system", "inbox")
@@ -70,25 +73,39 @@ class Case:
     """Collects one result for each check of a path and prints the lines the runner reads."""
 
     def __init__(self, *checks):
-        self.open, self.homes = list(checks), []
+        self.open, self.homes, self.current = list(checks), [], None
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit("the runner stopped this test"))  # homes still stop
 
     def say(self, check, state, reason):
         if check in self.open:
             self.open.remove(check)
             print(f"RESULT\t{check}\t{state}\t{one_line(reason)}", flush=True)
 
+    def used(self, digest, what):
+        """Record that an installed program did something, and which one. Without this a PASS does not count."""
+        with (Path(os.environ["V3_WORK"]) / "program-used").open("a") as log:
+            log.write(f"{self.current or '-'}\t{digest}\t{one_line(what, 80)}\n")
+
     @contextlib.contextmanager
     def check(self, check):
-        """One check. FAIL means the product did the wrong thing, so only a failed `assert` says it."""
+        """One check. FAIL means the product did the wrong thing, so only a failed `assert` says it.
+
+        proven() only notes the proof: the PASS is given when the whole check has ended without an error."""
+        proofs, self.current = [], check
         try:
-            yield lambda reason: self.say(check, "PASS", reason)
-            self.say(check, "NO RESULT", "the test ended without proving anything")
+            yield proofs.append
+            if len(proofs) == 1:
+                self.say(check, "PASS", proofs[0])
+            else:
+                self.say(check, "NO RESULT", "the test proved nothing" if not proofs else "the test gave two proofs")
         except NotConnected as why:
             self.say(check, "NOT CONNECTED", why)
         except AssertionError as wrong:
             self.say(check, "FAIL", wrong)
         except Exception as error:  # noqa: BLE001 - a broken test or a wait that ran out still gets its row
             self.say(check, "NO RESULT", f"{type(error).__name__}: {error}")
+        finally:
+            self.current = None
 
     def __enter__(self):
         return self
@@ -103,7 +120,7 @@ class Case:
         return kind is None or issubclass(kind, Exception)
 
     def home(self, name="home"):
-        home = Home(Path(os.environ["V3_WORK"]) / name)
+        home = Home(Path(os.environ["V3_WORK"]) / name, self.used)
         self.homes.append(home)
         return home
 
@@ -133,8 +150,8 @@ class Reply:
 
 
 class Home:
-    def __init__(self, folder):
-        self.folder = folder
+    def __init__(self, folder, record=lambda digest, what: None):
+        self.folder, self.record, self.digests = folder, record, {}
         self.data = folder / ("Library/Application Support/elastos" if sys.platform == "darwin"
                               else ".local/share/elastos")
         self.elastos = self.data / "bin/elastos"
@@ -222,12 +239,26 @@ class Home:
         script("holder-canary-fixture").sign_install(
             self.folder, self.data, self.elastos, lambda _home: self.env, freeze_installed=True, bundle_cid_bin=helper)
 
+    def used(self, what):
+        facts = self.elastos.stat()
+        key = (facts.st_ino, facts.st_size, facts.st_mtime_ns)
+        if key not in self.digests:
+            self.digests[key] = sha(self.elastos)
+        self.record(self.digests[key], what)
+
     # -- commands ---------------------------------------------------------------------------------
     def command(self, *args, stdin=b"", timeout=LIMIT, cwd=None):
         """Run the installed `elastos`: (exit code, output, errors)."""
         done = subprocess.run([str(self.elastos), *map(str, args)], input=stdin, capture_output=True,
                               env=self.env, cwd=cwd or self.folder, timeout=timeout)
-        return done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+        out, err = done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+        self.used(f"command {' '.join(map(str, args[:2]))}")
+        # A crash is never an answer, least of all a correct refusal.
+        name = f"`elastos {' '.join(map(str, args[:2]))}`"
+        if done.returncode == -signal.SIGKILL:
+            raise NoResult(f"{name} was killed from outside, as a machine short of memory does")
+        assert done.returncode >= 0 and "panicked at" not in err, f"{name} crashed: {said(err)}"
+        return done.returncode, out, err
 
     def run(self, *args, **options):
         code, out, err = self.command(*args, **options)
@@ -320,7 +351,9 @@ class Home:
             assert not self.process or self.process.poll() is None, f"Home stopped: {self.last_log()}"
             raise
         with answer:
-            return Reply(answer.status, answer.read(), answer.headers)
+            reply = Reply(answer.status, answer.read(), answer.headers)
+        self.used(f"request {path.split('?')[0]}")
+        return reply
 
     def get(self, path, **options):
         return self.send(path, **options)
@@ -406,7 +439,8 @@ class Home:
         return True, found.group(1) if found else one_line(out)
 
     def install_app(self, bundle, name="notes-demo"):
-        """Sign, approve the publisher, install: (accepted, cid or the refusal)."""
+        """Sign, approve the publisher, install: (accepted, cid or the refusal). A refusal can come from any of
+        these steps; to prove one particular refusal use refused()."""
         out = bundle.parent / "bundle.sig.json"
         with contextlib.suppress(FileNotFoundError):
             out.unlink()
@@ -417,6 +451,13 @@ class Home:
         if signed["signer_did"] not in self.trusted:
             self.trust_publisher(signed, name)
         return self.stage(bundle, out)
+
+    def refused(self, bundle, signature, *codes):
+        """Prove that Home itself refuses this app at install, for one of these reasons (its refusal codes)."""
+        accepted, why = self.stage(bundle, signature)
+        assert not accepted, f"an app that must be refused ({' or '.join(codes)}) was installed"
+        found = re.findall(r"\bbundle_[a-z_]+\b", why)
+        assert set(found) & set(codes), f"refused, but not for {' or '.join(codes)}: {why}"
 
     def launch(self, cid):
         return self.post("/api/apps/home/launch/resident", {"cid": cid})

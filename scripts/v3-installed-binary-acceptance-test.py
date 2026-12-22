@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The installed-program table must never turn a missing, silent, broken or hanging test into a PASS."""
+"""The installed-program table must never turn a missing, silent, broken or hanging test into a PASS, nor
+give a PASS that the installed program did not earn."""
 import importlib.util
 import json
 import os
@@ -11,7 +12,18 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 RUN = HERE / "v3-acceptance/run.py"
-USE = "from v3home import Case, NotConnected\n"
+# A test that installs a stand-in program: these tests are about the runner, not about the product.
+USE = """import os, shutil, subprocess, sys, time
+from pathlib import Path
+from v3home import Case, NotConnected
+def install(case, program="elastos"):
+    home = case.home()
+    home.elastos.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path(os.environ["V3_BIN"]) / program, home.elastos)
+    return home
+"""
+CHECK = USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as proven:\n  '
+RAN = CHECK + 'install(c).run("version")\n  '
 
 
 class TableTest(unittest.TestCase):
@@ -21,73 +33,160 @@ class TableTest(unittest.TestCase):
         self.root = Path(folder.name)
         self.tests = self.root / "tests"
         self.tests.mkdir()
+        self.private = self.root / "private.txt"
+        (self.root / "tree").mkdir()
+        (self.root / "tree/rust-toolchain.toml").write_text('channel = "1.95.0"\n')
+        for name in ("elastos", "other"):
+            (self.root / name).write_text(f'#!/bin/sh\n# {name}\n[ "$1" = crash ] && kill -SEGV $$\necho "$1"\n')
+            (self.root / name).chmod(0o755)
 
     def table(self, files, *options, seconds=60, extra=None):
         for name, text in files.items():
             (self.tests / name).write_text(text)
         env = dict(os.environ, V3_BIN=str(self.root), RUNNER_TEMP=str(self.root), V3_TREE=str(self.root / "tree"),
-                   V3_PATH_SECONDS=str(seconds))
+                   V3_BUILT="1", V3_COMMIT="c" * 40, V3_PATH_SECONDS=str(seconds))
         for name in ("GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS"):
             env.pop(name, None)
         env.update(extra or {})
-        self.private = self.root / "private.txt"
         done = subprocess.run([sys.executable, str(RUN), "--tests", str(self.tests), "--out", str(self.root / "out"),
-                               *([] if extra else ["--private", str(self.private)]), *options], env=env, capture_output=True, text=True)
+                               "--private", str(self.private), *options], env=env, capture_output=True, text=True)
+        self.assertTrue((self.root / "out/v3-acceptance.json").is_file(), done.stderr)
         result = json.loads((self.root / "out/v3-acceptance.json").read_text())
         self.assertEqual(done.stdout, (self.root / "out/v3-acceptance.txt").read_text())
         return done, {row["check"]: row for row in result["rows"]}, result
+
+    def one(self, text, *options, **settings):
+        """Run one test file for path 4: (state, what the private file says, the whole result, the process)."""
+        done, rows, result = self.table({"path-04-a.py": text}, "--path", "4", *options, **settings)
+        return rows["CC-4"]["state"], self.private.read_text(), result, done
 
     def test_every_check_has_a_row_and_nothing_passes_without_a_test(self):
         done, rows, result = self.table({})
         self.assertEqual(done.returncode, 0)
         self.assertEqual(len({row["path"] for row in rows.values()}), 12)
-        self.assertEqual({row["state"] for row in rows.values()}, {"NOT CONNECTED"})
+        self.assertEqual({(row["state"], row["ran"], row["test"]) for row in rows.values()},
+                         {("NOT CONNECTED", False, "none")})
         self.assertEqual(result["closed"], [])
+        self.assertIn("0 of the 0 checks tried", done.stdout)
         self.assertIn("no acceptance test is plugged in", self.private.read_text())
         self.assertEqual(self.table({}, "--require-all")[0].returncode, 1)
 
-    def test_states_and_reasons_come_from_the_test(self):
+    def test_states_come_from_the_test_and_details_stay_private(self):
         done, rows, result = self.table({
-            "path-04-a.py": USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as proven: proven("it stopped")\n',
+            "path-04-a.py": RAN + 'proven("it stopped")\n',
             "path-05-a.py": USE + 'with Case("PAID-1") as c:\n with c.check("PAID-1"): raise NotConnected("no gate")\n',
-            "path-06-a.py": USE + 'with Case("ID-1") as c:\n with c.check("ID-1"): assert False, "wrong name"\n',
-            "path-12-a.sh": 'printf "RESULT\\tSEC-AUD\\tPASS\\tthe record verifies\\n"\n'})
-        self.assertEqual((rows["CC-4"]["state"], rows["CC-4"]["reason"]), ("PASS", "it stopped"))
-        self.assertEqual((rows["PAID-1"]["state"], rows["ID-1"]["state"]), ("NOT CONNECTED", "FAIL"))
+            "path-06-a.py": USE + 'with Case("ID-1") as c:\n with c.check("ID-1"): assert False, "wrong name"\n'})
+        self.assertEqual({check: rows[check]["state"] for check in ("CC-4", "PAID-1", "ID-1")},
+                         {"CC-4": "PASS", "PAID-1": "NOT CONNECTED", "ID-1": "FAIL"}, self.private.read_text())
+        self.assertEqual((result["closed"], result["commit"]), (["CC-4"], "c" * 40))
+        self.assertIn("1 of the 3 checks tried", done.stdout)
         # The repository is public: what a test saw stays out of everything but the private file.
-        public = done.stdout + done.stderr + "".join(
-            path.read_text() for path in (self.root / "out").iterdir())
-        for seen in ("no gate", "wrong name"):
+        public = done.stdout + done.stderr + "".join(path.read_text() for path in (self.root / "out").iterdir())
+        for seen in ("it stopped", "no gate", "wrong name"):
             self.assertNotIn(seen, public)
             self.assertIn(seen, self.private.read_text())
         self.assertEqual(self.private.stat().st_mode & 0o077, 0)
-        self.assertEqual(result["closed"], ["CC-4", "SEC-AUD"])
 
     def test_a_broken_test_is_no_result(self):
+        def printed(line):
+            return f"print({line!r}, flush=True)\n"
         broken = {
-            "a wait ran out": USE + 'with Case("CC-4") as c:\n with c.check("CC-4"): raise TimeoutError("slow")\n',
+            "a wait ran out": CHECK + 'raise TimeoutError("slow")\n',
             "silent": USE + 'with Case("CC-4") as c: pass\n',
             "no output at all": "pass\n",
-            "proves nothing": USE + 'with Case("CC-4") as c:\n with c.check("CC-4"): pass\n',
+            "proves nothing": RAN + "pass\n",
+            "two proofs": RAN + 'proven("one"); proven("two")\n',
             "stops early": USE + 'with Case("CC-4") as c: raise RuntimeError("no program")\n',
-            "passes, then crashes": 'print("RESULT\\tCC-4\\tPASS\\tfine", flush=True)\nraise SystemExit(3)\n',
-            "two answers": 'print("RESULT\\tCC-4\\tFAIL\\tbad\\nRESULT\\tCC-4\\tPASS\\tgood")\n',
-            "unknown word": 'print("RESULT\\tCC-4\\tSKIPPED\\tlater")\n',
-            "no reason": 'print("RESULT\\tCC-4\\tPASS\\t ")\n',
-            "another path's check": 'print("RESULT\\tCORE-1\\tPASS\\tfine")\n',
+            "passes, then crashes": RAN + 'proven("fine")\nraise SystemExit(3)\n',
+            "two answers": printed("RESULT\tCC-4\tFAIL\tbad\nRESULT\tCC-4\tPASS\tgood"),
+            "unknown word": printed("RESULT\tCC-4\tSKIPPED\tlater"),
+            "no reason": printed("RESULT\tCC-4\tPASS\t "),
+            "another path's check": printed("RESULT\tCORE-1\tPASS\tfine"),
         }
         for name, text in broken.items():
             with self.subTest(name):
-                done, rows, _ = self.table({"path-04-a.py": text}, "--path", "4", "--require-all")
-                self.assertEqual(rows["CC-4"]["state"], "NO RESULT", rows["CC-4"])
-                self.assertTrue(rows["CC-4"]["reason"])
-                self.assertEqual(done.returncode, 1)
+                state, private, result, done = self.one(text, "--require-all")
+                self.assertEqual((state, result["closed"], done.returncode), ("NO RESULT", [], 1), private)
 
-    def test_a_hanging_test_is_no_result(self):
-        text = 'import time\nprint("RESULT\\tCC-4\\tPASS\\tfine", flush=True)\ntime.sleep(60)\n'
-        _, rows, _ = self.table({"path-04-a.py": text}, "--path", "4", seconds=2)
-        self.assertEqual(rows["CC-4"]["state"], "NO RESULT")
-        self.assertIn("did not end", self.private.read_text())
+    def test_a_pass_needs_the_installed_program(self):
+        for name, text in {
+                "printed by hand": 'print("RESULT\\tCC-4\\tPASS\\tthe record verifies")\n',
+                "never used": CHECK + 'proven("fine")\n',
+                "installed, never used": CHECK + 'install(c); proven("fine")\n',
+                "used outside the check": USE + 'with Case("CC-4") as c:\n install(c).run("version")\n'
+                                                ' with c.check("CC-4") as proven: proven("fine")\n',
+                "another program": RAN.replace("install(c)", 'install(c, "other")') + 'proven("fine")\n'}.items():
+            with self.subTest(name):
+                state, private, result, _ = self.one(text)
+                self.assertEqual((state, result["closed"]), ("NO RESULT", []), private)
+        self.assertEqual(self.one(RAN + 'proven("fine")\n')[0], "PASS")
+
+    def test_an_error_after_the_proof_takes_the_pass_away(self):
+        for error, state in (('assert False, "late"', "FAIL"), ('raise TimeoutError("late")', "NO RESULT"),
+                             ('raise RuntimeError("late")', "NO RESULT"),
+                             ('raise NotConnected("late")', "NOT CONNECTED")):
+            with self.subTest(error):
+                self.assertEqual(self.one(RAN + f'proven("fine")\n  {error}\n')[0], state)
+
+    def test_python_without_assertions_cannot_pass(self):
+        text = RAN + 'assert False, "wrong"\n  proven("fine")\n'
+        self.assertEqual(self.one(text, extra={"PYTHONOPTIMIZE": "1"})[0], "FAIL")
+        done = subprocess.run([sys.executable, "-O", "-c", "import v3home"], capture_output=True, cwd=RUN.parent)
+        self.assertNotEqual(done.returncode, 0)
+
+    def test_a_crash_is_not_a_refusal(self):
+        state, private, _, _ = self.one(
+            CHECK + 'code, _, _ = install(c).command("crash")\n  assert code\n  proven("refused")\n')
+        self.assertEqual(state, "FAIL")
+        self.assertIn("crashed", private)
+
+    def test_only_the_named_refusal_counts(self):
+        for answer, state in (('False, "Error: bundle_revoked: by its publisher"', "PASS"),
+                              ('False, "Error: signing failed before staging"', "FAIL"),
+                              ('False, "Error: bundle_store_io: disk full"', "FAIL"), ('True, "bafy"', "FAIL")):
+            with self.subTest(answer):
+                self.assertEqual(self.one(
+                    CHECK + f'home = install(c); home.run("version")\n  home.stage = lambda *_: ({answer})\n'
+                    '  home.refused("app", "signature", "bundle_revoked")\n  proven("refused")\n')[0], state)
+
+    def test_given_programs_name_no_commit_and_close_nothing(self):
+        state, _, result, done = self.one(RAN + 'proven("fine")\n', "--require-all", extra={"V3_BUILT": "0"})
+        self.assertEqual((state, result["closed"], done.returncode), ("PASS", [], 1))
+        self.assertTrue(result["commit"].startswith("unknown"))
+        self.assertIn("Commit unknown", done.stdout)
+
+    def test_a_program_that_changes_during_the_run_closes_nothing(self):
+        state, _, result, _ = self.one(
+            RAN + 'Path(os.environ["V3_BIN"], "elastos").write_text("new")\n  proven("fine")\n')
+        self.assertEqual((state, result["closed"]), ("NO RESULT", []))
+
+    def test_the_commit_is_read_from_the_tree(self):
+        tree = self.root / "tree"
+
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                                   "-C", str(tree), *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        (tree / "a").write_text("1")
+        git("add", ".")
+        git("commit", "-qm", "one")
+        self.assertEqual(self.one("pass\n")[2]["commit"], git("rev-parse", "HEAD"))
+        (tree / "a").write_text("2")
+        self.assertEqual(self.one("pass\n")[2]["commit"], git("rev-parse", "HEAD") + "-dirty")
+
+    def test_a_hanging_test_is_no_result_and_leaves_nothing_running(self):
+        state, private, _, _ = self.one(RAN + '''proven("fine")
+  stubborn = "trap '' TERM; while :; do sleep 0.2; done"
+  folder = Path(os.environ["V3_WORK"]) / "home/left-running"
+  subprocess.Popen(["/bin/sh", "-c", stubborn, str(folder)], start_new_session=True)
+  Path(os.environ["V3_BIN"], "started").touch()
+  time.sleep(60)
+''', seconds=5)
+        self.assertTrue((self.root / "started").exists())
+        self.assertEqual(state, "NO RESULT")
+        self.assertIn("the runner stopped this test", private)
+        table = subprocess.run(["ps", "-axwwo", "command="], capture_output=True, text=True).stdout
+        self.assertNotIn("home/left-running", "\n".join(row for row in table.splitlines() if self.root.name in row))
 
     def test_the_private_file_is_refused_in_ci(self):
         done = subprocess.run([sys.executable, str(RUN), "--out", str(self.root / "out"), "--private", "x"],
@@ -96,12 +195,12 @@ class TableTest(unittest.TestCase):
         self.assertIn("refused in CI", done.stderr)
 
     def test_a_branch_brings_its_own_path_test(self):
-        text = USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as proven: proven("%s")\n'
         own = self.root / "tree/scripts/v3-acceptance"
         own.mkdir(parents=True)
-        (own / "path-04-mine.py").write_text(text % "from the branch")
-        _, rows, _ = self.table({"path-04-a.py": text % "shared"}, "--path", "4")
-        self.assertEqual((rows["CC-4"]["reason"], rows["CC-4"]["test"]), ("from the branch", "branch"))
+        (own / "path-04-mine.py").write_text(RAN + 'proven("from the branch")\n')
+        _, rows, _ = self.table({"path-04-a.py": RAN + 'proven("shared")\n'}, "--path", "4")
+        self.assertEqual((rows["CC-4"]["state"], rows["CC-4"]["test"]), ("PASS", "branch"))
+        self.assertIn("from the branch", self.private.read_text())
 
     def test_only_its_own_test_folders_are_ever_deleted(self):
         spec = importlib.util.spec_from_file_location("run", RUN)
@@ -122,15 +221,16 @@ class TableTest(unittest.TestCase):
         self.assertFalse((base / "p1-x").exists())
 
     def test_paths_that_were_not_run_say_so(self):
-        _, rows, _ = self.table({"path-04-a.py": USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as p: p("ok")\n'},
-                                "--path", "4")
+        _, rows, _ = self.table({"path-04-a.py": RAN + 'proven("ok")\n'}, "--path", "4")
         self.assertEqual(rows["CORE-1"]["state"], "NOT CONNECTED")
         self.assertFalse(rows["CORE-1"]["ran"])
 
-    def test_no_path_has_two_test_files(self):
-        numbers = [path.name[:7] for path in RUN.parent.glob("path-*")]
+    def test_the_path_files_are_all_there(self):
+        """The owners of paths 1, 8 and 9 bring those files with their own change. No other file may be missing."""
+        numbers = [path.name[:7] for path in RUN.parent.glob("path-*.py")]
         self.assertEqual(len(numbers), len(set(numbers)), "a path file is there twice")
-        self.assertLessEqual(set(numbers), {f"path-{number:02d}" for number in range(1, 13)})
+        self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09"},
+                         {f"path-{number:02d}" for number in range(1, 13)})
 
 
 if __name__ == "__main__":
