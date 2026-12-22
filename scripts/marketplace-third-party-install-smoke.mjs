@@ -18,7 +18,7 @@ const publisher = "did:key:z6MkPublisher";
 const home = { trusted: false, installed: false, calls: [] };
 
 const offer = () => ({
-  bundle_cid: "bafynotes", name: "notes-demo", version: "0.1.0", description: "Keeps <b>one</b> note.",
+  bundle_cid: "bafynotes", name: "notes-demo", version: "0.1.0", description: shots ? "Keeps your notes on your own Home." : "Keeps <b>one</b> note.",
   publisher_did: publisher, publisher_fingerprint: "ab12-cd34-ef56-7890",
   trust_state: home.trusted ? "trusted" : "untrusted", install_state: home.installed ? "installed" : "available",
   human_asks: "Read and change files in its own folder.\nRead all of the acme-notes service.",
@@ -88,7 +88,11 @@ try {
     page.on("pageerror", (error) => errors.push(String(error)));
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     const app = page.frameLocator("#app");
-    const shot = async (step) => shots && page.screenshot({ path: join(shots, `marketplace-${name}-${step}.png`) });
+    const shot = async (step) => {
+      if (!shots) return;
+      await page.waitForTimeout(600); // panels fade in
+      await page.screenshot({ path: join(shots, `marketplace-${name}-${step}.png`) });
+    };
 
     // Find it, and read who published it and what it asks for.
     const row = app.locator("#found-apps .store-row");
@@ -99,11 +103,12 @@ try {
     const detail = app.locator("#detail-content");
     const text = await detail.innerText();
     for (const words of ["ab12-cd34-ef56-7890", "New publisher", "Read and change files in its own folder.",
-      "Read all of the acme-notes service.", "Its helper stores notes on this Home.", "Keeps <b>one</b> note.",
+      "Read all of the acme-notes service.", "Its helper stores notes on this Home.", offer().description,
       "Home asks you to approve this publisher"]) {
       assert.ok(text.includes(words), `${name}: the details do not show "${words}": ${text}`);
     }
     assert.doesNotMatch(text, /did:key|Internet|network|Carrier/);
+    assert.equal(await detail.locator(".permissions-list svg").count(), 0, "a request looks as if it was allowed");
     const box = await detail.boundingBox();
     assert.ok(box.x >= 0 && box.x + box.width <= viewport.width, `${name}: the details do not fit`);
     await shot("2-details");

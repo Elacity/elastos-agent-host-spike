@@ -2923,9 +2923,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       developer: `Publisher key ${app.fingerprint}`, developerTitle: app.publisher,
       footerNote: app.trusted ? "You approved this publisher" : "New publisher",
       body: `${aboutSection(app.description)}
-        ${listSection("What it asks for", app.asks)}
-        ${app.helper.length ? listSection("Its helper", app.helper) : ""}
-        ${app.trusted ? "" : listSection("Before it installs", ["Home asks you to approve this publisher. Check that the key matches the one the publisher gave you."])}`,
+        ${requestSection("What it asks for", app.asks)}
+        ${app.helper.length ? requestSection("Its helper", app.helper) : ""}
+        ${app.trusted ? "" : requestSection("Before it installs", ["Home asks you to approve this publisher. Check that the key matches the one the publisher gave you."])}`,
       actions: foundAction(app) ? foundButton(app, "modal-btn primary") : "",
     });
     activateDetail();
@@ -3067,6 +3067,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <div class="modal-section-title">About</div>
           <div class="modal-description">${escapeHtml(description)}</div>
         </section>`;
+  }
+
+  // A check says something is so. A request that nobody answered yet gets a dot.
+  function requestSection(title, items) {
+    return listSection(title, items).replaceAll(icons.check, '<span class="permission-dot" aria-hidden="true">•</span>');
   }
 
   function listSection(title, items, listAttributes = "") {
