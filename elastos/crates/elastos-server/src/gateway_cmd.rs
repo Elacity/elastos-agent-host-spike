@@ -418,17 +418,9 @@ where
             handles.push(handle);
         }
 
-        let shutdown = api::gateway::shutdown_signal()?;
-        let gateway_resp = supervisor_require_ok(
-            &sup,
-            supervisor::SupervisorRequest::StartGateway {
-                addr: bind_addr.clone(),
-                cache_dir: cache_dir.map(|p| p.to_string_lossy().to_string()),
-            },
-        )
-        .await?;
-        let effective_addr = gateway_resp.path.unwrap_or(bind_addr);
-        teardown = Some((sup, handles));
+        let (effective_addr, shutdown) =
+            start_public_gateway(&sup, &handles, bind_addr, cache_dir).await?;
+        teardown = Some((sup.clone(), handles));
 
         println!("Gateway: http://{}", effective_addr);
 
@@ -533,6 +525,33 @@ where
     .await;
     enclave::shutdown_host_enclaves(enclaves.as_ref());
     result
+}
+
+/// Own cleanup from the last capsule launch until the caller takes over the
+/// running gateway. A refused bind must release the tunnel's provider route.
+pub(crate) async fn start_public_gateway(
+    sup: &supervisor::Supervisor,
+    handles: &[String],
+    addr: String,
+    cache_dir: Option<PathBuf>,
+) -> anyhow::Result<(String, impl Future<Output = ()> + Send + 'static)> {
+    let start = async {
+        let shutdown = api::gateway::shutdown_signal()?;
+        let response = supervisor_require_ok(
+            sup,
+            supervisor::SupervisorRequest::StartGateway {
+                addr: addr.clone(),
+                cache_dir: cache_dir.map(|p| p.to_string_lossy().to_string()),
+            },
+        )
+        .await?;
+        Ok((response.path.unwrap_or(addr), shutdown))
+    }
+    .await;
+    if start.is_err() {
+        let _ = stop_public_gateway(sup, handles).await;
+    }
+    start
 }
 
 async fn wait_for_gateway_stop() -> anyhow::Result<()> {

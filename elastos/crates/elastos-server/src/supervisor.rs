@@ -99,7 +99,8 @@ struct RunningCapsule {
 
 struct RunningGateway {
     addr: String,
-    stop: tokio::sync::oneshot::Sender<()>,
+    // None means a shutdown caller has already requested the drain.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -148,8 +149,8 @@ pub struct Supervisor {
     pending_store: Option<Arc<elastos_runtime::capability::pending::PendingRequestStore>>,
     /// Home's grant projection, shared with Runtime and capability handlers.
     host_state: Option<Arc<elastos_compute::providers::HostState>>,
-    /// Optional running gateway server task.
-    gateway: Arc<RwLock<Option<RunningGateway>>>,
+    /// Only gateway start and stop take this lock. The server task never does.
+    gateway: RwLock<Option<RunningGateway>>,
 }
 
 impl Supervisor {
@@ -298,7 +299,7 @@ impl Supervisor {
             capability_manager: None,
             pending_store: None,
             host_state: None,
-            gateway: Arc::new(RwLock::new(None)),
+            gateway: RwLock::new(None),
         }
     }
 
@@ -468,6 +469,15 @@ impl Supervisor {
             SupervisorRequest::StartGateway { addr, cache_dir } => {
                 match self.start_gateway(&addr, cache_dir).await {
                     Ok(listen_addr) => SupervisorResponse::ok_with_path(listen_addr),
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) =>
+                    {
+                        SupervisorResponse {
+                            status: "addr_in_use".into(),
+                            ..SupervisorResponse::err(e.to_string())
+                        }
+                    }
                     Err(e) => SupervisorResponse::err(format!("start_gateway failed: {e}")),
                 }
             }
@@ -1464,26 +1474,38 @@ impl Supervisor {
     }
 
     pub(crate) async fn shutdown_gateway(&self) -> Result<()> {
-        let running = self.gateway.write().await.take();
-        if let Some(running) = running {
+        let mut gateway = self.gateway.write().await;
+        Self::drain_gateway(&mut gateway).await
+    }
+
+    async fn drain_gateway(gateway: &mut Option<RunningGateway>) -> Result<()> {
+        if let Some(running) = gateway {
             // A process signal may already have started the drain. Either way
             // the gateway owns the vault lock and its signed audit record.
-            let _ = running.stop.send(());
-            running.task.await.context("join gateway shutdown")??;
+            if let Some(stop) = running.stop.take() {
+                let _ = stop.send(());
+            }
+            // Keep the join handle in the slot if this caller is cancelled.
+            let result = (&mut running.task).await;
+            *gateway = None;
+            result.context("join gateway shutdown")??;
         }
         Ok(())
     }
 
     /// Start the runtime content gateway once and reuse it across commands.
     async fn start_gateway(&self, addr: &str, cache_dir: Option<String>) -> Result<String> {
-        {
-            let mut gateway = self.gateway.write().await;
-            if let Some(existing) = gateway.as_ref() {
-                if !existing.task.is_finished() {
-                    return Ok(existing.addr.clone());
-                }
+        // Serialize reuse, bind and publication with stop. No capsule or
+        // provider lock is held here. A cancelled stop leaves a drain to join.
+        let mut gateway = self.gateway.write().await;
+        if let Some(existing) = gateway.as_ref() {
+            if existing.stop.is_none() {
+                Self::drain_gateway(&mut gateway).await?;
+            } else if !existing.task.is_finished() {
+                return Ok(existing.addr.clone());
+            } else {
+                *gateway = None;
             }
-            *gateway = None;
         }
 
         let registry = self
@@ -1491,11 +1513,13 @@ impl Supervisor {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("provider registry unavailable"))?;
 
-        let listen_addr = addr.to_string();
+        // Own the sockets before reporting success to the tunnel or shell.
+        let bound = crate::api::gateway::bind_gateway(addr).await?;
+        let listen_addr = bound.addr.clone();
         let cache_path = cache_dir
             .map(PathBuf::from)
             .unwrap_or_else(|| self.data_dir.join("gateway-cache"));
-        std::fs::create_dir_all(&cache_path)?;
+        tokio::fs::create_dir_all(&cache_path).await?;
         let collaboration_chat_product_port = self.collaboration_chat_product_port.clone();
         let collaboration_presence_product_port = self.collaboration_presence_product_port.clone();
         let collaboration_discovery_service = self.collaboration_discovery_service.clone();
@@ -1505,12 +1529,10 @@ impl Supervisor {
         let shutdown = crate::api::gateway::shutdown_signal()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn({
-            let listen_addr = listen_addr.clone();
-            let cache_path = cache_path.clone();
             let data_dir = self.data_dir.clone();
             async move {
-                crate::api::gateway::start_gateway_server_with_shutdown(
-                    &listen_addr,
+                crate::api::gateway::serve_gateway(
+                    bound,
                     Some(registry),
                     crate::api::gateway::GatewayCollaborationContext {
                         capability_manager,
@@ -1525,7 +1547,7 @@ impl Supervisor {
                     async move {
                         tokio::select! {
                             () = shutdown => {},
-                            Ok(()) = stopped => {},
+                            _ = stopped => {},
                         }
                     },
                 )
@@ -1534,14 +1556,11 @@ impl Supervisor {
             }
         });
 
-        {
-            let mut gateway = self.gateway.write().await;
-            *gateway = Some(RunningGateway {
-                addr: listen_addr.clone(),
-                stop,
-                task,
-            });
-        }
+        *gateway = Some(RunningGateway {
+            addr: listen_addr.clone(),
+            stop: Some(stop),
+            task,
+        });
 
         Ok(listen_addr)
     }
@@ -2256,7 +2275,7 @@ mod tests {
         });
         *sup.gateway.write().await = Some(RunningGateway {
             addr: "127.0.0.1:0".into(),
-            stop,
+            stop: Some(stop),
             task,
         });
         assert!(crate::HomeKeyVault::is_unlocked(dir));
@@ -3912,6 +3931,130 @@ mod claim_lifecycle_tests {
             .map(|_| Supervisor::unique_handle("fixture", 0))
             .collect();
         assert_eq!(handles.len(), 1000);
+    }
+
+    #[tokio::test]
+    async fn concurrent_gateway_starts_reuse_one_listener_and_queued_stop_drains_it() {
+        let home = tempfile::tempdir().unwrap();
+        let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Queue all three operations in FIFO order before allowing the first
+        // bind. Releasing the lock to bind would let stop see an empty slot.
+        let gate = sup.gateway.write().await;
+        let start = |addr: String| {
+            sup.handle_request(SupervisorRequest::StartGateway {
+                addr,
+                cache_dir: None,
+            })
+        };
+        let first = start("127.0.0.1:0".into());
+        // A second bind would return addr_in_use, even though this supervisor
+        // already owns the gateway it should return.
+        let second = start(busy.local_addr().unwrap().to_string());
+        let stop = sup.shutdown_gateway();
+        tokio::pin!(first, second, stop);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        drop(gate);
+
+        // The 20 s test deadline includes the gateway's 2 s connection drain.
+        let (first, second, stopped) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(first, second, stop)
+            })
+            .await
+            .unwrap();
+        stopped.unwrap();
+        assert_eq!(first.status, "ok", "{first:?}");
+        assert_eq!(second.status, "ok", "{second:?}");
+        let addr = first.path.unwrap();
+        assert_eq!(second.path.as_deref(), Some(addr.as_str()));
+        assert!(sup.gateway.read().await.is_none());
+        assert!(!crate::runtime_control::gateway_runtime_coord_path(home.path()).exists());
+        std::net::TcpListener::bind(addr).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_restart_waits_for_a_cancelled_stop_to_finish_draining() {
+        let home = tempfile::tempdir().unwrap();
+        let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
+        let addr = sup.start_gateway("127.0.0.1:0", None).await.unwrap();
+        // On this current-thread runtime the spawned server cannot drain until
+        // we yield. Cancel the stop after it signals but before it can join.
+        {
+            let stop = sup.shutdown_gateway();
+            tokio::pin!(stop);
+            assert!(futures_util::poll!(&mut stop).is_pending());
+        }
+        let restart = sup.start_gateway(&addr, None);
+        tokio::pin!(restart);
+        assert!(futures_util::poll!(&mut restart).is_pending());
+        // The 20 s outer deadline includes both 2 s HTTP drains.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            assert_eq!(restart.await.unwrap(), addr);
+            sup.shutdown_gateway().await.unwrap();
+        })
+        .await
+        .unwrap();
+        std::net::TcpListener::bind(addr.as_str()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_gateway_stop_sender_drains_the_listener() {
+        let home = tempfile::tempdir().unwrap();
+        let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
+        let addr = sup.start_gateway("127.0.0.1:0", None).await.unwrap();
+        let running = sup.gateway.write().await.take().unwrap();
+        drop(running.stop);
+        // Allow 20 s for startup and cleanup, including the 2 s HTTP drain.
+        tokio::time::timeout(std::time::Duration::from_secs(20), running.task)
+            .await
+            .expect("losing the supervisor must stop the gateway")
+            .unwrap()
+            .unwrap();
+        assert!(!crate::runtime_control::gateway_runtime_coord_path(home.path()).exists());
+        std::net::TcpListener::bind(addr).unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_public_gateway_stops_the_launched_tunnel_and_releases_its_route() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let sup = signed_carrier(home.path(), registry.clone());
+        let (handle, _) = sup
+            .launch_carrier_service(
+                "fixture",
+                &home.path().join("capsules/fixture"),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert!(sup.running.read().await.contains_key(&handle));
+        assert_eq!(registry.sub_provider_schemes().await, ["tunnel"]);
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = busy.local_addr().unwrap();
+        let refused = sup
+            .handle_request(SupervisorRequest::StartGateway {
+                addr: addr.to_string(),
+                cache_dir: None,
+            })
+            .await;
+        assert_eq!(refused.status, "addr_in_use");
+        assert!(sup.running.read().await.contains_key(&handle));
+        let Err(error) =
+            crate::gateway_cmd::start_public_gateway(&sup, &[handle], addr.to_string(), None).await
+        else {
+            panic!("the public start must report the occupied port");
+        };
+        assert_eq!(refused.error, Some(error.to_string()));
+        assert_eq!(
+            error.to_string(),
+            crate::update_controller::port_in_use_error(addr.port()).to_string()
+        );
+        assert!(sup.running.read().await.is_empty());
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        assert!(!home.path().join("gateway-cache").exists());
     }
 
     #[tokio::test]
