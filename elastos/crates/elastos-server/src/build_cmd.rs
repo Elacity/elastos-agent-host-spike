@@ -2606,6 +2606,21 @@ fail("unexpected cargo command " + command)
                 .set_len(limit + 1)
                 .unwrap();
             refuse(None, "bundle exceeds byte budget");
+            let most = elastos_module_record::MAX_DEPENDENCY_BYTES;
+            let single = format!("modules/helper.wasm must have 1 to {most} bytes");
+            for size in [0, most + 1] {
+                fs::write(&helper, vec![0; size]).unwrap();
+                refuse(None, &single);
+            }
+            for i in 1..=5 {
+                fs::write(root.join(format!("m{i}.wasm")), vec![0; most]).unwrap();
+            }
+            fs::write(&helper, [0]).unwrap();
+            let all = elastos_module_record::MAX_DEPENDENCIES_BYTES;
+            refuse(
+                None,
+                &format!("the files in modules pass {all} bytes together"),
+            );
             fs::write(&helper, []).unwrap();
             for i in 1..super::MAX_DEPENDENCIES {
                 fs::write(root.join(format!("m{i}.wasm")), []).unwrap();
