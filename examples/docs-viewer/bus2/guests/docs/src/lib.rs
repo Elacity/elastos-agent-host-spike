@@ -421,12 +421,7 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
-        Table(_)
-        | Card(_)
-        | StatusBadge(_)
-        | Tabs(_)
-        | ModalConfirm(_)
-        | FilePickerIntent(_)
+        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) | FilePickerIntent(_)
         | MediaSurface(_) => {
             unreachable!("Docs uses static nested blocks")
         }
@@ -710,13 +705,8 @@ mod tests {
                 let control = &choice.control;
                 control.action.len() + control.label.iter().map(span_len).sum::<usize>()
             }
-            Table(_)
-            | Card(_)
-            | StatusBadge(_)
-            | Tabs(_)
-            | ModalConfirm(_)
-            | FilePickerIntent(_)
-            | MediaSurface(_) => {
+            Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_)
+            | FilePickerIntent(_) | MediaSurface(_) => {
                 unreachable!("Docs uses static blocks")
             }
             Rule => 0,
@@ -816,13 +806,8 @@ mod tests {
                         UiBlock::Choice(choice) => {
                             text(&Paragraph(choice.control.label.clone()), out)
                         }
-                        Table(_)
-                        | Card(_)
-                        | StatusBadge(_)
-                        | Tabs(_)
-                        | ModalConfirm(_)
-                        | FilePickerIntent(_)
-                        | MediaSurface(_) => {
+                        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_)
+                        | FilePickerIntent(_) | MediaSurface(_) => {
                             unreachable!("Docs uses static blocks")
                         }
                         Rule => {}

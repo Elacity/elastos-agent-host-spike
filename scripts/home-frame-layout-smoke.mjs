@@ -107,10 +107,11 @@ async function check(engine, engineName, { label, width, height, phone }) {
       }
       for (const size of seen.fields) assert.ok(size >= 16, `${at}: a field has ${size}px text, so the phone zooms in`);
     }
-    // A wide table scrolls in its own region.
+    // A table that is wider than the screen scrolls in its own region. Eight columns need 768 px, so they
+    // fit a phone held sideways; there the rule above, that nothing is wider than the panel, says enough.
     const region = page.getByRole("region", { name: "Table (scroll if needed)" });
     const table = await region.evaluate((element) => [element.scrollWidth, element.clientWidth]);
-    assert.ok(table[0] > table[1] || !phone, `${at}: the wide table does not scroll in its region: ${table}`);
+    assert.ok(table[0] > table[1] || width > 768, `${at}: the wide table does not scroll in its region: ${table}`);
 
     // The question of a confirmation fits, in Home's dark colours.
     await page.getByRole("button", { name: "Remove" }).click();

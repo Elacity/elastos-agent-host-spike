@@ -136,7 +136,7 @@
   {
    "check": "CC-1",
    "file": "elastos/crates/elastos-server/src/build_cmd.rs",
-   "fn": "build_component"
+   "fn": "build_core"
   },
   {
    "check": "CC-1",

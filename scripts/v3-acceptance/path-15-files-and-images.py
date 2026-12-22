@@ -269,7 +269,7 @@ def browser(home, people):
     if "BROWSER DID NOT START" in done.stderr:
         raise NoResult(f"the browser for tests did not start: {one_line(done.stderr)}")
     assert done.returncode == 0, f"Home's page: {one_line(done.stderr)}"
-    assert done.stdout.count("PASS ") == 6, f"not every size and person was tried: {one_line(done.stdout)}"
+    assert done.stdout.count("PASS ") == 10, f"not every size and person was tried: {one_line(done.stdout)}"
 
 
 with Case("KIT-1") as case:
@@ -310,6 +310,6 @@ with Case("KIT-1") as case:
         kit.mkdir()
         kit_journey.journey(program(home, lambda what: home.record(home.installed(), what)), kit, home.data)
         proven("a new project used every kind of block and a part of its own, and renewed its library; the owner and a guest "
-               "each used every block in Home; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
+               "each used every block in Home, in its page with the keyboard too; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
                "folder or a name; Home showed a picture of exactly 12 KiB and refused one byte more; the right ended at "
                "sign-out, and the picture left the pages that were open; and all of it was used in Home's page at desktop and phone size")
