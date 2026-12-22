@@ -13615,33 +13615,114 @@ mod tests {
         assert!(overlap, "events read missing during invokes, {progress}");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // The normal ticker sleeps 10 ms and adds one epoch per wake. A delayed
+    // wake can cost several ticks while the fixture's wall clock keeps moving.
+    // Six 50 ms spins can then return before the 20th callback. The old
+    // elapsed check also included the delay until v2_ending polled the result.
+    #[tokio::test]
     async fn a_guest_that_spins_between_invokes_is_cut() {
-        let provider = ComponentProvider::new();
-        let source = include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat")
-            .replace("(i32.const 2000)", "(i32.const 6)")
+        let (ending, limited, calls, ticks) = run_invoke_spins(6).await;
+        let error = ending.err().map(|err| err.to_string());
+        let marker = format!("(ending: {ENDING_EPOCH_DEADLINE})");
+        assert!(
+            limited
+                && error
+                    .as_ref()
+                    .is_some_and(|message| message.contains(&marker)),
+            "expected the epoch deadline, got {error:?} after {calls} invokes and {ticks} ticks"
+        );
+        assert_eq!(calls, 3, "the first three spins must reach invoke");
+        assert_eq!(ticks, 20, "the fourth spin must end on tick 20");
+    }
+
+    #[tokio::test]
+    async fn three_spins_between_invokes_finish_below_the_limit() {
+        let (ending, limited, calls, ticks) = run_invoke_spins(3).await;
+        assert!(
+            matches!(ending, Ok(V2End::Returned)),
+            "short guest must return"
+        );
+        assert!(!limited);
+        assert_eq!(calls, 3);
+        assert_eq!(ticks, 15);
+    }
+
+    async fn run_invoke_spins(spins: u32) -> (Result<V2End>, bool, usize, u64) {
+        let engine = quiet_v2_engine();
+        let source = INVOKE_LOOP
+            .replace("(i32.const 2000)", &format!("(i32.const {spins})"))
             .replace("(i64.const 0)", "(i64.const 50)");
-        let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
-        {
-            let mut entries = provider.instances.write().await;
-            let guest = entries.get_mut(&handle.id).unwrap();
-            guest.test_max_ticks = 20;
-            guest.test_wall_clock = true;
-        }
-        provider.start(&handle).await.expect("the spinner starts");
-        let started = Instant::now();
-        let ending = tokio::time::timeout(Duration::from_secs(3), v2_ending(&provider, &handle))
+        // Without this substitution the original wall clock completes all
+        // six spins on the quiet engine, reproducing a stalled ticker.
+        let source = source.replace(
+            r#"(alias export $clock "now-ms" (func $now-f))"#,
+            r#"(import "spin-now" (func $now-f (result u64)))"#,
+        );
+        let component = Component::new(&engine, wat::parse_str(source).unwrap()).unwrap();
+        let mut linker = Linker::new(&engine);
+        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let state = state_for(vec![b'x'], calls.clone());
+        assert!(state.grants.lock().expect("grant book").hold(
+            "g",
+            "localhost://Local/note.txt",
+            "read"
+        ));
+        let limited = Arc::new(AtomicBool::new(false));
+        let control = V2RunControl {
+            exit_order: None,
+            runtime_limit: limited.clone(),
+            stop_requested: state.stop_requested.clone(),
+            cancel_requested: state.cancel_requested.clone(),
+            stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
+            max_ticks: 20,
+            fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
+            fuel_slice: V2_FUEL_SLICE,
+            pending_read: Arc::new(AtomicBool::new(false)),
+            wall_clock: true,
+            delivered_ticks: None,
+            #[cfg(feature = "test-fixtures")]
+            observed_inputs: None,
+        };
+        // Each spin reads a start, then checks at 10, 20, 30, 40 and 50 ms.
+        // Issue a tick before each loop back edge, none at the final read.
+        // The next Wasm loop check runs the real deadline callback. Even if
+        // it never interrupts, the fixture still finishes after six invokes.
+        let ticks = Arc::new(AtomicU64::new(0));
+        let clock = ticks.clone();
+        let reads = AtomicU64::new(0);
+        linker
+            .root()
+            .func_wrap("spin-now", move |store, ()| {
+                let now = clock.load(Ordering::Relaxed) * 10;
+                if reads.fetch_add(1, Ordering::Relaxed) % 6 < 5 {
+                    clock.fetch_add(1, Ordering::Relaxed);
+                    store.engine().increment_epoch();
+                }
+                Ok((now,))
+            })
+            .unwrap();
+        let (_events, receiver) = mpsc::unbounded_channel();
+        let run = ComponentProvider::run_v2_linked(
+            engine,
+            component,
+            state,
+            receiver,
+            control,
+            linker,
+            async |ready| ready,
+        );
+        let ending = tokio::time::timeout(Duration::from_millis(800), run)
             .await
-            .expect("the spin between invokes did not end");
-        let elapsed = started.elapsed();
-        assert!(
-            ending.contains(ENDING_EPOCH_DEADLINE),
-            "spin between invokes ended {ending} after {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(800),
-            "one 50 ms spin must not be enough; elapsed {elapsed:?}"
-        );
+            .expect("the invoke guest did not end");
+        let calls = calls.lock().unwrap().len();
+        (
+            ending,
+            limited.load(Ordering::Acquire),
+            calls,
+            ticks.load(Ordering::Relaxed),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
