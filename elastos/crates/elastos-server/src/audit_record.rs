@@ -258,12 +258,28 @@ fn closed(root: &Path, findings: &[AuditFindingV1]) -> Result<(), AuditRecordErr
     let bytes = read(root, "SECURITY.md")?.bytes;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| AuditRecordError("Invalid SECURITY.md text"))?;
-    let (mut found, mut active) = (false, false);
+    let (mut found, mut active, mut fence) = (false, false, None);
     let mut open: Vec<(String, Vec<String>)> = Vec::new();
-    for line in text.lines() {
-        let line = squeezed(line);
+    for raw in text.lines() {
+        // Four columns make a line code, and so does a fence: neither can end the section.
+        let code = fence.is_some()
+            || raw.starts_with("    ")
+            || raw.trim_start_matches(' ').starts_with('\t');
+        let line = squeezed(raw);
+        let mark = ["```", "~~~"]
+            .into_iter()
+            .find(|mark| line.starts_with(mark));
+        match (fence, mark) {
+            (None, Some(mark)) => fence = Some(mark),
+            (Some(open), Some(mark)) if open == mark => fence = None,
+            _ => (),
+        }
+        require(
+            !active || !line.contains("<!--"),
+            "Open Findings hides text in a comment",
+        )?;
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("# ") || lower.starts_with("## ") {
+        if !code && (lower.starts_with("# ") || lower.starts_with("## ")) {
             active = lower.trim_matches(['#', ' ']) == "open findings";
             found |= active;
             continue;

@@ -342,6 +342,15 @@ fn audit_requires_closed_headings() {
             Some(unclear),
         ),
         ("- Open bug\n", Some(unnamed)),
+        ("    # Code\n- Open bug\n", Some(unnamed)),
+        (" \t## Code\n- Open bug\n", Some(unnamed)),
+        ("```sh\n# Code\n```\n- Open bug\n", Some(unnamed)),
+        ("~~~\n```\n## Code\n~~~\n- Open bug\n", Some(unnamed)),
+        ("   ## Next\n- Note\n", None),
+        (
+            "<!--\n## Next\n-->\n- Open bug\n",
+            Some("Open Findings hides text in a comment"),
+        ),
         ("1. Open bug\n", Some(unnamed)),
         ("**Severity:** Low\n", Some(unnamed)),
         (

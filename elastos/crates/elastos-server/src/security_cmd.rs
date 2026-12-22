@@ -603,18 +603,29 @@ pub fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<(
             );
             std::fs::create_dir_all(data_dir).context("Home could not open its data directory.")?;
 
-            let store = Arc::new(capability::CapabilityStore::new());
-            let audit_log = Arc::new(primitives::audit::AuditLog::new());
-            let metrics = Arc::new(primitives::metrics::MetricsManager::new());
-            let mut mgr = capability::CapabilityManager::load_or_generate(
-                data_dir, store, audit_log, metrics,
-            )?;
-
-            let new_pub = mgr.rotate_signing_key(data_dir, &reason)
-                .context("Key rotation failed. Check the Home data directory and capability store before retrying.")?;
+            let rotate = |dir: &Path| -> anyhow::Result<[u8; 32]> {
+                let mut mgr = capability::CapabilityManager::load_or_generate(
+                    dir,
+                    Arc::new(capability::CapabilityStore::new()),
+                    Arc::new(primitives::audit::AuditLog::new()),
+                    Arc::new(primitives::metrics::MetricsManager::new()),
+                )?;
+                mgr.rotate_signing_key(dir, &reason)
+                    .context("Key rotation failed. Check the Home data directory and capability store before retrying.")
+            };
+            // The Runtimes that run this Home's apps have keys of their own.
+            let mut apps = 0;
+            for dir in elastos_server::runtime_control::managed_runtime_data_dirs(data_dir) {
+                if dir.join("signing_key").symlink_metadata().is_ok() {
+                    rotate(&dir)?;
+                    apps += 1;
+                }
+            }
+            let new_pub = rotate(data_dir)?;
             println!("Signing key rotated.");
             println!("  New public key: {}", hex::encode(new_pub));
             println!("  Epoch advanced: all prior tokens invalidated.");
+            println!("  Keys of the Runtimes that run apps, also rotated: {apps}");
             println!("  Reason: {}", reason);
             let recorded = record_key_rotation(data_dir, &reason, &hex::encode(new_pub)).context(
                 "The key was rotated, but Home could not add this to its audit record. Restart Home, then run elastos security verify-audit.",

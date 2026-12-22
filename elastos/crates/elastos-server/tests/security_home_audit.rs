@@ -248,9 +248,22 @@ fn a_key_rotation_adds_one_signed_record() {
     let long = "x".repeat(513);
     let output = home.run(&["emergency", "rotate", "--reason", &long]);
     assert!(!output.status.success() && !home.data.join("signing_key").exists());
+    // A Runtime that Home starts for its apps has a key of its own.
+    let nested = home.data.strip_prefix(home.dir.path()).unwrap();
+    let nested = if cfg!(target_os = "macos") {
+        nested.to_path_buf()
+    } else {
+        Path::new(".local/share").join(nested)
+    };
+    let app = home.data.join("managed-runtimes/home/home").join(nested);
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("signing_key"), [7; 32]).unwrap();
     let output = home.run(&["emergency", "rotate", "--reason", "lost laptop: 📄"]);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
+    assert!(text.contains("also rotated: 1"), "{text}");
+    assert_ne!(fs::read(app.join("signing_key")).unwrap(), [7; 32]);
+    assert_eq!(fs::read(app.join("capability_store/epoch")).unwrap(), b"1");
     assert!(text.contains("Added to this Home's audit record."));
     let text = home.accepted();
     assert!(text.contains("Records:      1 to 2"), "{text}");
