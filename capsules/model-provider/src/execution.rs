@@ -2603,38 +2603,50 @@ mod tests {
 
     #[test]
     fn artifact_status_terminal_output_is_durable_and_exact() {
-        let server = start_server(vec![json_action(json!({
-            "state": "completed",
-            "output": {
-                "schema": "elastos.model.output.object/v1",
-                "uri": "elastos://object/object:artifact-output"
-            }
-        }))]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
-        let root = temp_root("artifact-status-terminal");
-        let input = artifact_input("status");
-        let binding = create_binding("request:artifact-status-terminal", &offer, &input);
-        let run_id = seed_active_artifact_run(&root, &offer, &binding, "job-123");
-        let mut provider = ProviderCoordinatorHandle::start();
-        init_provider(&provider, &root, vec![offer.clone()]);
+        // A model may name an object in either spelling. Its answer is kept as given.
+        for (uri, root_name) in [
+            (
+                "elastos://object/object:artifact-output",
+                "artifact-old-name",
+            ),
+            (
+                "localhost://object/object:artifact-output",
+                "artifact-new-name",
+            ),
+        ] {
+            let server = start_server(vec![json_action(json!({
+                "state": "completed",
+                "output": {
+                    "schema": "elastos.model.output.object/v1",
+                    "uri": uri
+                }
+            }))]);
+            let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+            let root = temp_root(root_name);
+            let input = artifact_input("status");
+            let binding = create_binding("request:artifact-status-terminal", &offer, &input);
+            let run_id = seed_active_artifact_run(&root, &offer, &binding, "job-123");
+            let mut provider = ProviderCoordinatorHandle::start();
+            init_provider(&provider, &root, vec![offer.clone()]);
 
-        let initial = get_run(&provider, &run_id, &access_binding(&binding));
-        assert_eq!(initial["data"]["status"], "running");
+            let initial = get_run(&provider, &run_id, &access_binding(&binding));
+            assert_eq!(initial["data"]["status"], "running");
 
-        let terminal = wait_for_terminal(&provider, &run_id, &access_binding(&binding));
-        assert_eq!(terminal["data"]["status"], "completed");
-        assert_eq!(
-            terminal["data"]["terminal"]["output"],
-            json!({
-                "schema": "elastos.model.output.object/v1",
-                "uri": "elastos://object/object:artifact-output"
-            })
-        );
-        let run = load_run(&provider, &run_id);
-        assert_eq!(run.status, crate::contract::RunStatus::Completed);
-        assert_eq!(run.events.last().unwrap().kind, "output");
+            let terminal = wait_for_terminal(&provider, &run_id, &access_binding(&binding));
+            assert_eq!(terminal["data"]["status"], "completed");
+            assert_eq!(
+                terminal["data"]["terminal"]["output"],
+                json!({
+                    "schema": "elastos.model.output.object/v1",
+                    "uri": uri
+                })
+            );
+            let run = load_run(&provider, &run_id);
+            assert_eq!(run.status, crate::contract::RunStatus::Completed);
+            assert_eq!(run.events.last().unwrap().kind, "output");
 
-        provider.shutdown_on_eof();
+            provider.shutdown_on_eof();
+        }
     }
 
     #[test]

@@ -192,7 +192,7 @@ pub fn canonical_resource_name(uri: &str) -> Result<Cow<'_, str>, &'static str> 
         || LOCAL_SERVICE_NAMES
             .iter()
             .chain(ELASTOS_NETWORK_NAMES)
-            .any(|known| reads_like(known))
+            .any(reads_like)
     {
         return Err(ODD);
     }
