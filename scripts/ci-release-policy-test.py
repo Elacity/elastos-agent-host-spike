@@ -4545,7 +4545,7 @@ class InstalledJourneyTests(unittest.TestCase):
         self.finite = finite or mock.Mock()
         self.sign = mock.Mock()
         self.box = mock.MagicMock()
-        self.box.return_value.result.return_value = {"status": box}
+        self.box.return_value.result.return_value = {"status": box, **({} if box == "passed" else {"reason": "open box"})}
         self.box.return_value.cleared.return_value = cleared
 
         def node_journey(*args, **kwargs):
@@ -4680,13 +4680,14 @@ class InstalledJourneyTests(unittest.TestCase):
                 self.assertNotIn("carrier_get", record["results"])
 
     def test_journey_fails_without_a_closed_engine_box_or_a_clean_stop(self):
-        for box, cleared in (("failed", True), ("passed", False)):
+        for box, cleared, reason in (("failed", True, "open box"), ("failed", False, "open box"),
+                                     ("passed", False, "Home left an engine folder or private copy after it stopped")):
             with self.subTest(box=box, cleared=cleared), tempfile.TemporaryDirectory() as temp:
                 home, data, evidence, _ = self.fixture(Path(temp), "linux")
                 with self.assertRaisesRegex(RuntimeError, "engine box proof is incomplete"):
                     self.execute(home, data, evidence, box=box, cleared=cleared)
                 record = json.loads((evidence / "installed-journeys.json").read_text())
-                self.assertEqual(record["results"]["engine_box"], "failed")
+                self.assertEqual((record["results"]["engine_box"], record["engine_box"]["reason"]), ("failed", reason))
 
     def test_only_the_ordinary_journey_is_told_to_send_longer_prompts(self):
         for memory_gib in (0, 1):

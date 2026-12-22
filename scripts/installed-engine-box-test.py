@@ -755,6 +755,11 @@ class Observer(unittest.TestCase):
         self.assertFalse(observer.cleared(), "a broker folder alone still counts")
         broker.rmdir()
         self.assertTrue(observer.cleared())
+        copies = observer.data / "provider-copies"
+        copies.mkdir()
+        self.assertTrue(observer.cleared())
+        (copies / "left").write_text("x")
+        self.assertFalse(observer.cleared(), "a file left behind counts too")
 
     def test_without_folders_nothing_is_known_to_be_gone(self):
         self.assertFalse(self.watch([])[0].cleared())

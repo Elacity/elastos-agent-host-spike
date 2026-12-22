@@ -849,8 +849,9 @@ def held_folders(runtime):
 
 
 def private_copies(data):
+    """Everything in the folder: a file left behind counts as well as a folder."""
     copies = data / "provider-copies"
-    return [path for path in copies.iterdir() if path.is_dir()] if copies.exists() else []
+    return list(copies.iterdir()) if copies.exists() else []
 
 
 class BoxObserver:
