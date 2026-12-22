@@ -9,9 +9,8 @@ use std::{cmp::Ordering, collections::BTreeSet, fs, io, path::Path};
 
 const SCHEMA: &str = "elastos.apps.installed-ledger/v1";
 const MAX_INSTALLED_APPS: usize = 128;
-const MAX_KEPT_DATA: usize = 256;
-/// Removals that run at the same time get a record even when the rest is full.
-const MAX_RUNNING_REMOVALS: usize = 32;
+/// Removals that have started and not ended.
+const MAX_OPEN_REMOVALS: usize = 32;
 const MAX_LEDGER_BYTES: usize = 256 * 1024;
 const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
 
@@ -24,34 +23,10 @@ struct Ledger {
     /// was given for, so it works once and only for what the owner saw.
     #[serde(default)]
     number: u64,
-    /// Removed apps whose saved data may still be here.
+    /// Removals that have started and not ended. The next start of Home stops
+    /// what still runs of these apps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    kept_data: Vec<KeptData>,
-    /// A removed app found no place in `kept_data`. Home then deletes nobody's
-    /// saved data, because it cannot tell whose it is.
-    #[serde(default)]
-    kept_data_incomplete: bool,
-}
-
-/// A data folder is named after the app alone, so another publisher's app of
-/// that name uses the same one. This remembers whose data is in it.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeptData {
-    publisher_did: String,
-    app_name: String,
-    /// The installation that was removed. Only its own removal may delete.
-    #[serde(default)]
-    install_number: u64,
-    /// The removal has started and not ended. The next start of Home ends it.
-    #[serde(default)]
-    unfinished: bool,
-    /// The person whose saved data this removal deletes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    delete_for: Option<String>,
-    /// The people who had their own copy deleted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    deleted_for: Vec<String>,
+    open_removals: Vec<Removal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,8 +87,8 @@ impl Ledger {
             "Too many installed apps"
         );
         ensure!(
-            self.kept_data.len() <= MAX_KEPT_DATA + MAX_RUNNING_REMOVALS,
-            "Too many removed apps"
+            self.open_removals.len() <= MAX_OPEN_REMOVALS,
+            "Too many apps are being removed"
         );
         let mut keys = BTreeSet::new();
         for app in &self.apps {
@@ -189,8 +164,7 @@ fn read_ledger(dir: &Path) -> Result<Ledger> {
                 schema: SCHEMA.into(),
                 apps: Vec::new(),
                 number: 0,
-                kept_data: Vec::new(),
-                kept_data_incomplete: false,
+                open_removals: Vec::new(),
             })
         }
         Err(e) => return Err(e.into()),
@@ -424,13 +398,6 @@ fn commit(
             SAME_NAME
         );
         app.install_number = next;
-        // A removal of the app that is still running has lost its place.
-        for kept in &mut ledger.kept_data {
-            if kept.publisher_did == app.publisher_did && kept.app_name == app.app_name {
-                kept.unfinished = false;
-                kept.delete_for = None;
-            }
-        }
         ledger.apps.push(app.clone());
     }
     ledger.number = next;
@@ -491,23 +458,11 @@ pub(crate) const NOT_INSTALLED: &str = "This app is not installed";
 pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
 pub(crate) const SAME_NAME: &str =
     "An installed app has the same name, with other capital letters. Remove that one first.";
-pub(crate) const SHARED_DATA: &str = "This app shares its data folder";
 
-/// What a removal did with the owner's saved data.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum SavedState {
-    Kept,
-    Deleted,
-    /// There was none.
-    None,
-    /// The app is off the list. Something did not stop or could not be deleted
-    /// yet, and the next start of Home ends it.
-    Pending,
-}
-
-/// A removal that has started. It is written down before anything is deleted,
-/// so a Home that stops halfway ends it when it starts again.
-#[derive(Clone, Debug)]
+/// One installation that the owner removes. Its saved data always stays: the
+/// folder is named after the app alone, so other apps may use it too.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Removal {
     pub publisher_did: String,
     pub app_name: String,
@@ -516,162 +471,58 @@ pub(crate) struct Removal {
 
 /// Take one installation off the list, so Home no longer offers or launches it.
 /// Its staged files stay, and the owner can still open one by its CID unless it
-/// was withdrawn. `delete_for` is the person whose saved data goes with it.
-pub(crate) fn begin_removal(
-    dir: &Path,
-    removal: &Removal,
-    delete_for: Option<&str>,
-) -> Result<InstalledAppRecord> {
-    edit_ledger(dir, |ledger| {
-        let Some(at) = ledger.apps.iter().position(|app| removal.is_of(app)) else {
-            anyhow::bail!(NOT_INSTALLED);
-        };
-        ensure!(
-            ledger.apps[at].install_number == removal.install_number,
-            APPS_CHANGED
-        );
-        ledger.kept_data.retain(|kept| !removal.left(kept));
-        ledger.number += 1;
-        ledger.kept_data.push(KeptData {
-            publisher_did: removal.publisher_did.clone(),
-            app_name: removal.app_name.clone(),
-            install_number: removal.install_number,
-            unfinished: true,
-            delete_for: delete_for.map(Into::into),
-            deleted_for: Vec::new(),
+/// was withdrawn. The removal is written down, so a Home that stops halfway
+/// ends it when it starts again.
+pub(crate) fn begin_removal(dir: &Path, removal: &Removal) -> Result<()> {
+    let begun = edit_ledger(dir, |ledger| {
+        removal.listed(&ledger.apps)?;
+        ledger.apps.retain(|app| {
+            app.publisher_did != removal.publisher_did || app.app_name != removal.app_name
         });
-        Ok(ledger.apps.remove(at))
-    })
-}
-
-impl Removal {
-    fn is_of(&self, app: &InstalledAppRecord) -> bool {
-        self.publisher_did == app.publisher_did && self.app_name == app.app_name
-    }
-
-    fn left(&self, kept: &KeptData) -> bool {
-        self.publisher_did == kept.publisher_did && self.app_name == kept.app_name
-    }
-
-    /// Whether the list still names this installation as the one last removed.
-    fn is_current(&self, ledger: &Ledger) -> bool {
-        !ledger.apps.iter().any(|app| self.is_of(app))
-            && ledger
-                .kept_data
-                .iter()
-                .any(|kept| self.left(kept) && kept.install_number == self.install_number)
-    }
-}
-
-/// End a removal: delete the saved data it was approved for, if any. The list
-/// stays locked from the check to the end. A stale removal deletes nothing.
-pub(crate) fn finish_removal(dir: &Path, removal: &Removal) -> Result<SavedState> {
-    edit_ledger(dir, |ledger| {
-        if !removal.is_current(ledger) {
-            return Ok(SavedState::Kept);
-        }
-        let kept = ledger.kept_data.iter_mut().find(|kept| removal.left(kept));
-        let kept = kept.ok_or_else(|| anyhow::anyhow!(NOT_INSTALLED))?;
-        let mut state = SavedState::Kept;
-        if let Some(person) = kept.delete_for.clone() {
-            let (did, name) = (&removal.publisher_did, &removal.app_name);
-            match saved_state_folder(dir, &person, did, name) {
-                Ok(folder) => {
-                    state = match fs::remove_dir_all(folder) {
-                        Ok(()) => SavedState::Deleted,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => SavedState::None,
-                        Err(error) => return Err(error.into()),
-                    };
-                    kept.deleted_for.push(person);
-                }
-                // Another app uses the folder by now, so it stays.
-                Err(error) if error.to_string() == SHARED_DATA => {}
-                // Home cannot tell right now. The removal stays open.
-                Err(error) => return Err(error),
+        ledger.open_removals.push(removal.clone());
+        ledger.number += 1;
+        Ok(())
+    });
+    // The new list can be in place although writing it reported an error. What
+    // the list says is what happened.
+    match begun {
+        Err(error) => match read_ledger(dir) {
+            Ok(ledger) if ledger.open_removals.contains(removal) => {
+                tracing::warn!(%error, app = %removal.app_name, "The app list was saved with an error");
+                Ok(())
             }
-        }
-        kept.unfinished = false;
-        kept.delete_for = None;
-        if ledger.kept_data.len() > MAX_KEPT_DATA {
-            ledger.kept_data.retain(|kept| !removal.left(kept));
-            ledger.kept_data_incomplete = true;
-        }
-        Ok(state)
+            _ => Err(error),
+        },
+        begun => begun,
+    }
+}
+
+/// The app's copies have stopped.
+pub(crate) fn end_removal(dir: &Path, removal: &Removal) -> Result<()> {
+    edit_ledger(dir, |ledger| {
+        ledger.open_removals.retain(|open| open != removal);
+        Ok(())
     })
 }
 
 /// The removals a stopped Home left halfway.
-pub(crate) fn unfinished_removals(data_dir: &Path) -> Result<Vec<Removal>> {
-    let ledger = read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?;
-    let unfinished = ledger.kept_data.into_iter().filter(|kept| kept.unfinished);
-    Ok(unfinished
-        .map(|kept| Removal {
-            publisher_did: kept.publisher_did,
-            app_name: kept.app_name,
-            install_number: kept.install_number,
-        })
-        .collect())
+pub(crate) fn open_removals(data_dir: &Path) -> Result<Vec<Removal>> {
+    Ok(read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?.open_removals)
 }
 
-#[cfg(test)]
-pub(crate) fn list_app_for_test(dir: &Path, mut app: InstalledAppRecord) -> Result<Removal> {
-    edit_ledger(dir, |ledger| {
-        ledger.number += 1;
-        app.install_number = ledger.number;
-        let removal = Removal {
-            publisher_did: app.publisher_did.clone(),
-            app_name: app.app_name.clone(),
-            install_number: app.install_number,
-        };
-        ledger.apps.push(app);
-        Ok(removal)
-    })
-}
-
-/// The folder where one person's copy of an app keeps its data, when deleting
-/// it cannot touch anyone else's. Folder names ignore case on some systems, so
-/// a name Home or another app uses in any spelling is refused.
-pub(crate) fn saved_state_folder(
-    dir: &Path,
-    principal_id: &str,
-    publisher_did: &str,
-    app_name: &str,
-) -> Result<std::path::PathBuf> {
-    let plain = !app_name.is_empty()
-        && app_name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    let own = crate::api::capsule_inventory::installed_external_component_names(dir)
-        .ok_or_else(|| anyhow::anyhow!("installed component inventory unavailable"))?;
-    let ledger = read_ledger(&shared_home_bundle_and_trust_dir(dir))?;
-    // The same app is the same publisher and exactly the same name. On some
-    // systems "Notes" and "notes" are two apps with one folder.
-    let other_app = |did: &str, name: &str| {
-        name.eq_ignore_ascii_case(app_name) && (did != publisher_did || name != app_name)
-    };
-    let shared = matches!(app_name, "elastos" | "localhost" | "agents")
-        || crate::runtime::reserved_resident_name(app_name)
-        || own.iter().any(|name| name.eq_ignore_ascii_case(app_name))
-        || ledger.kept_data_incomplete
-        || ledger
-            .apps
+impl Removal {
+    /// The installation this removal means, if the list still has it.
+    pub(crate) fn listed<'a>(
+        &self,
+        apps: &'a [InstalledAppRecord],
+    ) -> Result<&'a InstalledAppRecord> {
+        let app = apps
             .iter()
-            .any(|app| other_app(&app.publisher_did, &app.app_name))
-        || ledger.kept_data.iter().any(|kept| {
-            other_app(&kept.publisher_did, &kept.app_name)
-                && !kept.deleted_for.iter().any(|person| person == principal_id)
-        });
-    ensure!(plain && !shared, SHARED_DATA);
-    // A recovered owner keeps the folder of their first Home, so ask for it.
-    let person = crate::auth::ResolvedPrincipalRoot::resolve(dir, dir, principal_id)?;
-    let root = person.localhost_root();
-    let folder = elastos_common::localhost::rooted_localhost_fs_path(
-        dir,
-        &format!("{root}/.AppData/{app_name}"),
-    )
-    .ok_or_else(|| anyhow::anyhow!("This app has no data folder"))?;
-    crate::auth::ensure_no_symlink_components(dir, &folder)?;
-    Ok(folder)
+            .find(|app| app.publisher_did == self.publisher_did && app.app_name == self.app_name)
+            .ok_or_else(|| anyhow::anyhow!(NOT_INSTALLED))?;
+        ensure!(app.install_number == self.install_number, APPS_CHANGED);
+        Ok(app)
+    }
 }
 
 #[cfg(not(unix))]

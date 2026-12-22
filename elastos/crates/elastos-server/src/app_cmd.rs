@@ -20,11 +20,7 @@ pub async fn install(cid: &str) -> anyhow::Result<()> {
     finish(status, &answer)
 }
 
-pub async fn remove(
-    name: &str,
-    publisher: Option<String>,
-    delete_saved_data: bool,
-) -> anyhow::Result<()> {
+pub async fn remove(name: &str, publisher: Option<String>) -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     let mut found: Vec<_> = app_install::list_installed_apps(&dir)?
         .into_iter()
@@ -44,7 +40,6 @@ pub async fn remove(
         publisher_did: app.publisher_did,
         app_name: app.app_name,
         install_number: app.install_number,
-        delete_saved_state: delete_saved_data,
     };
     let (status, answer) = ask_home("remove", change).await?;
     finish(status, &answer)

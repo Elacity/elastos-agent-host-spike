@@ -106,9 +106,10 @@ def asked(home, sentence, *args, agree=True):
 
 
 def not_there(home, name):
-    """Home itself says that it has no such app. An error of Home proves nothing."""
+    """Home itself says that it has no such app. Any other refusal or an error proves nothing."""
     reply = home.post("/api/apps/home/launch", {"target": name, "query": {"home_origin": home.origin}})
-    assert 400 <= reply.status < 500, f"Home was asked for {name}, which it does not have: {reply}"
+    assert reply.status == 404 and "Home target not found" in reply.text, \
+        f"Home was asked for {name}, which it does not have: {reply}"
 
 
 def install(home, bundle, entry):
@@ -121,13 +122,25 @@ def install(home, bundle, entry):
     if not home.declined:  # once is enough: without the owner's yes the app stays out of Home
         home.declined = True
         code, out, err = asked(home, sentence, "capsule", "install", cid, agree=False)
-        assert code == 1 and "The owner declined this in Home. Nothing changed." in err, \
+        assert code == 1 and "This was not approved in Home. Nothing changed." in err, \
             f"the owner declined, but the command ended with {code} and says: {said(err or out)}"
         assert home.ok("/api/home/apps")["apps"] == [], "the owner declined, but Home lists the app"
         not_there(home, entry["name"])
     code, out, err = asked(home, sentence, "capsule", "install", cid)
     assert code == 0 and cid in out, f"the owner cannot install the app: {said(err or out)}"
     return cid, err
+
+
+def remove(home, name):
+    code, out, err = asked(home, f"Remove {name} and keep its saved data.", "capsule", "remove", name)
+    assert code == 0 and json.loads(out)["saved_data"] == "kept", f"it cannot be removed: {said(err or out)}"
+    return err
+
+
+def sign(home, bundle):
+    """Sign a bundle with this Home's own publisher key: (what was signed, the signature file)."""
+    seal = bundle.parent / f"{bundle.name}.sig.json"
+    return json.loads(home.run("sign-bundle", bundle, "--out", seal).splitlines()[-1]), seal
 
 
 def refresh(home, did, sequence):
@@ -208,7 +221,36 @@ with Case("CC-4") as case:
         reply = home.launch(first)
         assert reply.status == 403 and "bundle_not_active_version" in reply.text, f"the old version opened: {reply}"
 
-        # 3. The publisher withdraws it. The refresh stops it here, and only it.
+        # 3. The owner removes it. Its note stays, and the same app installed again finds it. An app of another
+        # publisher with the same name does not, and neither does an app that asks for that folder.
+        out = remove(home, APP)
+        assert "Your saved data stays on this computer. Installing the app again brings it back." in out, out
+        install(home, bundle, entry)
+        app = home.open_from_launcher(APP, second)
+        found = home.settle(app, ("0.2.0 ",))
+        assert found.startswith("0.2.0 read ok") and "first note" in found, f"the note did not come back: {found}"
+        stranger = case.home("stranger").install()
+        twin = publisher.folder / "twin"
+        shutil.copytree(bundle, twin)
+        edit_manifest(twin, version="0.9.0")
+        signed, seal = sign(stranger, twin)
+        home.trust_publisher(signed, APP)
+        accepted, cid = home.stage(twin, seal)
+        assert accepted, f"the other publisher's app was refused: {cid}"
+        opened = home.launch(cid)
+        assert opened.status == 200, f"the other publisher's app does not open: {opened}"
+        seen = home.settle(opened.json["id"], ("0.2.0 ",))
+        assert "read ok" not in seen and "first note" not in seen, f"another publisher's app read the note: {seen}"
+        nosy = publisher.folder / "nosy"
+        shutil.copytree(other_bundle, nosy)
+        edit_manifest(nosy, name="nosy-demo", asks=[{"resource": NOTE, "actions": ["read"]}])
+        signed, seal = sign(stranger, nosy)
+        accepted, cid = home.stage(nosy, seal)
+        assert accepted, f"the app cannot even be staged: {cid}"
+        code, out, err = asked(home, "Install nosy-demo 0.1.0.", "capsule", "install", cid)
+        assert code == 1 and "bundle_asks_for_another_apps_data" in err, f"it was not refused: {said(err or out)}"
+
+        # 4. The publisher withdraws it. The refresh stops it here, and only it.
         publisher.run("catalog", "revoke", second, "--reason", REASON)
         assert not stopped(home, app), "the app stopped before this Home heard of the withdrawal"
         refresh(home, did, 5)
@@ -219,16 +261,15 @@ with Case("CC-4") as case:
         assert shown and shown[0]["launchable"] is False and REASON in shown[0]["description"], \
             f"Home does not say that the app was withdrawn, and why: {one_line(shown)}"
 
-        # 4. The owner removes an app. This comes before the restart: Home gets a new port there, and a passkey
+        # 5. The owner removes an app. This comes before the restart: Home gets a new port there, and a passkey
         # works only at the address it was made for.
         install(home, spare_bundle, spare)
         extra = home.open_from_launcher(SPARE, spare["bundle_cid"])
         home.frame(extra, "The other app")
-        code, out, err = asked(home, f"Remove {SPARE} and keep its saved data.", "capsule", "remove", SPARE)
-        assert code == 0 and json.loads(out)["saved_state"] == "kept", f"it cannot be removed: {said(err or out)}"
+        remove(home, SPARE)
         assert home.until(lambda: stopped(home, extra), 10), "the removed app still runs"
 
-        # 5. All of it still holds after Home starts again.
+        # 6. All of it still holds after Home starts again.
         home.stop()
         home.start(env=DIRECT)
         stays_closed(home, second)
@@ -238,4 +279,5 @@ with Case("CC-4") as case:
         proven("the owner installs with a command that shows what the app wants and waits for their yes; an update "
                "arrives by refresh and the app still has its saved note; a withdrawal stops the running app, no way "
                "to open it works, also after a restart, Home shows the reason, and another app of the same publisher "
-               "goes on running; an app the owner removes stops and stays away")
+               "goes on running; an app the owner removes stops, stays away and finds its note when it is installed "
+               "again, and no app of another publisher reads that note")

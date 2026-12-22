@@ -294,6 +294,8 @@ pub struct PendingRequestOutput {
     pub reason: String,
     pub requested_at: u64,
     pub expires_at: u64,
+    #[serde(flatten)]
+    pub(crate) asking: crate::runtime::AskingApp,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,12 +309,19 @@ pub struct ListPendingOutput {
 pub async fn list_pending(
     State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
+    runtime: Option<Extension<Arc<crate::runtime::Runtime>>>,
 ) -> Json<ListPendingOutput> {
-    let pending = state.pending_store.list_pending().await;
-
-    let requests = pending
-        .into_iter()
-        .map(|r| PendingRequestOutput {
+    let mut requests = Vec::new();
+    for r in state.pending_store.list_pending().await {
+        let asking = match &runtime {
+            Some(runtime) => {
+                let (session, resource) = (r.session_id.to_string(), r.resource.to_string());
+                runtime.asking_app(&session, &resource).await
+            }
+            None => Default::default(),
+        };
+        requests.push(PendingRequestOutput {
+            asking,
             request_id: r.id.to_string(),
             session_id: r.session_id.to_string(),
             resource: r.resource.to_string(),
@@ -320,8 +329,8 @@ pub async fn list_pending(
             reason: r.reason,
             requested_at: r.requested_at.unix_secs,
             expires_at: r.expires_at.unix_secs,
-        })
-        .collect();
+        });
+    }
 
     Json(ListPendingOutput { requests })
 }

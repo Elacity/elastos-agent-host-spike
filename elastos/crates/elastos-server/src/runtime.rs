@@ -1408,6 +1408,9 @@ struct ActivationStop {
     /// The installation this copy runs from. A removal stops only copies of the
     /// installation it takes away, and none that was installed after it.
     install_number: OnceLock<u64>,
+    /// The app from a signed bundle, with its own folder for saved data. A
+    /// program of the release and an agent have none.
+    app: OnceLock<crate::app_data::AppData>,
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     order: Arc<elastos_compute::providers::ActivationOrder>,
@@ -1429,6 +1432,7 @@ impl ActivationStop {
         Self {
             members: Arc::default(),
             install_number: OnceLock::new(),
+            app: OnceLock::new(),
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
             calls: StdMutex::new(StopCalls {
                 cause: None,
@@ -2031,6 +2035,17 @@ impl AgentLiveRuns {
 }
 
 /// One agent's start and its end share this turn. Different agents do not.
+/// Who asks for a permission, for the card in Inbox. Unknown parts are empty.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AskingApp {
+    #[serde(default)]
+    pub(crate) app: String,
+    #[serde(default)]
+    pub(crate) publisher_did: String,
+    #[serde(default)]
+    pub(crate) place: String,
+}
+
 type LaunchTurn = Arc<tokio::sync::Mutex<()>>;
 
 /// Owns one admitted run. Dropping it, by the ending, a cancel, a panic, or a
@@ -2659,6 +2674,24 @@ pub(crate) struct BridgeTables {
 /// The tables both bridge hostcalls read. Built once where those closures
 /// are installed, and captured there. A call looks its own capsule id up
 /// and drops the locks before the bridge runs.
+impl ComponentBridgeTables {
+    fn app(&self, capsule_id: &str) -> Option<crate::app_data::AppData> {
+        let stops = self
+            .activation_stops
+            .read()
+            .unwrap_or_else(|it| it.into_inner());
+        stops.get(capsule_id)?.app.get().cloned()
+    }
+
+    /// An app's limits, led to its own data folder.
+    fn own_limits(&self, capsule_id: &str, limits: Vec<AuthorityBound>) -> Vec<AuthorityBound> {
+        match self.app(capsule_id) {
+            Some(app) => app.own_limits(limits),
+            None => limits,
+        }
+    }
+}
+
 struct ComponentBridgeTables {
     registry: Arc<ProviderRegistry>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
@@ -2854,6 +2887,7 @@ impl Runtime {
             .ok()
             .and_then(|guard| guard.get(capsule_id).cloned())
             .unwrap_or_default();
+        let manifest_capabilities = tables.own_limits(capsule_id, manifest_capabilities);
         // The content this caller was launched with, if it is the program of
         // a content launch: looked up by its own id, as its ceiling is, and
         // nobody else's. A poisoned lock still holds the table. The read
@@ -2979,11 +3013,24 @@ impl Runtime {
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
                     let launch_provider = launch_provider.clone();
+                    // Every call of an app passes here, so its addresses are
+                    // led to its own folder before anything else reads them.
+                    let line = match tables.app(capsule_id) {
+                        Some(app) => app
+                            .own_request(line)
+                            .map(std::borrow::Cow::Owned)
+                            .map_err(|message| crate::app_data::refusal(line, message)),
+                        None => Ok(std::borrow::Cow::Borrowed(line)),
+                    };
                     Box::pin(async move {
+                        let line = match line {
+                            Ok(line) => line,
+                            Err(refusal) => return Ok(refusal),
+                        };
                         let component = launch_provider.upgrade();
                         let response =
                             crate::resource_bridge::handle_component_resource_request_with_launch(
-                                line,
+                                &line,
                                 ctx,
                                 component.as_deref(),
                             )
@@ -5666,6 +5713,15 @@ impl Runtime {
             ));
         }
         let (manifest, bytes) = root.starts.into_component();
+        // It would be refused at every call. Say so before it is installed.
+        let app = crate::app_data::AppData::new(&root.accepted.signer_did, &manifest.name);
+        if let Some(ask) = manifest
+            .asks
+            .iter()
+            .find(|ask| app.own_address(&ask.resource).is_err())
+        {
+            return Err(BundleRefusal::AsksForAnotherAppsData(ask.resource.clone()));
+        }
         ComponentProvider::check_v2_startable(bytes)
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
@@ -6746,6 +6802,10 @@ impl Runtime {
                 Arc::clone(&members),
             )
         });
+        if let (Some(held), Some(_), Some((_, signer))) = (&held, listed, members.first()) {
+            let app = crate::app_data::AppData::new(signer, &handle.manifest.name);
+            let _ = held.stop.app.set(app);
+        }
         drop(live_run);
         drop(carried);
         self.hold_launch_context(handle, principal_id.clone(), model_admission)
@@ -6900,6 +6960,32 @@ impl Runtime {
                     "installed app list unavailable".into(),
                 ))
             }
+        }
+    }
+
+    /// The name and publisher of a running app, and in plain words the place it
+    /// asks for if that is in its own folder.
+    pub(crate) async fn asking_app(&self, session_id: &str, resource: &str) -> AskingApp {
+        let app = self
+            .activation_stops
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(session_id)
+            .and_then(|stop| stop.app.get().cloned());
+        match app {
+            Some(app) => AskingApp {
+                publisher_did: app.publisher_did.clone(),
+                place: app.own_place(resource).unwrap_or_default(),
+                app: app.name,
+            },
+            None => AskingApp {
+                app: self
+                    .get_capsule(session_id)
+                    .await
+                    .map(|row| row.name)
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
         }
     }
 

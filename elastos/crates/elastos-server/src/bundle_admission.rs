@@ -142,6 +142,8 @@ pub enum BundleRefusal {
     RequirementMismatch(String),
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
+    /// An app asks for the saved data of another app. The text is the ask.
+    AsksForAnotherAppsData(String),
     /// A content manifest holds a field that passive content does not. The
     /// text is the field's key.
     ContentNotPassive(String),
@@ -204,6 +206,7 @@ impl BundleRefusal {
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
             BundleRefusal::AskTooWide(_) => "bundle_ask_too_wide",
+            BundleRefusal::AsksForAnotherAppsData(_) => "bundle_asks_for_another_apps_data",
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
@@ -273,6 +276,9 @@ impl fmt::Display for BundleRefusal {
                     f,
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
+            }
+            BundleRefusal::AsksForAnotherAppsData(resource) => {
+                write!(f, "{code}: {resource:?} is not this app's own folder")
             }
             BundleRefusal::AskTooWide(resource) => {
                 write!(f, "{code}: the ask for {resource:?} covers a whole scheme")
