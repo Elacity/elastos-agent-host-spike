@@ -886,6 +886,33 @@ async fn answer_message_call(
     .await
 }
 
+/// `localhost://did` in the process that runs an installed Home's apps. This
+/// Home's identity belongs to the other process, so reading it goes there.
+/// This process has a key of its own, and nothing may answer with that one.
+/// `None` in a Runtime that holds the identity itself.
+async fn answer_identity_call(
+    ctx: &BridgeContext,
+    dispatch: &ResourceInvokeDispatch,
+) -> Option<serde_json::Value> {
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_home, home_is_elsewhere, HomeCall};
+        if home_is_elsewhere() {
+            if dispatch.operation == "get_did" {
+                let stopped = || instance_has_ended(ctx);
+                let call = HomeCall::HomeIdentity {};
+                return Some(ask_home(&ctx.session_id, call, stopped).await);
+            }
+            return Some(serde_json::json!({
+                "status": "error", "code": "unavailable",
+                "message": "an app can only read this Home's identity",
+            }));
+        }
+    }
+    let _ = (ctx, dispatch);
+    None
+}
+
 fn stopped_before_send() -> serde_json::Value {
     resource_error_response("stopped", "the agent was stopped before this step was sent")
 }
@@ -3198,8 +3225,12 @@ async fn dispatch_admitted_effect(
 
     // App messages go out as the person this app runs for. The body cannot
     // name a sender.
-    if dispatch.scheme == "messaging" {
-        let result = answer_message_call(bridge_ctx, &dispatch).await;
+    let from_home = match dispatch.scheme.as_str() {
+        "messaging" => Some(answer_message_call(bridge_ctx, &dispatch).await),
+        "did" => answer_identity_call(bridge_ctx, &dispatch).await,
+        _ => None,
+    };
+    if let Some(result) = from_home {
         let outcome = invoke_outcome(&result);
         let response = serde_json::json!({"type": "resource_result", "result": result});
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
