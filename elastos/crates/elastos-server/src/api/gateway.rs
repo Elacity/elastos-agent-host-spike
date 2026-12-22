@@ -294,7 +294,13 @@ pub(super) use gateway_home_system_ai_provider::{
     install_venice_validate_double, OpenRouterModelsDouble, VeniceAuthDouble,
 };
 
-pub use gateway_home_cli_mint::run_exported_home_cli_launch_grant;
+pub use gateway_home_cli_mint::{run_exported_home_cli_launch_grant, AppChange};
+
+/// Ask the running Home for a grant that covers this one change.
+#[cfg(unix)]
+pub async fn request_app_change_grant(url: &str, change: &AppChange) -> anyhow::Result<String> {
+    Ok(gateway_home_cli_mint::request_app_change_grant(url, change).await?)
+}
 
 #[cfg(unix)]
 pub async fn request_security_grant(url: &str) -> anyhow::Result<String> {
@@ -927,7 +933,10 @@ async fn install_home_app(
     Json(request): Json<AppInstallRequest>,
 ) -> Response {
     use crate::app_install;
-    if home_resident_owner_context(&state.data_dir, &headers).is_err() {
+    let change = AppChange::Install {
+        cid: request.cid.clone(),
+    };
+    if change.owner(&state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
@@ -974,7 +983,12 @@ async fn remove_home_app(
     headers: HeaderMap,
     Json(app): Json<AppRemoveRequest>,
 ) -> Response {
-    let Ok(owner) = home_resident_owner_context(&state.data_dir, &headers) else {
+    let change = AppChange::Remove {
+        publisher_did: app.publisher_did.clone(),
+        app_name: app.app_name.clone(),
+        delete_saved_state: app.delete_saved_state,
+    };
+    let Ok(owner) = change.owner(&state.data_dir, &headers) else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let (name, delete_saved_state) = (app.app_name.clone(), app.delete_saved_state);

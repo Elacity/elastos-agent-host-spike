@@ -1,14 +1,15 @@
 //! `elastos capsule install` and `remove`. The running Home does the work after
-//! its owner approves the terminal request with a passkey.
+//! its owner approves exactly this change with a passkey.
 use anyhow::Context;
-use elastos_server::app_install;
-use serde_json::{json, Value};
+use elastos_server::{api::gateway::AppChange, app_install};
+use serde_json::Value;
 
 pub async fn install(cid: &str) -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     // Say what the app wants before anyone approves.
     eprintln!("{}", app_install::describe_staged_app(&dir, cid)?);
-    let (status, answer) = ask_home("install", json!({ "cid": cid })).await?;
+    let change = AppChange::Install { cid: cid.into() };
+    let (status, answer) = ask_home("install", change).await?;
     if answer["code"] == "app_update_pending" {
         println!("This version asks for more. Review it in Inbox. The version you have stays.");
         return Ok(());
@@ -36,12 +37,12 @@ pub async fn remove(
         found.is_empty(),
         "Two publishers have an app of this name. Choose one with --publisher."
     );
-    let body = json!({
-        "publisher_did": app.publisher_did,
-        "app_name": app.app_name,
-        "delete_saved_state": delete_saved_data,
-    });
-    let (status, answer) = ask_home("remove", body).await?;
+    let change = AppChange::Remove {
+        publisher_did: app.publisher_did,
+        app_name: app.app_name,
+        delete_saved_state: delete_saved_data,
+    };
+    let (status, answer) = ask_home("remove", change).await?;
     finish(status, &answer)
 }
 
@@ -58,11 +59,13 @@ fn finish(status: u16, answer: &Value) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-async fn ask_home(action: &str, body: Value) -> anyhow::Result<(u16, Value)> {
+async fn ask_home(action: &str, change: AppChange) -> anyhow::Result<(u16, Value)> {
+    use elastos_server::api::gateway::request_app_change_grant;
     let (base, client) = crate::security_cmd::running_home().await?;
     let url = base.join(&format!("/api/home/apps/{action}"))?;
-    // The same fresh passkey approval as home --cli-launch-token.
-    let token = elastos_server::api::gateway::request_security_grant(base.as_str()).await?;
+    let token = request_app_change_grant(base.as_str(), &change).await?;
+    // The route takes the fields of the change itself.
+    let body = serde_json::to_value(&change)?[action].take();
     let response = client
         .post(url)
         .header("x-elastos-home-token", token)
@@ -76,6 +79,6 @@ async fn ask_home(action: &str, body: Value) -> anyhow::Result<(u16, Value)> {
 }
 
 #[cfg(not(unix))]
-async fn ask_home(_: &str, _: Value) -> anyhow::Result<(u16, Value)> {
+async fn ask_home(_: &str, _: AppChange) -> anyhow::Result<(u16, Value)> {
     anyhow::bail!("Installed app storage unsupported")
 }

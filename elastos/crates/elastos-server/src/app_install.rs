@@ -196,16 +196,24 @@ pub(crate) fn active_version(
         .map(|app| app.active_cid))
 }
 
-/// What a staged app is and asks for, to read before installing it.
-pub fn describe_staged_app(data_dir: &Path, cid: &str) -> Result<String> {
+/// The manifest of a staged app, from files that still match its CID.
+pub(crate) fn staged_app(data_dir: &Path, cid: &str) -> Result<CapsuleManifest> {
     use crate::bundle_admission::{admit_bundle_manifest, bundle_slot};
     let dir = shared_home_bundle_and_trust_dir(data_dir);
-    let slot = bundle_slot(&dir, &cid.parse()?);
+    let cid: LabCid = cid.parse()?;
+    let slot = bundle_slot(&dir, &cid);
     ensure!(
         slot.try_exists()?,
         "This app is not here yet. Run stage-bundle first."
     );
-    let app = admit_bundle_manifest(&crate::stage_cmd::staged_bundle(&slot)?)?.manifest;
+    let bundle = crate::stage_cmd::staged_bundle(&slot)?;
+    ensure!(bundle.cid() == cid, "The files of this app were changed.");
+    Ok(admit_bundle_manifest(&bundle)?.manifest)
+}
+
+/// What a staged app is and asks for, to read before installing it.
+pub fn describe_staged_app(data_dir: &Path, cid: &str) -> Result<String> {
+    let app = staged_app(data_dir, cid)?;
     let mut text = format!("{} {}", app.name, app.version);
     if app.asks.is_empty() {
         text.push_str(" asks for no permissions.");

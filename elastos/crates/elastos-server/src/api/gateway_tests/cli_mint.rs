@@ -2125,3 +2125,113 @@ async fn command_unanswered_registration_asks_again_without_blaming_a_stopped_ho
     assert!(!stderr.contains("Home is not running"), "{stderr}");
     assert_eq!(code, 1);
 }
+
+/// A terminal grant for an app change works for that change only, and only
+/// while it lives. No other terminal grant can install or remove an app.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_change_grant_covers_exactly_one_approved_change() {
+    let _guard = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = software_owner(dir.path()).home_token;
+    let app = app(dir.path());
+    let change =
+        json!({"publisher_did":"did:key:zNotes", "app_name":"notes", "delete_saved_state":false});
+    let request = async |change: Option<&Value>| {
+        let mut body = json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET});
+        if let Some(change) = change {
+            body["change"] = json!({"remove": change});
+        }
+        let (status, body) = post_json(&app, terminal_request(), body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let parsed = serde_json::from_str::<Value>(&body).unwrap();
+        parsed["request_id"].as_str().unwrap().to_string()
+    };
+    let approve_and_claim = async |id: &str| {
+        let (status, body) = begin(&app, &token, id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let begun = serde_json::from_str::<Value>(&body).unwrap();
+        let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
+        let (status, body) = approve(&app, &token, id, assertion(challenge, true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = claim(&app, id, SECRET).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        grant_text(&body)
+    };
+    let send = async |path: &str, grant: &str, body: Value| {
+        let request = terminal_request()
+            .uri(path)
+            .header("x-elastos-home-token", grant);
+        post_json(&app, request, body).await.0
+    };
+    let remove = "/api/home/apps/remove";
+
+    // Not approved yet: the owner reads what it is, and there is no grant.
+    let id = request(Some(&change)).await;
+    let waiting = json!({"schema": "elastos.home.cli-mint.waiting/v1"});
+    let (_, body) = post_json(
+        &app,
+        admin_post("/api/home/cli-mint/waiting", &token),
+        waiting,
+    )
+    .await;
+    assert!(
+        body.contains("Remove notes and keep its saved data."),
+        "{body}"
+    );
+    let (status, body) = claim(&app, &id, SECRET).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        send(remove, "", change.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // Approved: this change passes the owner check. The app is not installed.
+    let grant = approve_and_claim(&id).await;
+    assert_eq!(
+        send(remove, &grant, change.clone()).await,
+        StatusCode::NOT_FOUND
+    );
+    // Another change is refused, and so is everything a terminal grant can do.
+    for (field, value) in [
+        ("publisher_did", json!("did:key:zOther")),
+        ("app_name", json!("tasks")),
+        ("delete_saved_state", json!(true)),
+    ] {
+        let mut other = change.clone();
+        other[field] = value;
+        assert_eq!(
+            send(remove, &grant, other).await,
+            StatusCode::FORBIDDEN,
+            "{field}"
+        );
+    }
+    let cid = json!({"cid": "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy"});
+    for (path, body) in [
+        ("/api/home/apps/install", cid.clone()),
+        ("/api/apps/home/launch/resident", cid),
+        ("/api/auth/home/lock", json!({})),
+        (
+            "/api/home/cli-mint/waiting",
+            json!({"schema": "elastos.home.cli-mint.waiting/v1"}),
+        ),
+    ] {
+        let status = send(path, &grant, body).await;
+        assert!(status.is_client_error(), "{path} {status}");
+    }
+
+    // The general terminal grant did not grow.
+    let general = approve_and_claim(&request(None).await).await;
+    assert_eq!(
+        send(remove, &general, change.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // The same grant, signed more than five minutes ago.
+    let skew =
+        super::super::gateway_home_cli_mint::set_cli_mint_signature_skew_for_test(dir.path(), -400);
+    let id = request(Some(&change)).await;
+    let old = approve_and_claim(&id).await;
+    drop(skew);
+    assert_eq!(send(remove, &old, change).await, StatusCode::FORBIDDEN);
+}
