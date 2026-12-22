@@ -207,7 +207,7 @@ async fn launch_from_home(app: &Router, token: &str, target: &str) -> (StatusCod
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_launch_reads_the_app_list_once_and_sees_every_change_to_it() {
+async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
     for name in ["first-note", "second-note"] {
@@ -215,24 +215,24 @@ async fn a_launch_reads_the_app_list_once_and_sees_every_change_to_it() {
     }
     let app = gateway_router(state);
     let token = granted_home_app_token(dir.path());
-    let reads = || launch_list_reads(dir.path());
+    let made = || launch_lists_made(dir.path());
 
-    let before = reads();
+    let before = made();
     let (status, launched) = launch_from_home(&app, &token, "first-note").await;
     assert_eq!(status, StatusCode::OK, "{launched}");
     assert_eq!(launched["role"], "app");
-    assert_eq!(reads() - before, 1, "one read for an installed app");
+    assert_eq!(made() - before, 1, "one list for an installed app");
 
     // Changed between two launches.
     let path = dir.path().join("capsules/first-note/capsule.json");
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     manifest["role"] = json!("viewer");
     std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let before = reads();
+    let before = made();
     let (status, launched) = launch_from_home(&app, &token, "first-note").await;
     assert_eq!(status, StatusCode::OK, "{launched}");
     assert_eq!(launched["role"], "viewer");
-    assert_eq!(reads() - before, 1);
+    assert_eq!(made() - before, 1);
 
     // No longer an app that can be opened, then gone altogether.
     manifest["role"] = json!("provider");
@@ -249,14 +249,19 @@ async fn a_launch_reads_the_app_list_once_and_sees_every_change_to_it() {
 }
 
 /// A local component frame is not in the signed release. Its launch passes on
-/// to the app Runtime's own admission; the same app as a viewer is refused.
+/// to the app Runtime, a stand-in here that starts everything; the same app as
+/// a viewer is refused.
 #[cfg(unix)]
 #[tokio::test]
 async fn only_a_local_component_frame_passes_a_refused_package_check() {
-    let mut home = crate::installed_release::tests::Fixture::new();
+    // Signed for this very program, so that Home may start its app Runtime.
+    let mut home =
+        crate::installed_release::tests::Fixture::bound_to(&std::env::current_exe().unwrap());
     let state = test_state_without_source_mode(&home.data);
     home.bind_components_with_records(true);
     let data = home.data.clone();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let _runtime = start_fake_runtime(&data, bus, "local-frame").await;
     let app = gateway_router(state);
     let token = granted_home_app_token(&data);
     let path = data.join("capsules/documents/capsule.json");
@@ -268,11 +273,13 @@ async fn only_a_local_component_frame_passes_a_refused_package_check() {
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     manifest["role"] = json!("app");
     std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let before = launch_list_reads(&data);
+    let before = launch_lists_made(&data);
     let (status, passed) = launch_from_home(&app, &token, "documents").await;
     assert_eq!(status, StatusCode::OK, "{passed}");
     assert_eq!(passed["attach_kind"], "component");
-    assert_eq!(launch_list_reads(&data) - before, 1);
+    assert_eq!(passed["launch_status"], "launched", "{passed}");
+    assert_eq!(passed["opening"], "wasm-documents-instance");
+    assert_eq!(launch_lists_made(&data) - before, 1);
 }
 
 #[cfg(unix)]

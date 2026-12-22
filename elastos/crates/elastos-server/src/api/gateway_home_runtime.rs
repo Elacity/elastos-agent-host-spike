@@ -460,12 +460,13 @@ pub(super) fn home_launch_targets(data_dir: &std::path::Path) -> Vec<HomeTargetS
 }
 
 #[cfg(test)]
-static LIST_READS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+static LISTS_MADE: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// How often the list of launch targets was read for this Home.
+/// How often the whole list of launch targets was put together for this Home.
+/// One time may open an app's manifest more than once.
 #[cfg(test)]
-pub(super) fn launch_list_reads(data_dir: &std::path::Path) -> usize {
-    let reads = LIST_READS.lock().unwrap();
+pub(super) fn launch_lists_made(data_dir: &std::path::Path) -> usize {
+    let reads = LISTS_MADE.lock().unwrap();
     reads.iter().filter(|home| *home == data_dir).count()
 }
 
@@ -474,7 +475,7 @@ fn home_launch_targets_for_platform(
     platform: &str,
 ) -> Vec<HomeTargetSummary> {
     #[cfg(test)]
-    LIST_READS.lock().unwrap().push(data_dir.to_path_buf());
+    LISTS_MADE.lock().unwrap().push(data_dir.to_path_buf());
     let mut targets = home_browser_targets(data_dir, false, platform);
     targets.extend(home_viewer_targets(data_dir));
     targets.sort_by(|left, right| left.title.cmp(&right.title));
