@@ -1278,6 +1278,28 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           }
         }
       : undefined;
+  // A sent text or a changed choice shows its answer at once, as a press does.
+  // A refusal for an older screen brings the newer one; the caller still sees it.
+  const refreshing = (send) =>
+    typeof send === "function"
+      ? async (payload) => {
+          try {
+            const answer = await send(payload);
+            repoll();
+            return answer;
+          } catch (error) {
+            if (error && error.status === 409) repoll();
+            throw error;
+          }
+        }
+      : send;
+  const submit = refreshing(options.submit);
+  const change = refreshing(options.change);
+  const answerPicker = refreshing(options.picker);
+  // Looking through folders is not an answer, so the app's screen stays.
+  const picker = typeof options.picker === "function"
+    ? (payload) => (payload.choice?.kind === "browse" ? options.picker : answerPicker)(payload)
+    : options.picker;
   const tick = async () => {
     if (hidden() || busy) return;
     busy = true;
@@ -1313,7 +1335,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         watch = null;
         return;
       }
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change, options.picker);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, submit, change, picker);
       if (retryCurrent && !retryCurrent()) setStatus("");
       watch = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes)
         && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;

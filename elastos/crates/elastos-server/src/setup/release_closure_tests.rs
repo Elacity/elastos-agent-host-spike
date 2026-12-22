@@ -6266,15 +6266,23 @@ async fn an_archive_app_runs_its_signed_part_and_refuses_a_wrong_one() {
     let large = vec![b'x'; 33 * 1024 * 1024];
     let changed = part("b");
     let name = "large-component";
-    for (label, brought, refusal) in [
-        ("signed", Some(&helper), None),
+    for (label, brought, sidecar, refusal) in [
+        ("signed", Some(&helper), None, None),
+        (
+            "other record",
+            Some(&helper),
+            Some(b"{}".as_slice()),
+            Some("the app has its signed record inside; remove record.json and sign again"),
+        ),
         (
             "changed",
             Some(&changed),
+            None,
             Some("the app's part \"helper\" was changed after the app was signed"),
         ),
         (
             "missing",
+            None,
             None,
             Some("the app's part \"helper\" is missing"),
         ),
@@ -6291,6 +6299,9 @@ async fn an_archive_app_runs_its_signed_part_and_refuses_a_wrong_one() {
         // Before the program in the archive, so the read cannot rely on order.
         if let Some(bytes) = brought {
             files.insert(0, ("modules/helper.wasm", bytes.as_slice()));
+        }
+        if let Some(bytes) = sidecar {
+            files.push(("record.json", bytes));
         }
         let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
         let archive_cid = catalog_head_cid(&archive).unwrap();

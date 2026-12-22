@@ -91,9 +91,10 @@ pub(super) fn run_hermetic_cargo(
     _: &Path,
     _: &Path,
     _: Option<&Path>,
-    image: BuilderImage,
-) -> Result<Vec<u8>> {
-    let library = image.wasm_std.map_or_else(String::new, |pin| {
+    image: &BuilderImage,
+    _: &Path,
+) -> Result<super::Core> {
+    let library = image.wasm_std.as_ref().map_or_else(String::new, |pin| {
         format!(" and the Rust {} library {}", pin.channel, pin.tree_sha256)
     });
     anyhow::bail!(
@@ -446,10 +447,16 @@ directory = "/vendor"
         dir: &Path,
         root: &Path,
         vendor: Option<&Path>,
-        image: BuilderImage,
-    ) -> Result<Vec<u8>> {
+        image: &BuilderImage,
+        krate: &Path,
+    ) -> Result<build::Core> {
         let workspace = root.join("workspace");
-        let name = cdylib(&workspace)?;
+        let source = workspace.join(krate);
+        let name = cdylib(&source)?;
+        let manifest = format!(
+            "{}/Cargo.toml",
+            build::path_text(&Path::new("/workspace").join(krate))?.trim_end_matches('/')
+        );
         let mut forbidden = vec![
             build::path_text(dir)?,
             build::path_text(root)?,
@@ -462,9 +469,12 @@ directory = "/vendor"
                 forbidden.push(build::path_text(&resolved)?);
             }
         }
+        // Each crate of the project has its own build folders.
+        let work = tempfile::tempdir_in(root)?;
+        let work = work.path();
         let vendor = match vendor {
             Some(source) => {
-                let dest = root.join("vendor");
+                let dest = work.join("vendor");
                 let path = source
                     .canonicalize()
                     .context("cannot find --vendor directory")?;
@@ -479,14 +489,14 @@ directory = "/vendor"
             }
             None if workspace.join("vendor").try_exists()? => workspace.join("vendor"),
             None => {
-                let dest = root.join("vendor");
+                let dest = work.join("vendor");
                 let home = std::env::var_os("CARGO_HOME")
                     .filter(|p| !p.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or(PathBuf::from(build::home_folder()?).join(".cargo"));
                 hermetic_vendor::check_path_dependencies(&workspace)?;
                 hermetic_vendor::materialize_vendor_from_cargo_cache(
-                    &fs::read(workspace.join("Cargo.lock"))?,
+                    &fs::read(source.join("Cargo.lock"))?,
                     &home,
                     &dest,
                 )?;
@@ -505,7 +515,7 @@ directory = "/vendor"
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or(PathBuf::from(build::home_folder()?).join(".rustup"));
-            let dest = root.join("wasm-std");
+            let dest = work.join("wasm-std");
             stage_wasm_std(&rustup, pin, &dest)?;
             wasm_std = Some((
                 dest,
@@ -515,8 +525,8 @@ directory = "/vendor"
                 ),
             ));
         }
-        let config = root.join("config");
-        let target = root.join("target");
+        let config = work.join("config");
+        let target = work.join("target");
         let config_file = config.join("config.toml");
         fs::create_dir(&config)?;
         fs::set_permissions(&config, Permissions::from_mode(0o755))?;
@@ -580,7 +590,7 @@ directory = "/vendor"
         let status = command
             .arg("-e")
             .arg(format!("CARGO_ENCODED_RUSTFLAGS={flags}"))
-            .arg(image.reference)
+            .arg(&image.reference)
             .args([
                 "cargo",
                 "build",
@@ -591,14 +601,17 @@ directory = "/vendor"
                 TARGET,
                 "--release",
                 "--manifest-path",
-                "/workspace/Cargo.toml",
+                &manifest,
                 "--config",
                 "/cargo-config/config.toml",
             ])
             .stdout(Stdio::null())
             .status()?;
         ensure!(status.success(), "hermetic cargo build failed ({status})");
-        build::encode_and_scan(&read_core(&target, &name)?, &forbidden)
+        Ok(build::Core {
+            wasm: read_core(&target, &name)?,
+            forbidden_paths: forbidden,
+        })
     }
 }
 

@@ -1945,9 +1945,10 @@ async fn installed_folder_rechecks_walked_module_records_before_load() {
     let oversize = "x".repeat(elastos_module_record::MAX_RECORD_BYTES + 1);
     for (embedded, sidecar, cause) in [
         (&bad, &good, "bad signature in elastos.module.v1"),
-        (&good, &bad, "bad signature in record.json"),
+        (&good, &bad, crate::bundle_admission::RECORD_TWICE),
+        (&good, &good, crate::bundle_admission::RECORD_TWICE),
         (&oversize, &good, "oversize record in elastos.module.v1"),
-        (&good, &oversize, "oversize record in record.json"),
+        (&good, &oversize, crate::bundle_admission::RECORD_TWICE),
     ] {
         let folder = signed_record_folder(&home, &publisher, embedded);
         let file = folder.join("record.json");
@@ -1996,7 +1997,7 @@ async fn installed_folder_rechecks_walked_module_records_before_load() {
     assert!(home.runtime.list_capsules().await.is_empty());
     home.trust(&[&publisher]).await;
     let folder = signed_record_folder(&home, &publisher, &good);
-    fs::write(folder.join("record.json"), &good).unwrap();
+    fs::remove_file(folder.join("record.json")).unwrap();
     crate::setup::write_install_cid(home.dir.path(), &folder, &folder).unwrap();
     home.runtime.run_local(&folder, vec![]).await.unwrap();
 }

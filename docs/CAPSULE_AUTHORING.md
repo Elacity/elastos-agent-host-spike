@@ -245,7 +245,11 @@ lacks. `build` writes the app to `dist/bundle` and prints its CID. `sign` makes
 your publisher key the first time, adds a signed record of the program to the
 bundle, and writes `dist/bundle.sig.json`; it prints the CID of the signed app. After a
 change, run `elastos capsule build --replace`, then `sign` and `dev` again.
-Without `--replace`, `build` keeps an existing `dist/bundle`.
+Without `--replace`, `build` keeps an existing `dist/bundle`. A build lists its
+files and their SHA-256 in `dist/bundle.built.json`. `--replace` deletes the
+earlier folder only when it still is exactly that; otherwise it moves the folder
+to `dist/bundle.kept-1` and says so. A file that has the list's name and is no
+list of a build stops the build.
 
 `dev` opens the app in your browser until Ctrl-C. It admits the bundle by the
 same checks as an installed Home and trusts only the key that signed on this
@@ -258,6 +262,32 @@ private key stays out of the process that runs the app. `--no-open --json`
 prints the address and what was verified as one line.
 
 `elastos capsule sign` and `elastos capsule dev` work on macOS and Linux.
+
+#### The app library
+
+The project brings its own copy of the app library in `lib/`, so it builds
+without this repository and without a package registry entry for it. An app
+implements two functions: `screen` returns what it shows, and `on_event` gets
+what a person did. The library draws headings, texts, lists, tables, cards,
+badges, buttons, toggles, choices, tabs, questions, text fields and pictures,
+and calls Home: storage, permissions, messages, parts and the clock.
+`cargo test` runs an app's own tests on your computer without Home; the starter
+has one.
+
+`lib/VERSION` names the elastos version that the copy came from. When another
+elastos builds the app and has another library, `build` says so and still uses
+the project's copy. `elastos capsule renew` replaces the copy, together with the
+interface in `wit/` and its digest in `capsule.json`. It refuses when somebody
+changed `lib/` or the interface by hand, and then changes nothing.
+
+#### An app with a part of its own
+
+`elastos capsule init my-app --with-part` starts with an app that runs a part, a
+small program of its own, from `parts/words`. `build` compiles every crate in
+`parts/`, checks it by the rule that Home applies when it runs one, and puts it
+into the app as `modules/<name>.wasm`. Home accepts parts only under a signed
+record inside the app, so `build` signs such an app with your own publisher key
+and says so. The commands stay the same.
 
 ### Install a signed app in Home
 
@@ -486,13 +516,16 @@ runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
 
 A Bus v2 app can bring parts: core WebAssembly modules without imports, one
 file `modules/<name>.wasm` each, up to 2 MiB a part, 8 MiB together and 32
-parts. Build with the publisher key that will also sign the bundle:
+parts. They come from `parts/<name>/`, a crate that `build` compiles, or from
+`modules/<name>.wasm`, a file that is ready. Use one of the two for a name.
 
 ```bash
-elastos keys publisher
-elastos capsule build . --sign-key-file <the path it printed>
-elastos sign-bundle dist/bundle
+elastos capsule build
+elastos capsule sign
 ```
+
+`build` signs the record with your own publisher key, which `sign` uses too.
+`--sign-key-file <path>` names another key.
 
 The build writes a signed record into the app's program. It names each part
 and its SHA-256. Home checks it at install and at every start, and names the

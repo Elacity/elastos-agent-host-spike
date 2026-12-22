@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-picker-media-1";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-picker-media-2";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -60,7 +60,7 @@ import {
   FORM_FACTOR_MESSAGE,
   applyPhoneViewport,
   bindKeyboardInsetRelay,
-} from "./home-keyboard-inset.js?v=home-20260924a";
+} from "./home-keyboard-inset.js?v=home-20261222a";
 import { createHomeLinkStatus } from "./home-link-status.js?v=home-20260924a";
 import {
   createHomeExternalLinkPrompt,

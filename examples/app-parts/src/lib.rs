@@ -26,8 +26,7 @@ const PART: &str = "greeting";
 struct Capsule;
 
 /// The loader: every part this app may run, or the reason there is none.
-fn checked_part() -> Result<Vec<u8>, BusError> {
-    let given = modules::inputs()?;
+fn checked_part(given: modules::BundleInputs) -> Result<Vec<u8>, BusError> {
     let publishers: Vec<&str> = given.trusted_creators.iter().map(String::as_str).collect();
     let files = given.dependencies.into_iter();
     let files = files.map(|file| (file.name, file.bytes)).collect();
@@ -37,10 +36,26 @@ fn checked_part() -> Result<Vec<u8>, BusError> {
         .ok_or_else(|| BusError::NotFound(format!("missing dependency: {PART}")))
 }
 
+/// Text for the screen. Home takes up to 1,000 bytes in one span and no
+/// control characters but newline and tab, and an answer can be longer.
+fn spans(text: &str) -> Vec<Span> {
+    let mut lines = vec![String::new()];
+    for letter in text.chars() {
+        if letter.is_control() && letter != '\n' && letter != '\t' {
+            continue;
+        }
+        if lines[lines.len() - 1].len() + letter.len_utf8() > 1000 {
+            lines.push(String::new());
+        }
+        lines.last_mut().expect("one line").push(letter);
+    }
+    lines.into_iter().map(Span::Plain).collect()
+}
+
 fn screen(text: &str) -> Vec<Block> {
     vec![
         Block::Heading((1, vec![Span::Plain("Parts".into())])),
-        Block::Paragraph(vec![Span::Plain(text.into())]),
+        Block::Paragraph(spans(text)),
         Block::Composer(Button {
             action: "ask".into(),
             label: vec![Span::Plain("Send words to the part".into())],
@@ -51,7 +66,7 @@ fn screen(text: &str) -> Vec<Block> {
 
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let part = checked_part()?;
+        let part = checked_part(modules::inputs()?)?;
         let mut words = "hello".to_string();
         loop {
             let answer =

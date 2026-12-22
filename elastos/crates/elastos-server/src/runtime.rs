@@ -423,7 +423,7 @@ enum FolderIdentity {
     // Keep the bounded walk until the signer is known. Its sidecar and
     // entrypoint must come from the same snapshot, even on a receipt hit.
     Walk(LabCid, CheckedBundle),
-    /// The signed CID and the app's part files.
+    /// The signed CID, the app's part files and its `record.json`.
     #[cfg(unix)]
     Archive(String, Vec<(String, Vec<u8>)>),
 }
@@ -5318,14 +5318,20 @@ impl Runtime {
                 };
                 match (&admitted_bytes, publisher) {
                     (Some(bytes), Some(did)) => {
-                        let files = files.iter();
-                        bundle_admission::app_parts(
-                            files.map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
-                        )
-                        .and_then(|parts| {
-                            bundle_admission::admit_entrypoint_records(bytes, None, parts, did)
-                        })
-                        .map_err(refused)?
+                        let files = || {
+                            let files = files.iter();
+                            files.map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                        };
+                        let record = files()
+                            .find(|(path, _)| *path == bundle_admission::MODULE_RECORD_FILE)
+                            .map(|(_, bytes)| bytes);
+                        bundle_admission::app_parts(files())
+                            .and_then(|parts| {
+                                bundle_admission::admit_entrypoint_records(
+                                    bytes, record, parts, did,
+                                )
+                            })
+                            .map_err(refused)?
                     }
                     _ => None,
                 }
@@ -12336,7 +12342,7 @@ pub(crate) mod tests {
     /// same sysroot, in its own directories, so the host test compile is left
     /// alone.
     #[cfg(unix)]
-    fn build_documents_component(source: &Path, out_dir: &Path) {
+    pub(crate) fn build_guest_component(source: &Path, out_dir: &Path) {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
@@ -12375,10 +12381,10 @@ pub(crate) mod tests {
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("RUSTC")
             .output()
-            .expect("start the Documents component build");
+            .expect("start the component build");
         assert!(
             output.status.success(),
-            "Documents component build failed\nstdout:\n{}\nstderr:\n{}",
+            "component build failed\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12396,7 +12402,7 @@ pub(crate) mod tests {
             serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
         let bytes = WASM.get_or_init(|| {
             let built = tempfile::tempdir().unwrap();
-            build_documents_component(&source, built.path());
+            build_guest_component(&source, built.path());
             std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
         });
         assert_eq!(

@@ -756,6 +756,44 @@ test("a 409 revision refusal shows status and immediately repolls, and already-p
   }
 });
 
+test("a sent text and a changed choice read the new screen at once, also after a 409", async () => {
+  for (const kind of ["submit", "change"]) {
+    const panel = root();
+    panel.dataset.app = "notes";
+    let reads = 0;
+    let send;
+    const refusals = [null, 409, 503];
+    const timer = startHomeFrame(panel, async () => ({ revision: (reads += 1), nodes: [
+      { kind: "composer", action: "note", spans: [], disabled: false },
+      { kind: "toggle", action: "alerts", spans: [], checked: false, disabled: false },
+    ] }), 60_000, {
+      [kind]: async () => {
+        const status = refusals.shift();
+        if (status) throw Object.assign(new Error("refused"), { status });
+      },
+    });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    try {
+      await settle();
+      const [form, toggle] = panel.children[1].children;
+      send = kind === "submit"
+        ? () => form.onsubmit({ preventDefault() {} })
+        : () => {
+            const control = toggle.children[0].children.at(-1);
+            control.checked = !control.checked;
+            return control.onchange();
+          };
+      for (const wanted of [2, 3, 3]) {
+        await send();
+        await settle();
+        assert.equal(reads, wanted, `${kind}: ${reads} reads, not ${wanted}`);
+      }
+    } finally {
+      clearInterval(timer);
+    }
+  }
+});
+
 test("focus stays on the pressed action across in-place repaints", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";
@@ -1409,6 +1447,28 @@ for (const outcome of ["cancel", "escape", "select", "stale"]) {
     assert.deepEqual(w.sent, []);
   });
 }
+
+test("a shared file reads the new screen at once, and looking through folders does not", async () => {
+  const { panel, find } = widgets();
+  let reads = 0;
+  const timer = startHomeFrame(panel, async () => ({ revision: 7 * (reads += 1), nodes: [
+    { kind: "file-picker-intent", spans: label("Attach a file"), action: "attach", disabled: false }] }), 60_000, {
+    picker: async (body) => body.choice.kind === "browse"
+      ? { entries: [{ name: "one.txt", uri: "one.txt", directory: false }], next: null } : { answered: true },
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  try {
+    await settle();
+    await find((node) => node["aria-haspopup"] === "dialog").onclick();
+    await settle();
+    assert.equal(reads, 1);
+    find((node) => node.textContent === "one.txt").onclick();
+    await settle();
+    assert.equal(reads, 2);
+  } finally {
+    clearInterval(timer);
+  }
+});
 
 test("Home keeps the picker open for retry or cancel when the capability store is full", async () => {
   for (const next of ["retry", "cancel"]) {

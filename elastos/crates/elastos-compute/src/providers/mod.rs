@@ -5,7 +5,7 @@ pub mod bus2_ui;
 mod component;
 mod fuel_bucket;
 mod module_instantiate;
-pub use module_instantiate::ModuleBundle;
+pub use module_instantiate::{check_part, ModuleBundle};
 
 use std::cell::Cell;
 use std::future::Future;

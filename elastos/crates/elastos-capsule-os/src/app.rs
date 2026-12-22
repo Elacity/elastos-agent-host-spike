@@ -57,8 +57,8 @@ impl Event {
 
 /// An app: its state, its screen, and how an event changes it.
 pub trait App {
-    /// The whole screen for the state of now. It is shown at the start and after
-    /// every event.
+    /// The whole screen for the state of now. It is asked for at the start and
+    /// after every event.
     fn screen(&self) -> Result<Document, String>;
 
     /// Change the state. An error ends the app, and Home shows its text.
@@ -81,10 +81,19 @@ pub async fn run(
     bus: &mut impl Bus,
     events: &mut impl Events,
 ) -> Result<(), HostError> {
-    bus.present(&app.screen()?).await?;
+    let mut shown = app.screen()?;
+    bus.present(&shown).await?;
     while let Some(event) = events.next().await {
+        // Home waits for a new screen after everything a person sends. It sends
+        // these by itself, also right at the start; an app that they do not
+        // change keeps its screen, so a press under way still fits it.
+        let by_home = matches!(event, Event::Opened | Event::Closed | Event::Message(_));
         app.on_event(event, bus).await?;
-        bus.present(&app.screen()?).await?;
+        let screen = app.screen()?;
+        if !by_home || screen != shown {
+            bus.present(&screen).await?;
+            shown = screen;
+        }
     }
     Ok(())
 }
@@ -92,7 +101,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{tests::drive, FakeHost};
+    use crate::fake::{drive, FakeHost};
 
     #[derive(Default)]
     struct Notes {
@@ -193,6 +202,21 @@ mod tests {
         assert_eq!(app.1, b"picture");
         let shown = host.presented().iter().map(|page| page.blocks().len());
         assert_eq!(shown.collect::<Vec<_>>(), [1, 1, 2, 1]);
+    }
+
+    #[test]
+    fn opening_an_app_shows_its_screen_once_and_every_input_shows_one() {
+        let mut host = FakeHost::new();
+        let text = |text: &str| Event::text_submitted("note".into(), text.into());
+        let events = vec![
+            Event::Opened,
+            Event::Message(vec![1]),
+            text(""),
+            text(""),
+            Event::Closed,
+        ];
+        drive(run(&mut Notes::default(), &mut host, &mut Script(events))).unwrap();
+        assert_eq!(host.presented().len(), 3);
     }
 
     #[test]

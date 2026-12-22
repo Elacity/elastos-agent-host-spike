@@ -1,0 +1,55 @@
+//! Your app. `screen` says what it shows, and `on_event` says what a press or a
+//! text changes. Home shows the new screen after every event.
+
+use elastos_capsule_os::{export_app, App, Block, Bus, Document, Event, HostError, Span};
+
+#[derive(Default)]
+struct MyApp {
+    presses: u32,
+    note: String,
+}
+
+impl App for MyApp {
+    fn screen(&self) -> Result<Document, String> {
+        let mut page = Document::new();
+        page.heading(1, "Starter")?;
+        // One text holds at most 1000 bytes, so the note is a text of its own.
+        page.push(Block::Paragraph {
+            spans: vec![
+                Span::Plain(format!("Presses: {}. Note: ", self.presses)),
+                Span::Plain(self.note.clone()),
+            ],
+        })?;
+        page.button("increment", "Add one")?;
+        page.text_field("note", "Write a note")?;
+        Ok(page)
+    }
+
+    async fn on_event<B: Bus>(&mut self, event: Event, _home: &mut B) -> Result<(), HostError> {
+        match event {
+            Event::Pressed(action) if action == "increment" => {
+                self.presses = self.presses.saturating_add(1);
+            }
+            Event::TextSubmitted { action, text } if action == "note" => self.note = text,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+export_app!(MyApp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    // `cargo test` runs this on your computer, without Home.
+    #[test]
+    fn a_press_adds_one() {
+        let (mut app, mut home) = (MyApp::default(), FakeHost::new());
+        drive(app.on_event(Event::Pressed("increment".into()), &mut home)).unwrap();
+        assert_eq!(app.presses, 1);
+        assert_eq!(app.screen().unwrap().blocks().len(), 4);
+    }
+}
