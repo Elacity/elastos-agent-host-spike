@@ -342,7 +342,8 @@ receipt names each empty folder the walk dropped.
 instead. For a Component it first writes `record.json`, an
 `elastos.module.v1` record of the entrypoint signed by the same key, so the
 CID it signs covers that record. A `record.json` from another key stops it
-before it writes anything.
+before it writes anything. An app that already carries a signed record inside
+gets no `record.json`, and the command says so.
 Data capsules use an in-process preview; microVM `run` still uses the operator
 runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
 

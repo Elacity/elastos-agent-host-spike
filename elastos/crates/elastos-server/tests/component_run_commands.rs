@@ -335,6 +335,43 @@ fn sign_bundle_writes_a_module_record_the_home_admits() {
     assert_ran(home, cid, "cli-component");
     let again = sign(&home.join("again.sig.json"));
     assert_eq!(again["cid"].as_str(), Some(cid));
+
+    // The same app with that record inside it: no second record, and the Home
+    // still stages and runs it. Home takes the inside record out before it
+    // hashes the module, so what is left must be the module it was made for.
+    let mut inside = module.clone();
+    let name = b"elastos.module.v1";
+    let uleb = |mut value: usize| {
+        let mut bytes = Vec::new();
+        while value >= 0x80 {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+        bytes
+    };
+    let section = [&uleb(name.len())[..], name, written.as_bytes()].concat();
+    inside.push(0);
+    inside.extend(uleb(section.len()));
+    inside.extend(section);
+    let checked = elastos_module_record::verify_signed_wasm(&inside, &[], &[did]);
+    assert!(checked.is_ok(), "{checked:?}");
+    fs::write(bundle.join("my-app.component.wasm"), &inside).unwrap();
+    fs::remove_file(&record).unwrap();
+    let signature = home.join("inside.sig.json");
+    let (source, out) = (bundle.to_str().unwrap(), signature.to_str().unwrap());
+    let signed = command(home, &["sign-bundle", source, "--out", out]);
+    assert!(signed.status.success(), "{}", text(&signed));
+    assert!(!record.exists(), "sign-bundle wrote a second record");
+    assert!(
+        text(&signed).contains("already carries its signed record inside"),
+        "{}",
+        text(&signed)
+    );
+    let staged = command(home, &["stage-bundle", source, "--signature", out]);
+    assert!(staged.status.success(), "{}", text(&staged));
+    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+    assert_ran(home, staged["cid"].as_str().unwrap(), "cli-component");
 }
 
 #[cfg(unix)]
