@@ -410,13 +410,15 @@ mod tests {
         let mut stale = original;
         stale.pid = u32::MAX;
         crate::runtime_control::write_runtime_coords(&coordinate_path, &stale).unwrap();
+        let left = std::fs::read(&coordinate_path).unwrap();
         assert!(crate::runtime_control::read_attachable_runtime_coords(
             temp.path(),
             crate::runtime_control::AttachableRuntimeKind::Gateway,
         )
         .await
         .is_none());
-        assert!(!coordinate_path.exists());
+        // Refused, and left for the next Home to replace.
+        assert_eq!(std::fs::read(&coordinate_path).unwrap(), left);
         control.shutdown().await.unwrap();
     }
 

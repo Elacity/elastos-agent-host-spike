@@ -567,14 +567,15 @@ fn source_binary(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     }))
 }
 
-/// Where a pending update of this Home keeps its journal. The controller's
-/// receipt names it also while the sources are replaced; a Home that was never
-/// opened has only the sources.
+/// The program beside which an update of this Home is open. This command works
+/// where the trusted source points. The controller's receipt can name another
+/// place, and is all there is while the sources are replaced.
 fn pending_binary(data_dir: &Path) -> Option<PathBuf> {
-    crate::update_controller::installed_writer_binary(data_dir)
-        .ok()
-        .flatten()
-        .or_else(|| source_binary(data_dir).ok().flatten())
+    let retained = crate::update_controller::installed_writer_binary(data_dir);
+    [source_binary(data_dir), retained]
+        .into_iter()
+        .filter_map(|found| found.ok().flatten())
+        .find(|binary| InstallTransaction::has_pending_recovery(binary))
 }
 
 /// Restore an interrupted offline installation before opening release transport.
