@@ -248,25 +248,58 @@ async fn a_launch_runs_the_app_in_its_own_process() {
     assert_eq!(children(), before);
 }
 
-/// A missing or changed worker refuses the launch itself. No app
-/// row appears, no process starts, and nothing falls back to this process.
+/// A program that leaves a mark beside itself if it ever runs.
+fn swap_worker(home: &Path) -> PathBuf {
+    let mark = home.join("the-swapped-worker-ran");
+    let script = format!("#!/bin/sh\necho ran > '{}'\n", mark.display());
+    let binary = home.join("bin").join(WORKER);
+    let _ = fs::remove_file(&binary);
+    crate::test_support::write_from_child(&binary, script.as_bytes(), 0o700);
+    mark
+}
+
+/// A missing worker refuses the launch itself. A changed one refuses it at the
+/// start, where the bytes that would run are checked, and it does not run.
+/// Nothing falls back to this process.
 #[tokio::test]
 async fn a_missing_or_changed_worker_refuses_the_launch() {
     let (runtime, home, folder) = installed(true, parked_guest(), worker_binary()).await;
-    let binary = home.path().join("bin").join(WORKER);
-    let refused = |why: &'static str| {
-        let (runtime, folder) = (&runtime, &folder);
-        async move {
-            let error = start(runtime, folder).await.unwrap_err().to_string();
-            assert!(error.contains("app_worker_unavailable"), "{error}");
-            assert!(error.contains(why), "{error}");
-            assert!(runtime.list_capsules().await.is_empty());
-        }
-    };
-    fs::remove_file(&binary).unwrap();
-    refused("is not installed").await;
-    crate::test_support::write_from_child(&binary, b"replacement", 0o700);
-    refused("verification failed").await;
+    let runtime = Arc::new(runtime);
+    fs::remove_file(home.path().join("bin").join(WORKER)).unwrap();
+    let error = start(&runtime, &folder).await.unwrap_err().to_string();
+    assert!(error.contains("app_worker_unavailable"), "{error}");
+    assert!(error.contains("is not installed"), "{error}");
+    assert!(runtime.list_capsules().await.is_empty());
+
+    let mark = swap_worker(home.path());
+    let (id, launch) = Launch::of(&runtime, Box::pin(start(&runtime, &folder))).await;
+    id.unwrap();
+    let error = launch.opened().await.unwrap_err();
+    assert!(error.contains("the app did not start"), "{error}");
+    assert!(error.contains("differs from verified release"), "{error}");
+    assert!(runtime.list_capsules().await.is_empty());
+    assert!(!mark.exists(), "the changed worker ran");
+}
+
+/// The worker is swapped on the disk after Home admitted it for this app and
+/// before it starts. The swapped program does not run.
+#[tokio::test]
+async fn a_worker_swapped_between_admission_and_start_does_not_run() {
+    let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let provider = worker_load_home::app_provider(&data);
+    let mut manifest: CapsuleManifest =
+        serde_json::from_str(&tests::component_manifest_json("swapped")).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let app = provider
+        .load_admitted(parked_guest(), manifest)
+        .await
+        .unwrap();
+    let mark = swap_worker(&data);
+    let error = provider.start(&app).await.unwrap_err().to_string();
+    assert!(error.contains("differs from verified release"), "{error}");
+    assert!(!mark.exists(), "the swapped worker ran");
 }
 
 /// A bounded Bus v1 app asks for a grant and reads with it. This process

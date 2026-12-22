@@ -120,12 +120,12 @@ pub(super) fn admit(home: &Path) -> Result<CheckedExecutable> {
         path.is_file(),
         "{WORKER} is not installed. Run `elastos setup` again"
     );
-    let verified = crate::setup::verify_installed_component_start(home, WORKER, &path)?;
-    let checked = match verified.signed_checksum() {
-        Ok(signed) => CheckedExecutable::pinned(&path, signed),
+    // The bytes are checked once, when they are held for the start.
+    let checked = match crate::setup::installed_component_digest(home, WORKER, &path)? {
+        Some(signed) => CheckedExecutable::pinned(&path, &signed),
         // A source Home with dev_mode = true has no signed release. The bytes
         // found now are pinned, and the process is confined all the same.
-        Err(_) => {
+        None => {
             let digest = Sha256::digest(std::fs::read(&path)?);
             CheckedExecutable::pinned(&path, &format!("sha256:{digest:x}"))
         }
