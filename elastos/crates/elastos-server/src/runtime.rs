@@ -11607,7 +11607,7 @@ pub(crate) mod tests {
             "id": 99,
             "request": {
                 "type": "resource_invoke", "uri": probe, "operation": "read",
-                "token": a_token.to_base64().unwrap(),
+                "token": crate::app_grant_id::id_for_app(&a_token).unwrap(),
                 "body": {"probe": "bus-v1-conformance"}
             }
         })
