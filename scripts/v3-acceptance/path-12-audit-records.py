@@ -222,7 +222,10 @@ def reviewed(home):
     few = [area for area in AREAS if len(judges[area]) < 2]
     assert not few, f"fewer than two families judged {few}"
     assert "Not covered: messages between Homes." in text, "the review does not say what it leaves out"
-    assert "Trusted files in no area, by reason:" in text, "the review does not name the trusted files it leaves out"
+    scope = json.loads((ROOT / "docs/security-audit/SCOPE.json").read_text())
+    left_out = [f"  {reason}: {len(files)}" for reason, files in sorted(scope["outside"].items())]
+    shown = text.split("Trusted files in no area, by reason:\n")[1].splitlines()[:len(left_out)]
+    assert shown == left_out, f"the review does not name the trusted files it leaves out: {shown}"
 
 
 def changed_review(home):

@@ -160,7 +160,6 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         COMMIT,
         "Not covered: messages between Homes.",
         "Trusted files in no area, by reason:",
-        "  what an app is and may do while it runs: ",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}: {stdout}");
     }
@@ -500,7 +499,6 @@ fn a_person_signs_a_review_only_after_reading_it() {
         "Asked, but declined to review: glm",
         "Not covered: messages between Homes.",
         "Trusted files in no area, by reason:",
-        "  what an app is and may do while it runs: ",
         "review by 4 AI families",
         "Findings that stay open (1):",
         "Low: Slow requests (followed up in #86)",
@@ -510,6 +508,15 @@ fn a_person_signs_a_review_only_after_reading_it() {
     ] {
         assert!(screen.contains(shown), "missing {shown:?}: {screen}");
     }
+    let scope = fs::read(fx.repo.join("docs/security-audit/SCOPE.json")).unwrap();
+    let scope: Value = serde_json::from_slice(&scope).unwrap();
+    let left_out = scope["outside"].as_object().unwrap().iter();
+    let left_out: String = left_out
+        .map(|(reason, files)| format!("  {reason}: {}\n", files.as_array().unwrap().len()))
+        .collect();
+    let plain = screen.replace('\r', "");
+    let named = format!("Trusted files in no area, by reason:\n{left_out}");
+    assert!(plain.contains(&named), "missing {named:?}: {plain}");
     let pin = [fx.custodian_did.as_str()];
     let shown = ok(
         &fx.run(&signed, Some(&fx.repo), &pin, None),
