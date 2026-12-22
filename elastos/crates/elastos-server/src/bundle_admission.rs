@@ -161,6 +161,10 @@ pub enum BundleRefusal {
     /// The stored files of an app carry another publisher's signature. The text
     /// is the key of the publisher the app is from.
     PublisherChanged(String),
+    /// Installing runs the app once, and a paid app runs only for a holder.
+    PaidAppNotInstallable,
+    /// An installed app has no storage that ends with a visit.
+    ClosedToVisitors,
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
     /// An app asks for the saved data of another app. The text is the ask.
@@ -213,11 +217,12 @@ impl BundleRefusal {
         match self {
             BundleRefusal::Requirement { refusal, .. } => refusal.advice(),
             BundleRefusal::MemberKindRefused(why) if why.starts_with(kind_word(BundleKind::Provider)) => Some(crate::app_install::NEEDS_HELPER.into()),
-            BundleRefusal::NotAComponent(why) if why == crate::app_install::PAID_APP => Some(format!("{why}.")),
             BundleRefusal::InstalledFromAnotherPublisher => Some("These files are installed from another publisher. Remove that app first. Its saved data stays.".into()),
             // Removing the app would not help: the other publisher's app has a
             // folder of its own, and there the saved data looks lost.
             BundleRefusal::PublisherChanged(key) => Some(format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")),
+            BundleRefusal::PaidAppNotInstallable => Some("Home cannot install a paid app yet.".into()),
+            BundleRefusal::ClosedToVisitors => Some("Visitors cannot open installed apps on this Home.".into()),
             _ => None,
         }
     }
@@ -253,6 +258,8 @@ impl BundleRefusal {
                 "bundle_installed_from_another_publisher"
             }
             BundleRefusal::PublisherChanged(_) => "bundle_publisher_changed",
+            BundleRefusal::PaidAppNotInstallable => "bundle_paid_app_not_installable",
+            BundleRefusal::ClosedToVisitors => "bundle_closed_to_visitors",
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
@@ -335,7 +342,10 @@ impl fmt::Display for BundleRefusal {
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
             }
-            BundleRefusal::InstalledFromAnotherPublisher | BundleRefusal::PublisherChanged(_) => {
+            BundleRefusal::InstalledFromAnotherPublisher
+            | BundleRefusal::PublisherChanged(_)
+            | BundleRefusal::PaidAppNotInstallable
+            | BundleRefusal::ClosedToVisitors => {
                 write!(f, "{code}: {}", self.advice().unwrap_or_default())
             }
             BundleRefusal::AsksForAnotherAppsData(resource) => {

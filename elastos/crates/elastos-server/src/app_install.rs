@@ -318,9 +318,7 @@ pub(crate) fn refuse_paid(
     app: &CapsuleManifest,
 ) -> std::result::Result<(), crate::bundle_admission::BundleRefusal> {
     match app.access {
-        Some(_) => Err(crate::bundle_admission::BundleRefusal::NotAComponent(
-            PAID_APP.into(),
-        )),
+        Some(_) => Err(crate::bundle_admission::BundleRefusal::PaidAppNotInstallable),
         None => Ok(()),
     }
 }
@@ -684,7 +682,6 @@ pub(crate) const DOWNGRADE: &str = "Cannot downgrade an installed app";
 pub(crate) const SAME_VERSION: &str = "This version already has an active bundle";
 pub(crate) const NEEDS_HELPER: &str =
     "This app needs a helper program of its own. Home cannot install such apps yet.";
-pub(crate) const PAID_APP: &str = "Home cannot install a paid app yet";
 const BUSY: &str = "Home is busy with other files. Try again.";
 pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
 pub(crate) const SAME_NAME: &str =

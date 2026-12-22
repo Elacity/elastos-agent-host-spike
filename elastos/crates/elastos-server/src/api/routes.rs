@@ -674,6 +674,12 @@ pub(crate) fn check_unbound_launch(
     Err((StatusCode::FORBIDDEN, guest_message.into()))
 }
 
+/// A refusal whose own sentence Home shows in the app's window.
+fn told_to_the_person(refusal: &crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
+    let told = serde_json::json!({"code": refusal.code(), "error": refusal.advice()});
+    (StatusCode::FORBIDDEN, told.to_string())
+}
+
 pub async fn launch_capsule(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(audit_log): Extension<Arc<AuditLog>>,
@@ -709,9 +715,8 @@ pub async fn launch_capsule(
             .as_ref()
             .is_some_and(|person| person.visitor(dir).unwrap_or(true))
         {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Guests cannot open installed apps.".into(),
+            return Err(told_to_the_person(
+                &crate::bundle_admission::BundleRefusal::ClosedToVisitors,
             ));
         }
         if principal.is_none()
@@ -736,9 +741,7 @@ pub async fn launch_capsule(
                 BundleRefusal::Revoked { reason, .. } => (StatusCode::FORBIDDEN, serde_json::json!({
                     "code":"bundle_revoked", "error": format!("Revoked by publisher: {reason}")
                 }).to_string()),
-                BundleRefusal::PublisherChanged(_) => (StatusCode::FORBIDDEN, serde_json::json!({
-                    "code": cause.code(), "error": cause.advice()
-                }).to_string()),
+                BundleRefusal::PublisherChanged(_) => told_to_the_person(cause),
                 _ => (StatusCode::BAD_REQUEST, error.code().to_owned()),
             }
             })?;

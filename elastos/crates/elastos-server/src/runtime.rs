@@ -10423,8 +10423,12 @@ pub(crate) mod tests {
                 ));
                 anyhow::Ok(answer.err().expect("nothing is installed"))
             };
-            let words = "Guests cannot open installed apps.";
-            assert_eq!(open()?, (StatusCode::FORBIDDEN, words.into()));
+            let (status, answer) = open()?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let answer: serde_json::Value = serde_json::from_str(&answer)?;
+            assert_eq!(answer["code"], "bundle_closed_to_visitors");
+            let words = "Visitors cannot open installed apps on this Home.";
+            assert_eq!(answer["error"], words);
             // On a Home that its owner runs for themselves a guest is let in as usual.
             crate::host_trust::seed_for_test(home, false);
             let words = "Select an active app in Home.";

@@ -35,14 +35,14 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CORE-1 checks installed browser assets before serving them | wired `admit_browser_capsule_folder` at `elastos/crates/elastos-server/src/api/browser_capsules.rs:247` | Yes |
 | CORE-1 verifies the local Browser VM image when selected | wired `verified_launch_image` at `elastos/crates/elastos-server/src/api/gateway_browser_engine.rs:58` | Yes. The VM image is separate. |
 | CORE-1 checks the files and dependencies acquired by the supervisor | wired `verify_acquired_capsule_closure` at `elastos/crates/elastos-server/src/supervisor.rs:863` | Yes |
-| CORE-1 checks the bundle signature against current trust before staging | wired `check_bundle_signature` at `elastos/crates/elastos-server/src/bundle_admission.rs:735` | Yes |
+| CORE-1 checks the bundle signature against current trust before staging | wired `check_bundle_signature` at `elastos/crates/elastos-server/src/bundle_admission.rs:745` | Yes |
 | CORE-1 checks pinned dependencies before writing a staged bundle | wired `close_staged_bundle` at `elastos/crates/elastos-server/src/runtime.rs:4092` | Yes |
-| KIT-2 checks the schema, creator and entry digest of a supplied module record | wired `admit_module_record` at `elastos/crates/elastos-server/src/bundle_admission.rs:2330` | Yes |
-| KIT-2 verifies the module signature and the app's parts | wired `admit_entrypoint_records` at `elastos/crates/elastos-server/src/bundle_admission.rs:2109` | Yes. Every admission checks the record and hands the parts on, `bundle_admission.rs:1332,1392,1440,1473,1598,1662,1718,2330,2482`. |
+| KIT-2 checks the schema, creator and entry digest of a supplied module record | wired `admit_module_record` at `elastos/crates/elastos-server/src/bundle_admission.rs:2340` | Yes |
+| KIT-2 verifies the module signature and the app's parts | wired `admit_entrypoint_records` at `elastos/crates/elastos-server/src/bundle_admission.rs:2119` | Yes. Every admission checks the record and hands the parts on, `bundle_admission.rs:1342,1402,1450,1483,1608,1672,1728,2340,2492`. |
 | KIT-2 gives a starting app its checked parts | wired `set_module_bundle` at `elastos/crates/elastos-server/src/runtime.rs:6170` | Yes. A start by CID uses `runtime.rs:7039`. |
 | APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1623` | Yes. The CLI checks Unix support at `main.rs:1620,2336`. |
 | APP-4 validates dependency pins in the manifest | wired `validate_pins` at `elastos/crates/elastos-common/src/manifest.rs:1015` | Yes |
-| NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:3356` | Yes |
+| NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:3366` | Yes |
 | NS-1 uses the same local service name for grants and dispatch | wired `canonical_resource_name` at `elastos/crates/elastos-server/src/resource_bridge.rs:3858` | Yes. An old `elastos://` name of a local service becomes its `localhost://` name there. |
 | BUS-1 checks interface pins in the common manifest parser | wired `validate_modular_wit_interfaces` at `elastos/crates/elastos-common/src/manifest.rs:1312` | Yes |
 | BUS-1 links an app to the interfaces it pins | wired `prepare` at `elastos/crates/elastos-compute/src/providers/component/worker.rs:315` | Yes, in the app's worker. Admission checks the same pins first. |
@@ -51,9 +51,9 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CC-3 shows pending provider requests in Inbox | wired `pending_cards` at `elastos/crates/elastos-server/src/api/gateway_inbox.rs:224` | Yes |
 | CC-3 starts approved providers with confinement | wired `spawn_confined` at `elastos/crates/elastos-server/src/provider_install.rs:1867` | Yes on supported hosts |
 | CC-3 watches for approvals and replacements while Home runs | wired `watch_updates` at `elastos/crates/elastos-server/src/gateway_cmd.rs:206` | Yes. See also `gateway_cmd.rs:308` and `serve_cmd.rs:164,558`. |
-| CC-4 checks stored publisher revocations before admission | wired `check_bundle_not_revoked` at `elastos/crates/elastos-server/src/bundle_admission.rs:736` | Yes. Launch checks include `runtime.rs:3881,5872,6522`. |
+| CC-4 checks stored publisher revocations before admission | wired `check_bundle_not_revoked` at `elastos/crates/elastos-server/src/bundle_admission.rs:746` | Yes. Launch checks include `runtime.rs:3881,5872,6522`. |
 | CC-4 stores new notices with `record_home_revocations` and stops affected apps | wired `record_home_revocations` at `elastos/crates/elastos-server/src/app_catalog_sync.rs:269` | Yes on Unix. The notices come from a catalog of a publisher the owner approved. |
-| KT3 starts an owner-selected resident by bundle CID | wired `start_resident_by_bundle` at `elastos/crates/elastos-server/src/api/routes.rs:1812` | Yes. This route is separate from the Home app list. |
+| KT3 starts an owner-selected resident by bundle CID | wired `start_resident_by_bundle` at `elastos/crates/elastos-server/src/api/routes.rs:1815` | Yes. This route is separate from the Home app list. |
 | APP-2 selects typed frames for Bus v2 Components | wired `is_typed_frame_contract` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:566` | Yes. Documents declares this contract in `capsules/documents/capsule.json:9-10`. |
 | APP-2 checks the selector for a Component launch other than Documents | wired `component_input` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:295` | Yes. Selectors alone do not convert a web app. |
 | CORE-3 compiles an app and its parts in a worker of its own, never in Home | wired `compile` at `elastos/crates/elastos-server/src/worker_load_home.rs:218` | Yes. The worker does it in `elastos-compute/src/providers/component/worker.rs:541`. The in-process compiler is reached in test builds only. |

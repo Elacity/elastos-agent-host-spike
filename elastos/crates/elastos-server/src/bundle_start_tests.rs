@@ -16511,6 +16511,32 @@ async fn catalog_refresh_cannot_approve_wider_app_permissions() -> anyhow::Resul
 
 #[cfg(unix)]
 #[tokio::test]
+async fn the_owner_reads_that_home_cannot_install_a_paid_app() -> anyhow::Result<()> {
+    let publisher = key(159);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let free = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let cid = home
+        .staged(
+            "paid-app",
+            &paid_v2_json("paid-app"),
+            &v2_resident_bytes(),
+            &publisher,
+        )
+        .await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &free).await?;
+    let install = serde_json::json!({"cid": cid});
+    let (status, answer) =
+        notes_request(&router, &data, "home", "/api/home/apps/install", install).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["code"], "bundle_paid_app_not_installable");
+    assert_eq!(answer["error"], "Home cannot install a paid app yet.");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn installed_app_named_home_gui_does_not_shadow_shell_affordance() -> anyhow::Result<()> {
     let publisher = key(158);
     let server = ServerHome::trusting(&publisher).await;

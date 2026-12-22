@@ -1200,11 +1200,12 @@ fn runtime_launch_response(
     text: &str,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     if status == StatusCode::FORBIDDEN {
-        // The owner reads these two causes, so Home's page knows both by name.
+        // A person reads these causes, so Home's page knows each by name.
         let error = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
         let told = match error["code"].as_str() {
             Some("bundle_revoked") => Some("bundle_revoked"),
             Some("bundle_publisher_changed") => Some("publisher_changed"),
+            Some("bundle_closed_to_visitors") => Some("closed_to_visitors"),
             _ => None,
         };
         if let Some(status) = told {
@@ -3520,6 +3521,16 @@ mod tests {
         .expect("startup left the watched app running");
         agent_plane::release_idle_retiring(dir).await;
         Ok(())
+    }
+
+    #[test]
+    fn a_visitor_reads_why_an_installed_app_stays_closed() {
+        let refusal = crate::bundle_admission::BundleRefusal::ClosedToVisitors;
+        let answer = serde_json::json!({"code": refusal.code(), "error": refusal.advice()});
+        let outcome = runtime_launch_response(StatusCode::FORBIDDEN, &answer.to_string()).unwrap();
+        assert_eq!(outcome.status, "closed_to_visitors");
+        let words = "Visitors cannot open installed apps on this Home.";
+        assert_eq!(outcome.detail.as_deref(), Some(words));
     }
 
     #[test]

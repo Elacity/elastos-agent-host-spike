@@ -195,12 +195,7 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
         .await;
     // Home's installer runs an app once to check it, so it takes no paid app.
     let install = home.runtime.admit_app_install(&data, &cid).await;
-    assert_eq!(
-        install.err(),
-        Some(BundleRefusal::NotAComponent(
-            "Home cannot install a paid app yet".into()
-        ))
-    );
+    assert_eq!(install.err(), Some(BundleRefusal::PaidAppNotInstallable));
     // The provider clears this mark just before it starts an app's thread, so
     // a thread that started and already ended would still show.
     let guests = home.runtime.component_guests().unwrap();
