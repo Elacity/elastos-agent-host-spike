@@ -370,7 +370,6 @@ async fn update_to(start: &str) -> Duration {
         .env("TMPDIR", &root)
         .env("ELASTOS_CARRIER_NETWORK", "direct")
         .env("ELASTOS_CARRIER_MDNS", "0")
-        .env("ELASTOS_COLLABORATION_STARTUP_MODE", "isolated")
         .current_dir(&root)
         .stdin(Stdio::null())
         .stdout(output.try_clone().unwrap())
@@ -404,9 +403,8 @@ async fn update_to(start: &str) -> Duration {
         release_cid: raw_cid(&next.release),
     };
     queue_update(&data, request.clone()).unwrap();
-    home.wait("restarting", Duration::from_secs(300));
     let pids = root.join("candidate-pids");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while !pids.exists() {
         assert!(Instant::now() < deadline, "{}", home.evidence());
         std::thread::sleep(Duration::from_millis(20));
@@ -446,7 +444,12 @@ async fn update_to(start: &str) -> Duration {
     }
     // The restored Home answers a person's browser.
     let port = elastos_server::update_controller::BROWSER_HOME_PORT;
-    let page = reqwest::get(format!("http://localhost:{port}/home/"))
+    let page = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://localhost:{port}/home/"))
+        .send()
         .await
         .unwrap();
     assert_eq!(page.bytes().await.unwrap(), fs::read(document).unwrap());

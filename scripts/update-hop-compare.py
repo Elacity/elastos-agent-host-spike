@@ -2677,16 +2677,20 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                 if path.is_file():
                     relative = str(path.relative_to(scratch / "ipfs-repo"))
                     manifest["holder"]["files"][CLI_DATA + "/ipfs-repo/" + relative] = add("repository/" + relative, path)
-        # Use the recorded web-app fixture from stage_cmd.rs. The signature covers
-        # the bare CID bytes. Home itself wraps its recovery key after cutover.
+        # An app staged before the update: the signed app under another name. The
+        # built Runtime names it, and the signature covers that name's bare bytes.
+        # Home itself wraps its recovery key after cutover.
         _, wallet, revocations, agents, store = CLI_V3_DATA
-        cid = "bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q"
-        folder = Path(__file__).resolve().parents[1] / "lab/capsule-identity/fixtures/web-app"
+        folder = scratch / "earlier-app"
+        shutil.copytree(CLI_SIGNED_APP, folder)
+        described = cli_json(folder / "capsule.json")
+        write(folder / "capsule.json", {**described, "name": "earlier-app"})
+        cid = json.loads(execute([str(next_copy), "stage-bundle", str(folder)]))["cid"]
         signature = json.loads(execute([str(next_copy), "sign-payload", "--domain", "elastos.capsule.bundle.v1",
                                         "--key", str(keys[0])], cid.encode()))
-        staged = {f"{store}/{cid}/{name}": add("consumer/web-app/" + name, folder / name)
-                  for name in ("capsule.json", "browser/app.js", "browser/index.html")}
-        staged[f"{store}/{cid}.sig.json"] = add("consumer/web-app.sig.json", {
+        staged = {f"{store}/{cid}/{path.name}": add("consumer/earlier-app/" + path.name, path)
+                  for path in sorted(folder.iterdir())}
+        staged[f"{store}/{cid}.sig.json"] = add("consumer/earlier-app.sig.json", {
             "schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signature})
         manifest["consumer"] = {"files": {"config/fixture.json": add("consumer/config.json", {"owner": "isolated local rehearsal" if local_rehearsal is not None else "isolated CI refusal test"}),
                                            # The wallet provider reads this key at every start; it never writes a key it can read.
@@ -3964,7 +3968,9 @@ def cli_interrupt_update(process, directory, manifest, stop, existing=()):
 # replaces installed support in place without a journal entry. "cli" stops it as soon as
 # the journal exists. It does not cover a stop during that replacement: offline recovery in
 # v2.0.2 leaves those files, and its next Home start has to fetch its own support again.
-# System updates, and this source's own command, stage support first.
+# System updates, and this source's own command, stage support first. Likewise the v2.0.2
+# controller, which runs the first update, deletes a replaced app folder in place: a power
+# cut in the middle of that can need manual repair. This source moves the folder aside.
 CLI_CRASH_CASES = {
     "staging": (("downloading", "verifying"), "controller-group", ("restored", "offline", "retained-controller")),
     "automatic": (("candidate_running",), "candidate", ("restored",)),
@@ -4232,6 +4238,15 @@ def cli_v3_protections(processes, manifest, home_path, command, before, did):
          "the device key is not private to its owner")
     worker = cli_path(directory, "bin/elastos-component-worker")
     need(worker.is_file() and os.access(worker, os.X_OK), "the upgraded Home has no component worker")
+    # Start it with the launcher's opening line, then close its input: it must report
+    # ready and end cleanly. Home gives it apps and its confinement later (CORE-3).
+    try:
+        opened = subprocess.run([str(worker)], input=b'{"op":"launch_verified"}\n', capture_output=True,
+                                env=cli_environment(home_path), cwd=home_path, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("the installed component worker did not start") from error
+    need(opened.returncode == 0 and opened.stdout == b'{"ready":true}\n',
+         "the installed component worker did not start")
     work = processes.output / "v3-signed-app"
     work.mkdir(mode=0o700)
     app, changed, signature = work / "app", work / "changed", work / "app.sig.json"
@@ -4281,7 +4296,7 @@ def cli_v3_protections(processes, manifest, home_path, command, before, did):
     before["preserved"]["data"][CLI_BUNDLE_STORE] = held
     return {"admission": {"cid": named["cid"], "untrusted_refused": untrusted, "changed_refused": altered, "accepted": True},
             "key_custody": {"did_unchanged": True, "device_key_private": True},
-            "workers": {"component_worker_installed": True}, "app_kit": {"signed_app_ended": ended["ended"]}}
+            "workers": {"component_worker_installed": True, "component_worker_ready": True}, "app_kit": {"signed_app_ended": ended["ended"]}}
 
 
 def cli_check_v3_migration(home):
@@ -4295,7 +4310,8 @@ def cli_check_v3_migration(home):
          and admission.get("accepted") is True and admission.get("kept_after_rollback") is True, message + "admission")
     need(keys.get("did_unchanged") is True and keys.get("device_key_private") is True
          and keys.get("locked") is False and keys.get("kek_backend") == CLI_KEY_BACKEND, message + "key custody")
-    need(workers.get("did_provider_started") is True and workers.get("component_worker_installed") is True, message + "workers")
+    need(workers.get("did_provider_started") is True and workers.get("component_worker_installed") is True
+         and workers.get("component_worker_ready") is True, message + "workers")
     need(apps.get("signed_app_ended") == "ok" and apps.get("library_document_stages")
          == sorted(("before", "rollback", "cutover", "next", "undo")), message + "apps")
 
@@ -5252,9 +5268,11 @@ def cli_check_result(result, platform):
         need(previous["version"] == cli_previous_pin()["version"], "hop target requires the pinned starting version")
     target = cli_next_version(previous["version"], result.get("target_version"))
     need(result["new"]["version"] == target, "installed release differs from the hop target version")
-    if "build" in result:
-        need(cli_recorded_target(result, previous["version"]) == target, "result target version differs")
-        cli_check_build_versions(result["build"], target, previous["version"])
+    # Every run copies its build record here, so a result without one proves nothing.
+    build = result.get("build")
+    need(isinstance(build, dict) and build.get("status") == "passed", "missing build record")
+    need(cli_recorded_target(result, previous["version"]) == target, "result target version differs")
+    cli_check_build_versions(build, target, previous["version"])
     published = home["system"].get("published_system", {})
     need(published.get("phase") == "updated" and published.get("from") == previous["version"]
          and published.get("to") == result["new"]["version"],
@@ -5281,6 +5299,9 @@ def cli_check_result(result, platform):
     need(all(path["checks"][case]["status"] == "passed" for path in result["paths"].values() for case in CLI_REFUSALS)
          and result["paths"]["m2-discovery"]["checks"].get(CLI_INSTALLER_CASE, {}).get("status") == "passed",
          "a CLI refusal did not hold")
+    applied = result["paths"]["m2-discovery"]["checks"]
+    need(all(isinstance(applied.get(case), dict) and applied[case].get("status") == "passed" and applied[case].get("exit") == 0
+             for case in ("apply", "repeat", "repeat-noop")), "the command-line update did not install and repeat")
     # A Linux hop also proves the default Ubuntu account layout. The result names this runner's
     # release platform, so a missing or other platform cannot skip the Ubuntu case.
     ubuntu = result["paths"]["m2-discovery"]["checks"].get(CLI_UBUNTU_CASE, {})

@@ -3944,6 +3944,8 @@ async fn real_controller_rollback_start_taking_45_seconds_restores_previous_home
 pub(super) struct ReadinessClock {
     now: Arc<std::sync::Mutex<tokio::time::Instant>>,
     pub(super) candidate_budget: Option<Duration>,
+    /// Policy time that passes between one successful proof and its use.
+    after_proof: Arc<std::sync::Mutex<Option<Duration>>>,
 }
 
 impl ReadinessClock {
@@ -3951,6 +3953,13 @@ impl ReadinessClock {
         Self {
             now: Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
             candidate_budget,
+            after_proof: Default::default(),
+        }
+    }
+
+    pub(super) fn proof_ended(&self) {
+        if let Some(late) = self.after_proof.lock().unwrap().take() {
+            *self.now.lock().unwrap() += late;
         }
     }
 
@@ -4714,6 +4723,52 @@ fn assert_no_recovery_files(fixture: &PrivateFixture) {
         }
     }
     assert!(!InstallTransaction::has_pending_recovery(&fixture.binary));
+}
+
+/// Home answers its last check in time, but the deadline passes before the
+/// controller uses that answer. The release is late: roll it back.
+#[tokio::test]
+async fn a_home_proved_ready_just_after_the_deadline_is_rolled_back() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = restart_scenario(
+        &heavy,
+        |_| {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+                fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")
+            )
+        },
+        0,
+        None,
+    )
+    .await;
+    let clock = scenario.owner.controller.test_readiness.clone().unwrap();
+    *clock.after_proof.lock().unwrap() = Some(READY_TIMEOUT);
+    let fixture = &scenario.fixture;
+    let result = crate::update::run_restarting_update(
+        &fixture.data,
+        &scenario.fetch,
+        scenario.request.head_cid,
+        &mut scenario.owner,
+    )
+    .await;
+    let controller = &mut scenario.owner.controller;
+    controller.publish_apply_result(&result).unwrap();
+    let restored = status(&fixture.data).unwrap().unwrap();
+    controller.stop_child().await.unwrap();
+    assert!(
+        fixture.data.join("candidate-ready").exists(),
+        "the new Home never became ready, so this proves nothing"
+    );
+    assert_eq!(
+        result.unwrap_err().root_cause().to_string(),
+        "Home did not become ready within 120 seconds."
+    );
+    assert_eq!(restored.phase, "restored");
+    assert_eq!(restored.current_version, "0.7.0");
+    for (path, bytes) in scenario.old {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
 }
 
 /// A busy Jetson can need 49-79 s even for a healthy update.

@@ -3043,9 +3043,10 @@ class CliFixtureTests(unittest.TestCase):
         for path in observer.CLI_V3_DATA[1:4]:
             self.assertIn(path, old)
             self.assertGreater((generated / old[path]).stat().st_size, 0)
-        bundle = "capsules/by-cid/bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q"
-        for file in ("capsule.json", "browser/app.js", "browser/index.html"):
+        bundle = "capsules/by-cid/bafyearlierapp"
+        for file in ("capsule.json", "asks-nothing.component.wasm"):
             self.assertIn(bundle + "/" + file, old)
+        self.assertEqual(observer.cli_json(generated / old[bundle + "/capsule.json"])["name"], "earlier-app")
         self.assertEqual(observer.cli_json(generated / old[bundle + ".sig.json"])["signer_did"], manifest["signer_did"])
         self.assertEqual(manifest["target_version"], "3.0.0")
         self.assertEqual(manifest["next"]["version"], "3.0.1")
@@ -3124,13 +3125,16 @@ class CliFixtureTests(unittest.TestCase):
             if Path(argv[0]).name in versions:
                 if argv[1] == "--version":
                     return subprocess.CompletedProcess(argv, 0, versions[Path(argv[0]).name], b"")
+                if argv[1] == "stage-bundle":
+                    self.assertEqual(sorted(path.name for path in Path(argv[2]).iterdir()), ["asks-nothing.component.wasm", "capsule.json"])
+                    return subprocess.CompletedProcess(argv, 0, b'{"cid":"bafyearlierapp"}', b"")
                 self.assertEqual(argv[1], "sign-payload")
                 key = Path(argv[argv.index("--key") + 1])
                 key_paths.append(key)
                 self.assertEqual(key.stat().st_mode & 0o777, 0o600)
                 domain = argv[argv.index("--domain") + 1]
                 if domain == "elastos.capsule.bundle.v1":
-                    self.assertEqual(kwargs["input"], b"bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q")
+                    self.assertEqual(kwargs["input"], b"bafyearlierapp")
                     payload = kwargs["input"].decode()  # Only the mock signer accepts JSON here.
                 else:
                     payload = json.loads(kwargs["input"])
@@ -3777,7 +3781,11 @@ class CliFixtureTests(unittest.TestCase):
                            "snapshot_sha256": "a" * 64, "restored_sha256": "a" * 64,
                            "snapshot_sha256_matches": True, "user_data_preserved": True}
         crash["cli"].update(pending_hint=True, clean_teardown=True)
-        return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
+        # Only the default increment has no recorded target.
+        target = {} if new == observer.cli_advance_version(pinned) else {"target_version": new}
+        return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux", **target,
+                "build": {"status": "passed", **target, "new": {"version": new, "version_environment": new},
+                          "next": {"version": following, "version_environment": following}},
                 "crash_rollback": crash, "cleanup": {"passed": True, "remaining_pids": []},
                 "old": {"version": pinned}, "new": {"version": new},
                 "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
@@ -3792,7 +3800,7 @@ class CliFixtureTests(unittest.TestCase):
                                       "changed_refused": "bundle_signature_names_another_cid",
                                       "accepted": True, "kept_after_rollback": True},
                         "key_custody": {"did_unchanged": True, "device_key_private": True, "locked": False, "kek_backend": "passphrase-argon2id"},
-                        "workers": {"did_provider_started": True, "component_worker_installed": True},
+                        "workers": {"did_provider_started": True, "component_worker_installed": True, "component_worker_ready": True},
                         "app_kit": {"signed_app_ended": "ok", "library_document_stages": sorted(
                             ("before", "rollback", "cutover", "next", "undo"))}},
                     "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
@@ -3813,9 +3821,24 @@ class CliFixtureTests(unittest.TestCase):
                              "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
                                  "boundary": "update required: this Home's release predates signed capsule records",
                                  "release_files_unchanged": True, "home_kept": True}}}}},
-                          "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
+                          "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)),
+                                                      **{case: {"status": "passed", "exit": 0} for case in ("apply", "repeat", "repeat-noop")},
+                                                      observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                  "update": {"from": new, "to": following}}}}}}
+
+    def test_check_result_requires_the_build_record_and_the_command_line_update(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+        for build in (None, {}, {**result["build"], "status": "failed"}):
+            with self.subTest(build=build), self.assertRaisesRegex(ValueError, "missing build record"):
+                observer.cli_check_result({**result, "build": build}, "x86_64-linux")
+        checks = result["paths"]["m2-discovery"]["checks"]
+        for case in ("apply", "repeat", "repeat-noop"):
+            for row in (None, {"status": "failed", "exit": 0}, {"status": "passed", "exit": 1}):
+                with self.subTest(case=case, row=row), patch.dict(checks, {case: row}), \
+                        self.assertRaisesRegex(ValueError, "command-line update did not"):
+                    observer.cli_check_result(result, "x86_64-linux")
 
     def test_check_result_requires_crash_rollback(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
@@ -4229,6 +4252,11 @@ class CliFixtureTests(unittest.TestCase):
         (store / "earlier/capsule.json").write_text("staged before the update")
         did = "did:key:z" + observer.cli_base58(b"\xed\x01" + b"k" * 32)
         (directory / "identity/device.key").chmod(0o600)
+        worker.write_text("""#!/bin/sh
+read line; [ "$line" = '{"op":"launch_verified"}' ] || exit 1
+echo '{"ready":true}'
+""")
+        worker.chmod(0o755)
         calls = []
 
         def command(label, args):
@@ -4308,6 +4336,11 @@ class CliFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "device key"):
             observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
         (directory / "identity/device.key").chmod(0o600)
+        # A worker that is installed but cannot start is not a worker.
+        for broken in ("#!/bin/sh\nexit 0\n", "#!/bin/sh\necho '{\"ready\":false}'\n", "#!/bin/sh\necho '{\"ready\":true}'; exit 1\n"):
+            worker.write_text(broken)
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "component worker did not start"):
+                observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
         worker.unlink()
         with self.assertRaisesRegex(ValueError, "component worker"):
             observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
@@ -4700,8 +4733,6 @@ for (const mode of ["cli", "system"]) {
 
     def test_legacy_result_requires_the_default_increments(self):
         result = self.hop_result()
-        result["build"] = {name: {"version": version, "version_environment": version}
-                           for name, version in (("new", "0.8.0-alpha.9"), ("next", "0.8.0-alpha.10"))}
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["next"], "0.8.0-alpha.10")
         result["build"]["next"]["version_environment"] = "3.0.1"
         with self.assertRaisesRegex(ValueError, "compiled version"):
@@ -4709,9 +4740,6 @@ for (const mode of ["cli", "system"]) {
 
     def test_result_checks_the_recorded_target_without_the_build_environment(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
-        result["target_version"] = "3.0.0"
-        result["build"] = {"target_version": "3.0.0", "new": {"version": "3.0.0", "version_environment": "3.0.0"},
-                           "next": {"version": "3.0.1", "version_environment": "3.0.1"}}
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["next"], "3.0.1")
         path = self.root / "result.json"
         observer.write(path, result)

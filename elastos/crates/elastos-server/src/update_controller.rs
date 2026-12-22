@@ -1480,7 +1480,7 @@ impl Controller {
                 .and_then(|port| port.trim().parse().ok())
                 .unwrap_or(home_port);
             let remaining = deadline.saturating_duration_since(self.readiness_now());
-            if tokio::time::timeout(
+            let proved = tokio::time::timeout(
                 remaining,
                 prove_ready(
                     &client,
@@ -1494,9 +1494,17 @@ impl Controller {
                 ),
             )
             .await
-            .is_ok_and(|proof| proof.is_ok())
+            .is_ok_and(|proof| proof.is_ok());
+            #[cfg(all(test, unix))]
+            if let Some(clock) = self.test_readiness.as_ref().filter(|_| proved) {
+                clock.proof_ended();
+            }
+            // The checks after a proof take time too. A Home that is late by
+            // then is late, and its rollback copy must not be retired.
+            if proved
                 && child.observed_exit()?.is_none()
                 && process_start(pid).as_deref() == Some(start.as_str())
+                && self.readiness_now() < deadline
             {
                 self.host_ready = true;
                 return Ok(());

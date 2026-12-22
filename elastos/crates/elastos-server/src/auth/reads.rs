@@ -579,6 +579,13 @@ pub(crate) struct ArchiveKeyState {
 }
 
 #[cfg(unix)]
+impl ArchiveKeyState {
+    pub(crate) fn is_wrapped(&self) -> bool {
+        self.wrapped_path.is_some()
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeyState> {
     let path = recovery_archive_key_path(data_dir)?.with_extension("key.enc");
     let wrapped_path =

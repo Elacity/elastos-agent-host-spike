@@ -1422,6 +1422,21 @@ async fn run_upgrade_with_restart(
                 &source.publisher_dids,
             )?;
         }
+        // Every release with signed records can open keys the owner protected
+        // with a passphrase. An older one would make new keys and lose access.
+        #[cfg(unix)]
+        if explicit_rollback
+            && version_order == Ordering::Less
+            && records
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::capsule_record::UpdateRequired>())
+            && crate::auth::reads::archive_key_state(data_dir)?.is_wrapped()
+        {
+            anyhow::bail!(
+                "Your Home stays on {installed_version}. ElastOS {version} cannot open keys protected by a Home passphrase, so your private files and wallet would not open. Nothing was changed. ({})",
+                crate::capsule_record::UpdateRequired
+            );
+        }
         records
     })())?;
     if version_order == Ordering::Equal && !force && !repair_version {
@@ -5591,6 +5606,59 @@ mod tests {
                 );
                 assert_eq!(release_files(&data, &binary), before);
             }
+        }
+    }
+
+    /// v2.0.2 does not know keys protected by a passphrase: it would make new
+    /// ones. Undo says so in plain words and changes nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn undo_to_a_release_that_cannot_open_protected_keys_is_refused_in_plain_words() {
+        for (protected, unreadable) in [(false, false), (true, false), (false, true)] {
+            let (fixture, data, _binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+            let key = data.join("ElastOS/System/Auth/recovery-archive.key.enc");
+            std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+            if protected {
+                std::fs::write(&key, b"{}").unwrap();
+            } else if unreadable {
+                // Undo cannot tell, so it must not go on.
+                std::os::unix::fs::symlink(fixture.path(), &key).unwrap();
+            }
+            let before = installer::files(fixture.path(), false);
+            let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = publication.content.get(&cid).unwrap().clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let error = run_update_for_data_dir_with_mode(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(publication.head_cid),
+                "0.7.0",
+                true,
+                true,
+                false,
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::Normal,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.is::<ReleaseRefused>(), "{error:#}");
+            let text = error.to_string();
+            assert_eq!(
+                text.contains("cannot open keys protected by a Home passphrase"),
+                protected,
+                "{text}"
+            );
+            if !unreadable {
+                assert!(
+                    text.contains(&crate::capsule_record::UpdateRequired.to_string()),
+                    "{text}"
+                );
+            }
+            assert_eq!(installer::files(fixture.path(), false), before);
         }
     }
 
