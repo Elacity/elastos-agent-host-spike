@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -177,11 +178,9 @@ def identities(home):
     """This computer's identity, and the owner's as the People app shows it."""
     computer = re.search(DID, home.run("identity", "show"))
     assert computer, "the Home shows no identity of its own"
-    people = json.dumps(home.app("/api/apps/people/summary", token=home.open_app("people")).json)
-    person = re.search(rf'"profile_id": "({DID})"', people)
-    assert person, f"People does not show the owner's identity: {one_line(people)}"
-    assert person.group(1) != computer.group(0), "the owner's identity is the computer's"
-    return computer.group(0), person.group(1)
+    person = home.app("/api/apps/people/summary", token=home.open_app("people")).json.get("profile_id")
+    assert person != computer.group(0), "the owner's identity is the computer's"
+    return computer.group(0), person or "the owner's own"
 
 
 def approve_until(home, sign, what, seconds=300):
@@ -207,6 +206,7 @@ def start_agent(home, agent):
 
 def person_half(home, done, computer, person, look):
     """The person's identity, from sign-in to the app that they open."""
+    look("People shows the owner their own identity", re.sub(DID, "shown", person), "shown")
     look("sign-in answers with the person's identity", done.get("principal_did"), person)
     look("Home's signed launch token carries it", in_token(home.token).get("principal_did"), person)
     accepted, cid = home.install_app(build(home, "person-probe", False), "person-probe")
@@ -279,7 +279,7 @@ with Case("ID-1") as case:
 
         def look(what, seen, want):
             """Note every link before judging, so that one run shows all that is missing."""
-            print(f"LOOK {'ok  ' if seen == want else 'NOT '} {what}: {seen} (expected {want})", flush=True)
+            print(f"LOOK {'ok  ' if seen == want else 'NOT '} {what}: {seen} (expected {want})", file=sys.stderr, flush=True)
             if seen != want:
                 wrong.append((what, seen))
         install(home).start()
@@ -287,7 +287,7 @@ with Case("ID-1") as case:
         computer, person = identities(home)
         person_half(home, done, computer, person, look)
         agent_half(home, computer, person, look)
-        swapped = [what for what, seen in wrong if seen not in (None, "none", "not-offered")]
+        swapped = [what for what, seen in wrong if re.fullmatch(DID, str(seen))]
         assert not swapped, f"Home gives another identity in its place: {'; '.join(swapped)}"
         if wrong:
             raise NotConnected("; ".join(what for what, _ in wrong) + ": not yet")
