@@ -385,10 +385,13 @@ def paid_path(home, chain):
 
         # 8. The other way to start an app: its icon, from its installed folder. The chain is
         # slow now, and Home must not report a failure while the rights check still runs.
-        chain.delay = 2
+        chain.delay, began = 2, time.monotonic()
         status, why, app = open_installed(home)
+        took = time.monotonic() - began
         assert status == "launched" and app, f"the installed paid app does not start: {status} {why}"
         chain.delay = 0
+        if took < 5.5:  # Home gives an app without a price 5 seconds
+            raise NoResult(f"the slow chain held the start for only {took:.1f} seconds")
         icon = Screen(home, app)
         assert icon.open, f"the installed app did not accept its proof: {icon.why!r}"
         chain.holders = set()
