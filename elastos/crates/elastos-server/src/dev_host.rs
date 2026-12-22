@@ -14,7 +14,7 @@ use elastos_compute::providers::ComponentProvider;
 use elastos_storage::providers::LocalFSProvider;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync, task::JoinHandle};
 
@@ -22,7 +22,8 @@ use tokio::{net::TcpListener, sync, task::JoinHandle};
 pub struct DevHostConfig {
     pub bundle_dir: PathBuf,
     pub signature_path: PathBuf,
-    pub trusted_verifying_key_hex: String,
+    /// The one publisher whose apps this preview runs. None trusts nobody.
+    pub trusted_verifying_key_hex: Option<String>,
     pub port: u16,
 }
 
@@ -124,7 +125,7 @@ impl DevHost {
         let rt = runtime::Runtime::with_providers_and_component(storage, vec![], ui);
         let runtime = Arc::new(rt);
         runtime
-            .configure_capsule_admission(dir, &[config.trusted_verifying_key_hex], false)
+            .configure_capsule_admission(dir, config.trusted_verifying_key_hex.as_slice(), false)
             .await?;
         let staged =
             stage_cmd::stage_bundle(&runtime, dir, &config.bundle_dir, &config.signature_path)
@@ -188,6 +189,31 @@ impl DevHost {
 
     pub fn info(&self) -> &Value {
         &self.preview.info
+    }
+
+    /// Wait for the app's first screen. False: it still runs without one.
+    pub async fn first_screen(&self, limit: Duration) -> anyhow::Result<bool> {
+        let p = &self.preview;
+        let screens = p.runtime.host_state();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let screen = screens.read_v2_frame(Some(BridgePrincipal::DEV_ID), &p.id);
+            if screen.is_some_and(|frame| frame.revision > 0) {
+                return Ok(true);
+            }
+            let app = p.runtime.get_capsule(&p.id).await;
+            if app.as_ref().is_none_or(|app| app.ended_at.is_some()) {
+                let cause = app.and_then(|app| app.cause);
+                anyhow::bail!(
+                    "The app ended before it showed a screen: {}",
+                    cause.as_deref().unwrap_or("no reason was given")
+                );
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub fn router(&self) -> Router {
@@ -351,7 +377,7 @@ mod tests {
         let signature_path = dir.join("bundle.sig.json");
         let cid = stage_cmd::bundle_cid(&bundle_dir).unwrap();
         fs::write(&signature_path, signed(&cid, &key(42))).unwrap();
-        let trusted_verifying_key_hex = hex::encode(key(42).verifying_key().as_bytes());
+        let trusted_verifying_key_hex = Some(hex::encode(key(42).verifying_key().as_bytes()));
         DevHostConfig {
             bundle_dir,
             signature_path,
@@ -440,8 +466,11 @@ mod tests {
         let bad = DevHost::prepare(c.clone(), Err("bad digest".into())).await;
         assert_eq!(bad.err().unwrap().to_string(), "bad digest");
         let mut wrong = c.clone();
-        wrong.trusted_verifying_key_hex = hex::encode(key(43).verifying_key().as_bytes());
+        wrong.trusted_verifying_key_hex = Some(hex::encode(key(43).verifying_key().as_bytes()));
         assert_eq!(denied(wrong).await, BundleRefusal::SignatureNotAccepted);
+        let mut nobody = c.clone();
+        nobody.trusted_verifying_key_hex = None;
+        assert_eq!(denied(nobody).await, BundleRefusal::TrustSetEmpty);
         c.signature_path = dir.path().join("missing");
         assert_eq!(denied(c.clone()).await, BundleRefusal::Unsigned);
         let _guard = crate::api::gateway::set_test_home_launch_auth_data_dir(dir.path());
@@ -511,7 +540,7 @@ mod tests {
                 if next > rev {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(next > rev, "{kind} at {next} after {rev}");
             rev = next;
@@ -550,7 +579,7 @@ mod tests {
         assert!(host.url.starts_with("http://127.0.0.1:"));
         let url = format!("{}/api/dev/meta", host.url);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let request = client.get(url).timeout(std::time::Duration::from_secs(5));
+        let request = client.get(url).timeout(Duration::from_secs(5));
         assert_eq!(request.send().await.unwrap().status(), 200);
         host.shutdown().await.unwrap();
     }

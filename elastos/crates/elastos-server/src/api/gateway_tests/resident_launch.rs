@@ -136,10 +136,14 @@ async fn stage(stager: &Runtime, root: &Path, name: &str, v2: bool) -> String {
     cid
 }
 
-// Exercise the curl headers printed by init against the real gateway admission path.
-fn printed_owner_request(token: &str) -> axum::http::request::Builder {
-    let instructions = crate::init::bus2_launch_instructions();
-    let launch = instructions
+// Exercise the documented curl headers against the real gateway admission path.
+fn documented_owner_request(token: &str) -> axum::http::request::Builder {
+    // Read at run time: product sources do not embed notes.
+    let guide = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/CAPSULE_AUTHORING.md"),
+    )
+    .unwrap();
+    let launch = guide
         .split("curl --fail-with-body -X POST ")
         .nth(1)
         .unwrap()
@@ -160,12 +164,12 @@ fn printed_owner_request(token: &str) -> axum::http::request::Builder {
 }
 
 #[tokio::test]
-async fn printed_init_owner_headers_pass_gateway_router() {
+async fn documented_owner_headers_pass_gateway_router() {
     let root = tempfile::tempdir().unwrap();
     let owner = passkey_authority(root.path());
     let app = gateway_router(test_state(root.path()));
     for page_context in [true, false] {
-        let mut request = printed_owner_request(&owner.home_token)
+        let mut request = documented_owner_request(&owner.home_token)
             .method("POST")
             .uri("/api/apps/home/launch/resident")
             .body(Body::from(r#"{"cid":"bafy-invalid"}"#))
@@ -200,7 +204,7 @@ async fn post_gateway(
             .header(HOST, "localhost:61180")
             .header(CONTENT_TYPE, "application/json")
     } else {
-        let mut request = printed_owner_request(token.unwrap_or_default());
+        let mut request = documented_owner_request(token.unwrap_or_default());
         request
             .headers_mut()
             .unwrap()

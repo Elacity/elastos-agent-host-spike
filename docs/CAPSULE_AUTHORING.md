@@ -226,7 +226,73 @@ input schema.
 
 ## Create and build
 
-### Small Component scaffold
+### A new app with the installed program
+
+This needs the installed `elastos` and Rust with the `wasm32-unknown-unknown`
+target. It needs no copy of this repository and no running Home.
+
+```bash
+elastos capsule init my-app
+cd my-app
+elastos capsule build
+elastos capsule sign
+elastos capsule dev
+```
+
+`init` writes a small app with a button and a text field in `src/lib.rs`, with
+every dependency pinned in `Cargo.lock`, and names any tool this computer still
+lacks. `build` writes the app to `dist/bundle` and prints its CID. `sign` makes
+your publisher key the first time and writes `dist/bundle.sig.json`. After a
+change, run the last three commands again.
+
+`dev` opens the app in your browser until Ctrl-C. It admits the bundle by the
+same checks as an installed Home and trusts only the key that signed on this
+computer, so it refuses an unsigned app, an app that changed after signing, and
+an app that somebody else signed. The preview listens on this computer only,
+keeps its files in a temporary folder that it removes at the end, and touches no
+installed Home. It has no providers, so an app that asks for a resource is
+refused it there. The command reads the public half of your publisher key; the
+private key stays out of the process that runs the app. `--no-open --json`
+prints the address and what was verified as one line.
+
+`elastos capsule sign` and `elastos capsule dev` work on macOS and Linux.
+
+### Install a signed app in Home
+
+`elastos stage-bundle` installs the bundle after its owner approved you as a
+publisher. Home has no page for these requests; an operator sends them over
+HTTP. Set `HOME_URL` to the bare Home origin, for example
+`http://localhost:61883`. Ask for the approval with the values that `sign`
+printed and a random secret of 43 to 128 characters from `[A-Za-z0-9_-]`:
+
+```bash
+curl --fail-with-body "$HOME_URL/api/home/publisher-trust/request" -H "Origin: $HOME_URL" \
+  -H 'Content-Type: application/json' --data '{"did":"<signer-did>","app_name":"<app-name>","requester_secret":"<requester-secret>"}'
+```
+
+The owner compares the fingerprint and approves the request in Home with a
+passkey. Then stage the app:
+
+```bash
+elastos stage-bundle dist/bundle --signature dist/bundle.sig.json
+```
+
+Start it as the signed-in owner. `HOME_OWNER_TOKEN` is the
+`x-elastos-home-token` value of a request that a signed-in Home page sends:
+
+```bash
+curl --fail-with-body -X POST "$HOME_URL/api/apps/home/launch/resident" \
+  -H "x-elastos-home-token: $HOME_OWNER_TOKEN" \
+  -H "Referer: $HOME_URL/home/" -H 'Sec-Fetch-Site: same-origin' \
+  -H "Origin: $HOME_URL" -H 'Content-Type: application/json' \
+  --data-raw '{"cid":"<staged-cid>"}'
+```
+
+The answer's `id` names the running app; read its screen at
+`$HOME_URL/api/apps/home/frame?app=<id>` with the same token and origin. Revoking
+the publisher applies to later starts; an app that already runs continues.
+
+### Component scaffold in a checkout
 
 From the repository root:
 

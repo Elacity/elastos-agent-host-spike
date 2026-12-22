@@ -8,6 +8,7 @@ mod capsule_publish_cmd;
 mod chat_cmd;
 mod config_cmd;
 mod content_cmd;
+mod dev_cmd;
 mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
@@ -111,6 +112,11 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
 #[cfg(unix)]
 fn should_isolate_process_group(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "__update-controller") {
+        return false;
+    }
+    // The preview runs its app in this process and removes its own store on
+    // Ctrl+C, which only the terminal's foreground group receives.
+    if matches!(argv, [first, second, ..] if first == "capsule" && second == "dev") {
         return false;
     }
     !is_interactive_frontdoor_command(argv)
@@ -739,6 +745,44 @@ enum CapsuleSubcommand {
         out: Option<PathBuf>,
 
         /// Print bundle_cid, bundle_dir and component_sha256 as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Sign a built capsule with your own publisher key
+    Sign {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        folder: PathBuf,
+
+        /// Signature file to write, outside the folder (defaults to <FOLDER>.sig.json)
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Print cid, signer_did, fingerprint and signature_file as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview a capsule you built and signed, on this computer only
+    Dev {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        bundle: PathBuf,
+
+        /// Signature file (defaults to <BUNDLE>.sig.json)
+        #[arg(long)]
+        signature: Option<PathBuf>,
+
+        /// Local port (defaults to any free port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+
+        /// Print the address without opening a browser
+        #[arg(long)]
+        no_open: bool,
+
+        /// Print the address and what was verified as one JSON line
         #[arg(long)]
         json: bool,
     },
@@ -1839,6 +1883,25 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
             Some(CapsuleSubcommand::Build { dir, out, json }) => {
                 build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            }
+            Some(CapsuleSubcommand::Sign { folder, out, json }) => {
+                dev_cmd::run_sign(folder, out, json)?;
+            }
+            Some(CapsuleSubcommand::Dev {
+                bundle,
+                signature,
+                port,
+                no_open,
+                json,
+            }) => {
+                return dev_cmd::run_dev(dev_cmd::DevOptions {
+                    bundle,
+                    signature,
+                    port,
+                    no_open,
+                    json,
+                })
+                .await;
             }
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
@@ -3531,6 +3594,10 @@ mod tests {
             assert_eq!(super::should_isolate_process_group(&args), !interactive);
         }
         assert!(super::should_isolate_process_group(&["serve".to_string()]));
+        // The preview stays in the terminal's group; the other capsule commands do not.
+        let capsule = |word: &str| ["capsule", word].map(str::to_string);
+        assert!(!super::should_isolate_process_group(&capsule("dev")));
+        assert!(super::should_isolate_process_group(&capsule("build")));
         // Installer setup has stdin from /dev/null; a watched terminal still
         // keeps it in the foreground group so Ctrl+C stops it.
         assert_eq!(

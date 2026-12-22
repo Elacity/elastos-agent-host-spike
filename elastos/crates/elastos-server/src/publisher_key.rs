@@ -6,8 +6,10 @@
 //! 0600, and the command prints the path, the DID, and a fingerprint. It
 //! does not print the secret and it does not take a path of its own.
 //!
-//! `elastos sign-bundle` signs that key over the bundle's CID text and writes
-//! the four-field signature file the existing check already accepts.
+//! `elastos capsule sign` and `elastos sign-bundle` sign the bundle's CID text
+//! with that key and write the four-field signature file the existing check
+//! already accepts. They also save the public half as `signing.pub`, which is
+//! all that `elastos capsule dev` reads.
 
 #[cfg(unix)]
 use std::fs::OpenOptions;
@@ -231,6 +233,83 @@ fn open_publisher_key_unix(data_dir: &Path) -> anyhow::Result<PublisherKey> {
         did,
         fingerprint,
     })
+}
+
+/// The public half of this person's publisher key, as hex, or None before the
+/// first signature. It reads `signing.pub` only: a process that shows apps
+/// checks who signed them without the secret in its memory.
+pub fn saved_public_key(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        refuse_publisher_key_custody().map(|_| None)
+    }
+    #[cfg(unix)]
+    {
+        read_public_key(data_dir)
+    }
+}
+
+#[cfg(unix)]
+fn read_public_key(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let publisher = data_dir.join("publisher");
+    refuse_link(&publisher)?;
+    let directory = match open_directory(&publisher) {
+        Ok(directory) => directory,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let file = match open_at(
+        &directory,
+        c"signing.pub",
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    ) {
+        Ok(file) => file,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(publisher_key_io(error)),
+    };
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "the saved public key is not a regular file"
+    );
+    let mut text = String::new();
+    (&file)
+        .take(PUBLISHER_KEY_READ_LIMIT)
+        .read_to_string(&mut text)?;
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(&text, &mut bytes)
+        .ok()
+        .and_then(|()| ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("the saved public key is damaged; sign the app again to replace it")
+        })?;
+    Ok(Some(text))
+}
+
+/// Write `signing.pub` under the same lock as the secret: a new `0600` file,
+/// fsynced, then renamed onto the name.
+#[cfg(unix)]
+fn save_public_key(data_dir: &Path, key: &ed25519_dalek::VerifyingKey) -> anyhow::Result<()> {
+    let directory = open_publisher_dir(data_dir)?;
+    let _lock = lock_publisher_dir(&directory)?;
+    let (temp_name, name) = (c".signing.pub.tmp", c"signing.pub");
+    // SAFETY: `directory` is open and the name is a NUL-terminated literal.
+    unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
+    let mut temp = open_at(
+        &directory,
+        temp_name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?;
+    temp.write_all(hex::encode(key.as_bytes()).as_bytes())?;
+    temp.sync_all()?;
+    let fd = directory.as_raw_fd();
+    // SAFETY: both names are NUL-terminated literals inside `directory`.
+    if unsafe { libc::renameat(fd, temp_name.as_ptr(), fd, name.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    directory.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -594,7 +673,8 @@ struct SignReport<'a> {
     signature_file: &'a str,
 }
 
-/// Sign the CID of `folder` with the publisher key in `data_dir`.
+/// Sign the CID of `folder` with the publisher key in `data_dir`, and save
+/// that key's public half beside it for [`saved_public_key`].
 ///
 /// The signed bytes are the CID text. The file is the schema
 /// [`check_bundle_signature`](crate::bundle_admission::check_bundle_signature)
@@ -614,6 +694,8 @@ pub fn sign_bundle(
     }
     let cid = bundle_cid(folder).map_err(SignBundleError::Walk)?;
     let key = open_publisher_key(data_dir).map_err(SignBundleError::Key)?;
+    #[cfg(unix)]
+    save_public_key(data_dir, &key.signing_key().verifying_key()).map_err(SignBundleError::Key)?;
     let (signature, signer_did) =
         domain_separated_sign(key.signing_key(), BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes());
     let bytes = serde_json::to_vec(&SignatureFile {
@@ -650,7 +732,8 @@ pub fn sign_bundle_json(signed: &SignedBundle) -> anyhow::Result<String> {
     })?)
 }
 
-fn default_signature_path(folder: &Path) -> Result<PathBuf, SignBundleError> {
+/// Where [`sign_bundle`] puts the signature when it is not told.
+pub fn default_signature_path(folder: &Path) -> Result<PathBuf, SignBundleError> {
     let folder = normalized(folder)?;
     let name = folder.file_name().ok_or_else(|| {
         SignBundleError::Io(std::io::Error::new(

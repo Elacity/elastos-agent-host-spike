@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""CC-1: a developer makes an app with the installed `elastos` only, and uses it in a preview.
+
+create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse.
+path-11 runs `preview` and `refusals` beside an installed Home. On its own, with nothing but one program:
+
+  python3 scripts/v3-acceptance/app_journey.py path/to/elastos
+
+It copies the program to an empty folder with its own HOME outside any checkout, and exits 1 unless all of it works.
+The machine needs Rust with the wasm32-unknown-unknown target. Standard library only.
+"""
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+if not __debug__:
+    raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
+
+LIMIT = 600  # seconds for the whole journey, and to wait for one real sign
+SHOWN = "hello from the preview 🍎"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def one_line(text):
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", str(text)).split())[:600]
+
+
+class Program:
+    """The installed `elastos`, run as a developer runs it."""
+
+    def __init__(self, elastos, env, used=lambda what: None):
+        self.elastos, self.env, self.used = str(elastos), env, used
+
+    def command(self, project, *args, env=None):
+        done = subprocess.run([self.elastos, *map(str, args)], cwd=project, env=dict(self.env, **(env or {})),
+                              capture_output=True, text=True, errors="replace", timeout=LIMIT)
+        self.used(" ".join(map(str, args[:2])))
+        assert done.returncode >= 0 and "panicked at" not in done.stderr, f"{args[:2]} crashed: {one_line(done.stderr)}"
+        return done.returncode, done.stdout, done.stderr
+
+    def run(self, project, *args, **options):
+        code, out, err = self.command(project, *args, **options)
+        assert code == 0, f"`elastos {' '.join(map(str, args[:3]))}` failed: {one_line(err or out)}"
+        return out
+
+
+class Preview:
+    """`elastos capsule dev`, with its own temporary folder so that what it leaves behind is seen."""
+
+    def __init__(self, program, project):
+        self.program, self.token = program, None
+        self.tmp = Path(tempfile.mkdtemp(prefix="preview-", dir=project.parent))
+        with (self.tmp.parent / f"{self.tmp.name}.log").open("wb") as errors:
+            self.process = subprocess.Popen([program.elastos, "capsule", "dev", "--no-open", "--json"], cwd=project,
+                                            env=dict(program.env, TMPDIR=str(self.tmp)), stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
+        ready, _, _ = select.select([self.process.stdout], [], [], LIMIT)
+        line = self.process.stdout.readline() if ready else b""
+        assert line, f"the preview did not start: {one_line((self.tmp.parent / f'{self.tmp.name}.log').read_text())}"
+        self.said = json.loads(line)
+        self.url = self.said["url"]
+        program.used("capsule dev")
+
+    def ask(self, path, body=None, **headers):
+        """(status, body, headers) of one request, as the preview's own page sends it."""
+        data = None if body is None else json.dumps(body).encode()
+        sent = {"Content-Type": "application/json"} if data else {}
+        sent.update({name.replace("_", "-"): value for name, value in headers.items()})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            answer = opener.open(urllib.request.Request(self.url + path, data=data, headers=sent), timeout=60)
+        except urllib.error.HTTPError as error:
+            answer = error
+        with answer:
+            return answer.status, answer.read(), answer.headers
+
+    def screen(self, *wanted, after=0):
+        """The app's screen, once every wanted text is on it and it is newer than `after`."""
+        deadline, seen = time.monotonic() + LIMIT, ""
+        while time.monotonic() < deadline:
+            status, body, _ = self.ask("/api/dev/frame")
+            assert status == 200, f"the preview's screen answered {status}"
+            frame, seen = json.loads(body), body.decode()
+            if frame["revision"] > after and all(text in seen for text in wanted):
+                return frame
+            time.sleep(0.1)
+        raise TimeoutError(f"the preview never showed {wanted}: {one_line(seen)}")
+
+    def send(self, kind, app, revision, action, token, **more):
+        return self.ask(f"/api/dev/frame/{kind}", dict(app=app, revision=revision, action=action, **more),
+                        **({"x_elastos_dev_token": token} if token else {}))[0]
+
+    def stop(self):
+        """Ctrl-C: it ends by itself, its address closes, and its temporary store is gone."""
+        port = int(self.url.rsplit(":", 1)[1])
+        self.process.send_signal(signal.SIGINT)
+        assert self.process.wait(60) == 0, f"the preview ended with {self.process.returncode} after Ctrl-C"
+        with contextlib.closing(socket.socket()) as probe:
+            assert probe.connect_ex(("127.0.0.1", port)), "the preview still answers after Ctrl-C"
+        assert not list(self.tmp.iterdir()), f"the preview left files behind: {list(self.tmp.iterdir())}"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
+
+
+def check_page(preview, meta):
+    """The page and its two scripts: a strict policy, nothing inline, and scripts that match their stated digest."""
+    status, page, headers = preview.ask("/")
+    text, policy = page.decode(), headers["content-security-policy"]
+    assert status == 200 and "default-src 'none'" in policy and "unsafe-inline" not in policy, f"weak page policy: {policy}"
+    assert all("src=" in tag for tag in re.findall(r"<script[^>]*>", text)), "the page has a script inside it"
+    scripts = dict(re.findall(r'(?:src|href)="(/loader/[^"]+\.js)"[^>]*integrity="sha256-([^"]+)"', text))
+    assert set(scripts) == {"/loader/home-frame.js", "/loader/dev-shell.js"}, f"scripts without a digest: {scripts}"
+    for path, stated in scripts.items():
+        body = preview.ask(path)[1]
+        assert base64.b64encode(hashlib.sha256(body).digest()).decode() == stated, f"{path} differs from its digest"
+        if path.endswith("home-frame.js"):
+            assert sha(body) == meta["loader_sha256"], "the preview names another page loader than it serves"
+    assert meta["loader_verified"] is True
+
+
+def preview(program, project, data, built, signed):
+    """Start the preview, use the app in it as its page does, and stop it."""
+    key = data / "publisher/signing.key"
+    away = project.parent / "signing.key.away"
+    os.rename(key, away)  # the preview has to work without the private key, so it cannot hold it
+    try:
+        with Preview(program, project) as shown:
+            meta = json.loads(shown.ask("/api/dev/meta", sec_fetch_site="same-origin")[1])
+            component = project / "dist/bundle" / f"{meta['app_name']}.component.wasm"
+            for name, want in (("bundle_cid", built["bundle_cid"]), ("signer_did", signed["signer_did"]),
+                               ("component_sha256", sha(component.read_bytes()))):
+                assert meta[name] == want, f"the preview shows another {name}: {meta[name]}"
+            for name in ("bundle_cid", "signer_did", "app_name", "loader_sha256", "loader_verified"):
+                assert shown.said[name] == meta[name], f"`capsule dev --json` and its page differ in {name}"
+            assert "csrf_token" not in shown.said, "`capsule dev --json` prints the page's token"
+            check_page(shown, meta)
+            app, token = meta["capsule_id"], meta["csrf_token"]
+            first = shown.screen("Starter", "Presses: 0")
+            assert shown.send("press", app, first["revision"], "increment", None) == 403, "a press without the token worked"
+            assert shown.ask("/api/dev/meta", sec_fetch_site="cross-site")[0] == 403, "another site can read the preview"
+            assert shown.send("press", app, first["revision"], "increment", token) == 204, "the button did not work"
+            pressed = shown.screen("Presses: 1", after=first["revision"])
+            assert shown.send("submit", app, pressed["revision"], "note", token, text=SHOWN) == 204, "the text was refused"
+            shown.screen("Presses: 1", SHOWN, after=pressed["revision"])
+            shown.stop()
+        assert not key.exists(), "the preview made a new private key"
+    finally:
+        os.rename(away, key)
+
+
+def refused(program, project, code):
+    """The preview refuses this app for this reason: no address, no screen, nothing left behind."""
+    tmp = Path(tempfile.mkdtemp(prefix="refused-", dir=project.parent))
+    ended, out, err = program.command(project, "capsule", "dev", "--no-open", "--json", env={"TMPDIR": str(tmp)})
+    assert ended != 0 and not out, f"an app that must be refused ({code}) got a preview: {one_line(out)}"
+    assert code in err, f"refused, but not for {code}: {one_line(err)}"
+    assert not list(tmp.iterdir()), f"the refused preview left files behind: {list(tmp.iterdir())}"
+
+
+def refusals(program, project, other_home):
+    """An unsigned app, an app changed after signing, and an app that somebody else signed."""
+    signature = project / "dist/bundle.sig.json"
+    component = next((project / "dist/bundle").glob("*.component.wasm"))
+    good, bytes_ = signature.read_bytes(), component.read_bytes()
+    signature.unlink()
+    refused(program, project, "bundle_unsigned")
+    signature.write_bytes(good)
+    component.chmod(0o644)
+    component.write_bytes(bytes_[:-1] + bytes([bytes_[-1] ^ 1]))
+    refused(program, project, "bundle_signature_names_another_cid")
+    component.write_bytes(bytes_)
+    other_home.mkdir()
+    program.run(project, "capsule", "sign", env={"HOME": str(other_home), "XDG_DATA_HOME": str(other_home / "data")})
+    refused(program, project, "bundle_signature_not_accepted")
+    signature.write_bytes(good)
+
+
+def record_refusal(program, project, data):
+    """An app whose built-in record names other bytes is refused, also when its signature is right.
+
+    False when this program cannot build an app with a record."""
+    if "--sign-key-file" not in program.run(project, "capsule", "build", "--help"):
+        return False
+    program.run(project, "capsule", "build", "--sign-key-file", data / "publisher/signing.key")
+    program.run(project, "capsule", "sign")
+    with Preview(program, project) as shown:
+        shown.screen("Starter")
+        shown.stop()
+    component = next((project / "dist/bundle").glob("*.component.wasm"))
+    component.chmod(0o644)
+    with component.open("ab") as out:
+        out.write(b"\x00\x05\x04demo")  # one more valid section, after the record was made
+    program.run(project, "capsule", "sign")
+    refused(program, project, "bundle_record_hash_mismatch")
+    return True
+
+
+def main(source):
+    began = time.monotonic()
+    folder = Path(tempfile.mkdtemp(prefix="elastos-app-journey-")).resolve()
+    home, elastos = folder / "home", folder / "elastos"
+    home.mkdir()
+    shutil.copy2(source, elastos)
+    real = Path.home()
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN") if key in os.environ}
+    # An empty crate cache, as on a new computer, unless this machine may not download.
+    offline = env.get("CARGO_NET_OFFLINE") == "true"
+    env.update(HOME=str(home), RUSTUP_AUTO_INSTALL="0", RUSTUP_HOME=os.environ.get("RUSTUP_HOME", f"{real}/.rustup"),
+               CARGO_HOME=os.environ.get("CARGO_HOME", f"{real}/.cargo") if offline else str(folder / "cargo"))
+    data = home / ("Library/Application Support" if sys.platform == "darwin" else ".local/share") / "elastos"
+    program, project = Program(elastos, env), folder / "demo-app"
+    try:
+        program.run(folder, "capsule", "init", "demo-app")
+        built = json.loads(program.run(project, "capsule", "build", "--json"))
+        signed = json.loads(program.run(project, "capsule", "sign", "--json"))
+        preview(program, project, data, built, signed)
+        refusals(program, project, folder / "someone-else")
+        record = record_refusal(program, project, data)
+        took = time.monotonic() - began
+        assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print(f"app journey PASS in {took:.0f} s on {os.uname().sysname} {os.uname().machine}: create, build, sign, preview, "
+          f"use, stop, and the refusals{'' if record else ' (this program has no app records yet)'}; "
+          f"{'with the crates of this machine' if offline else 'from an empty crate cache'}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit(__doc__)
+    main(Path(sys.argv[1]).resolve(strict=True))
