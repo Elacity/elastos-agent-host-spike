@@ -1,4 +1,5 @@
-#![cfg(all(unix, any(feature = "agents", feature = "prototype-agents")))]
+// The enable request must still run if agents leave the default feature set.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -32,6 +33,9 @@ use sha2::{Digest, Sha256};
 const SUBMIT: &str = "elastos://inspect/submit_agent_plan";
 const RP: &str = "localhost";
 const AGENT_HOST_NAME: &str = "agent-host";
+const RECORDS: &str = "ElastOS/System/Auth/agent-records.json";
+const MISMATCH: &str =
+    "agents are unavailable: the agent file does not match this Home's signed record";
 
 struct GatewayChild {
     child: Child,
@@ -582,13 +586,23 @@ async fn check_live_plan(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let granted = checked(
+    let grant = || {
         client
             .post(format!("{url}/api/capability/grant"))
             .bearer_auth(shell)
-            .json(&json!({"request_id": request_id, "duration": "session"})),
-    )
-    .await;
+            .json(&json!({"request_id": request_id, "duration": "session"}))
+    };
+    // Keep the guest and its pending request live. Restoring the same file
+    // must let the owner grant that request within the original deadline.
+    let records = rooted_localhost_fs_path(data_dir, RECORDS).unwrap();
+    let saved = records.with_extension("saved");
+    std::fs::rename(&records, &saved).unwrap();
+    let refused = grant().send().await.unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(refused.text().await.unwrap(), MISMATCH);
+    assert!(!records.exists());
+    std::fs::rename(saved, records).unwrap();
+    let granted = checked(grant()).await;
     assert_eq!(granted["success"], true);
     let token = CapabilityToken::from_base64(granted["token"].as_str().unwrap()).unwrap();
     assert_eq!(token.principal_did(), Some(did));
@@ -825,8 +839,7 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     );
 
     // Save the sequence=2 snapshot before activating (sequence=3).
-    let records_path =
-        rooted_localhost_fs_path(&data_dir, "ElastOS/System/Auth/agent-records.json").unwrap();
+    let records_path = rooted_localhost_fs_path(&data_dir, RECORDS).unwrap();
     let seq2_snapshot = std::fs::read(&records_path).expect("read agent-records.json at seq 2");
 
     // 3. Activate the agent (raises sequence to 3 with signed audit row).
@@ -895,9 +908,7 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         "rolled-back agent-records.json must be refused closed: {rollback_body}"
     );
 
-    let mismatch =
-        "agents are unavailable: agent file does not match this Home's signed audit floor";
-    assert_eq!(rollback_body, mismatch);
+    assert_eq!(rollback_body, MISMATCH);
     assert_eq!(std::fs::read(&records_path).unwrap(), seq2_snapshot);
 
     // A rollback with a forward sequence must also fail before an owner write.
@@ -911,7 +922,7 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     ] {
         let response = request.send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-        assert_eq!(response.text().await.unwrap(), mismatch);
+        assert_eq!(response.text().await.unwrap(), MISMATCH);
         assert_eq!(std::fs::read(&records_path).unwrap(), forged);
     }
 
@@ -942,7 +953,7 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         "deleted agent-records.json must be refused closed: {del_body}"
     );
 
-    assert_eq!(del_body, mismatch);
+    assert_eq!(del_body, MISMATCH);
     assert!(!records_path.exists());
 
     // 7. Restoring the genuine seq 3 snapshot restores normal agent operations.

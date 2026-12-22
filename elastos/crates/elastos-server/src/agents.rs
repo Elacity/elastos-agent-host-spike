@@ -10,9 +10,9 @@
 //!
 //! Every write to `agent-records.json` records its monotonic
 //! `sequence` and SHA-256 in the device-signed audit chain.
-//! `agents::open` enforces that floor through `verify_agent_file_floor`, so
-//! deleting, rolling back, or tampering with `agent-records.json` refuses
-//! agent operations closed while the owner's sign-in file stays readable.
+//! `agents::open` checks that signed record through `verify_agent_file_floor`.
+//! A missing or altered file blocks agent reads, writes, capability requests
+//! and grants. The owner's sign-in file stays readable.
 //!
 //! `model_tokens_spent` stays on the agent record. An older build of this fork
 //! refuses that file by name (`NOT_OUR_FORM`). Home still loads, and agents
@@ -135,7 +135,7 @@ const REPEATED_AGENT_DID: &str = "Two agents have the same signing identity";
 const BAD_AGENT_DID: &str = "An agent's signing identity is not valid";
 pub(crate) const DEVICE_KEY_UNREADABLE: &str = "device signing key cannot be read";
 pub(crate) const AGENT_FILE_FLOOR_MISMATCH: &str =
-    "agent file does not match this Home's signed audit floor";
+    "the agent file does not match this Home's signed record";
 const HELD_BY_OWNER_FILE: &str =
     "agent id, root or binding is held by a record in the sign-in file";
 const BAD_PROTECTION: &str = "agent storage protection is invalid";
@@ -1768,26 +1768,14 @@ fn write(
     Ok(())
 }
 
-/// An agent that is off, retired, or on a Home with agents off cannot ask,
-/// be granted, or use its storage. A principal that is not an agent is left
-/// alone, so a person's capsule is unchanged. A data directory with no agent
-/// file is that case: opening it would refuse the ask when the Home's sign-in
-/// file is absent, and a person's capsule would change.
+/// A person's capsule skips the agent check. For an agent, even a missing
+/// file goes through `open`: only a Home without a signed record starts empty.
 pub(crate) fn refuse_inactive_agent(data_dir: &Path, principal_id: &str) -> anyhow::Result<()> {
     if principal_id.is_empty()
         || !build_allows_for_home(data_dir)
         || crate::auth::validate_agent_id(principal_id).is_err()
     {
         return Ok(());
-    }
-    let path = match agent_file_path(data_dir) {
-        Ok(path) => path,
-        Err(_) => return Ok(()),
-    };
-    match read_agent_file(data_dir, &path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(_)) => {}
-        Err(reason) => return refused(format!("agents are unavailable: {reason}")),
     }
     let opened = open(data_dir, false)?;
     let Some(agent) = opened

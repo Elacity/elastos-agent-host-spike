@@ -10271,6 +10271,63 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn wire_u14_missing_records_refuse_local_and_attached_agent_asks() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let owner = "person:local:bridge-owner";
+        crate::auth::store_test_human_principal(dir, owner);
+        let agent = crate::agents::tests::plant_for_dispatch(dir, owner, owner);
+        let mut bridge = bridge_context();
+        bridge.data_dir = Some(dir.to_owned());
+        bridge.principal_id = Some(agent.clone());
+        bridge.principal_did = crate::agents::agent_did_for_principal(dir, &agent).unwrap();
+        assert!(bridge.principal_did.is_some());
+        let resource = "localhost://Local/SharedByLocalUsersAndBots/Home/example.md";
+        bridge.manifest_capabilities = any_action(vec![resource.into()]);
+        let _auth_dir = crate::api::gateway::set_test_home_launch_auth_data_dir(dir);
+        let line = launch_request(resource, "read");
+        let path = crate::agents::agent_file_path(dir).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        crate::agents::refuse_inactive_agent(dir, &agent).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let auth = crate::auth::auth_state_path(dir).unwrap();
+        let before = std::fs::read(&auth).unwrap();
+        crate::agents::refuse_inactive_agent(dir, owner).unwrap();
+        let expected =
+            "agents are unavailable: the agent file does not match this Home's signed record";
+        let err = crate::agents::refuse_inactive_agent(dir, &agent).unwrap_err();
+        assert_eq!(crate::agents::refusal_text(&err).as_deref(), Some(expected));
+        let local = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_request(&line, &Some(bridge.clone())),
+        )
+        .await
+        .expect("the refusal must precede the shell prompt")
+        .unwrap();
+        let attached = handle_remote_request_with_audit_dir(
+            &line,
+            "http://127.0.0.1:1",
+            "client-token",
+            &bridge.capsule_id,
+            &bridge.manifest_capabilities,
+            Some(&agent),
+            Some(dir),
+        )
+        .await
+        .unwrap();
+        for answer in [local, attached] {
+            assert_eq!(answer["response"]["code"], "agent_inactive");
+            assert_eq!(answer["response"]["message"], expected);
+        }
+        assert!(bridge.pending_store.list_requests().await.is_empty());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(auth).unwrap(), before);
+        crate::auth::atomic_write(&path, &original).unwrap();
+        crate::agents::refuse_inactive_agent(dir, &agent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn managed_home_bridge_uses_parent_principal_storage() {
         let parent = tempfile::tempdir().unwrap();
         let child = tempfile::tempdir().unwrap();

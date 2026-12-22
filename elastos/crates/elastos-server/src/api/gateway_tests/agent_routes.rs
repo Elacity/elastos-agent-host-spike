@@ -1653,7 +1653,7 @@ mod on {
         changed["agents"][0]["record"]["display_name"] = json!("Other");
         let events = audit_len(dir);
         let refusal = conflict(
-            "agents are unavailable: agent file does not match this Home's signed audit floor",
+            "agents are unavailable: the agent file does not match this Home's signed record",
         );
         for bytes in [earlier, serde_json::to_vec_pretty(&changed).unwrap()] {
             std::fs::write(&path, &bytes).unwrap();
