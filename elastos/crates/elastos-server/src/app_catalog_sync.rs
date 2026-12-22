@@ -295,9 +295,7 @@ pub async fn refresh_publisher_catalog(
             continue;
         }
         // Nothing of such an update is fetched. The publisher's other apps go on.
-        let mut pins = entry.requires_cids.clone();
-        pins.retain(|cid| !catalog.entries.iter().any(|e| &e.bundle_cid == cid));
-        if !app_install::only_apps(&dir, &pins)? {
+        if !app_install::only_apps(&dir, &pins_elsewhere(&catalog, entry))? {
             held_back = Err(anyhow::anyhow!(app_install::NEEDS_HELPER));
             continue;
         }
@@ -329,6 +327,24 @@ pub async fn refresh_publisher_catalog(
     }
     held_back?;
     Ok(catalog.sequence)
+}
+
+/// What this version and the catalog's apps it needs pin outside the catalog.
+fn pins_elsewhere(catalog: &AppCatalogPayload, entry: &CatalogAppEntry) -> Vec<String> {
+    let mut apps = vec![entry];
+    let mut elsewhere = Vec::new();
+    let mut at = 0;
+    while let Some(app) = apps.get(at).copied() {
+        at += 1;
+        for cid in &app.requires_cids {
+            match catalog.entries.iter().find(|e| &e.bundle_cid == cid) {
+                Some(pin) if apps.iter().any(|seen| seen.bundle_cid == pin.bundle_cid) => {}
+                Some(pin) => apps.push(pin),
+                None => elsewhere.push(cid.clone()),
+            }
+        }
+    }
+    elsewhere
 }
 
 fn stage_order<'a>(

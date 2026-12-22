@@ -304,45 +304,59 @@ fn fits(apps: &[InstalledAppRecord], did: &str, name: &str, version: &str) -> Re
         };
     }
     ensure!(apps.len() < MAX_INSTALLED_APPS, "install_store_full");
+    // Home opens an app by its name, so two of one name would both stay closed.
+    ensure!(!apps.iter().any(|old| old.app_name == name), NAME_TAKEN);
     // A person could not tell the two apart.
     let alike = |old: &InstalledAppRecord| old.app_name.eq_ignore_ascii_case(name);
-    ensure!(
-        !apps.iter().any(|old| old.app_name != name && alike(old)),
-        SAME_NAME
-    );
+    ensure!(!apps.iter().any(alike), SAME_NAME);
     Ok(())
 }
 
-/// Whether all of these bundles are here and are no helper programs.
+/// Whether all of these bundles are here, and neither they nor what they need
+/// is a helper program.
 pub(crate) fn only_apps(dir: &Path, pins: &[String]) -> Result<bool> {
-    for pin in pins {
+    let mut left = pins.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(pin) = left.pop() {
+        // Admission refuses a longer list in its own words.
+        if seen.len() > crate::bundle_admission::CLOSURE_MAX_MEMBERS || !seen.insert(pin.clone()) {
+            continue;
+        }
         let slot = crate::bundle_admission::bundle_slot(dir, &pin.parse()?);
-        let here = slot.try_exists()?;
-        if !here || crate::stage_cmd::staged_bundle(&slot)?.manifest_role() == "provider" {
+        if !slot.try_exists()? {
             return Ok(false);
+        }
+        let bundle = crate::stage_cmd::staged_bundle(&slot)?;
+        if bundle.manifest_role() == "provider" {
+            return Ok(false);
+        }
+        if let Ok(app) = crate::bundle_admission::admit_bundle_manifest(&bundle) {
+            left.extend(app.pins.into_iter().map(|(_, cid)| cid));
         }
     }
     Ok(true)
 }
 
 /// In v3.0 an app of another publisher may need other apps, and no helper
-/// program of its own. The terminal asks this before it stores an app and
-/// before it asks the owner.
-fn needs_no_helper(dir: &Path, bundle: &elastos_bundle_identity::CheckedBundle) -> Result<()> {
-    let mut pins = Vec::new();
-    for (_, pin) in crate::bundle_admission::admit_bundle_manifest(bundle)?.pins {
-        // Storing names one that is missing.
-        if crate::bundle_admission::bundle_slot(dir, &pin.parse()?).try_exists()? {
-            pins.push(pin);
-        }
+/// program of its own. Storing names a bundle that is missing.
+fn needs_no_helper(dir: &Path, pins: Vec<(String, String)>) -> Result<()> {
+    for (_, pin) in pins {
+        let slot = crate::bundle_admission::bundle_slot(dir, &pin.parse()?);
+        ensure!(!slot.try_exists()? || only_apps(dir, &[pin])?, NEEDS_HELPER);
     }
-    ensure!(only_apps(dir, &pins)?, NEEDS_HELPER);
     Ok(())
 }
 
+/// The terminal asks this before it stores a folder. Only an app that can be
+/// installed is held to it. Anything else, such as the viewers and services of
+/// Home's own release, is judged by storing alone.
 pub fn check_folder(data_dir: &Path, folder: &Path) -> Result<()> {
+    use crate::bundle_admission::{admit_bundle_manifest, BundleKind};
     let dir = shared_home_bundle_and_trust_dir(data_dir);
-    needs_no_helper(&dir, &crate::stage_cmd::staged_bundle(folder)?)
+    match admit_bundle_manifest(&crate::stage_cmd::staged_bundle(folder)?) {
+        Ok(app) if app.kind == BundleKind::Program => needs_no_helper(&dir, app.pins),
+        _ => Ok(()),
+    }
 }
 
 /// The manifest of a staged app, from files that still match its CID.
@@ -357,8 +371,9 @@ pub(crate) fn staged_app(data_dir: &Path, cid: &str) -> Result<CapsuleManifest> 
     );
     let bundle = crate::stage_cmd::staged_bundle(&slot)?;
     ensure!(bundle.cid() == cid, "The files of this app were changed.");
-    needs_no_helper(&dir, &bundle)?;
-    Ok(admit_bundle_manifest(&bundle)?.manifest)
+    let app = admit_bundle_manifest(&bundle)?;
+    needs_no_helper(&dir, app.pins)?;
+    Ok(app.manifest)
 }
 
 /// What a staged app is and asks for, to read before installing it.
@@ -595,7 +610,13 @@ fn commit(
         serde_json::to_vec_pretty(&ledger)?.len() <= MAX_LEDGER_BYTES,
         "Installed app ledger too large"
     );
-    custody::write_secret_json_atomic(&path, &ledger)?;
+    if let Err(error) = custody::write_secret_json_atomic(&path, &ledger) {
+        // The new list can be in place all the same. What it says is what happened.
+        if !read_ledger(dir).is_ok_and(|now| now.number == next) {
+            return Err(error);
+        }
+        tracing::warn!(%error, app = %app.app_name, "The app list was saved with an error");
+    }
     Ok(app)
 }
 
@@ -653,6 +674,9 @@ pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was
 pub(crate) const SAME_NAME: &str =
     "An installed app has the same name, with other capital letters. Remove that one first.";
 
+pub(crate) const NAME_TAKEN: &str =
+    "An app with this name from another publisher is already installed. Remove that one first. Its saved data stays.";
+
 /// Why an app was not installed or removed, in words for the owner, when they are known.
 pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
     use crate::bundle_admission::BundleRefusal;
@@ -678,7 +702,7 @@ pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
     Some(match text.as_str() {
         DOWNGRADE => "You have a newer version of this app. It stays.".into(),
         SAME_VERSION => "You have this version with other files. It stays. The publisher has to give the new files a higher version number.".into(),
-        SAME_NAME | NEEDS_HELPER | BUSY => text,
+        SAME_NAME | NAME_TAKEN | NEEDS_HELPER | BUSY => text,
         NOT_INSTALLED => "This app is not installed.".into(),
         APPS_CHANGED => "This app was installed again since you asked. Look at it and ask again.".into(),
         _ => return None,

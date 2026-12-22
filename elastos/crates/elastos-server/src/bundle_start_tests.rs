@@ -14424,6 +14424,33 @@ async fn an_app_with_a_helper_of_its_own_is_not_installed() -> anyhow::Result<()
         );
         home.stage(&provider, key.signing_key()).await;
     }
+    // Another app of the list needs the helper, and this update needs that app.
+    let middle = app("middle-app", "0.1.0", Some(&helper));
+    publish_catalog_app(remote, &middle)?;
+    let next = app("notes-app", "0.4.0", Some(&bundle_cid(&middle)?));
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(next.join("capsule.json"))?)?;
+    manifest["requires"][0]["name"] = json!("middle-app");
+    std::fs::write(next.join("capsule.json"), manifest.to_string())?;
+    publish_catalog_app(remote, &next)?;
+    let refresh = crate::app_catalog_sync::refresh_publisher_catalog(
+        &home.runtime,
+        &data,
+        key.did(),
+        &source,
+    );
+    let refused = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
+    assert_eq!(refused.unwrap_err().to_string(), NEEDS_HELPER);
+    for folder in [&middle, &next] {
+        let slot = home.slot_file(&bundle_cid(folder)?, "capsule.json");
+        assert!(!slot.exists());
+    }
+    // The viewer of Home's own release is stored as before.
+    let documents =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+    check_folder(&data, &documents)?;
+    let viewer = home.stage(&documents, key.signing_key()).await;
+    assert!(home.slot_file(&viewer, "capsule.json").is_file());
     // The terminal says it before it stores the app and before it asks the
     // owner, and Home itself refuses one that is here.
     let folder = app("new-app", "0.1.0", Some(&helper));
@@ -14840,7 +14867,18 @@ async fn home_launch_refuses_ambiguous_app_name() -> anyhow::Result<()> {
     let other = stage_notes(&home, &two, "0.2.0", &["read"]).await;
     write_approved_publishers_config(&data, &[&one, &two]);
     let router = notes_gateway(&data, &first).await?;
-    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &other).await?;
+    // Home takes no second one of this name.
+    let refused =
+        crate::app_install::install_or_update_staged_app(&home.runtime, &data, &other).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        crate::app_install::NAME_TAKEN
+    );
+    // An older list can still hold two.
+    let mut namesake = crate::app_install::list_installed_apps(&data)?.remove(0);
+    namesake.publisher_did = crate::bundle_admission::tests::did(&two.verifying_key());
+    namesake.active_cid = other;
+    crate::app_install::list_app_for_test(&data, namesake)?;
     let (status, body) = launch_notes(&router, &data).await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(

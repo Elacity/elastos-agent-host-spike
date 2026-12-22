@@ -982,22 +982,19 @@ async fn install_home_app(
             })),
         )
             .into_response(),
-        Err(error) if error.to_string() == app_install::SAME_NAME => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "app_name_taken",
-                "error": app_install::SAME_NAME
-            })),
-        )
-            .into_response(),
-        Err(error) if error.to_string() == app_install::NEEDS_HELPER => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "app_needs_helper",
-                "error": app_install::NEEDS_HELPER
-            })),
-        )
-            .into_response(),
+        Err(error)
+            if [app_install::SAME_NAME, app_install::NAME_TAKEN]
+                .contains(&error.to_string().as_str()) =>
+        {
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "app_name_taken",
+                    "error": error.to_string()
+                })),
+            )
+                .into_response()
+        }
         Err(error) => {
             tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
             let refusal = error.downcast_ref::<crate::bundle_admission::BundleRefusal>();
@@ -2835,12 +2832,27 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     assert!(!b.join("capsules/by-cid").exists());
     fs::remove_file(&ledger)?;
     // What the list refuses is refused before anything is stored.
-    crate::app_install::list_app_for_test(b, listed("NOTES".into())?)?;
-    let refused = call(&buyer, "/install", published.clone(), 400).await?;
-    assert_eq!(refused["message"], crate::app_install::SAME_NAME);
-    assert!(!b.join("capsules/by-cid").exists());
-    fs::remove_file(&ledger)?;
+    let mut namesake = listed("notes".into())?;
+    namesake.publisher_did = crate::publisher_key::open_publisher_key(b)?.did().into();
+    namesake.active_cid = pin.clone();
+    for (app, told) in [
+        (listed("NOTES".into())?, crate::app_install::SAME_NAME),
+        (namesake, crate::app_install::NAME_TAKEN),
+    ] {
+        crate::app_install::list_app_for_test(b, app)?;
+        let refused = call(&buyer, "/install", published.clone(), 400).await?;
+        assert_eq!(refused["message"], told);
+        assert!(!b.join("capsules/by-cid").exists());
+        fs::remove_file(&ledger)?;
+    }
+    // The list is written, and a later step of writing it fails: the app is
+    // installed, and the page says so.
+    let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+    let fail: crate::auth_state_files::AuthStateWriteHook =
+        Box::new(|_| anyhow::bail!("the folder was not saved"));
+    hooks.lock().unwrap().insert(ledger.clone(), fail);
     let row = call(&buyer, "/install", published, 200).await?;
+    assert!(!hooks.lock().unwrap().contains_key(&ledger));
     assert_eq!(row["active_cid"], cid);
     assert!(b.join("capsules/by-cid").join(&cid).is_dir());
     // An installed app is no part of the release, so its list stays as it was.
