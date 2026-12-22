@@ -35,6 +35,12 @@ test("a note with a button on an empty page has a button that works", () => {
   assert.equal(body.match(/bindAppActions\(els\.storeSections\)/g).length, 2);
 });
 
+test("the page can ask Home before its first load starts", () => {
+  const source = readFileSync(PAGE, "utf8");
+  const made = source.indexOf("const webAccess = createWebAccess(");
+  assert.ok(made > 0 && made < source.indexOf("loadData()"), "a first load that finds no webAccess ends with an error");
+});
+
 test("the approval note is said only when the market needs approval", () => {
   const source = readFileSync(PAGE, "utf8");
   const start = source.indexOf("function marketNotice()");

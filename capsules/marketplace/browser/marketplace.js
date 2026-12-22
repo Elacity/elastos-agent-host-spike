@@ -126,6 +126,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     exploreFilter: "all",
     exploreSort: "newest",
   };
+  // Made before the first load below, which already asks Home what is missing.
+  const webAccess = createWebAccess({ getHomeToken: () => homeToken, parentOrigin: homeParentOrigin });
 
   // What each item's published metadata says about itself: the title its
   // creator typed and the cover they chose. Read once per item, from this
@@ -782,8 +784,6 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       }
     }
   }
-
-  const webAccess = createWebAccess({ getHomeToken: () => homeToken, parentOrigin: homeParentOrigin });
 
   // A refused address and an outage look the same to a read that failed. Home
   // says which it is; when it cannot, the last answer stands.
