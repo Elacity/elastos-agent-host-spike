@@ -5883,38 +5883,38 @@ fn encode_bridge_capability_token(
 
 /// The guest's grant line. A once grant carries `max_uses`. An expiring
 /// grant carries `expires_at_ms`. A session grant stays the two-field line.
-/// `held` is what the caller gets to hold, and `token` the grant behind it.
-fn grant_line(held: &str, token: Option<&CapabilityToken>) -> serde_json::Value {
+fn grant_line(id: &str, max_uses: Option<u64>, expires_at_ms: Option<u64>) -> serde_json::Value {
     let mut response = serde_json::Map::new();
     response.insert(
         "type".into(),
         serde_json::Value::String("capability_token".into()),
     );
-    response.insert("token".into(), serde_json::Value::String(held.to_string()));
-    if let Some(token) = token {
-        if let Some(uses) = token.constraints().max_uses() {
-            response.insert("max_uses".into(), serde_json::json!(uses));
-        }
-        if let Some(expiry) = token.expiry() {
-            response.insert(
-                "expires_at_ms".into(),
-                serde_json::json!(expiry.unix_secs.saturating_mul(1_000)),
-            );
-        }
+    response.insert("token".into(), serde_json::Value::String(id.to_string()));
+    if let Some(uses) = max_uses {
+        response.insert("max_uses".into(), serde_json::json!(uses));
+    }
+    if let Some(at) = expires_at_ms {
+        response.insert("expires_at_ms".into(), serde_json::json!(at));
     }
     serde_json::Value::Object(response)
 }
 
 /// What an app of this Runtime gets for its grant.
 fn capability_token_response(token: &CapabilityToken) -> serde_json::Value {
-    grant_line(&encode_bridge_capability_token(token), Some(token))
+    grant_line(
+        &encode_bridge_capability_token(token),
+        token.constraints().max_uses().map(u64::from),
+        token
+            .expiry()
+            .map(|expiry| expiry.unix_secs.saturating_mul(1_000)),
+    )
 }
 
-/// What a program gets whose Runtime answers over HTTP. That Runtime gives a
-/// session a bare grant, which names nobody, and takes it back itself.
-fn remote_capability_token_response(token_b64: &str) -> serde_json::Value {
-    let token = CapabilityToken::from_base64(token_b64).ok();
-    grant_line(token_b64, token.as_ref())
+/// What a program gets whose Runtime answers over HTTP. Only that Runtime can
+/// open the id, so it says itself what limits the grant.
+fn remote_capability_token_response(id: &str, answer: &serde_json::Value) -> serde_json::Value {
+    let limit = |name: &str| answer.get(name).and_then(serde_json::Value::as_u64);
+    grant_line(id, limit("max_uses"), limit("expires_at_ms"))
 }
 
 pub async fn handle_remote_request(
@@ -6265,7 +6265,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let body: serde_json::Value = resp.json().await?;
 
             if let Some(token) = body.get("token").and_then(|t| t.as_str()) {
-                remote_capability_token_response(token)
+                remote_capability_token_response(token, &body)
             } else {
                 match body.get("status").and_then(|s| s.as_str()) {
                     Some("denied") | Some("auto_denied") | Some("expired") => {
@@ -6298,7 +6298,7 @@ pub async fn handle_remote_request_with_audit_dir(
                         .await?;
                     let status: serde_json::Value = resp.json().await?;
                     if let Some(granted) = status.get("token").and_then(|t| t.as_str()) {
-                        token = Some(granted.to_string());
+                        token = Some(remote_capability_token_response(granted, &status));
                         break;
                     }
                     match status.get("status").and_then(|s| s.as_str()) {
@@ -6316,9 +6316,8 @@ pub async fn handle_remote_request_with_audit_dir(
                     }
                 }
 
-                let token = token
-                    .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?;
-                remote_capability_token_response(&token)
+                token
+                    .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?
             }
         }
         "ping" => serde_json::json!({"type": "pong"}),
@@ -10385,11 +10384,17 @@ pub(crate) mod tests {
         );
         dated.sign(&signing_key);
         assert_eq!(capability_token_response(&dated)["expires_at_ms"], 10_000);
-        // The same line for a program whose Runtime answers over HTTP.
-        let bare = dated.to_base64().unwrap();
-        let line = remote_capability_token_response(&bare);
+        // The same line for a program whose Runtime answers over HTTP. That
+        // Runtime names the limits. Release 2.0.2 does not: its grant is
+        // passed on and handed back unread, so it needs no form of its own.
+        let answer = serde_json::json!({"max_uses": 1, "expires_at_ms": 10_000});
+        let line = remote_capability_token_response("an-id", &answer);
+        assert_eq!(line["max_uses"], 1);
         assert_eq!(line["expires_at_ms"], 10_000);
-        assert_eq!(line["token"], bare.as_str());
+        let bare = dated.to_base64().unwrap();
+        let line = remote_capability_token_response(&bare, &serde_json::json!({}));
+        let unread = serde_json::json!({"type": "capability_token", "token": bare});
+        assert_eq!(line, unread);
         let mut open = CapabilityToken::new(
             "test-capsule".to_string(),
             verifying_key.to_bytes(),
@@ -10403,6 +10408,87 @@ pub(crate) mod tests {
         assert!(capability_token_response(&open)
             .get("expires_at_ms")
             .is_none());
+    }
+
+    /// `elastos run` and `elastos capsule`: the program asks over HTTP, and the
+    /// real routes of this Runtime give it the id of its grant and take only it.
+    #[tokio::test]
+    async fn a_program_attached_over_http_holds_and_uses_only_the_id_of_its_grant() {
+        use elastos_runtime::capability::GrantDuration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::api::server::tests::server_config(&dir).await;
+        let provider = Arc::new(CapturingProvider::default());
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::provider_claims::replace_builtin(&registry, "localhost", provider.clone())
+            .await
+            .unwrap();
+        config.provider_registry = Some(registry);
+        config.attach_secret = Some("attach-fixture".into());
+        let (manager, pending) = (
+            config.capability_manager.clone(),
+            config.pending_store.clone(),
+        );
+        let router = crate::api::server::build_router(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let attached: serde_json::Value = reqwest::Client::new()
+            .post(format!("{url}/api/auth/attach"))
+            .json(&serde_json::json!({"secret": "attach-fixture", "scope": "client"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session = attached["token"].as_str().expect("a client session");
+        let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
+        let ceiling = any_action(vec![uri.to_string()]);
+        let ask = |request: serde_json::Value| {
+            let line = serde_json::json!({"id": 1, "request": request}).to_string();
+            let (url, ceiling) = (&url, &ceiling);
+            async move { handle_remote_request(&line, url, session, "program", ceiling, None).await }
+        };
+        let approve = async {
+            loop {
+                if let Some(asked) = pending.list_requests().await.pop() {
+                    let token = manager.grant(
+                        asked.session_id.as_str(),
+                        asked.resource.clone(),
+                        asked.action,
+                        TokenConstraints::new(0, false, None, Some(2)),
+                        None,
+                    );
+                    let id = asked.id.as_str();
+                    let given = pending.grant_request(id, token.clone(), GrantDuration::Once);
+                    given.await.unwrap();
+                    break token;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let request = serde_json::json!({
+            "type": "request_capability", "resource": uri, "action": "read"
+        });
+        let (granted, token) = tokio::join!(ask(request), approve);
+        let granted = granted.unwrap();
+        let held = granted["response"]["token"].as_str().expect("the grant");
+        assert_eq!(held, encode_bridge_capability_token(&token));
+        assert_eq!(granted["response"]["max_uses"], 2, "{granted}");
+        let read = |held: String| {
+            ask(serde_json::json!({
+                "type": "resource_invoke", "uri": uri, "operation": "read",
+                "body": {"path": uri}, "token": held,
+            }))
+        };
+        // The same grant as it is: signed, live and this session's own.
+        let bare = read(token.to_base64().unwrap()).await;
+        assert!(bare.is_err(), "{bare:?}");
+        assert!(provider.requests().await.is_empty());
+        let answer = read(held.to_string()).await.unwrap();
+        assert_eq!(answer["response"]["result"]["status"], "ok", "{answer}");
+        assert_eq!(provider.requests().await.len(), 1);
+        served.abort();
     }
 
     #[tokio::test]

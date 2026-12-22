@@ -16,13 +16,18 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import v3home
 from v3home import ROOT, Case, NoResult, NotConnected, Passkey, edit_manifest, one_line, script
 
+v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
 AGENTS, SUBMIT = "/api/apps/system/agents", "elastos://inspect/submit_agent_plan"
 PERSON, DOCUMENTS = "localhost://people/self/identity", "localhost://Users/self/Documents"
+PICTURES = "localhost://Users/self/Pictures/*"  # what the app may be given files from
 NOT_OFFERED = "not-offered"
 SHARED = "everyones-app"  # the app that is in this Home's release, so that every person here can open it
 RECORDS = "ElastOS/System/Auth/agent-records.json"
@@ -32,7 +37,7 @@ DID = r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}"
 
 PROGRAM = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
 use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block, Span};
+use elastos::bus::ui::{Block, Button, Span};
 struct Capsule;
 fn who() -> String {
     let me = elastos::bus::identity::context();
@@ -41,7 +46,27 @@ fn who() -> String {
         IDENTITY, me.device.unwrap_or_else(none))
 }
 async fn show(when: &str) -> Result<(), BusError> {
-    elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(format!("{when} {}", who()))])]).await
+    let mut page = vec![Block::Paragraph(vec![Span::Plain(format!("{when} {}", who()))])];
+    if PICKS {
+        page.push(Block::FilePickerIntent(Button {
+            action: "choose".to_string(), label: vec![Span::Plain("Choose a file".to_string())], grant: None }));
+    }
+    elastos::bus::ui::present(page).await
+}
+async fn picked(file: String) -> String {
+    match elastos::bus::providers::invoke(InvokeRequest {
+        resource: "elastos://picker/selection".to_string(), operation: "read".to_string(), grant: Some(file),
+        params: br#"{"max_bytes":100}"#.to_vec(),
+    }, None).await {
+        Err(error) => format!("{error:?}"),
+        Ok((_, body, trailer)) => {
+            let body = body.collect().await;
+            match trailer.await {
+                Err(error) => format!("{error:?}"),
+                Ok(()) => String::from_utf8_lossy(&body).to_string(),
+            }
+        }
+    }
 }
 async fn received() -> String {
     let asked = elastos::bus::capabilities::request(
@@ -93,6 +118,7 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
         while let Some(event) = events.next().await {
             match event {
                 Event::GrantRevoked(_) => show("withdrawn").await?,
+                Event::FilePicked((_, file)) => show(&format!("picked [{}]", picked(file).await)).await?,
                 Event::StopRequested => break,
                 _ => {}
             }
@@ -144,18 +170,52 @@ def public_key(did):
     return raw[2:]
 
 
+def signature(seed, message):
+    """An Ed25519 signature, and the public key of that seed."""
+    wide = hashlib.sha512(seed).digest()
+    secret = int.from_bytes(wide[:32], "little") & (2**254 - 8) | 2**254
+    base = point((4 * pow(5, P - 2, P) % P).to_bytes(32, "little"))
+
+    def packed(number):
+        x, y = times(base, number)
+        return (y | (x & 1) << 255).to_bytes(32, "little")
+
+    def scalar(*parts):
+        return int.from_bytes(hashlib.sha512(b"".join(parts)).digest(), "little") % Q
+    public, once = packed(secret), scalar(wide[32:], message)
+    start = packed(once)
+    return start + ((once + scalar(start, public, message) * secret) % Q).to_bytes(32, "little"), public
+
+
+def to_sign(content, domain):
+    return hashlib.sha256(b"elastos.sig.v1\0" + domain.encode() + b"\0" + len(content).to_bytes(4, "big") + content).digest()
+
+
 def signed_by(envelope, did, domain):
     """The signed content, when `did` signed this envelope for this purpose."""
     assert envelope["signer_did"] == did, f"signed by {envelope['signer_did']}, not by {did}"
     content = base64.urlsafe_b64decode(envelope["payload_b64"] + "==")
-    signature, = envelope["signatures"]
-    raw, key = bytes.fromhex(signature["sig"]), public_key(did)
-    told = hashlib.sha256(b"elastos.sig.v1\0" + domain.encode() + b"\0" + len(content).to_bytes(4, "big") + content).digest()
+    only, = envelope["signatures"]
+    raw, key = bytes.fromhex(only["sig"]), public_key(did)
+    told = to_sign(content, domain)
     scalar, half = int.from_bytes(raw[32:], "little"), int.from_bytes(hashlib.sha512(raw[:32] + key + told).digest(), "little")
     base = point((4 * pow(5, P - 2, P) % P).to_bytes(32, "little"))
     good = scalar < Q and times(base, scalar) == add(point(raw[:32]), times(point(key), half % Q))
     assert good, "the signature is wrong"
     return json.loads(content)
+
+
+def signed_anew(envelope, content, domain):
+    """This content in an envelope of the same shape, signed well with a key that belongs to nobody here."""
+    raw = json.dumps(content).encode()
+    sig, public = signature(b"\7" * 32, to_sign(raw, domain))
+    number, name = int.from_bytes(b"\xed\x01" + public, "big"), ""
+    while number:
+        number, digit = divmod(number, 58)
+        name = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[digit] + name
+    kid = base64.urlsafe_b64encode(b"\x12\x20" + hashlib.sha256(public).digest()).decode().rstrip("=")
+    return dict(envelope, payload_b64=base64.urlsafe_b64encode(raw).decode().rstrip("="),
+                signer_did=f"did:key:z{name}", signatures=[dict(envelope["signatures"][0], sig=sig.hex(), kid=kid)])
 
 
 # -- what is installed ------------------------------------------------------------------------------
@@ -167,6 +227,7 @@ def build(home, name, agent):
     offered = "principal-did" in (project / "wit/elastos-bus-v2.wit").read_text()
     code = PROGRAM.replace("IDENTITY", "me.principal_did.unwrap_or_else(none)" if offered else f'"{NOT_OFFERED}"')
     code = code.replace("DOCUMENTS", DOCUMENTS).replace("SUBMIT", SUBMIT).replace("PERSON", PERSON).replace("AGENT", str(agent).lower())
+    code = code.replace("PICKS", str(not agent).lower())
     (project / "src/lib.rs").write_text(code)
     if agent:
         edit_manifest(project, agent={"kind": "agent"}, asks=[
@@ -174,7 +235,7 @@ def build(home, name, agent):
             {"resource": PERSON, "actions": ["read"]},
             {"resource": "localhost://UsersAI/self/Documents/*", "actions": ["write"]}])
     else:
-        edit_manifest(project, asks=[{"resource": PERSON, "actions": ["read"]}])
+        edit_manifest(project, asks=[{"resource": name, "actions": ["read"]} for name in (PERSON, PICTURES)])
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -263,18 +324,86 @@ def person_of(home):
     return person
 
 
-def runtime(home, path, method="GET"):
-    """Ask the process that runs the apps, as Home's own shell does."""
+def attached(home, scope="shell"):
+    """Ask the process that runs the apps, as Home's own shell does, or as a "client": a program that somebody runs
+    beside Home. The answer is (status, JSON or text)."""
     coords = json.loads((home.data / "home-runtime-coords.json").read_text())
 
-    def call(path, method, body=None, token=None):
-        sent = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+    def call(path, method="GET", body=None, **headers):
+        sent = {"Content-Type": "application/json", **{name.replace("_", "-"): value for name, value in headers.items()}}
         request = urllib.request.Request(coords["api_url"] + path, method=method, headers=sent,
                                          data=None if body is None else json.dumps(body).encode())
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as answer:
-            return json.loads(answer.read())
-    shell = call("/api/auth/attach", "POST", {"secret": coords["attach_secret"], "scope": "shell"})["token"]
-    return call(path, method, token=shell)
+        try:
+            answer = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60)
+        except urllib.error.HTTPError as error:
+            answer = error
+        with answer:
+            raw = answer.read()
+        try:
+            return answer.status, json.loads(raw)
+        except ValueError:
+            return answer.status, raw.decode(errors="replace")
+    status, session = call("/api/auth/attach", "POST", {"secret": coords["attach_secret"], "scope": scope})
+    assert status == 200, f"the process that runs the apps lets nobody in: {status} {session}"
+    return lambda path, method="GET", body=None, **headers: call(
+        path, method, body, Authorization=f"Bearer {session['token']}", **headers)
+
+
+def runtime(home, path, method="GET", body=None):
+    status, answer = attached(home)(path, method, body)
+    assert status == 200, f"{method} {path} answered {status}: {answer}"
+    return answer
+
+
+def live_grants(home):
+    return runtime(home, "/api/capability/list?scope=all_sessions_live")["capabilities"]
+
+
+def bare_grant(home, session, resource):
+    """A good grant to read this resource, as it is: every field right, and signed with the key that signs this Home's
+    grants. Home gives nobody such a thing; the test makes it from the files of the Home."""
+    child, = {path.parent for path in home.data.glob("managed-runtimes/managed-home/**/signing_key")}
+    seed, epoch = (child / "signing_key").read_bytes(), child / "capability_store/epoch"
+    epoch = int(epoch.read_text()) if epoch.exists() else 0
+    _, issuer = signature(seed, b"")
+    long = lambda value: value.to_bytes(8, "little")
+    text = lambda value: long(len(value.encode())) + value.encode()
+    name, issued = os.urandom(16), long(int(time.time())) + long(1)
+    head = b"\2" + name + text(session)
+    limits = long(epoch) + b"\0\0\0"  # nobody else may use it, no class of data, no number of uses
+    told = hashlib.sha256(head + b"\0" + issuer + text(resource) + b"\0" + limits + issued + b"\0").digest()
+    signed, _ = signature(seed, told)
+    return base64.b64encode(head + issuer + text(resource) + bytes(4) + limits + issued + b"\0"
+                            + text(base64.b64encode(signed).decode()) + b"\0").decode()
+
+
+def bare_grant_answers(home):
+    """What a program beside Home gets when it reads with the id of its grant, and with the same right as it is."""
+    program, resource = attached(home, "client"), "localhost://MyWebSite/path-6.txt"
+    session = program("/api/session")[1]["session_id"]
+    status, asked = program("/api/capability/request", "POST", {"resource": resource, "action": "read", "reason": "path 6"})
+    assert status == 200 and asked.get("request_id"), f"the program cannot ask: {status} {asked}"
+    runtime(home, "/api/capability/grant", "POST", {"request_id": asked["request_id"], "duration": "session"})
+    held = program(f"/api/capability/request/{asked['request_id']}")[1]["token"]
+    return [program("/api/localhost/MyWebSite/path-6.txt", X_Capability_Token=grant)[0]
+            for grant in (held, bare_grant(home, session, resource))]
+
+
+def pick(person, app, words):
+    """The person chooses one of their files for this app: what the app read, and whose the grant for it is."""
+    root = person.ok("/api/apps/home/summary")["browser_state"]["localhost_root"]
+    kept = person.app("/api/provider/object/write", {"uri": f"{root}/Pictures/path-6.txt", "data": base64.b64encode(
+        words.encode()).decode()}, token=person.open_app("library"))
+    assert kept.status == 200 and kept.json.get("status") == "ok", f"the person cannot save a file: {kept}"
+    chosen = person.post("/api/apps/home/frame/picker", {
+        "app": app, "action": "choose", "revision": person.frame(app)["revision"],
+        "choice": {"kind": "selected", "uri": "Pictures/path-6.txt"}})
+    assert chosen.status == 200, f"the person cannot choose their file: {chosen}"
+    screen = person.frame(app, "picked [")
+    text = "".join(span["text"] for node in screen["nodes"] for span in node.get("spans", ()))
+    return re.search(r"picked \[(.*?)\] principal=", text).group(1), [
+        row.get("principal_did") for row in live_grants(person)
+        if row["session_id"] == app and row["resource"].endswith("/Pictures/path-6.txt")]
 
 
 def approve_until(home, sign, what, seconds=300):
@@ -317,10 +446,11 @@ def answer_probe(person, app, name, answer, owner=None):
         first = asked_for(person)
         if first and "your public identity" not in first:
             allowed = re.search(r'"(capability-approve-request:[^"]+)"', first).group(1)
-            person.app("/api/apps/inbox/actions", {"action_id": allowed}, token=inbox)
+            given = person.app("/api/apps/inbox/actions", {"action_id": allowed}, token=inbox)
+            assert given.status == 200, f"the person's yes to the app's first request was not taken: {given}"
         return "before principal=" in person.get(f"/api/apps/home/frame?app={app}").text
     if answer:
-        person.until(shown, 120)
+        assert person.until(shown, 120), f"the app never came to its question: {one_line(person.frame(app))}"
     screen = person.frame(app, "before principal=" if answer else "refused principal=")
     before = who(json.dumps(screen))
     before["received"] = "".join(span["text"] for node in screen["nodes"] for span in node.get("spans", ()))
@@ -379,7 +509,7 @@ def person_half(case, home, done, bundle, look):
 
     # Allowed, then taken back.
     app, before, after, asked = open_probe(home, bundle, "asks", "approve", asks=[
-        {"resource": name, "actions": ["read"]} for name in (PERSON, DOCUMENTS)])
+        {"resource": name, "actions": ["read"]} for name in (PERSON, DOCUMENTS, PICTURES)])
     look("an app learns which account opened it", before["principal"], home.principal)
     look("an app learns this computer's identity", before["device"], computer)
     look("before the person says yes, an app does not learn who they are", before["identity"], "none", of_identity=True)
@@ -388,12 +518,14 @@ def person_half(case, home, done, bundle, look):
         f"this test does not see what the app received: {one_line(before['received'])}"
     look("nor is it in anything else that the app received by then", holds(before["received"], person), False)
     look("after the person says yes, it does", after["identity"], person, of_identity=True)
-    held = runtime(home, "/api/capability/list?scope=all_sessions_live")["capabilities"]
+    held = live_grants(home)
     look("the approval belongs to that person", [row.get("principal_did") for row in held
                                                  if row["request_id"] == asked], [person])
     runtime(home, f"/api/capability/{asked}", "DELETE")
     look("once it is taken back, the app no longer learns it",
          who(json.dumps(home.frame(app, "withdrawn principal=")))["identity"], "none", of_identity=True)
+    look("a file that the person picks is read, and the grant for it is theirs",
+         pick(home, app, "the owner's words"), ("the owner's words", [person]))
 
     # A no, and an app whose manifest never asked.
     _, _, after, _ = open_probe(home, bundle, "gets-no", "deny")
@@ -405,7 +537,8 @@ def person_half(case, home, done, bundle, look):
     home.allow_guests()
     guest = copy.copy(home)
     guest.jar, guest.token = http.cookiejar.CookieJar(), ""
-    other_person = guest.enrol("Guest").get("principal_did")
+    joined = guest.enrol("Guest")
+    guest.binding, other_person = joined["proof_binding_id"], joined.get("principal_did")
     look("another person has another identity", other_person in (None, person, computer), False)
     opened = guest.ok("/api/apps/home/launch", {"target": SHARED, "query": {"home_origin": guest.origin}})
     assert opened.get("capsule_id"), f"a guest cannot open an app of this Home: {one_line(opened)}"
@@ -413,6 +546,10 @@ def person_half(case, home, done, bundle, look):
     look("their app learns their account", before["principal"], guest.principal)
     look("before they say yes, it does not learn who they are", before["identity"], "none", of_identity=True)
     look("after they say yes, it learns them, not the owner", after["identity"], other_person, of_identity=True)
+    look("a file that they pick is theirs too", pick(guest, opened["capsule_id"], "the guest's words"),
+         ("the guest's words", [other_person]))
+    look("beside Home, the id of a grant is taken, and the same right as a bare grant is not",
+         [status in (200, 404) or status for status in bare_grant_answers(home)], [True, 403])
 
     # The same person on another Home.
     system = home.open_app("system")
@@ -460,10 +597,32 @@ def person_half(case, home, done, bundle, look):
          (other.get("/api/apps/home/summary").status, opened.get("launch_status") == "failed",
           other.app("/api/auth/recovery/status", token=token).status), (200, False, 200))
     other.stop()
-    return computer, person, none_yet
+    return computer, person, none_yet, guest, dict(kit, bundle=saved.json.get("bundle") or saved.json)
 
 
-def agent_half(home, computer, person, none_yet, look):
+def second_owner(home, guest, kit):
+    """The guest becomes an owner too and makes an agent. Then the first owner brings their own Recovery Kit back."""
+    system = home.open_app("system")
+    proof = home.step_up("auth.account.promote", {"proof_binding_id": guest.binding}, app_token=system)
+    done = home.app(f"/api/auth/passkeys/{urllib.parse.quote(guest.binding, safe='')}/promote-admin", {}, token=system,
+                    headers={"x-elastos-step-up-token": proof})
+    assert done.status == 200, f"the owner cannot make the guest an owner: {done}"
+    own = guest.open_app("system")
+    made = guest.app(f"{AGENTS}/create", {"display_name": "Second", "agent_host": "agent-probe",
+                                          "request_id": "path-6-second"}, token=own)
+    assert made.status == 200, f"the second owner cannot make an agent: {made}"
+    agent = made.json["agent_id"]
+    answer = guest.app(f"{AGENTS}/activate", {"agent_id": agent, "active": True}, token=own)
+    assert answer.status == 200, f"the second owner cannot turn their agent on: {answer}"
+    back = home.app("/api/auth/recovery/full-import", dict(
+        {name: kit[name] for name in ("principal_id", "localhost_root", "bundle")},
+        schema="elastos.full-recovery-bundle.import.request/v1", reassign_to_current_principal=False), token=system)
+    assert back.status == 200, f"the first owner cannot bring their Recovery Kit back: {back}"
+    started = start_agent(guest, agent)
+    return started.status if started.status == 200 else str(started)
+
+
+def agent_half(home, computer, person, none_yet, guest, kit, look):
     """The agent's identity, from the owner's choice to a signed plan, and what Home refuses."""
     records = home.data / RECORDS
     answer = home.app(AGENTS)
@@ -525,6 +684,15 @@ def agent_half(home, computer, person, none_yet, look):
     answer = approve()
     assert answer.status == 403 and "not signed by its agent" in answer.text, f"a forged plan is approved: {answer}"
     assert json.loads(kept.read_text())["status"] == "pending", "a forged plan is no longer pending"
+    # The same plan in the name of an agent that Home does not know, signed well with a key of its own.
+    unknown, stranger = json.loads(plan), "agent:v2:" + "0" * 32
+    unknown.update(requester_id=stranger, agent_envelope=signed_anew(
+        unknown["agent_envelope"], dict(signed, requester_id=stranger), "elastos.agent.plan.v1"))
+    kept.write_text(json.dumps(unknown))
+    answer = approve()
+    look("a plan of an agent that Home does not know is not approved",
+         (answer.status, "not signed by its agent" in answer.text, json.loads(kept.read_text())["status"]),
+         (403, True, "pending"))
     kept.write_bytes(plan)
     answer = approve()
     assert answer.status == 200, f"the owner cannot approve the plan that the agent signed: {answer}"
@@ -532,6 +700,9 @@ def agent_half(home, computer, person, none_yet, look):
     look("the plan that the agent signed runs once the owner approves it", ended["status"], "completed")
     answer = written()
     look("the agent's file is there, with what the plan said", answer.status == 200 and answer.json["content"] == said, True)
+
+    look("another owner's agent starts after the first owner brought their own Recovery Kit back",
+         second_owner(home, guest, kit), 200)
 
     # Someone puts an older list of agents back, or takes it away: Home refuses until the right one returns.
     newest = records.read_bytes()
@@ -572,13 +743,14 @@ with Case("ID-1") as case:
                 wrong.append((what, seen))
         install(home).start()
         done = home.enrol()
-        computer, person, none_yet = person_half(case, home, done, build(home, "person-probe", False), look)
+        computer, person, *rest = person_half(case, home, done, build(home, "person-probe", False), look)
         assert not wrong, f"a person's identity: {'; '.join(what for what, _ in wrong)}"
-        agent_half(home, computer, person, none_yet, look)
+        agent_half(home, computer, person, *rest, look)
         assert not wrong, f"an agent's identity: {'; '.join(what for what, _ in wrong)}"
         if later:
             raise NotConnected("; ".join(later) + ": not yet")
         proven("a person and an agent each have an identity of their own, apart from the computer's: an app learns the "
                "person's only while they allow it, it is the same on another Home, the agent signs its plan with its "
-               "own, a plan with another signature is not approved, and an older or missing agent record and a "
-               "retired agent are refused")
+               "own, a plan with another signature or of an unknown agent is not approved, and an older or missing "
+               "agent record and a retired agent are refused; a picked file belongs to the person who picked it, a bare "
+               "grant is refused, and another owner's agent survives the first owner's Recovery Kit")

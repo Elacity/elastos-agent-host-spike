@@ -22,7 +22,7 @@ use elastos_runtime::auth::{
     PrincipalRootProtectorV1, PrincipalRootRecoveryArchiveV1, ProofBinding, RecoveryKitV1,
     DEFAULT_PRINCIPAL_ROOT_CIPHER, PRINCIPAL_ROOT_PROTECTION_SCHEMA, RECOVERY_KIT_SCHEMA,
 };
-use elastos_runtime::capability::{Action, CapabilityToken};
+use elastos_runtime::capability::CapabilityToken;
 use elastos_server::auth::RuntimePrincipalRole;
 use elastos_server::signature_envelope::{verify_envelope, SignaturePolicy};
 use hkdf::Hkdf;
@@ -571,6 +571,7 @@ async fn check_live_plan(
             assert_eq!(ask["agent_id"], agent);
             assert_eq!(ask["session_id"], session);
             assert_eq!(ask["resource"], SUBMIT);
+            assert_eq!(ask["action"], "write");
             break ask["request_id"].as_str().unwrap().to_owned();
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -593,11 +594,9 @@ async fn check_live_plan(
     std::fs::rename(saved, records).unwrap();
     let granted = checked(grant()).await;
     assert_eq!(granted["success"], true);
-    let token = CapabilityToken::from_base64(granted["token"].as_str().unwrap()).unwrap();
-    assert_eq!(token.principal_did(), Some(did));
-    assert_eq!(token.capsule(), session);
-    assert_eq!(token.resource().as_str(), SUBMIT);
-    assert_eq!(token.action(), Action::Write);
+    // The answer holds the grant's id, which says nothing itself. That the
+    // grant is this agent's own shows below: only with it is the plan taken.
+    assert!(CapabilityToken::from_base64(granted["token"].as_str().unwrap()).is_err());
 
     let store = data_dir.join("inspect-actions");
     let mut submissions = 0..PLAN_PROBES;

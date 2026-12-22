@@ -31,7 +31,13 @@ async fn pending_and_once_grant_keep_the_requesting_identity() {
     assert_eq!(to_value(rows).unwrap()["requests"][0]["principal_did"], did);
     let input = Json(serde_json::from_value(input).unwrap());
     let reply = grant_request(State(state.clone()), shell(), input).await;
-    let token = CapabilityToken::from_base64(&reply.unwrap().0.token.unwrap()).unwrap();
+    // The shell gets the grant's id too. Only the Runtime reads what it says.
+    let id = reply.unwrap().0.token.unwrap();
+    assert!(CapabilityToken::from_base64(&id).is_err());
+    let token = state.pending_store.list_requests().await[0]
+        .granted_token()
+        .cloned()
+        .unwrap();
     assert_eq!(token.principal_did(), Some(did));
     let scope = Some("all_sessions_live".into());
     let query = axum::extract::Query(ListCapabilitiesQuery { scope });

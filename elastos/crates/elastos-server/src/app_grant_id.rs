@@ -6,6 +6,9 @@
 //! and only while it runs, as long as the grant itself lasts. To the app it is
 //! an id. The same grant always has the same id, so the app can keep it, hand
 //! it back, and recognise it when the grant is taken away.
+//!
+//! This is the one form at every entry: an app in Home, a program that somebody
+//! runs beside Home, and the shell that gives the grant.
 
 use std::sync::OnceLock;
 
@@ -41,6 +44,7 @@ pub(crate) fn id_for_app(token: &CapabilityToken) -> Result<String, String> {
     open.extend_from_slice(&bytes);
     open.resize(open.len() + IDENTITY_ROOM.saturating_sub(held), 0);
     // The grant's own number is random and belongs to this one grant only.
+    // A signed grant never changes, so one number always seals the same bytes.
     let nonce = &token.id().as_bytes()[..NONCE_BYTES];
     let sealed = seal()
         .encrypt(Nonce::from_slice(nonce), open.as_slice())

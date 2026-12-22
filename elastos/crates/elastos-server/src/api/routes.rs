@@ -9258,7 +9258,12 @@ pub(crate) mod tests {
         )
         .expect("the stored agent is admitted");
         assert!(
-            admission.actor_did().starts_with("did:key:z6Mk"),
+            admission
+                .into_parts()
+                .4
+                .identity()
+                .1
+                .starts_with("did:key:z6Mk"),
             "admission binds the verified agent DID"
         );
 

@@ -500,8 +500,8 @@ pub(in crate::api::gateway) async fn admission_status(
         };
     Json(serde_json::json!({"schema":"elastos.browser.operator-admission/v1","request_id":id,
         "status":if live {"active"} else if record.phase == "active" {"expired"} else {record.phase},
-        "capability":if live {record.token.as_ref().and_then(|t|t.to_base64().ok())} else {None},
-        "inspection_capability":if live {record.inspection_token.as_ref().and_then(|t|t.to_base64().ok())} else {None},
+        "capability":if live {record.token.as_ref().and_then(|t|crate::app_grant_id::id_for_app(t).ok())} else {None},
+        "inspection_capability":if live {record.inspection_token.as_ref().and_then(|t|crate::app_grant_id::id_for_app(t).ok())} else {None},
         "writer_acquired":live,"receipts":record.receipts.values().collect::<Vec<_>>() })).into_response()
 }
 
@@ -826,7 +826,7 @@ pub(in crate::api::gateway) async fn operator_input(
         .get("x-elastos-capability")
         .and_then(|v| v.to_str().ok())
         .filter(|v| v.len() <= 8192)
-        .and_then(|v| CapabilityToken::from_base64(v).ok())
+        .and_then(|v| crate::app_grant_id::grant_behind(v).ok())
     {
         Some(t) => t,
         None => return failure(StatusCode::UNAUTHORIZED, "operator_capability_required"),
@@ -846,7 +846,7 @@ pub(in crate::api::gateway) async fn operator_input(
             || record
                 .token
                 .as_ref()
-                .is_none_or(|t| t.to_base64().ok() != capability.to_base64().ok())
+                .is_none_or(|t| t.id() != capability.id())
         {
             return failure(StatusCode::FORBIDDEN, "operator_admission_inactive");
         }

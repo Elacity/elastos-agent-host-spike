@@ -221,9 +221,14 @@ pub async fn request_capability(
 pub struct RequestStatusOutput {
     /// Status: "pending", "granted", "denied", or "expired"
     pub status: String,
-    /// Capability token (if granted)
+    /// The id of the grant (if granted). It says nothing itself, so what limits
+    /// the grant is beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     /// Reason (if denied)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -261,6 +266,8 @@ pub async fn request_status(
         return Ok(Json(RequestStatusOutput {
             status: "expired".to_string(),
             token: None,
+            max_uses: None,
+            expires_at_ms: None,
             reason: Some("Request timed out".to_string()),
         }));
     }
@@ -269,18 +276,18 @@ pub async fn request_status(
         elastos_runtime::capability::RequestStatus::Pending => Ok(Json(RequestStatusOutput {
             status: "pending".to_string(),
             token: None,
+            max_uses: None,
+            expires_at_ms: None,
             reason: None,
         })),
         elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
             Ok(Json(RequestStatusOutput {
                 status: "granted".to_string(),
-                // A session here is no person's app, so its grant names nobody
-                // and it holds the grant as it is. One that did name somebody
-                // would leave sealed, as an app gets it.
-                token: Some(match token.principal_did() {
-                    None => token.to_base64().unwrap_or_default(),
-                    Some(_) => crate::app_grant_id::id_for_app(token).unwrap_or_default(),
-                }),
+                token: Some(crate::app_grant_id::id_for_app(token).unwrap_or_default()),
+                max_uses: token.constraints().max_uses(),
+                expires_at_ms: token
+                    .expiry()
+                    .map(|expiry| expiry.unix_secs.saturating_mul(1_000)),
                 reason: None,
             }))
         }
@@ -288,12 +295,16 @@ pub async fn request_status(
             Ok(Json(RequestStatusOutput {
                 status: "denied".to_string(),
                 token: None,
+                max_uses: None,
+                expires_at_ms: None,
                 reason: Some(reason.clone()),
             }))
         }
         elastos_runtime::capability::RequestStatus::Expired => Ok(Json(RequestStatusOutput {
             status: "expired".to_string(),
             token: None,
+            max_uses: None,
+            expires_at_ms: None,
             reason: Some("Request timed out".to_string()),
         })),
     }
@@ -449,7 +460,7 @@ pub async fn grant_request(
 
     Ok(Json(GrantRequestOutput {
         success: true,
-        token: Some(token.to_base64().unwrap_or_default()),
+        token: Some(crate::app_grant_id::id_for_app(&token).unwrap_or_default()),
         error: None,
     }))
 }
@@ -573,7 +584,7 @@ async fn guest_still_holds(
 
 /// A granted record whose token could still validate for this record's
 /// session, by the Runtime's read-only rule
-/// (`CapabilityManager::can_still_validate_for_caller`), or that a live guest
+/// (`CapabilityManager::can_still_validate_for_principal`), or that a live guest
 /// still holds. The record's action and resource are not compared with the
 /// token's: a path may mint a token that names a narrower action or resource
 /// than its record, as the Browser operator does. A spent grant still grants

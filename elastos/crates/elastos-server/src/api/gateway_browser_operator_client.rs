@@ -62,7 +62,7 @@ pub(in crate::api::gateway) async fn operator_inspect(
         .get("x-elastos-capability")
         .and_then(|h| h.to_str().ok())
         .filter(|h| h.len() <= 8192)
-        .and_then(|h| CapabilityToken::from_base64(h).ok())
+        .and_then(|h| crate::app_grant_id::grant_behind(h).ok())
     {
         Some(c) => c,
         None => return failure(StatusCode::UNAUTHORIZED, "operator_capability_required"),
@@ -81,7 +81,7 @@ pub(in crate::api::gateway) async fn operator_inspect(
             || record
                 .inspection_token
                 .as_ref()
-                .is_none_or(|t| t.to_base64().ok() != capability.to_base64().ok())
+                .is_none_or(|t| t.id() != capability.id())
         {
             return failure(StatusCode::FORBIDDEN, "operator_inspection_not_granted");
         }

@@ -2478,7 +2478,7 @@ fn admitted_agent_actor_did_matches_and_signs() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(admitted.actor_did(), agent_did);
+    assert_eq!(admitted.into_parts().4.identity().1, agent_did);
     let stored = stored_created(&home, &created.agent_id);
     let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
     let verified_did: String =

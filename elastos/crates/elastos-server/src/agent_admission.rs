@@ -108,11 +108,6 @@ impl AdmissionContext {
         &self.actor
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn actor_did(&self) -> &str {
-        &self.actor_did
-    }
-
     pub(crate) fn bundle_cid(&self) -> &str {
         &self.bundle_cid
     }

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use sha2::{Digest, Sha256};
 
-use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
+use elastos_runtime::capability::{Action, CapabilityManager, ResourceId};
 use elastos_runtime::namespace::{ContentId, NamespaceEntry, NamespaceStore};
 use elastos_runtime::session::Session;
 
@@ -69,7 +69,7 @@ async fn enforce_capability(
             )
         })?;
 
-    let token = CapabilityToken::from_base64(token_b64).map_err(|e| {
+    let token = crate::app_grant_id::grant_behind(token_b64).map_err(|e| {
         (
             StatusCode::FORBIDDEN,
             format!("invalid capability token: {}", e),
@@ -686,12 +686,20 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            token.to_base64().unwrap().parse().unwrap(),
+            crate::app_grant_id::id_for_app(&token)
+                .unwrap()
+                .parse()
+                .unwrap(),
         );
 
         let result =
             enforce_capability(&state, &session, &headers, "photos/test.jpg", Action::Read).await;
         assert!(result.is_ok(), "valid token should pass: {:?}", result);
+        let bare = token.to_base64().unwrap().parse().unwrap();
+        headers.insert("X-Capability-Token", bare);
+        let result =
+            enforce_capability(&state, &session, &headers, "photos/test.jpg", Action::Read).await;
+        assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -712,7 +720,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            token.to_base64().unwrap().parse().unwrap(),
+            crate::app_grant_id::id_for_app(&token)
+                .unwrap()
+                .parse()
+                .unwrap(),
         );
 
         let result =

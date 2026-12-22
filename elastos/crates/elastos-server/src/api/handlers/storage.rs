@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use elastos_common::localhost::{parse_localhost_uri, rooted_localhost_uri};
-use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
+use elastos_runtime::capability::{Action, CapabilityManager, ResourceId};
 use elastos_runtime::primitives::audit::AuditLog;
 use elastos_runtime::provider::{
     EntryType as ProviderEntryType, ProviderError, ProviderRegistry, ResourceAction,
@@ -479,7 +479,7 @@ async fn enforce_capability(
             StorageApiError::PermissionDenied("missing X-Capability-Token header".into())
         })?;
 
-    let token = CapabilityToken::from_base64(token_b64)
+    let token = crate::app_grant_id::grant_behind(token_b64)
         .map_err(|e| StorageApiError::PermissionDenied(format!("invalid token: {}", e)))?;
 
     let resource = ResourceId::new(canonical_local_uri(path)?);
@@ -1020,7 +1020,7 @@ mod tests {
             TokenConstraints::default(),
             None,
         );
-        let token_b64 = token.to_base64().unwrap();
+        let token_b64 = crate::app_grant_id::id_for_app(&token).unwrap();
 
         let state = make_state(Some(cap_mgr));
         let mut headers = HeaderMap::new();
@@ -1035,6 +1035,11 @@ mod tests {
         )
         .await;
         assert!(result.is_ok(), "Valid token should be accepted");
+        let bare = token.to_base64().unwrap().parse().unwrap();
+        headers.insert("X-Capability-Token", bare);
+        let path = "MyWebSite/Pictures/a.jpg";
+        let result = enforce_capability(&state, &session, &headers, path, Action::Read).await;
+        assert!(matches!(result, Err(StorageApiError::PermissionDenied(_))));
     }
 
     #[tokio::test]
@@ -1050,7 +1055,7 @@ mod tests {
             TokenConstraints::default(),
             None,
         );
-        let token_b64 = token.to_base64().unwrap();
+        let token_b64 = crate::app_grant_id::id_for_app(&token).unwrap();
 
         let state = make_state(Some(cap_mgr));
         let mut headers = HeaderMap::new();
@@ -1080,7 +1085,7 @@ mod tests {
             TokenConstraints::default(),
             None,
         );
-        let token_b64 = token.to_base64().unwrap();
+        let token_b64 = crate::app_grant_id::id_for_app(&token).unwrap();
 
         let state = make_state(Some(cap_mgr));
         let mut headers = HeaderMap::new();
@@ -1494,7 +1499,10 @@ mod tests {
         let mut granted = HeaderMap::new();
         granted.insert(
             "X-Capability-Token",
-            token.to_base64().unwrap().parse().unwrap(),
+            crate::app_grant_id::id_for_app(&token)
+                .unwrap()
+                .parse()
+                .unwrap(),
         );
         let (status, body) = refusal_body(
             read_file(
@@ -1629,7 +1637,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            token.to_base64().unwrap().parse().unwrap(),
+            crate::app_grant_id::id_for_app(&token)
+                .unwrap()
+                .parse()
+                .unwrap(),
         );
         headers
     }
