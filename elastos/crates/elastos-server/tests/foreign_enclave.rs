@@ -883,9 +883,9 @@ fn installed_home(end: End) -> anyhow::Result<()> {
             "provider_runtime":{"role":"provider","substrate":"native",
                 "runtime_abi":"elastos.provider-stdio/v1","execution":"native-provider","provides":scheme}})
     };
-    app_worker::install_binary(&data);
+    let worker = app_worker::install_binary(&data);
     let components = json!({"external":{
-        (app_worker::WORKER):app_worker::row(),
+        (app_worker::WORKER):worker,
         "localhost-provider":provider("localhost-provider","localhost://*"),
         "did-provider":provider("did-provider","localhost://did/*"),
         "guest-notes":{"install_path":"capsules/guest-notes","platforms":{}}},

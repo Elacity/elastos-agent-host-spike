@@ -32,17 +32,13 @@ pub fn worker_binary() -> &'static [u8] {
     })
 }
 
-/// Puts the worker where setup puts it in the Home at `data`.
-pub fn install_binary(data: &Path) {
+/// Puts the worker where setup puts it in the Home at `data`. Returns its row in
+/// the Home's list of components.
+pub fn install_binary(data: &Path) -> serde_json::Value {
     let worker = data.join("bin").join(WORKER);
     fs::create_dir_all(worker.parent().unwrap()).unwrap();
     fs::write(&worker, worker_binary()).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-/// The worker's row in a Home's list of components.
-#[allow(dead_code)]
-pub fn row() -> serde_json::Value {
     use sha2::{Digest, Sha256};
     let checksum = format!("sha256:{:x}", Sha256::digest(worker_binary()));
     let path = format!("bin/{WORKER}");
