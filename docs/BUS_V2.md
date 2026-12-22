@@ -60,7 +60,14 @@ The table uses the full interface ID for the separate `elastos:messaging@0.1.0`
 package. Its `types` interface supplies data only. The contract lets apps send
 WebSpace references to a person and await inbox events. The `received` event
 contains the message ID, sender, body and list of WebSpace references, in that
-order. Runtime owns device selection. Host dispatch is pending.
+order. Runtime owns device selection.
+
+The Runtime names the sender: the person the app was launched for. It sends only
+to an accepted contact, at the one device that contact's signed Profile
+authorizes, and the receiving Home applies the same rule to the sender. Anything
+else is `rejected`. A Home queues up to 64 messages per person in memory, and one
+of that person's apps holding a `next_event` grant takes each one; a restart
+drops what no app has taken. `delivered` and `read` events are not sent yet.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch
@@ -95,6 +102,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
 | wit | carrier | Messaging service for a person | elastos:messaging/inbox@0.1.0 | - | send next-event |
+| mapped | carrier | Messaging service for a person; the Runtime names the sender and picks the verified device | messaging | Message | send next_event |
 | mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |
 | mapped | internal | Local Assistant bridge saves the caller's workspace. The generic provider builder refuses this operation. | assistant | Write | put |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |

@@ -3146,6 +3146,22 @@ async fn dispatch_admitted_effect(
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
+    // App messages go out as the person this app runs for. The body cannot
+    // name a sender.
+    if dispatch.scheme == "messaging" {
+        let result = crate::collaboration_direct_messages::app_inbox::invoke_for_app(
+            &bridge_ctx.provider_registry,
+            bridge_ctx.principal_id.as_deref(),
+            &dispatch.operation,
+            &dispatch.request,
+            || instance_has_ended(bridge_ctx),
+        )
+        .await;
+        let outcome = invoke_outcome(&result);
+        let response = serde_json::json!({"type": "resource_result", "result": result});
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
     if let Some(response) = protected_principal_root_resource_response(
         bridge_ctx,
         &dispatch.operation,
