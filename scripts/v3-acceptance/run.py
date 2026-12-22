@@ -39,7 +39,9 @@ NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "NOT CONNECTED": "the installed program does not offer this yet, or no full test exists",
            "NO RESULT": "the test could not find out, for example on a busy machine; run it again"}
 TIME_LIMIT = int(os.environ.get("V3_PATH_SECONDS", 3600))
-# The 12 paths of the wiring map and the checks each one proves.
+# The 12 paths of the wiring map, path 13 for CC-3, and the checks each one proves. Two v3 checks of the core have
+# no path here, because they are measured elsewhere: SEC-CON-1 (the local AI engine in its box) and PERF-1 (speed
+# and size). The app rewrites (APP-1 to APP-4), the whole journeys (E2E-1 to E2E-5) and the demo have none either.
 PATHS = {
     1: ("First start and Home startup", ["CORE-2", "SEC-CON-2"]),
     2: ("App install and admission", ["CORE-1", "BUS-1", "NS-1", "KIT-2"]),
@@ -53,6 +55,7 @@ PATHS = {
     10: ("Signed updates and rollback", ["UPG-1"]),
     11: ("Developer tools", ["CC-1", "CC-2", "KIT-1"]),
     12: ("Security audit records", ["SEC-AUD"]),
+    13: ("Install an app from another Home", ["CC-3"]),
 }
 
 

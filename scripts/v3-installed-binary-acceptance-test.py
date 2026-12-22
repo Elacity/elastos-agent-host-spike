@@ -90,7 +90,7 @@ class TableTest(unittest.TestCase):
     def test_every_check_has_a_row_and_nothing_passes_without_a_test(self):
         done, rows, result = self.table({})
         self.assertEqual(done.returncode, 0)
-        self.assertEqual(len({row["path"] for row in rows.values()}), 12)
+        self.assertEqual(len({row["path"] for row in rows.values()}), 13)
         self.assertEqual({(row["state"], row["ran"], row["test"]) for row in rows.values()},
                          {("NOT CONNECTED", False, "none")})
         self.assertEqual(result["passed"], [])
@@ -368,7 +368,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-x86_64", linux, {}))
         self.assertEqual([rows[check] for check in checks],
                          ["PASS", "FAIL", "NO RESULT", "NO RESULT", "NO RESULT", "NOT CONNECTED"])
-        self.assertIn("0 of 20 checks are closed. 1 pass on macOS and on Linux", done.stdout)
+        self.assertIn("0 of 21 checks are closed. 1 pass on macOS and on Linux", done.stdout)
         one = {"CC-4": "PASS"}
         self.assertEqual(self.combine(("Darwin-arm64", one, {}))[1]["CC-4"], "NO RESULT")
         self.assertEqual(self.combine(("Darwin-arm64", one, {}), ("Linux-x86_64", one, {}),
@@ -415,12 +415,12 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                                    *map(str, paths)], capture_output=True, text=True)
         done = both()
         self.assertRegex(done.stdout, r"CC-4 +closed +PASS +PASS", done.stderr)
-        self.assertIn("1 of 20 checks are closed", done.stdout)
+        self.assertIn("1 of 21 checks are closed", done.stdout)
         # A test that is not the one in the commit, and a main that nobody can find, close nothing.
         for changed in (both(test_sha256="a" * 64), both(test_file="scripts/v3-acceptance/path-04-other.py"),
                         both(main="no-such-branch")):
             self.assertRegex(changed.stdout, r"CC-4 +passes on both +PASS +PASS", changed.stderr)
-            self.assertIn("0 of 20 checks are closed. 1 pass on macOS and on Linux", changed.stdout)
+            self.assertIn("0 of 21 checks are closed. 1 pass on macOS and on Linux", changed.stdout)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
         test.write_text(RAN + 'proven("better")\n')
@@ -484,11 +484,11 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertFalse(rows["CORE-1"]["ran"])
 
     def test_the_path_files_are_all_there(self):
-        """The owners of paths 1, 8 and 9 bring those files with their own change. No other file may be missing."""
+        """The owners of paths 1, 8, 9 and 13 bring those files with their own change. No other file may be missing."""
         numbers = [path.name[:7] for path in SOURCE.glob("path-*.py")]
         self.assertEqual(len(numbers), len(set(numbers)), "a path file is there twice")
-        self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09"},
-                         {f"path-{number:02d}" for number in range(1, 13)})
+        self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09", "path-13"},
+                         {f"path-{number:02d}" for number in range(1, 14)})
 
 
 if __name__ == "__main__":
