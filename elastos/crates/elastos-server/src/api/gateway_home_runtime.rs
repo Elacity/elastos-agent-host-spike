@@ -123,6 +123,20 @@ pub(super) async fn home_launch(
         None
     };
 
+    // An app that runs in the app Runtime needs the running program checked
+    // first, every byte of it. That goes on beside the reading of the list and
+    // the package check. The manifest here decides only whether to begin early.
+    let early = crate::api::capsule_inventory::load_capsule_manifest(
+        &state.data_dir.join("capsules").join(target),
+        target,
+    )
+    .is_some_and(|manifest| {
+        crate::api::browser_capsules::is_typed_frame_contract(
+            manifest.runtime_abi.as_ref(),
+            manifest.bus_contract.as_deref(),
+        )
+    })
+    .then(|| crate::binaries::EarlyAdmission::begin(&state.data_dir));
     let read_target = || {
         let data = state.data_dir.clone();
         let target = target.to_string();
@@ -236,13 +250,14 @@ pub(super) async fn home_launch(
     let launch = if local_frame {
         // Runtime checks the walked component's signature, requirements and
         // install CID. Its refusal is a failed launch with an empty route.
-        launch_runtime_home_target(&state.data_dir, target, &context, input, true).await
+        launch_runtime_home_target(&state.data_dir, target, &context, input, true, early).await
     } else {
         launch_runtime_backed_home_target(
             &state.data_dir,
             target_summary.target.as_str(),
             &context,
             input,
+            early,
         )
         .await
         .map_err(home_package_error)?
@@ -704,6 +719,7 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
     target: &str,
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
+    early: Option<crate::binaries::EarlyAdmission>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         if err.is::<crate::setup::CapsuleAdmissionRefused>() {
@@ -715,7 +731,7 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
             detail: Some(format!("{err:#}")),
         }));
     }
-    Ok(launch_runtime_home_target(data_dir, target, context, input, false).await)
+    Ok(launch_runtime_home_target(data_dir, target, context, input, false, early).await)
 }
 
 async fn launch_runtime_home_target<'a>(
@@ -724,6 +740,7 @@ async fn launch_runtime_home_target<'a>(
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
     local_frame: bool,
+    early: Option<crate::binaries::EarlyAdmission>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     let Some(capsule_dir) = resolve_capsule_dir(data_dir, target) else {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -780,7 +797,7 @@ async fn launch_runtime_home_target<'a>(
             }
         };
 
-    if let Err(err) = crate::runtime_control::ensure_runtime_for_home(data_dir).await {
+    if let Err(err) = crate::runtime_control::ensure_runtime_for_home_after(data_dir, early).await {
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".to_string(),
             capsule_id: None,
@@ -2999,9 +3016,10 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .unwrap();
         assert!(manifest.has_pinned_requirements());
-        let refusal = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
-            .await
-            .expect_err("Home must check the pinned dependency before starting Runtime");
+        let refusal =
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None, None)
+                .await
+                .expect_err("Home must check the pinned dependency before starting Runtime");
         assert!(refusal.is::<crate::setup::CapsuleAdmissionRefused>());
         let reason = format!("{refusal:#}");
         assert!(
@@ -3111,7 +3129,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None, None)
             .await
             .unwrap()
             .unwrap();

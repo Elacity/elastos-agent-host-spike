@@ -246,6 +246,8 @@ async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
     // The other one was not touched.
     let (status, _) = launch_from_home(&app, &token, "second-note").await;
     assert_eq!(status, StatusCode::OK);
+    // A page in a window needs no app Runtime, so nothing was checked for it.
+    assert!(crate::binaries::early_steps::of(dir.path()).is_empty());
 }
 
 /// A local component frame is not in the signed release. Its launch passes on
@@ -279,6 +281,10 @@ async fn only_a_local_component_frame_passes_a_refused_package_check() {
     assert_eq!(passed["attach_kind"], "component");
     assert_eq!(passed["launch_status"], "launched", "{passed}");
     assert_eq!(passed["opening"], "wasm-documents-instance");
+    // Its check of the running program began early, and its result was used.
+    // The refused launch began one as well and never came to use it.
+    let steps = crate::binaries::early_steps::of(&data);
+    assert_eq!(steps, ["begun", "begun", "used"]);
     assert_eq!(launch_lists_made(&data) - before, 1);
 }
 

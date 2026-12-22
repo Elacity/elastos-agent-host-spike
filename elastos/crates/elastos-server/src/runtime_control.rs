@@ -1237,6 +1237,7 @@ pub async fn ensure_runtime_for_chat(data_dir: &Path) -> anyhow::Result<RuntimeC
         RUNTIME_KIND_MANAGED_CHAT,
         managed_chat_allow_resources(),
         "chat",
+        None,
     )
     .await
 }
@@ -1263,11 +1264,20 @@ async fn reuse_home_runtime_for_chat(data_dir: &Path) -> Option<RuntimeCoords> {
 /// this is a managed one-terminal bootstrap that hides runtime plumbing from
 /// the user-facing home surface.
 pub async fn ensure_runtime_for_home(data_dir: &Path) -> anyhow::Result<RuntimeCoords> {
+    ensure_runtime_for_home_after(data_dir, None).await
+}
+
+/// `early` is the check of the running program, when the caller has begun it.
+pub(crate) async fn ensure_runtime_for_home_after(
+    data_dir: &Path,
+    early: Option<crate::binaries::EarlyAdmission>,
+) -> anyhow::Result<RuntimeCoords> {
     ensure_managed_runtime(
         data_dir,
         RUNTIME_KIND_MANAGED_HOME,
         managed_home_allow_resources(),
         "home",
+        early,
     )
     .await
 }
@@ -1330,8 +1340,13 @@ async fn ensure_managed_runtime(
     runtime_kind: &str,
     allow_resources: &[&str],
     surface_name: &str,
+    early: Option<crate::binaries::EarlyAdmission>,
 ) -> anyhow::Result<RuntimeCoords> {
-    let admitted = crate::binaries::checked_running_runtime(data_dir)?;
+    // Nothing below runs before the running program has passed its check.
+    let admitted = match early {
+        Some(early) => early.finish(data_dir).await?,
+        None => crate::binaries::checked_running_runtime(data_dir)?,
+    };
     // Reuse keeps this digest. Holding waits until a spawn.
     let signed_sha = admitted.signed_checksum().ok().map(|checksum| {
         checksum
@@ -1644,11 +1659,15 @@ async fn ensure_managed_runtime(
 
 #[cfg(windows)]
 async fn ensure_managed_runtime(
-    _data_dir: &Path,
+    data_dir: &Path,
     _runtime_kind: &str,
     _allow_resources: &[&str],
     _surface_name: &str,
+    early: Option<crate::binaries::EarlyAdmission>,
 ) -> anyhow::Result<RuntimeCoords> {
+    if let Some(early) = early {
+        early.finish(data_dir).await?;
+    }
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "managed Runtime process ownership is unsupported on Windows",
@@ -1660,7 +1679,7 @@ async fn ensure_managed_runtime(
 #[tokio::test]
 async fn windows_refuses_managed_runtime_before_start() {
     let temp = tempfile::tempdir().unwrap();
-    let error = ensure_managed_runtime(temp.path(), "test", &[], "test")
+    let error = ensure_managed_runtime(temp.path(), "test", &[], "test", None)
         .await
         .err()
         .unwrap();
@@ -1781,7 +1800,8 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             std::fs::write(&partial, serde_json::to_vec(&coords).unwrap()).unwrap();
             std::fs::rename(partial, path).unwrap();
         });
-        let found = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home").await;
+        let found =
+            ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home", None).await;
         written.abort();
         match (its_own, changed) {
             (_, false) => assert_eq!(found.unwrap().pid, pid),
@@ -1800,7 +1820,8 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
                 );
                 // Asked again, Home finds the same coordinates at once.
                 assert!(coords_path.exists());
-                let again = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home");
+                let again =
+                    ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home", None);
                 let error = again.await.expect_err("an outdated Runtime was reused");
                 assert!(
                     error.to_string().contains(&format!("`kill {pid}`")),
@@ -1817,6 +1838,71 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             child.wait().unwrap();
         }
     }
+}
+
+/// The launch's other work ends first, and a Runtime is there that answers.
+/// Home still waits for the check of its own program, and then refuses,
+/// because that program is not the one its release was signed for.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_changed_program_is_refused_although_everything_else_is_ready() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Signed for another program than the one that runs here.
+    let fixture = crate::installed_release::tests::Fixture::new();
+    let data = fixture.data.clone();
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let server = axum::Router::new().fallback(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { axum::Json(serde_json::json!({"version": env!("ELASTOS_VERSION"), "token": "t"})) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coords_path = home_runtime_coord_path(&data);
+    let coords = serde_json::json!({
+        "api_url": format!("http://{}", listener.local_addr().unwrap()),
+        "attach_secret": "secret",
+        "pid": std::process::id(),
+        "runtime_kind": RUNTIME_KIND_MANAGED_HOME,
+    });
+    std::fs::write(&coords_path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    assert!(
+        read_runtime_coords(&coords_path).await.is_some(),
+        "it answers"
+    );
+    asked.store(0, Ordering::SeqCst);
+
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let early = crate::binaries::EarlyAdmission::begin_with(&data, move |home| {
+        wait.recv().unwrap();
+        crate::binaries::checked_running_runtime(home)
+    });
+    let home = data.clone();
+    let launch =
+        tokio::spawn(async move { ensure_runtime_for_home_after(&home, Some(early)).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!launch.is_finished(), "Home went on without the result");
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the Runtime was asked");
+    assert!(!data.join("identity").exists());
+    go.send(()).unwrap();
+    let error = launch
+        .await
+        .unwrap()
+        .expect_err("a changed program was used");
+    assert!(
+        format!("{error:#}").contains("running binary is not the installed release"),
+        "{error:#}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert!(!data.join("managed-runtime-start.lock").exists());
+    server.abort();
+
+    // A result for one Home is none for another.
+    let other = tempfile::tempdir().unwrap();
+    let early = crate::binaries::EarlyAdmission::begin(&data);
+    let error = ensure_runtime_for_home_after(other.path(), Some(early)).await;
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(error.contains("checked for another Home"), "{error}");
 }
 
 #[cfg(all(test, unix))]
@@ -1868,6 +1954,7 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
         "managed-home",
         &["localhost://Users/*"],
         "home",
+        None,
     )
     .await
     .unwrap_err();
@@ -1978,6 +2065,7 @@ async fn reuse_makes_no_private_copy() {
         RUNTIME_KIND_MANAGED_HOME,
         managed_home_allow_resources(),
         "home",
+        None,
     )
     .await;
     drop(readonly);
