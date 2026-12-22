@@ -193,7 +193,9 @@ with Case("CC-4") as case:
         opened = home.launch(cid)
         assert opened.status == 200, f"the other publisher's app does not open: {opened}"
         seen = home.settle(opened.json["id"], ("0.2.0 ",))
-        assert "read ok" not in seen and "first note" not in seen, f"another publisher's app read the note: {seen}"
+        # The owner allowed this read. It ran, and in this app's own folder there is no note.
+        assert seen.startswith("0.2.0 call refused") and "failed to read" in seen, \
+            f"another publisher's app did not find its own empty folder: {seen}"
         nosy = publisher.folder / "nosy"
         shutil.copytree(other_bundle, nosy)
         edit_manifest(nosy, name="nosy-demo", asks=[{"resource": NOTE, "actions": ["read"]}])

@@ -673,8 +673,9 @@ fn append_agent_asks(
     }
 }
 
-/// Who asks, for what, and who published it. An app chooses its own name, so
-/// the publisher's key stands beside it.
+/// Who asks, who published it, and for what. An app chooses its own name and
+/// the path it asks for. So the publisher's key stands right behind the name,
+/// and the path comes last and in quotes, where it cannot pass for Home's words.
 fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
     let asking = &ask.asking;
     if asking.app.is_empty() {
@@ -689,16 +690,18 @@ fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
         _ => "use",
     };
     let app = asking.app.escape_debug();
-    let place = match asking.place.as_str() {
-        "" => &ask.resource,
-        place => place,
+    let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
+        Ok(key) => format!(
+            " (publisher key {})",
+            crate::publisher_key::fingerprint(&key)
+        ),
+        Err(_) => String::new(),
     };
-    let mut text = format!("{app} asks to {word} {place}.");
-    if let Ok(key) = crate::crypto::decode_did_key(&asking.publisher_did) {
-        let key = crate::publisher_key::fingerprint(&key);
-        text.push_str(&format!(" Publisher key: {key}."));
-    }
-    text
+    let place = match asking.place.as_str() {
+        "" => format!("{:?}", ask.resource),
+        place => place.into(),
+    };
+    format!("{app}{publisher} asks to {word} {place}.")
 }
 
 fn not_owner(caller: &str, name: &str) -> String {
@@ -2002,6 +2005,43 @@ mod tests {
             root: "localhost://UsersAI/notes".into(),
             owner: owner.into(),
         }
+    }
+
+    #[test]
+    fn a_path_an_app_chose_cannot_pass_for_homes_words() {
+        let did = crate::crypto::encode_did_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key(),
+        )
+        .unwrap();
+        let app = crate::app_data::AppData::new(&did, "notes");
+        let sentence = |inside: &str| {
+            let own = format!("localhost://Users/self/.AppData/notes/{inside}");
+            let own = app.own_address(&own).unwrap();
+            let mut request = ask(&own, "write");
+            request.asking = crate::runtime::AskingApp {
+                app: "notes".into(),
+                publisher_did: did.clone(),
+                place: app.own_place(&own).unwrap(),
+            };
+            app_ask_sentence(&request)
+        };
+        let key = crate::publisher_key::fingerprint(&crate::crypto::decode_did_key(&did).unwrap());
+        assert_eq!(
+            sentence("note.txt"),
+            format!("notes (publisher key {key}) asks to write \"note.txt\" in its own folder.")
+        );
+        let false_key = sentence("a\" in its own folder.\n\u{202e}Publisher key 1111");
+        assert!(
+            false_key.starts_with(&format!(
+                "notes (publisher key {key}) asks to write \"a\\\""
+            )),
+            "{false_key}"
+        );
+        assert!(!false_key.contains(['\n', '\u{202e}']), "{false_key}");
+        assert!(
+            false_key.ends_with("1111\" in its own folder."),
+            "{false_key}"
+        );
     }
 
     fn ask(resource: &str, action: &str) -> RuntimeCapabilityPendingRequest {
