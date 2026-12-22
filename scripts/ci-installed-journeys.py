@@ -193,6 +193,27 @@ def redact(text, roots=()):
     return text
 
 
+# Repair control answers name only these reasons. Paths and process details stay private.
+REPAIR_CONTROL_REASONS = {
+    "repair journey engine deadline": "no_engine",
+    "repair journey engine changed": "engine_changed",
+    "repair journey native process changed during pidfd binding": "engine_changed",
+    "repair journey native artifact binding differs": "wrong_file",
+    "repair journey native process ownership differs": "wrong_owner",
+    "repair journey engine parent differs": "wrong_owner",
+    "repair journey model-provider parent differs": "wrong_owner",
+    "repair journey Stop closure deadline": "engine_open",
+}
+
+
+def repair_control_reason(error):
+    if isinstance(error, RuntimeError):
+        return REPAIR_CONTROL_REASONS.get(str(error), "control_failed")
+    if isinstance(error, (FileNotFoundError, ProcessLookupError)):
+        return "engine_changed"
+    return "control_failed"
+
+
 def observer_failure(phase, error, roots=(), limit=480):
     """Public cause of a repair control failure. The harness writes these
     messages and no observer reads the private Runtime log; the text is still
@@ -1456,7 +1477,10 @@ class RepairRuntime:
         return {"pid": row["pid"], "start_ticks": row["start_ticks"], "exe_sha256": digest(Path(row["executable"]))}
 
     def engine_running(self):
+        # Retry a vanished or reused process inside this same 20 s budget.
+        # The journey reader waits 25 s, so this inner deadline stays shorter.
         deadline = time.monotonic() + 20
+        changed = False
         while time.monotonic() < deadline and not self.stop.is_set():
             rows = owned_processes(process_rows(), self.pid, self.data)
             if any(row["role"] == "guard" for row in rows.values()):
@@ -1473,36 +1497,69 @@ class RepairRuntime:
                     raise RuntimeError("repair journey engine parent differs")
                 if len(providers) != 1 or rows[providers[0]]["ppid"] != self.pid:
                     raise RuntimeError("repair journey model-provider parent differs")
-                native, fds = [], {}
+                native, fds, gone = [], {}, False
                 try:
                     for member, role in ((pid, "llama_server"), (providers[0], "model_provider")):
-                        row = linux_process_identity(member)
+                        try:
+                            row = linux_process_identity(member)
+                        except (FileNotFoundError, ProcessLookupError):
+                            gone = True
+                            break
                         if row["uid"] != os.getuid() or row["parent"] != self.pid:
                             raise RuntimeError("repair journey native process ownership differs")
                         if member == pid:
-                            fds[member] = os.pidfd_open(member, 0)
-                            if pidfd_exited(fds[member]) or not same_process(row, linux_process_identity(member)):
-                                raise RuntimeError("repair journey native process changed during pidfd binding")
+                            try:
+                                fds[member] = os.pidfd_open(member, 0)
+                                exited = pidfd_exited(fds[member])
+                                bound = linux_process_identity(member)
+                            except (FileNotFoundError, ProcessLookupError):
+                                gone = True
+                                break
+                            except OSError as error:
+                                if error.errno not in (errno.ENOENT, errno.ESRCH):
+                                    raise
+                                gone = True
+                                break
+                            if exited or not same_process(row, bound):
+                                gone = True
+                                break
                             path, expected = installed_engine_artifact(self.data)
                         else:
                             path = (self.data / "bin/model-provider").resolve()
                             expected = self.provider_sha
-                        if (row["executable"] != str(path) or not is_installed_native(path, self.data)
-                                or digest(path) != expected):
+                        try:
+                            matched = (row["executable"] == str(path) and is_installed_native(path, self.data)
+                                       and digest(path) == expected)
+                        except FileNotFoundError:
                             raise RuntimeError("repair journey native artifact binding differs")
-                        latest = linux_process_identity(member)
-                        if not same_process(row, latest) or latest["parent"] != self.pid:
+                        if not matched:
+                            raise RuntimeError("repair journey native artifact binding differs")
+                        try:
+                            latest = linux_process_identity(member)
+                        except (FileNotFoundError, ProcessLookupError):
+                            gone = True
+                            break
+                        if not same_process(row, latest):
+                            gone = True
+                            break
+                        if latest["parent"] != self.pid:
                             raise RuntimeError("repair journey native process ownership differs")
                         native.append({"role": role, "pid": member, "start_ticks": row["start_ticks"], "exe_sha256": expected})
                 except BaseException:
                     for fd in fds.values():
                         os.close(fd)
                     raise
+                if gone:
+                    for fd in fds.values():
+                        os.close(fd)
+                    changed = True
+                    time.sleep(.05)
+                    continue
                 self.engine_fds = fds
                 self.record["native_processes"] = native
                 return {"engine_pid": pid, "engine_start_ticks": native[0]["start_ticks"], "runtime_owned_engine": True}
             time.sleep(.05)
-        raise RuntimeError("repair journey engine deadline")
+        raise RuntimeError("repair journey engine changed" if changed else "repair journey engine deadline")
 
     def engine_stopped(self):
         deadline = time.monotonic() + 20
@@ -1584,7 +1641,8 @@ class RepairRuntime:
             self.failure = observer_failure(phase, error, (self.home, self.data))
             self.record["control_failure"] = self.failure
             self.error = "installed_model_repair_control_failed"
-            private_json(self.control / "response.json", {"id": previous + 1, "status": "failed"})
+            private_json(self.control / "response.json",
+                         {"id": previous + 1, "status": "failed", "reason": repair_control_reason(error)})
 
     def finish(self):
         self.stop.set()
