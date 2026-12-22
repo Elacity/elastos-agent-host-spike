@@ -84,46 +84,101 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build again over an earlier build of the same app. The old bundle moves
-/// aside first and comes back when the new build fails.
-fn run_replacing(options: BuildOptions) -> anyhow::Result<()> {
-    let dir = options.dir.canonicalize()?;
-    let out = match &options.out {
-        Some(out) => out.clone(),
-        None => dir.join("dist/bundle"),
-    };
-    if !out.try_exists()? {
-        return run_with_options(options);
+/// Whether `out` holds an earlier build of this app that `--replace` may take
+/// away. Every file in it must be one that `capsule build` or `capsule sign`
+/// writes, so a folder that also holds something else is left alone.
+fn is_earlier_build(out: &Path, name: &str) -> anyhow::Result<bool> {
+    if !is_symlink(out)? && !out.try_exists()? {
+        return Ok(false);
     }
-    let name = checked_entry(&dir)?.0.name;
+    let refuse = |why: String| {
+        anyhow::anyhow!(
+            "{} is not an earlier build of '{name}', so --replace leaves it as it is: {why}",
+            out.display()
+        )
+    };
     let earlier = elastos_common::capsule_manifest_file::read(&out.join("capsule.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<CapsuleManifest>(&bytes).ok());
-    anyhow::ensure!(
-        !is_symlink(&out)? && earlier.is_some_and(|earlier| earlier.name == name),
-        "{} is not an earlier build of '{name}', so --replace leaves it as it is",
-        out.display()
-    );
-    let out = out.canonicalize()?;
-    let parent = out
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing bundle parent"))?;
-    let aside = tempfile::tempdir_in(parent)?;
-    let kept = aside.path().join("bundle");
-    std::fs::rename(&out, &kept)?;
-    let built = run_with_options(options);
-    if built.is_err() {
-        std::fs::rename(&kept, &out)?;
+        .and_then(|bytes| serde_json::from_slice::<CapsuleManifest>(&bytes).ok())
+        .filter(|earlier| earlier.name == name)
+        .ok_or_else(|| refuse("it has no capsule.json of this app".into()))?;
+    let walked =
+        elastos_server::stage_cmd::staged_bundle(out).map_err(|error| refuse(error.to_string()))?;
+    if walked.entry(&earlier.entrypoint).is_none() {
+        return Err(refuse(format!("it has no built {}", earlier.entrypoint)));
     }
-    built
+    let icons = earlier.icon.as_deref().map(str::trim);
+    for entry in walked.entries() {
+        let path = entry.path.as_str();
+        let icon = icons
+            .and_then(|icons| path.strip_prefix(icons))
+            .is_some_and(|leaf| {
+                [
+                    "/icon-32.png",
+                    "/icon-64.png",
+                    "/icon-128.png",
+                    "/icon-256.png",
+                ]
+                .contains(&leaf)
+            });
+        let part = path
+            .strip_prefix("modules/")
+            .is_some_and(|leaf| !leaf.contains('/') && leaf.ends_with(".wasm"));
+        let built = matches!(path, "capsule.json" | "record.json") || path == earlier.entrypoint;
+        if !built && !icon && !part {
+            return Err(refuse(format!("a build does not write {path}")));
+        }
+    }
+    Ok(true)
 }
 
-pub fn run_with_options(mut options: BuildOptions) -> anyhow::Result<()> {
+/// Put the finished bundle in place. An earlier build moves aside only now, and
+/// it stays on disk until the new one has its name.
+fn publish(staging: tempfile::TempDir, dest: &Path, earlier: Option<&str>) -> anyhow::Result<()> {
+    if !matches!(earlier, Some(name) if is_earlier_build(dest, name)?) {
+        std::fs::rename(staging.path(), dest)?;
+        let _ = staging.keep();
+        return Ok(());
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing bundle parent"))?;
+    let aside = tempfile::Builder::new()
+        .prefix(".earlier-build-")
+        .tempdir_in(parent)?;
+    std::fs::rename(dest, aside.path().join("bundle"))?;
+    match std::fs::rename(staging.path(), dest) {
+        Ok(()) => {
+            let _ = staging.keep();
+            Ok(())
+        }
+        Err(error) => Err(put_back(&staging.keep(), aside, dest, error)),
+    }
+}
+
+/// Give the earlier build its name again. Both builds stay on disk, and the
+/// message says where.
+fn put_back(
+    new: &Path,
+    aside: tempfile::TempDir,
+    dest: &Path,
+    error: std::io::Error,
+) -> anyhow::Error {
+    let earlier = match std::fs::rename(aside.path().join("bundle"), dest) {
+        Ok(()) => dest.to_owned(),
+        Err(_) => aside.keep().join("bundle"),
+    };
+    anyhow::anyhow!(
+        "cannot put the new build at {}: {error}. The earlier build is at {}, the new one at {}",
+        dest.display(),
+        earlier.display(),
+        new.display()
+    )
+}
+
+pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     if options.inline_key.is_some() {
         anyhow::bail!("pass the signing key in a file with --sign-key-file");
-    }
-    if std::mem::take(&mut options.replace) {
-        return run_replacing(options);
     }
     let image = if options.hermetic {
         let image = hermetic::builder_image(options.builder_image)?;
@@ -143,7 +198,8 @@ pub fn run_with_options(mut options: BuildOptions) -> anyhow::Result<()> {
     }
     let (manifest, bytes) = checked_entry(&dir)?;
     // Check before Cargo and again at assembly in case the path changed.
-    checked_bundle_path(&dir, &out)?;
+    let earlier = options.replace.then_some(manifest.name.as_str());
+    bundle_place(&dir, &out, earlier)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
     let modules = collect_modules(&dir)?;
@@ -188,7 +244,9 @@ pub fn run_with_options(mut options: BuildOptions) -> anyhow::Result<()> {
         debug_assert!(signed.wasm.ends_with(&signed.record));
         component = signed.wasm;
     }
-    let cid = assemble_clean_bundle(&dir, &inputs, &manifest, &bytes, &component, &modules, &out)?;
+    let cid = assemble_clean_bundle(
+        &dir, &inputs, &manifest, &bytes, &component, &modules, &out, earlier,
+    )?;
     if options.json {
         let mut receipt = serde_json::json!({
             "bundle_cid": cid,
@@ -393,17 +451,33 @@ fn checked_bundle_path(dir: &Path, out: &Path) -> anyhow::Result<(PathBuf, PathB
     if dest.starts_with(dir) && dest != dir.join("dist/bundle") {
         anyhow::bail!("choose a bundle directory outside the capsule or use dist/bundle");
     }
-    if dest.try_exists()? {
+    Ok((root, relative.to_owned()))
+}
+
+/// The checked place for the bundle: free, or taken by an earlier build of the
+/// app named in `earlier`.
+fn bundle_place(
+    dir: &Path,
+    out: &Path,
+    earlier: Option<&str>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let (root, relative) = checked_bundle_path(dir, out)?;
+    let dest = root.join(&relative);
+    let taken = match earlier {
+        Some(name) => !is_earlier_build(&dest, name)?,
+        None => true,
+    };
+    if taken && dest.try_exists()? {
         anyhow::bail!(
             "bundle directory {} already exists; add --replace to build this app again",
             out.display()
         );
     }
-    Ok((root, relative.to_owned()))
+    Ok((root, relative))
 }
 
-fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
-    let (root, relative) = checked_bundle_path(dir, out)?;
+fn bundle_destination(dir: &Path, out: &Path, earlier: Option<&str>) -> anyhow::Result<PathBuf> {
+    let (root, relative) = bundle_place(dir, out, earlier)?;
     create_missing_parents(&root, &relative, "bundle destination")?;
     Ok(root.join(relative))
 }
@@ -416,12 +490,13 @@ fn assemble_clean_bundle(
     component_bytes: &[u8],
     modules: &Modules,
     out_dir: &Path,
+    earlier: Option<&str>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
     use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
     use std::io::{Read, Write};
 
-    let dest = bundle_destination(dir, out_dir)?;
+    let dest = bundle_destination(dir, out_dir, earlier)?;
     let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
     let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
     for (path, bytes) in [
@@ -456,8 +531,7 @@ fn assemble_clean_bundle(
         bundle_file(staging.path(), &path, true)?.write_all(bytes)?;
     }
     let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
-    std::fs::rename(staging.path(), dest)?;
-    let _ = staging.keep();
+    publish(staging, &dest, earlier)?;
     Ok(cid)
 }
 
@@ -2070,31 +2144,85 @@ else:
         });
     }
 
+    #[cfg(unix)]
     #[test]
-    fn replace_keeps_a_foreign_folder_and_restores_the_earlier_build_on_failure() {
+    fn replace_takes_away_only_an_earlier_build() {
+        use std::fs;
+        with_fake_cargo(&bus_v2_core(), |project| {
+            let dir = project.canonicalize().unwrap();
+            let build = |replace| {
+                super::run_with_options(super::BuildOptions {
+                    dir: dir.clone(),
+                    replace,
+                    ..Default::default()
+                })
+            };
+            let out = dir.join("dist/bundle");
+            build(true).unwrap();
+            assert!(build(false).unwrap_err().to_string().contains("--replace"));
+            // A signature's record and the parts of an app belong to a build.
+            fs::write(out.join("record.json"), "{}").unwrap();
+            fs::create_dir(out.join("modules")).unwrap();
+            fs::write(out.join("modules/part.wasm"), "part").unwrap();
+            build(true).unwrap();
+            assert!(!out.join("record.json").exists());
+            // Anything else stays, although this build would succeed.
+            for name in ["notes.txt", "modules/notes.txt", "modules/deep/x.wasm"] {
+                let mine = out.join(name);
+                fs::create_dir_all(mine.parent().unwrap()).unwrap();
+                fs::write(&mine, "mine").unwrap();
+                let error = build(true).unwrap_err().to_string();
+                assert!(error.contains(&format!("does not write {name}")), "{error}");
+                assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+                fs::remove_file(&mine).unwrap();
+            }
+            // The app's own source and another checkout of it are no build.
+            let other = dir.with_file_name("other");
+            fs::create_dir(&other).unwrap();
+            for name in ["capsule.json", "Cargo.toml"] {
+                fs::copy(dir.join(name), other.join(name)).unwrap();
+            }
+            for source in [&dir, &other] {
+                let result = super::run_with_options(super::BuildOptions {
+                    dir: dir.clone(),
+                    out: Some(source.clone()),
+                    replace: true,
+                    ..Default::default()
+                });
+                let error = result.unwrap_err().to_string();
+                assert!(source.join("Cargo.toml").is_file(), "{error}");
+            }
+            // A failed build leaves the earlier one as it was.
+            fs::rename(dir.join("Cargo.toml"), dir.join("Cargo.away")).unwrap();
+            build(true).unwrap_err();
+            assert!(out.join("capsule.json").is_file());
+            fs::remove_file(out.join("capsule.json")).unwrap();
+            let error = build(true).unwrap_err().to_string();
+            assert!(error.contains("no capsule.json of this app"), "{error}");
+            assert_eq!(fs::read_dir(dir.join("dist")).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn a_failed_swap_keeps_both_builds_and_says_where() {
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("hello");
-        elastos_server::init::init_bus2_capsule_in(temp.path(), "hello").unwrap();
-        // Without a Cargo.toml every build of this project fails.
-        fs::remove_file(dir.join("Cargo.toml")).unwrap();
-        let out = dir.join("dist/bundle");
-        fs::create_dir_all(&out).unwrap();
-        fs::write(out.join("notes.txt"), "mine").unwrap();
-        let replace = || {
-            super::run_replacing(super::BuildOptions {
-                dir: dir.clone(),
-                ..Default::default()
-            })
-            .unwrap_err()
-            .to_string()
-        };
-        assert!(replace().contains("not an earlier build of 'hello'"));
-        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
-        fs::copy(dir.join("capsule.json"), out.join("capsule.json")).unwrap();
-        assert!(!replace().contains("not an earlier build"));
-        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
-        assert_eq!(fs::read_dir(dir.join("dist")).unwrap().count(), 1);
+        let (dest, new) = (temp.path().join("bundle"), temp.path().join("new"));
+        for taken in [false, true] {
+            let aside = tempfile::tempdir_in(temp.path()).unwrap();
+            let kept = aside.path().join("bundle");
+            fs::create_dir(&kept).unwrap();
+            fs::write(kept.join("app"), "earlier").unwrap();
+            if taken {
+                fs::write(dest.join("app"), "another build").unwrap();
+            }
+            let error = std::io::Error::other("no room");
+            let said = super::put_back(&new, aside, &dest, error).to_string();
+            let place = if taken { &kept } else { &dest };
+            assert!(said.contains(&format!("earlier build is at {}", place.display())));
+            assert!(said.contains(&new.display().to_string()), "{said}");
+            assert_eq!(fs::read_to_string(place.join("app")).unwrap(), "earlier");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2107,10 +2235,10 @@ else:
             std::fs::create_dir(&source).unwrap();
             let dir = source.canonicalize().unwrap();
             assert_eq!(
-                super::bundle_destination(&dir, &root.join("out")).unwrap(),
+                super::bundle_destination(&dir, &root.join("out"), None).unwrap(),
                 root.canonicalize().unwrap().join("out")
             );
-            assert!(super::bundle_destination(&dir, &source.join("out")).is_err());
+            assert!(super::bundle_destination(&dir, &source.join("out"), None).is_err());
         }
     }
 
@@ -2142,7 +2270,7 @@ else:
         let link = root.join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         for out in [&dir, &dir.join("src/out"), &link, &link.join("missing/out")] {
-            assert!(super::bundle_destination(&dir, out).is_err());
+            assert!(super::bundle_destination(&dir, out, None).is_err());
         }
         assert!(!dir.join("src").exists());
         assert!(!root.join("missing").exists());

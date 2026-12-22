@@ -257,18 +257,14 @@ pub fn saved_public_key(data_dir: &Path) -> anyhow::Result<Option<String>> {
 #[cfg(unix)]
 fn read_public_key(data_dir: &Path) -> anyhow::Result<Option<String>> {
     let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
-    let publisher = data_dir.join("publisher");
-    refuse_link(&publisher)?;
-    let directory = match open_directory(&publisher) {
-        Ok(directory) => directory,
-        Err(error) if missing(&error) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let file = match open_at(
-        &directory,
-        c"signing.pub",
-        libc::O_RDONLY | libc::O_NONBLOCK,
-    ) {
+    // No step follows a link: each name is opened under the folder before it.
+    let opened = open_directory(data_dir)
+        .and_then(|data| open_at(&data, c"publisher", libc::O_RDONLY | libc::O_DIRECTORY))
+        .and_then(|publisher| {
+            let flags = libc::O_RDONLY | libc::O_NONBLOCK;
+            open_at(&publisher, c"signing.pub", flags)
+        });
+    let file = match opened {
         Ok(file) => file,
         Err(error) if missing(&error) => return Ok(None),
         Err(error) => return Err(publisher_key_io(error)),
@@ -848,13 +844,15 @@ fn record_is_inside(
     Ok(true)
 }
 
-/// `create_new` refuses a file or link already at the name.
+/// The record gets its name whole or not at all, and never over a file or link
+/// that is already there. The unfinished file lies beside the bundle, not in it.
 fn write_module_record(folder: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(folder.join(MODULE_RECORD_FILE))?;
-    std::io::Write::write_all(&mut file, bytes)
+    let folder = folder.canonicalize()?;
+    let mut file = tempfile::NamedTempFile::new_in(folder.parent().unwrap_or(&folder))?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(folder.join(MODULE_RECORD_FILE))?;
+    Ok(())
 }
 
 /// Where [`sign_bundle`] puts the signature when it is not told.
