@@ -1723,7 +1723,14 @@ async fn admit_stored_bundle(
     let record =
         match bind_release_member(pins, name, &bundle.cid().to_string(), &accepted.signer_did)? {
             Some(record) => record,
-            None => return Err(not_a_release_row(name)),
+            None => {
+                // Refused either way. An invalid manifest says more, such as a
+                // claim on a name that belongs to Home.
+                return Err(match admit_staged_provider(bundle) {
+                    Err(fault) if fault.code() == "bundle_manifest_invalid" => fault,
+                    _ => not_a_release_row(name),
+                });
+            }
         };
     let parts = admit_module_record(bundle, &accepted.signer_did)?;
     let provider = admit_staged_release_provider(bundle, pins)?;

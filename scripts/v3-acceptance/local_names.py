@@ -277,9 +277,10 @@ def prove(case, home, proven):
         folder = variant(home, built, f"bad-ask-{number}", asks=ask(name))
         turned_away(home, folder, code, f"the ask {name}", at_launch=True)
 
-    # A service another publisher offers cannot take this name, in any spelling. A free name is admitted.
-    accepted, why = home.install_app(provider(home, built, "free-name", "localhost://my-service/*"))
-    assert accepted, f"a service under its own free name is refused: {why}"
+    # A service another publisher offers cannot take this name, in any spelling. A free name passes that rule, and the
+    # service is refused later, because a Home with a release takes services from that release only.
+    turned_away(home, provider(home, built, "free-name", "localhost://my-service/*"), "bundle_not_release_row",
+                "a service outside the release")
     for number, name in enumerate(["localhost://did/*", "elastos://did/*", "localhost://DID/*", "elastos://Did/*",
                                    "localhost://d\u0456d/*", "localhost://users/*"]):
         folder = provider(home, built, f"bad-claim-{number}", name)
