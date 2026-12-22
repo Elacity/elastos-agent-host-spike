@@ -38,7 +38,9 @@ def works(home, app, title):
     headings = ["".join(span["text"] for span in node["spans"])
                 for node in screen["nodes"] if node["kind"] == "heading"]
     assert headings == [title], f"the app {title} shows another heading: {headings}"
-    home.press(app, "increment", screen["revision"])
+    # The request Home's own page sends for a press (pressHomeV2Frame); home.press() uses another one.
+    pressed = home.post("/api/apps/home/press", {"app": app, "revision": screen["revision"], "action": "increment"})
+    assert pressed.status == 204, f"Home's page cannot press the app's button: {pressed}"
     home.frame(app, "Presses: 1.")
 
 
