@@ -375,31 +375,31 @@ impl HomeStart {
     /// Runtime waits only briefly for Home to take the local files, so a slow
     /// optional helper must not delay that answer. `ready` tells when the
     /// optional helpers are up or have failed.
-    async fn follow(self, identity: &AdmittedIdentity, ready: oneshot::Sender<()>) -> Result<()> {
-        let (local, root, registry) = (self.local, self.root.clone(), self.registry.clone());
-        let files = async move {
-            self.localhost
-                .follow_profile(local, &root, &registry, LocalhostProfile::CheckedHelper)
-                .await
-        };
-        let helpers = async {
-            start_helpers(self.decrypt, local, &self.root, identity, &self.registry).await;
+    async fn follow(self, identity: AdmittedIdentity, ready: oneshot::Sender<()>) -> Result<()> {
+        let (local, root, registry) = (self.local, self.root, self.registry);
+        let (home, claims, decrypt) = (root.clone(), registry.clone(), self.decrypt);
+        let helpers = async move {
+            start_helpers(decrypt, local, &home, &identity, &claims).await;
             let _ = ready.send(());
         };
+        let files =
+            self.localhost
+                .follow_profile(local, &root, &registry, LocalhostProfile::CheckedHelper);
         beside(files, helpers).await
     }
 }
 
-/// Run `files` as a task of its own. Checking and copying a helper program
-/// can hold up the task that does it, and Runtime would give up on Home.
+/// Run `work` on a thread of its own. Checking and copying a helper program
+/// never yields, and a task that shares its thread would answer too late.
 async fn beside(
-    files: impl std::future::Future<Output = Result<()>> + Send + 'static,
-    work: impl std::future::Future<Output = ()>,
+    files: impl std::future::Future<Output = Result<()>>,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let mut task = JoinSet::new();
-    task.spawn(files);
-    work.await;
-    task.join_next().await.context("the file task is gone")??
+    let runtime = tokio::runtime::Handle::current();
+    let work = spawn_blocking(move || runtime.block_on(work));
+    let (files, work) = tokio::join!(files, work);
+    work?;
+    files
 }
 
 /// Home starts without these. Without one, its requests stay refused.
@@ -458,7 +458,7 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
             tracing::warn!("{name} stopped: {error:#}");
         }
     }
-    followers.spawn(async move { keep("local files", home.follow(&identity, ready).await) });
+    followers.spawn(async move { keep("local files", home.follow(identity, ready).await) });
     let claims = registry.clone();
     followers.spawn(async move { keep("chain", links.chain.follow_chain(local, &claims).await) });
     let claims = registry.clone();
@@ -682,7 +682,7 @@ mod tests {
         let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
                 authority.run(),
-                peer.follow(&identity, oneshot::channel().0),
+                peer.follow(identity, oneshot::channel().0),
                 session
             )
         })
@@ -735,7 +735,7 @@ mod tests {
         let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
                 authority.unwrap().run(),
-                peer.follow(&identity, oneshot::channel().0),
+                peer.follow(identity, oneshot::channel().0),
                 read
             )
         })
@@ -884,8 +884,8 @@ mod tests {
     }
 
     // Work that never yields, such as copying a helper program, must not
-    // keep Home from answering Runtime.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // keep Home from answering Runtime, even with a single thread for tasks.
+    #[tokio::test]
     async fn blocking_helper_work_does_not_hold_up_local_files() {
         let (sent, answered) = std::sync::mpsc::channel();
         let files = async move {
