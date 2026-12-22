@@ -13141,12 +13141,13 @@ async fn browser_home_renewal_keeps_launch_page_and_close_binding() {
 }
 
 /// After readiness the Engine is asked nothing until launch. A program changed
-/// in that gap is refused, and the Engine never receives the launch message.
-#[tokio::test]
-async fn local_launch_refuses_a_program_changed_after_readiness() {
+/// in that gap, or one that lost its right to run with the same bytes, is
+/// refused, and the Engine never receives the launch message.
+async fn local_launch_refuses_after_readiness(tamper: fn(&std::path::Path)) {
     struct TamperOnStream {
         data: std::path::PathBuf,
         stream_id: String,
+        tamper: fn(&std::path::Path),
     }
     #[async_trait::async_trait]
     impl Provider for TamperOnStream {
@@ -13161,7 +13162,7 @@ async fn local_launch_refuses_a_program_changed_after_readiness() {
         }
         async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
             if request["op"] == "open_stream" {
-                std::fs::write(self.data.join("bin/turnserver"), b"changed").unwrap();
+                (self.tamper)(&self.data);
             }
             MockAttachedExitProvider {
                 relay_ipc_path: None,
@@ -13207,6 +13208,7 @@ async fn local_launch_refuses_a_program_changed_after_readiness() {
             Arc::new(TamperOnStream {
                 data: dir.path().to_path_buf(),
                 stream_id: mock_attached_stream_id(dir.path()),
+                tamper,
             }),
         )
         .await
@@ -13258,4 +13260,33 @@ async fn local_launch_refuses_a_program_changed_after_readiness() {
         calls.iter().all(|call| call["op"] != "launch"),
         "the Engine received the launch message: {calls:?}"
     );
+}
+
+/// After readiness the Engine is asked nothing until launch. A program changed
+/// in that gap is refused, and the Engine never receives the launch message.
+#[tokio::test]
+async fn local_launch_refuses_a_program_changed_after_readiness() {
+    local_launch_refuses_after_readiness(|data| {
+        std::fs::write(data.join("bin/turnserver"), b"changed").unwrap();
+    })
+    .await;
+}
+
+/// After readiness the Engine is asked nothing until launch. A program that
+/// keeps its bytes and loses its right to run is refused, and the Engine never
+/// receives the launch message.
+#[tokio::test]
+async fn local_launch_refuses_a_program_that_cannot_run_after_readiness() {
+    local_launch_refuses_after_readiness(|data| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = data.join("bin/turnserver");
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    })
+    .await;
 }
