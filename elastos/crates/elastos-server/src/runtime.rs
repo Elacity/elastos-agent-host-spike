@@ -12201,7 +12201,7 @@ pub(crate) mod tests {
     /// same sysroot, in its own directories, so the host test compile is left
     /// alone.
     #[cfg(unix)]
-    fn build_documents_component(source: &Path, out_dir: &Path) {
+    pub(crate) fn build_guest_component(source: &Path, out_dir: &Path) {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
@@ -12240,10 +12240,10 @@ pub(crate) mod tests {
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("RUSTC")
             .output()
-            .expect("start the Documents component build");
+            .expect("start the component build");
         assert!(
             output.status.success(),
-            "Documents component build failed\nstdout:\n{}\nstderr:\n{}",
+            "component build failed\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12261,7 +12261,7 @@ pub(crate) mod tests {
             serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
         let bytes = WASM.get_or_init(|| {
             let built = tempfile::tempdir().unwrap();
-            build_documents_component(&source, built.path());
+            build_guest_component(&source, built.path());
             std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
         });
         assert_eq!(

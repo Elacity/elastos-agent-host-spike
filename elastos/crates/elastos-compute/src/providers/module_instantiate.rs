@@ -39,6 +39,8 @@ pub struct ModuleBundle {
     pins: BTreeMap<String, [u8; 32]>,
     /// Each part compiles once per app start, so calls do not hold the compiler.
     compiled: Mutex<BTreeMap<String, Module>>,
+    #[cfg(test)]
+    compilations: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for ModuleBundle {
@@ -72,6 +74,8 @@ impl ModuleBundle {
             dependencies,
             pins,
             compiled: Mutex::default(),
+            #[cfg(test)]
+            compilations: Default::default(),
         })
     }
 
@@ -168,11 +172,7 @@ pub(super) async fn verify_and_run(
     let result = tokio::task::spawn_blocking(move || {
         let module = match (ready, permit) {
             (Some(module), _) => module,
-            (None, Some(permit)) => {
-                let module = compile_child(&bytes, permit)?;
-                let mut compiled = bundle.compiled.lock().expect("parts");
-                compiled.entry(part).or_insert(module).clone()
-            }
+            (None, Some(permit)) => compiled_part(&bundle, part, &bytes, permit)?,
             (None, None) => return Err("child compilation failed"),
         };
         run_child(module, &input, &mut run, abandon)
@@ -182,6 +182,26 @@ pub(super) async fn verify_and_run(
     result
         .map_err(|_| Bus::Unavailable(format!("module worker stopped: {name}")))?
         .map_err(deny)
+}
+
+/// The compiled form of an app's part, kept for this app start. The permit is
+/// held until the app has it, so a call that waited for the permit finds it
+/// here, and it is free again before the part runs.
+fn compiled_part(
+    bundle: &ModuleBundle,
+    name: String,
+    bytes: &[u8],
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Module, &'static str> {
+    if let Some(module) = bundle.compiled.lock().expect("parts").get(&name) {
+        return Ok(module.clone());
+    }
+    #[cfg(test)]
+    bundle.compilations.fetch_add(1, Ordering::Relaxed);
+    let module = compile_child(bytes)?;
+    let mut compiled = bundle.compiled.lock().expect("parts");
+    compiled.insert(name, module.clone());
+    Ok(module)
 }
 
 /// What every part must be: a core module that imports nothing and exports its
@@ -214,11 +234,7 @@ pub fn check_part(bytes: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The permit covers compilation only.
-fn compile_child(
-    bytes: &[u8],
-    _permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<Module, &'static str> {
+fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
     check_part(bytes)?;
     let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
     Module::from_binary(&engine, bytes).map_err(|_| "child compilation failed")
@@ -320,15 +336,6 @@ impl PartRun {
             cancel: Arc::default(),
         }
     }
-}
-
-#[cfg(test)]
-fn with_compiled_child(
-    bytes: &[u8],
-    permit: tokio::sync::OwnedSemaphorePermit,
-    execute: impl FnOnce(Module) -> Result<Vec<u8>, &'static str>,
-) -> Result<Vec<u8>, &'static str> {
-    execute(compile_child(bytes, permit)?)
 }
 
 #[cfg(test)]
@@ -457,18 +464,15 @@ fn compiler_slot_is_free_before_child_start() {
         (func (export "run") (param i32 i32) (result i64) local.get 1 i64.extend_i32_u))"#,
     )
     .unwrap();
+    let bundle = signed(wat::parse_str("(component)").unwrap(), Some(&bytes));
     let slot = Arc::new(Semaphore::new(1));
     let permit = slot.clone().try_acquire_owned().unwrap();
     let input = r#"{"name":"a b:c","nested":{"values":[{"emoji":"🦀"}]}}"#.as_bytes();
-    let output = with_compiled_child(&bytes, permit, |module| {
-        let _next = slot
-            .try_acquire()
-            .expect("compiler still held at child startup");
-        execute(module, input)
-    })
-    .unwrap();
-    assert_eq!(output, input);
-    assert_eq!(slot.available_permits(), 1);
+    let module = compiled_part(&bundle, "helper".into(), &bytes, permit).unwrap();
+    let _next = slot
+        .try_acquire()
+        .expect("compiler still held at child startup");
+    assert_eq!(execute(module, input).unwrap(), input);
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]
@@ -537,7 +541,6 @@ async fn child_admission() {
 #[cfg(test)]
 #[test]
 fn child_exports_and_allocation() {
-    let slot = Arc::new(Semaphore::new(1));
     let call = |memory: &str, alloc: &str, run: &str| {
         let bytes = wat::parse_str(format!(
             r#"(module
@@ -546,8 +549,7 @@ fn child_exports_and_allocation() {
                 (func (export "run") (param i32 i32) {run}))"#
         ))
         .unwrap();
-        let permit = slot.clone().try_acquire_owned().unwrap();
-        with_compiled_child(&bytes, permit, |module| execute(module, b"x"))
+        execute(compile_child(&bytes)?, b"x")
     };
     let alloc = "(result i32) i32.const 65535";
     let run = "(result i64) i64.const 0xffff00000001";
@@ -569,11 +571,7 @@ fn child_exports_and_allocation() {
 #[cfg(test)]
 #[test]
 fn child_sandbox() {
-    let slot = Arc::new(Semaphore::new(1));
-    let run = |bytes: &[u8], input: &[u8]| {
-        let permit = slot.clone().try_acquire_owned().unwrap();
-        with_compiled_child(bytes, permit, |module| execute(module, input))
-    };
+    let run = |bytes: &[u8], input: &[u8]| execute(compile_child(bytes)?, input);
     let call = |extra: &str, body: &str| {
         let wat = format!(
             r#"(module {extra}
@@ -613,8 +611,7 @@ fn child_sandbox() {
 /// How long one call of `bytes` runs when nothing outside it ends it.
 #[cfg(test)]
 pub(super) fn time_alone(bytes: &[u8]) -> std::time::Duration {
-    let slot = Arc::new(Semaphore::new(1));
-    let module = compile_child(bytes, slot.try_acquire_owned().unwrap()).unwrap();
+    let module = compile_child(bytes).unwrap();
     let began = std::time::Instant::now();
     let _ = execute(module, b"A");
     began.elapsed()
@@ -627,9 +624,7 @@ const LOOP: &str = r#"(module (memory (export "memory") 1)
 
 #[cfg(test)]
 fn compiled(source: &str) -> Module {
-    let slot = Arc::new(Semaphore::new(1));
-    let bytes = wat::parse_str(source).unwrap();
-    compile_child(&bytes, slot.try_acquire_owned().unwrap()).unwrap()
+    compile_child(&wat::parse_str(source).unwrap()).unwrap()
 }
 
 /// Deleting the flag check in `run_child` leaves the loop to its two second
@@ -705,7 +700,9 @@ fn a_part_pays_from_its_app_on_every_ending() {
     assert!(memory.reserve_part(PART_MEMORY).is_none());
 }
 
-/// The second call does not need the compiler, and still refuses other bytes.
+/// Two first calls at once compile the part once: both saw no compiled form,
+/// and the one that waited for the compiler finds the other's. A later call
+/// does not need the compiler, and still refuses other bytes.
 #[cfg(test)]
 #[tokio::test]
 async fn a_part_compiles_once_per_app_start() {
@@ -728,7 +725,17 @@ async fn a_part_compiles_once_per_app_start() {
             b"hi".to_vec(),
         )
     };
-    assert_eq!(call(bytes.clone()).await.unwrap(), b"hi");
+    let held = slot.clone().try_acquire_owned().unwrap();
+    // Polled in this order, so both calls wait when the compiler comes free.
+    let (one, two, ()) = tokio::join!(call(bytes.clone()), call(bytes.clone()), async {
+        assert!(!bundle.has_compiled());
+        drop(held);
+    });
+    assert_eq!(
+        (one.unwrap(), two.unwrap()),
+        (b"hi".to_vec(), b"hi".to_vec())
+    );
+    assert_eq!(bundle.compilations.load(Ordering::Relaxed), 1);
     slot.close();
     for _ in 0..40 {
         assert_eq!(call(bytes.clone()).await.unwrap(), b"hi");

@@ -47,6 +47,22 @@ pub(crate) fn caller(pinned: &[u8], key: &SigningKey) -> Vec<u8> {
     recorded(module, "parts-app", &[("helper", pinned)], key)
 }
 
+/// The example `examples/app-parts`, with a record over `pinned`. Its own
+/// loader asks for the app's files, checks them with
+/// `load_signed_wasm_dependencies`, and only then runs its part `greeting` and
+/// shows the answer. Built once per test process.
+#[cfg(unix)]
+fn loader_app(pinned: &[u8], key: &SigningKey) -> Vec<u8> {
+    static PROGRAM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let program = PROGRAM.get_or_init(|| {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/app-parts");
+        let built = tempfile::tempdir().unwrap();
+        crate::runtime::tests::build_guest_component(&source, built.path());
+        fs::read(built.path().join("parts-demo.component.wasm")).unwrap()
+    });
+    recorded(program.clone(), "parts-app", &[("greeting", pinned)], key)
+}
+
 /// A file of the parts folder: its name and bytes.
 type File<'a> = (&'a str, &'a [u8]);
 
@@ -94,24 +110,30 @@ async fn start_resident(home: &Home, cid: &str) -> Result<String, BundleRefusal>
     started.await.map(|(handle, _)| handle.id.0)
 }
 
-/// How the app ended: its status and the reason Home gives for it.
-async fn ending(home: &Home, id: &str) -> (String, Option<String>) {
-    for _ in 0..500 {
+/// Wait until the app shows its part's answer to "hello", then stop it.
+#[cfg(unix)]
+async fn shows_the_answer(home: &Home, id: &str, label: &str) {
+    let state = home.runtime.host_state();
+    for _ in 0..1000 {
+        let shown = crate::component::v2_frame_answer(state.as_ref(), PERSON, id).await;
+        let shown = String::from_utf8(shown.unwrap()).unwrap();
+        // `part` answers with the first letter, one higher.
+        if shown.contains(r#""text":"i""#) {
+            let app = home.runtime.get_capsule(id).await.unwrap();
+            return home.runtime.stop(&app.handle.unwrap()).await.unwrap();
+        }
         if let Some(app) = home.runtime.get_capsule(id).await {
-            if app.ended_at.is_some() {
-                return (
-                    app.status.to_string(),
-                    app.cause.map(|cause| cause.to_string()),
-                );
-            }
+            assert!(app.ended_at.is_none(), "{label}: {:?}", app.cause);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("the app did not end");
+    panic!("{label}: the app did not show its part's answer");
 }
 
-/// Deleting either `set_module_bundle` call in `runtime.rs` leaves the app
-/// with no part, so it ends as failed and this test fails.
+/// Both starts give the app's own loader what it needs. Deleting either
+/// `set_module_bundle` call in `runtime.rs` leaves that loader without files,
+/// so the app ends as failed and this test fails.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_app_runs_its_signed_part_from_the_store_and_from_its_folder() {
     let publisher = key(61);
@@ -119,15 +141,14 @@ async fn an_app_runs_its_signed_part_from_the_store_and_from_its_folder() {
     empty_installed_inventory(&home.data());
     let helper = part("a");
     // A part may carry its own record when the same publisher signed it.
-    let own = recorded(helper.clone(), "helper", &[], &publisher);
+    let own = recorded(helper.clone(), "greeting", &[], &publisher);
     for (label, bytes) in [("plain", &helper), ("own-record", &own)] {
-        let component = caller(bytes, &publisher);
-        let folder = app(&home, label, &component, &[("helper.wasm", bytes)]);
+        let component = loader_app(bytes, &publisher);
+        let folder = app(&home, label, &component, &[("greeting.wasm", bytes)]);
         let cid = bundle_cid(&folder).unwrap();
         plant(&home.data(), &folder, &cid, &publisher);
         let by_cid = start_resident(&home, &cid).await.unwrap();
-        let (status, cause) = ending(&home, &by_cid).await;
-        assert_ne!(status, "failed", "{label} by CID: {cause:?}");
+        shows_the_answer(&home, &by_cid, &format!("{label} by CID")).await;
 
         sign_folder(&folder, &publisher);
         // A folder start looks in the store beside this Home's settings.
@@ -138,8 +159,7 @@ async fn an_app_runs_its_signed_part_from_the_store_and_from_its_folder() {
             .runtime
             .run_local_with_principal(&folder, Vec::new(), person);
         let by_folder = started.await.unwrap().id.0;
-        let (status, cause) = ending(&home, &by_folder).await;
-        assert_ne!(status, "failed", "{label} by folder: {cause:?}");
+        shows_the_answer(&home, &by_folder, &format!("{label} by folder")).await;
     }
 }
 

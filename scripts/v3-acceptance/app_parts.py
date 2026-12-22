@@ -125,6 +125,8 @@ ENDLESS = ("part/src/lib.rs", "    output[..PREFIX.len()].copy_from_slice(PREFIX
     output[..PREFIX.len()].copy_from_slice(PREFIX);
 """)
 
+ENDLESS_SAID = "the app ended: denied: the part used up the computing time its app could lend: greeting"
+
 
 def shown(home, app):
     """The text of the app's paragraph, however many spans hold it."""
@@ -224,7 +226,7 @@ def prove(home, proven):
     said = shown(home, opened.json["id"])
     assert said == LOADER_SAID, f"the app's own loader said: {said}"
 
-    # A part that never answers ends its own app: Home takes its screen away. The other app goes on.
+    # A part that never answers ends its own app, and the owner reads why in System. The other app goes on.
     accepted, endless = home.install_app(build(home, make_project(home, "endless", [ENDLESS]), key))
     assert accepted, f"the endless app was refused: {endless}"
     opened = home.launch(endless)
@@ -234,10 +236,16 @@ def prove(home, proven):
     reply = home.post("/api/apps/home/frame/submit", {"app": victim, "action": "ask", "text": "zzz",
                                                       "revision": screen["revision"]})
     assert reply.status in (200, 204), f"writing to the endless app answered {reply}"
-    deadline = time.monotonic() + 30
-    while home.ok(f"/api/apps/home/frame?app={victim}")["nodes"]:
-        assert time.monotonic() < deadline, "an app whose part never answers was still open after 30 seconds"
+    deadline, stopped = time.monotonic() + 30, []
+    while not stopped:
+        assert time.monotonic() < deadline, "System did not say within 30 seconds that the endless app was stopped"
         time.sleep(0.2)
+        system = home.app("/api/apps/system/summary")
+        assert system.status == 200, f"System answered {system}"
+        stopped = [event["summary"] for event in system.json["runtime_log"]["events"]
+                   if event["summary"].startswith(f"Stopped {victim}")]
+    assert len(stopped) == 1 and stopped[0].endswith(ENDLESS_SAID), f"System gives another reason: {stopped}"
+    assert not home.ok(f"/api/apps/home/frame?app={victim}")["nodes"], "the stopped app still has a screen"
     ask(home, app, "after the endless one")
 
     # The installed copy is checked again at each start.
@@ -258,7 +266,7 @@ def prove(home, proven):
     assert home.get("/healthz").status == 200, "Home stopped answering"
     proven("an app ran its signed part and showed long and foreign text; the check inside the app refused wrong files "
            "by itself; a changed, a missing and a stranger's part were refused by name; a false signature in the app's "
-           "own record was refused and left nothing behind; a part that never ends stopped only its own app")
+           "own record was refused and left nothing behind; a part that never ends stopped only its own app, and System says why")
 
 
 def main():

@@ -5204,12 +5204,33 @@ fn module_inputs(
     }))
 }
 
-/// Take one part call's share of this app's fuel and memory. `copied` bytes
-/// came in with the call and cost one fuel each.
+/// Charge the app for its burn and for `copied` bytes, one fuel each, and
+/// lend at most `most` of the rest to a part.
+fn charge_and_lend(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    copied: usize,
+    most: u64,
+) -> u64 {
+    let Some(bucket) = store.as_context().data().fuel_bucket.clone() else {
+        return most;
+    };
+    settle_guest_burn(&bucket, store);
+    let mut slot = bucket.lock().expect("fuel");
+    slot.charge_host(copied as u64);
+    let part = slot.lend_part(most);
+    if let Err(name) = write_fuel(store, slot.lent) {
+        slot.fault = Some(name);
+    }
+    part
+}
+
+/// Take one part call's share of this app's fuel and memory. The host holds
+/// the `copied` bytes already, so a refused call pays for them too.
 fn begin_part(
     store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
     copied: usize,
 ) -> V2Result<(Arc<ModuleBundle>, Arc<Semaphore>, PartRun)> {
+    charge_and_lend(store, copied, 0);
     let mut context = store.as_context_mut();
     let state = context.data_mut();
     let Some((bundle, slot)) = state.modules.clone() else {
@@ -5227,16 +5248,7 @@ fn begin_part(
     };
     let (stop, cancel) = (state.stop_requested.clone(), state.cancel_requested.clone());
     let bucket = state.fuel_bucket.clone();
-    let mut fuel = PART_FUEL;
-    if let Some(bucket) = &bucket {
-        settle_guest_burn(bucket, &mut context);
-        let mut slot = bucket.lock().expect("fuel");
-        slot.charge_host(copied as u64);
-        fuel = slot.lend_part(PART_FUEL);
-        if let Err(name) = write_fuel(&mut context, slot.lent) {
-            slot.fault = Some(name);
-        }
-    }
+    let fuel = charge_and_lend(&mut context, 0, PART_FUEL);
     let run = PartRun {
         bucket,
         fuel,
@@ -5267,22 +5279,35 @@ impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<Compon
             (begun, opened, state.fuel_bucket.clone(), state.wake.clone())
         });
         let _guard = arm_host_wait(opened, &bucket);
-        let result = match begun {
-            Ok((bundle, slot, run)) => {
-                let (stop, cancel) = (run.stop.clone(), run.cancel.clone());
-                tokio::select! {
-                    biased;
-                    () = wait_for_flag(&stop, &cancel, &wake) => {
-                        Err(V2BusError::Denied(BOOK_CLOSED.into()))
-                    }
-                    result = super::module_instantiate::verify_and_run(
-                        bundle, slot, run, name, module, input,
-                    ) => result,
+        let (bundle, slot, run) = begun?;
+        let (stop, cancel) = (run.stop.clone(), run.cancel.clone());
+        let mut call = std::pin::pin!(async {
+            tokio::select! {
+                biased;
+                () = wait_for_flag(&stop, &cancel, &wake) => {
+                    Err(V2BusError::Denied(BOOK_CLOSED.into()))
                 }
+                result = super::module_instantiate::verify_and_run(
+                    bundle, slot, run, name, module, input,
+                ) => result,
             }
-            Err(err) => Err(err),
-        };
-        accessor.with(|mut access| release_access(&mut access));
+        });
+        let mut waited = false;
+        let result = std::future::poll_fn(|context| {
+            let polled = std::future::Future::poll(call.as_mut(), context);
+            waited |= polled.is_pending();
+            polled
+        })
+        .await;
+        if let (Some(bucket), Ok(answer)) = (&bucket, &result) {
+            let copied = answer.len() as u64;
+            bucket.lock().expect("fuel").charge_host(copied);
+        }
+        // Only a call that waited gives the app a new time slice. A refusal
+        // that comes back at once does not.
+        if waited {
+            accessor.with(|mut access| release_access(&mut access));
+        }
         result
     }
 }
@@ -5848,6 +5873,8 @@ mod tests {
         .await
         .expect("the part starts");
         tokio::time::sleep(alone / 8).await;
+        // Other apps can compile while this part runs.
+        assert_eq!(provider.compile_slot.available_permits(), 1);
         assert_eq!(provider.threads_live.load(Ordering::Acquire), 1);
         assert!(provider.endings.read().await.get(&handle.id).is_none());
         // The part's own thread holds this too, until its call has ended.
@@ -5934,6 +5961,108 @@ mod tests {
         assert!(
             matches!(instantiate, V2BusError::Denied(s) if s == "a verified module bundle is required")
         );
+    }
+
+    /// An app cannot use refused calls to make the host copy for nothing: it
+    /// pays for the bytes, and a refusal gives it no new time slice.
+    #[tokio::test]
+    async fn a_refused_part_call_costs_what_it_copied() {
+        use super::super::module_instantiate::signed;
+        use crate::providers::fuel_bucket::{FuelBucket, V2_BUCKET_REFILL_PER_SEC};
+        use v2::elastos::bus::modules::HostWithStore;
+        const BYTES: u64 = 1_000_000;
+        let bundle = Arc::new(signed(v2_variant(&[]), Some(b"abc")));
+        let parts = Some((bundle, Arc::new(Semaphore::new(1))));
+        for (modules, memory, name, why) in [
+            (None, true, "helper", "a verified module bundle is required"),
+            (
+                parts.clone(),
+                false,
+                "helper",
+                "the app has no memory left to run another part",
+            ),
+            (
+                parts.clone(),
+                true,
+                "other",
+                "dependency not declared in signed module record: other",
+            ),
+            (parts, true, "helper", "dependency hash mismatch: helper"),
+        ] {
+            let mut state = ComponentState::new(None, "refused".into(), None);
+            state.modules = modules;
+            let shares = std::iter::from_fn(|| state.guest_memory.reserve_part(PART_MEMORY));
+            let _held: Vec<_> = shares.take(if memory { 0 } else { 8 }).collect();
+            let began = Instant::now();
+            let bucket = FuelBucket::full(5 * BYTES / 2, began);
+            let bucket = Arc::new(Mutex::new(bucket));
+            state.fuel_bucket = Some(bucket.clone());
+            let mut store = Store::new(&quiet_v2_engine(), state);
+            store.set_fuel(5 * BYTES / 2).unwrap();
+            for left in [3 * BYTES / 2, BYTES / 2, 0] {
+                let refused = store
+                    .run_concurrent(async |accessor| {
+                        <HasSelf<ComponentState> as HostWithStore<ComponentState>>::instantiate(
+                            accessor,
+                            name.into(),
+                            vec![0; BYTES as usize],
+                            vec![],
+                        )
+                        .await
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(refused, Err(V2BusError::Denied(s)) if s == why));
+                let mut slot = bucket.lock().unwrap();
+                assert!(slot.host_arm.is_none(), "{why}: a new time slice");
+                assert!(!slot.open);
+                // Lending nothing writes the whole balance as the next loan.
+                slot.lend_part(0);
+                let refill = slot.lent.checked_sub(left).expect(why) as f64;
+                let most = V2_BUCKET_REFILL_PER_SEC as f64 * began.elapsed().as_secs_f64();
+                assert!(refill <= most, "{why}: {refill} over {most}");
+                store.set_fuel(slot.lent).unwrap();
+            }
+        }
+    }
+
+    /// An app that repeats a refused call for ever is ended by its own fuel:
+    /// one without parts, and one whose own memory leaves no room for a part.
+    #[tokio::test]
+    async fn an_app_that_repeats_refused_part_calls_runs_out_of_fuel() {
+        use super::super::module_instantiate::signed;
+        const CALL: &str = "i32.const 0 i32.const 64 call $request local.tee $code";
+        // A refusal is there at once, and its words are put in the same place.
+        const REPEAT: &str = "(loop $again i32.const 4096 global.set $heap
+            i32.const 0 i32.const 64 call $request
+            i32.const 15 i32.and i32.const 2 i32.eq br_if $again)
+            i32.const 0 local.tee $code";
+        let source = include_str!("../../../../tests/fixtures/components/v2-part-call.wat");
+        assert_eq!(source.matches(CALL).count(), 1);
+        let pages = r#"(memory (export "memory") 1)"#;
+        assert_eq!(source.matches(pages).count(), 1);
+        for (size, with_parts) in [(300, false), (1_800, true)] {
+            let source = source
+                .replace(CALL, REPEAT)
+                .replace(pages, &pages.replace('1', &size.to_string()))
+                .replace("PART-LENGTH", "16777216")
+                .replace("PART-BYTES", "");
+            let provider = ComponentProvider::new();
+            let bundle = signed(wat::parse_str(source).unwrap(), Some(b"abc"));
+            let handle = load_v2_fixture(&provider, bundle.root.clone()).await;
+            if with_parts {
+                let id = &handle.id;
+                provider.set_module_bundle(id, bundle).await.unwrap();
+            }
+            // The limits an installed Home uses, so that fuel is what ends it.
+            let mut entries = provider.instances.write().await;
+            entries.get_mut(&handle.id).unwrap().test_max_ticks = V2_EPOCH_TICKS;
+            drop(entries);
+            let mut resident = provider.start_resident(&handle).await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(60), resident.ended()).await;
+            let ended = format!("{:?}", ended.expect("the app is ended"));
+            assert!(ended.contains(ENDING_EXECUTION_BOUND), "{ended}");
+        }
     }
 
     /// Linux counts the tasks in this directory. A missing directory is the
