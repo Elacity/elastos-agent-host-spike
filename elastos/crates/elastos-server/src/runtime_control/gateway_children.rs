@@ -356,15 +356,10 @@ struct Pending {
     killed: bool,
 }
 
-/// The app Runtimes that this very process started for `coords_path`, which
-/// names their kind, and that still run. Each must be named by a record of this
-/// gateway, still have the start time it had then, so that its number was not
-/// given to another process, and be our own child that has not ended.
-#[cfg(target_os = "macos")]
-pub(super) fn own_running(data_dir: &Path, coords_path: &Path) -> Vec<u32> {
-    let Ok(owner) = Owner::read(data_dir) else {
-        return Vec::new();
-    };
+/// The processes that this gateway's records name for `coords_path`, which says
+/// their kind, and that still have the start time they had then, so that their
+/// number was not given to another process.
+fn recorded(owner: &Owner, coords_path: &Path) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir(owner.directory()) else {
         return Vec::new();
     };
@@ -375,10 +370,36 @@ pub(super) fn own_running(data_dir: &Path, coords_path: &Path) -> Vec<u32> {
         .filter(|record| {
             record.coords_path == coords_path
                 && process_start(record.pid).as_ref() == Some(&record.process_start)
-                && matches!(process_ownership::observe_exit(record.pid), Ok(None))
         })
         .map(|record| record.pid)
         .collect()
+}
+
+/// Those that are children of this very process and have not ended.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn own_running(data_dir: &Path, coords_path: &Path) -> Vec<u32> {
+    let Ok(owner) = Owner::read(data_dir) else {
+        return Vec::new();
+    };
+    let mut running = recorded(&owner, coords_path);
+    running.retain(|pid| matches!(process_ownership::observe_exit(*pid), Ok(None)));
+    running
+}
+
+/// Whether Home may end the Runtime `pid` that it found through `coords_path`.
+/// While a gateway owns this Home its records decide, and a gateway file that
+/// cannot be read decides nothing. Without a gateway no records are kept, and
+/// the coordinates in this Home's own folder are all there is.
+pub(super) fn may_end(data_dir: &Path, coords_path: &Path, pid: u32) -> bool {
+    let gateway = std::fs::symlink_metadata(gateway_runtime_coord_path(data_dir));
+    if gateway.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+        return true;
+    }
+    match Owner::read(data_dir) {
+        Ok(owner) if owner.active() => recorded(&owner, coords_path).contains(&pid),
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 fn read_record(path: &Path) -> anyhow::Result<Record> {
@@ -854,7 +875,7 @@ mod tests {
     }
 
     /// Which of its children Home may stop is said by its records alone.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn only_a_recorded_runtime_of_the_same_kind_is_ever_stopped() {
         let dir = tempfile::tempdir().unwrap();
@@ -862,18 +883,16 @@ mod tests {
         let home = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_HOME);
         let chat = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_CHAT);
         assert_ne!(home, chat);
-        // All look alike: Home's name for its private copy, and the arguments
-        // of an app Runtime. `yes` takes them and waits, as nobody reads it.
+        // All are alike, and run from a folder like Home's private copy.
         let start = || {
             let folder = tempfile::Builder::new()
                 .prefix("elastos-exec-")
                 .tempdir()
                 .unwrap();
-            let program = folder.path().join("executable");
-            std::os::unix::fs::symlink("/usr/bin/yes", &program).unwrap();
+            let program = folder.path().join("sleep");
+            std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
             let child = Command::new(&program)
-                .args(["serve", "--addr", "127.0.0.1:0"])
-                .stdout(std::process::Stdio::piped())
+                .arg("60")
                 .process_group(0)
                 .spawn()
                 .unwrap();
@@ -887,8 +906,10 @@ mod tests {
         // Without a gateway there are no records, so nothing is ours.
         let mut unrecorded = start();
         assert!(own_running(data, &home).is_empty());
+        // Nor is anything kept from being replaced, as after an update.
+        assert!(may_end(data, &home, unrecorded.id()));
 
-        let (_published, owner) = fixture_owner(data, "records");
+        let (published, owner) = fixture_owner(data, "records");
         let record = |coords_path: &Path| {
             let mut child = StartingChild::new(start(), Some(&owner), coords_path).unwrap();
             child.ready();
@@ -901,9 +922,10 @@ mod tests {
         // The same number, but the process that had it started at another time.
         let path = reused.record.clone().unwrap();
         let mut stale = read_record(&path).unwrap();
-        let (seconds, rest) = stale.process_start["macos:".len()..].split_at(1);
-        let other = if seconds == "1" { "2" } else { "1" };
-        stale.process_start = format!("macos:{other}{rest}");
+        let last = stale.process_start.pop().unwrap();
+        stale
+            .process_start
+            .push(if last == '1' { '2' } else { '1' });
         std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
 
         let mut found = own_running(data, &home);
@@ -912,6 +934,17 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(found, expected);
         assert_eq!(own_running(data, &chat), [chatting.child.id()]);
+        assert!(may_end(data, &home, leftover.child.id()));
+        assert!(may_end(data, &chat, chatting.child.id()));
+        for pid in [chatting.child.id(), reused.child.id(), unrecorded.id()] {
+            assert!(!may_end(data, &home, pid));
+        }
+        // A gateway file that cannot be read allows nothing.
+        let gateway = gateway_runtime_coord_path(data);
+        let bytes = std::fs::read(&gateway).unwrap();
+        std::fs::write(&gateway, b"damaged").unwrap();
+        assert!(!may_end(data, &home, leftover.child.id()));
+        std::fs::write(&gateway, bytes).unwrap();
 
         terminate_sibling_managed_runtime_children(
             data,
@@ -950,6 +983,12 @@ mod tests {
         assert!(own_running(data, &home).is_empty());
         kept.child.wait().unwrap();
         assert!(own_running(data, &home).is_empty());
+        drop(published);
+        assert!(
+            !gateway.exists(),
+            "the gateway is gone, and its rule with it"
+        );
+        assert!(may_end(data, &home, unrecorded.id()));
         for child in [&mut chatting.child, &mut reused.child, &mut unrecorded] {
             child.kill().unwrap();
             child.wait().unwrap();

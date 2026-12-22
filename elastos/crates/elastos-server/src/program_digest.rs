@@ -235,6 +235,14 @@ pub(crate) mod tests {
         );
     }
 
+    /// Home keeps a hash only of a file that has been left alone for two
+    /// seconds. A test whose clock runs ahead has to let the file system's own
+    /// clock move, which goes in steps of some milliseconds, before it changes
+    /// the file again.
+    pub(crate) fn let_the_clock_move() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     /// Keep `sha256` for the file as it is now, whatever its bytes are.
     pub(crate) fn plant(path: &Path, sha256: &str) {
         let state = FileState::of(&File::open(path).unwrap()).unwrap();
@@ -266,6 +274,7 @@ pub(crate) mod tests {
             needs_fine_times(&program.path());
             assert_eq!(program.check(true), (sha(FIRST), true));
             assert_eq!(program.check(true), (sha(FIRST), false), "kept");
+            let_the_clock_move();
             program
         }
 

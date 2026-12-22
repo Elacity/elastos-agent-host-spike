@@ -224,43 +224,19 @@ async fn wait_for_managed_runtime_ready(
 }
 
 /// The app Runtimes of this kind that this process started and that still run.
-/// Every app launch asks. On a Mac the gateway's own records say it, so no
-/// program is started and nothing is judged by its looks: a process without a
-/// record is not ours.
-#[cfg(target_os = "macos")]
+/// Every app launch asks. The gateway's own records say it, so no program is
+/// started and nothing is judged by its looks: a process without a record is
+/// not ours.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn own_managed_runtimes(data_dir: &Path, runtime_kind: &str) -> Vec<u32> {
     let coords_path = managed_runtime_coord_path(data_dir, runtime_kind);
     gateway_children::own_running(data_dir, &coords_path)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn own_managed_runtimes(_data_dir: &Path, runtime_kind: &str) -> Vec<u32> {
     let mut children = current_process_child_pids();
     children.retain(|pid| process_env_contains_runtime_kind(*pid, runtime_kind));
-    children
-}
-
-#[cfg(target_os = "linux")]
-fn current_process_child_pids() -> Vec<u32> {
-    let pid = std::process::id();
-    let task_dir = format!("/proc/{pid}/task");
-    let Ok(tasks) = std::fs::read_dir(task_dir) else {
-        return Vec::new();
-    };
-    let mut children = Vec::new();
-    for task in tasks.flatten() {
-        let children_path = task.path().join("children");
-        let Ok(contents) = std::fs::read_to_string(children_path) else {
-            continue;
-        };
-        children.extend(
-            contents
-                .split_whitespace()
-                .filter_map(|value| value.parse::<u32>().ok()),
-        );
-    }
-    children.sort_unstable();
-    children.dedup();
     children
 }
 
@@ -294,16 +270,6 @@ fn current_process_child_pids() -> Vec<u32> {
     children.sort_unstable();
     children.dedup();
     children
-}
-
-#[cfg(target_os = "linux")]
-fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
-    let env_path = format!("/proc/{pid}/environ");
-    let Ok(env) = std::fs::read(env_path) else {
-        return false;
-    };
-    env.split(|byte| *byte == 0)
-        .any(|entry| entry == format!("ELASTOS_RUNTIME_KIND={runtime_kind}").as_bytes())
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -1064,11 +1030,20 @@ async fn runtime_version_from_health(api_url: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// The one place that ends a Runtime which coordinates name. While a gateway
+/// owns this Home it ends only what the gateway's records name.
 #[cfg(unix)]
 async fn terminate_managed_chat_runtime(
+    data_dir: &Path,
     coords: &RuntimeCoords,
     coords_path: &Path,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        gateway_children::may_end(data_dir, coords_path, coords.pid),
+        "another runtime (pid {}) answers for this Home and does not fit it. This Home did not \
+         start it, so it was left running. Stop it, then try again.",
+        coords.pid
+    );
     let _ = std::fs::remove_file(coords_path);
 
     #[cfg(unix)]
@@ -1428,7 +1403,7 @@ async fn ensure_managed_runtime(
                         surface_name
                     );
                 }
-                terminate_managed_chat_runtime(&coords, &coords_path).await?;
+                terminate_managed_chat_runtime(data_dir, &coords, &coords_path).await?;
             } else {
                 let expected = env!("ELASTOS_VERSION");
                 // Dev-build restart disabled: multiple chat surfaces share the
@@ -1451,7 +1426,7 @@ async fn ensure_managed_runtime(
                                     surface_name
                                 );
                             }
-                            terminate_managed_chat_runtime(&coords, &coords_path).await?;
+                            terminate_managed_chat_runtime(data_dir, &coords, &coords_path).await?;
                         }
                         Some(actual) => {
                             if runtime_notices_enabled() {
@@ -1460,7 +1435,7 @@ async fn ensure_managed_runtime(
                                 surface_name, actual, expected
                             );
                             }
-                            terminate_managed_chat_runtime(&coords, &coords_path).await?;
+                            terminate_managed_chat_runtime(data_dir, &coords, &coords_path).await?;
                         }
                         None => {
                             if runtime_notices_enabled() {
@@ -1469,7 +1444,7 @@ async fn ensure_managed_runtime(
                                 surface_name, expected
                             );
                             }
-                            terminate_managed_chat_runtime(&coords, &coords_path).await?;
+                            terminate_managed_chat_runtime(data_dir, &coords, &coords_path).await?;
                         }
                     }
                 }
@@ -1515,22 +1490,15 @@ async fn ensure_managed_runtime(
             );
         };
         // Another Runtime can have written these coordinates meanwhile. It may
-        // be used if it fits, but only one of our own is ever ended here.
-        let ours = own_managed_runtimes(data_dir, runtime_kind).contains(&coords.pid);
+        // be used if it fits.
         if coords.runtime_kind == runtime_kind && fits(&coords)? {
-            if ours {
+            if own_managed_runtimes(data_dir, runtime_kind).contains(&coords.pid) {
                 terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
             }
             drop(start_guard);
             return Ok(coords);
         }
-        anyhow::ensure!(
-            ours,
-            "another {} runtime (pid {}) answered while ours was starting",
-            surface_name,
-            coords.pid
-        );
-        terminate_managed_chat_runtime(&coords, &coords_path).await?;
+        terminate_managed_chat_runtime(data_dir, &coords, &coords_path).await?;
     }
 
     if runtime_notices_enabled() {
@@ -1766,7 +1734,8 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
         let mut child =
             gateway_children::StartingChild::new(child, Some(&owner), &coords_path).unwrap();
         child.ready();
-        let mut other = sleeping("someone else's");
+        // It looks the same, but no record names it.
+        let mut other = sleeping(RUNTIME_KIND_MANAGED_HOME);
         let pid = if its_own {
             child.child.id()
         } else {
@@ -1814,7 +1783,6 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
         });
         let found = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home").await;
         written.abort();
-        server.abort();
         match (its_own, changed) {
             (_, false) => assert_eq!(found.unwrap().pid, pid),
             // It is ended, and Home goes on to start a new one. This Home has
@@ -1826,13 +1794,15 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             }
             (false, true) => {
                 let error = found.expect_err("an outdated Runtime was reused");
-                let said = error.to_string();
-                assert!(
-                    said.contains("answered while ours was starting"),
-                    "{error:#}"
-                );
+                assert!(error.to_string().contains("left running"), "{error:#}");
+                // Asked again, Home finds the same coordinates at once.
+                assert!(coords_path.exists());
+                let again = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home");
+                let error = again.await.expect_err("an outdated Runtime was reused");
+                assert!(error.to_string().contains("left running"), "{error:#}");
             }
         }
+        server.abort();
         let ended = child.child.try_wait().unwrap().is_some();
         assert_eq!(ended, its_own && changed);
         assert!(other.try_wait().unwrap().is_none(), "one that is not ours");
