@@ -85,11 +85,11 @@ last event as the next one, with the same message ID. So an app that takes one
 message and closes gets that message again when it is opened, and the sender
 does not hear `read`.
 
-The running app that sent a message, and no other app, gets a `delivered` event
+The app that sent a message, and no other app, gets a `delivered` event
 once the recipient's Home holds the message, and a `read` event once one of the
 recipient's apps is finished with it. `read` does not mean that the person saw the message,
 and no screen may say so because of it. The app needs its own `next_event` grant
-for both. A `read` event is believed only from the recipient's verified device.
+for both. When it was closed in between, it gets them after it is opened again. A `read` event is believed only from the recipient's verified device.
 It is sent once: it is lost when the sender's Home cannot be reached at that
 moment.
 

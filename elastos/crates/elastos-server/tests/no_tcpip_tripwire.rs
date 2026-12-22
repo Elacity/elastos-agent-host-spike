@@ -690,7 +690,7 @@ fn summary() {
     let v1 = read("elastos/wit/elastos-bus-v1.wit");
     let v2 = read("elastos/wit-bus-v2/elastos-bus-v2.wit");
     let lists = admission_inventory();
-    // Unit 1 adds `elastos:bus/modules@2.0.0` (Bus v2 admission count 11) and
+    // Unit 1 adds `elastos:bus/modules@2.0.0` (Bus v2 admission count 9) and
     // the world import `modules` (eight imports). `inputs` and `instantiate`
     // stay named in the closed inventory.
     println!(

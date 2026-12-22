@@ -529,7 +529,9 @@ class Messenger:
     def crash(self):
         """The app ends by a fault of its own, with whatever it holds."""
         self.start("crash")
-        ended = lambda: self.home.get(f"/api/apps/home/frame?app={self.app}").status != 200
+        def ended():
+            frame = self.home.ok(f"/api/apps/home/frame?app={self.app}")
+            return frame["revision"] == 0 and not frame["nodes"]  # how Home shows an app that is gone
         assert self.home.until(ended), "the app still runs after its fault"
 
 
@@ -596,6 +598,17 @@ def become_contacts(alice, bob):
     for home in (alice, bob):
         if not home.until(lambda: contacts_of(home)):
             raise NoResult("the two people never became contacts")
+
+
+def the_old_contract_brings_no_messages(home):
+    """An app on the Bus v2 contract that also imports the messaging interface."""
+    _, plain = home.new_app("old-contract")
+    imports = wasm(10, wasm_name("elastos:messaging/inbox@0.1.0") + b"\x03\x01")
+    accepted, cid = home.install_app(variant(plain, "old-chat", program_of(plain) + imports), "old-chat")
+    launched = home.launch(cid) if accepted else cid
+    assert not accepted or launched.status != 200, "an app got messages from the Bus v2 contract"
+    assert re.search(r'component import \\?"elastos:messaging/inbox@0\.1\.0\\?" is not allowed', str(launched)), \
+        f"refused, but not because of messaging: {launched}"
 
 
 def message_app(home, name="people-chat"):
@@ -674,6 +687,7 @@ def messages_to_people(case):
     alice_did, bob_did = person(alice), person(bob)
     bundle = message_app(alice)
     messaging_must_be_pinned(alice, bundle)
+    the_old_contract_brings_no_messages(alice)
 
     socket_app = variant(bundle, "socket-chat", opens_a_connection(program_of(bundle)))
     accepted, cid = alice.install_app(socket_app, "socket-chat")
@@ -718,7 +732,8 @@ def messages_to_people(case):
 
     # Bob's app fails with this message in its hands. The message is not lost: the app gets it again when Bob opens it.
     receiver.crash()
-    receiver = Messenger(bob, program)
+    failed, receiver = receiver, Messenger(bob, program)
+    assert receiver.app != failed.app, "Home opened the failed app again instead of a new one"
     assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
     again = receiver.type("next")
     assert again == got, f"Bob's app did not get the message back that it held when it failed: {again}"

@@ -1780,7 +1780,7 @@ impl Provider for CollaborationDirectMessageProvider {
         };
         if matches!(
             request["op"].as_str(),
-            Some(app_inbox::APP_SEND_OP | app_inbox::APP_NEXT_EVENT_OP | app_inbox::APP_ENDED_OP)
+            Some(app_inbox::APP_SEND_OP | app_inbox::APP_NEXT_EVENT_OP)
         ) {
             return service.handle_app_call(request).await;
         }

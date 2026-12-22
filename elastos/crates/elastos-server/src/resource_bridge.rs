@@ -884,8 +884,11 @@ async fn answer_message_call(
     #[cfg(unix)]
     app_inbox::invoke_for_app(
         &ctx.provider_registry,
-        ctx.principal_id.as_deref(),
-        &ctx.session_id,
+        &app_inbox::Asker {
+            person: ctx.principal_id.as_deref(),
+            app: &ctx.session_id,
+            launch: &ctx.session_id,
+        },
         &call,
         stopped,
     )
