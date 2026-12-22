@@ -55,8 +55,8 @@ CARGO_TARGET_DIR="$helpers" \
     --manifest-path capsules/chain-provider/Cargo.toml \
     --bin chain-provider \
     --target-dir "$helpers"
-# The installed child Runtime test starts these two for real.
-for name in did-provider wallet-provider; do
+# The installed admission tests (tests/shared_admission_routes.rs) start these.
+for name in did-provider wallet-provider ipfs-provider; do
   CARGO_TARGET_DIR="$helpers" \
     CARGO_BUILD_BUILD_DIR="$helpers/build" \
     cargo build --locked \

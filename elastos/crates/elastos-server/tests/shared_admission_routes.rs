@@ -174,6 +174,12 @@ impl Home {
         self.root().join("provider-report")
     }
 
+    /// A program that appends `label` and its arguments to the report.
+    fn recording_program(&self, label: &str) -> Vec<u8> {
+        let report = self.report();
+        format!("#!/bin/sh\necho \"{label} $*\" >> '{}'\n", report.display()).into_bytes()
+    }
+
     /// Install one capsule folder as setup does, and return its signed row.
     fn install(&mut self, name: &'static str, files: &Files, executable: Option<&str>) -> Value {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -269,7 +275,10 @@ impl Home {
 
         // kubo has the shape of the shipped row: one program out of a signed
         // archive, whose whole tree is also the capsule folder `kubo`.
-        let kubo = b"signed kubo".as_slice();
+        // It records that it ran. The test needs no real kubo: what matters is
+        // which file the shipped provider executes.
+        let kubo = self.recording_program("signed kubo");
+        let kubo = kubo.as_slice();
         let metadata = self.install("kubo", &content("kubo", "ipfs", kubo, &[]), Some("ipfs"));
         write(&self.data.join("bin/kubo"), kubo, 0o755);
         let mut row = metadata.clone();
@@ -282,16 +291,9 @@ impl Home {
                 "platforms": {(&platform): metadata}}}),
         );
 
-        // The provider reports its start and the kubo beside its own program.
-        let provider = format!(
-            "#!/bin/sh\nout='{}'\necho started >> \"$out\"\ncat \"$(dirname \"$(readlink -f \"$0\")\")/kubo\" >> \"$out\"\nwhile IFS= read -r _line; do printf '%s\\n' '{{\"status\":\"ok\"}}'; done\n",
-            self.report().display()
-        );
-        write(
-            &self.data.join("bin/ipfs-provider"),
-            provider.as_bytes(),
-            0o755,
-        );
+        // The provider this source builds. It looks for kubo and starts it.
+        let provider = provider_program("ipfs-provider");
+        write(&self.data.join("bin/ipfs-provider"), &provider, 0o755);
         external.insert(
             "ipfs-provider".into(),
             json!({
@@ -300,8 +302,8 @@ impl Home {
                     "provides": "elastos://ipfs/*"},
                 "platforms": {(&platform): {
                     "release_path": "ipfs-provider", "install_path": "bin/ipfs-provider",
-                    "checksum": format!("sha256:{}", hex_sha(provider.as_bytes())),
-                    "size": provider.len(), "cid": raw_cid(provider.as_bytes()),
+                    "checksum": format!("sha256:{}", hex_sha(&provider)),
+                    "size": provider.len(), "cid": raw_cid(&provider),
                 }}
             }),
         );
@@ -456,6 +458,8 @@ impl Home {
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", self.root())
+            // A kubo named by the environment must lose to the checked one.
+            .env("ELASTOS_IPFS_KUBO_PATH", self.root().join("planted-kubo"))
             .current_dir(self.root())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -498,8 +502,10 @@ impl Run {
             if ready() {
                 break true;
             }
+            // A command that hangs refused nothing.
             if Instant::now() > deadline {
-                break false;
+                self.stop();
+                panic!("the command neither ended nor became ready in {LIMIT:?}");
             }
             std::thread::sleep(Duration::from_millis(50));
         };
@@ -738,20 +744,28 @@ fn a_page_is_refused_before_it_is_served() {
     });
 }
 
-/// A native provider, and the release program it starts itself.
+/// The shipped `ipfs-provider`, and the release program it starts itself. The
+/// provider is the one this source builds; kubo is a stand-in that records its
+/// run. Another kubo is named in the environment, and must never run.
 #[test]
 fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
     let home = Home::new();
+    let planted = home.recording_program("planted kubo");
+    write(&home.root().join("planted-kubo"), &planted, 0o755);
     let report = home.report();
-    let started = || fs::read_to_string(&report).unwrap_or_default();
+    let kubo_ran = || fs::read_to_string(&report).unwrap_or_default();
     let run = || {
         let _ = fs::remove_file(&report);
         home.spawn(&args(["run", "ipfs-provider"]))
-            .finish(|| started().contains("signed kubo"))
+            .finish(|| !kubo_ran().is_empty())
     };
     let (ok, text) = run();
-    assert!(ok, "the signed provider did not start:\n{text}");
-    assert_eq!(started(), "started\nsigned kubo", "it found another kubo");
+    assert!(ok, "the signed provider did not start its kubo:\n{text}");
+    let ran = kubo_ran();
+    assert!(
+        ran.starts_with("signed kubo init") && !ran.contains("planted"),
+        "the provider ran another kubo: {ran}\n{text}"
+    );
 
     let sources = home.data.join("sources.json");
     let bin = home.data.join("bin");
@@ -803,7 +817,7 @@ fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
     for (case, path, change, reasons) in cases {
         with_change(&path, change, || {
             refused(run(), case, reasons);
-            assert_eq!(started(), "", "{case}: the provider ran");
+            assert_eq!(kubo_ran(), "", "{case}: a kubo ran");
         });
     }
     let (ok, text) = run();
@@ -890,8 +904,12 @@ fn a_child_runtime_starts_its_providers_only_from_the_signed_home() {
         while !read().contains("wallet-provider v2 capsule from")
             && !read().contains("Skipping wallet-provider")
             && process.child.try_wait().unwrap().is_none()
-            && Instant::now() < deadline
         {
+            assert!(
+                Instant::now() < deadline,
+                "the child decided nothing in {LIMIT:?}:\n{}",
+                read()
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
         process.stop();
