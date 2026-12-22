@@ -36,3 +36,14 @@ for step in "run: elastos setup" "open Home with: elastos home --browser"; do
         exit 1
     fi
 done
+# The choice to stay out of the shared room must survive the printed next step.
+DATA_DIR="$root/managed" INSTALL_DIR="$root/no-runtime" INSTALL_ONLY=false ISOLATED=true finish_install >"$root/completion"
+if [[ "$(cat "$root/completion")" != *"run: elastos setup --isolated"* ]]; then
+    echo "Managed install dropped --isolated from the next step" >&2
+    exit 1
+fi
+managed_home_notice >"$root/notice"
+if [[ "$(cat "$root/notice")" != *"no sign-in, no passphrase, no private files"* ]]; then
+    echo "Managed install did not say what it does not do yet" >&2
+    exit 1
+fi

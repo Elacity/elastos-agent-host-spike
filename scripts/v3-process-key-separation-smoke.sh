@@ -18,14 +18,27 @@ PORT = 8090
 URL = f"http://localhost:{PORT}/home/"
 # Names of every secret file an install can hold, in any folder.
 KEYS = re.compile(r"(\.key|\.key\.enc|key\.hex|[-_]key|/credentials\.json)$|/identity(/|$)|/model-provider/secrets/")
-# Pages that need a key once somebody has signed in, or before that.
-KEY_PAGES = {
-    "GET": ["/healthz", "/home/", "/api/auth/passkey/status", "/api/auth/passkeys", "/api/auth/recovery/status", "/api/auth/home/lock-status", "/api/auth/wallet-methods"],
-    "POST": ["/api/auth/passkey/register/begin", "/api/auth/passkey/authenticate/begin", "/api/auth/owner-recovery/begin",
-             "/api/auth/evm/challenge", "/api/auth/btc/challenge", "/api/auth/wallet/signin/begin",
-             "/api/auth/sessions/refresh", "/api/auth/recovery/full-export", "/api/auth/home/unlock",
-             "/api/apps/marketplace/listing"],
+# What each page answers before anybody has signed in: on an ordinary Home, and on a managed one where it differs.
+# Most pages stop at the door (403) and reach no key. Signed-in pages need B1 and its own test.
+BODIES = {
+    "/api/auth/passkey/register/begin": {"intent": {"purpose": "create", "public_name": "Ada"}},
+    "/api/auth/evm/challenge": {"address": "0x" + "11" * 20, "chain_id": 1},
 }
+PAGES = [
+    ("GET", "/healthz", 200, 200), ("GET", "/home/", 200, 200),
+    ("GET", "/api/auth/passkey/status", 200, 200),
+    ("GET", "/api/auth/home/lock-status", 200, 200),
+    ("GET", "/api/auth/passkeys", 403, 403), ("GET", "/api/auth/recovery/status", 403, 403),
+    ("GET", "/api/auth/wallet-methods", 403, 403),
+    ("POST", "/api/auth/passkey/register/begin", 200, 403),
+    ("POST", "/api/auth/passkey/authenticate/begin", 500, 403),
+    ("POST", "/api/auth/owner-recovery/begin", 403, 403), ("POST", "/api/auth/evm/challenge", 403, 403),
+    ("POST", "/api/auth/sessions/refresh", 403, 403), ("POST", "/api/auth/recovery/full-export", 403, 403),
+    ("POST", "/api/auth/home/unlock", 403, 403), ("POST", "/api/apps/marketplace/listing", 403, 403),
+]
+# These two really open a key on an ordinary Home. Without them the page checks would prove nothing.
+NEEDS_KEY = {"/api/auth/passkey/status", "/api/auth/passkey/register/begin"}
+REFUSED = b"local identity manager unavailable"
 
 WITNESS = r"""
 #include <fcntl.h>
@@ -43,6 +56,7 @@ static void note(int dir, const char *path) {
         if (!name || (log = open(name, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600)) < 0) _exit(97);
     }
     if (path[0] != '/' && dir != AT_FDCWD) fcntl(dir, F_GETPATH, base);
+    if (path[0] != '/' && dir == AT_FDCWD && !getcwd(base, sizeof base)) _exit(99);
     int n = snprintf(line, sizeof line, "%d %s/%s\n", getpid(), base, path);
     if (write(log, line, n) != n) _exit(98);
 }
@@ -85,6 +99,26 @@ def process(args, **options):
                     os.kill(pid, signal.SIGKILL)
 
 
+# Opens four key files, each in another way. The witness must see all of them.
+PROBE = r"""
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+static char full[4096], inside[4096];
+static void *thread(void *arg) { return (void *)(long)(open(inside, O_RDONLY) < 0); }
+int main(int argc, char **argv) {
+    pthread_t id; void *failed; int dir = open(argv[1], O_RDONLY);
+    snprintf(full, sizeof full, "%s/full.key", argv[1]);
+    snprintf(inside, sizeof inside, "%s/thread.key", argv[1]);
+    if (dir < 0 || open(full, O_RDONLY) < 0 || openat(dir, "folder.key", O_RDONLY) < 0) return 1;
+    if (chdir(argv[1]) || open("relative.key", O_RDONLY) < 0) return 2;
+    if (pthread_create(&id, 0, thread, 0) || pthread_join(id, &failed) || failed) return 3;
+    return 0;
+}
+"""
+
+
 class Witness:
     """Record every open with its process, outside the program under test."""
 
@@ -104,6 +138,22 @@ class Witness:
             return args, env
         return ["strace", "-f", "-qq", "-y", "-e", "trace=open,openat,openat2,clone,clone3,fork,vfork", "-o", str(self.log), *args], env
 
+    def prove(self, env):
+        """A witness that misses one way to open a file proves nothing."""
+        source, probe, folder = self.work / "probe.c", self.work / "probe", self.work / "probe-keys"
+        source.write_text(PROBE)
+        subprocess.run(["cc", "-o", probe, source, "-lpthread"], check=True)
+        folder.mkdir()
+        names = ["folder.key", "full.key", "relative.key", "thread.key"]
+        for name in names:
+            (folder / name).write_bytes(b"x")
+        args, env = self.start([str(probe), str(folder)], env)
+        subprocess.run(args, env=env, cwd=self.work, check=True, timeout=60)
+        (paths,) = self.opens().values()
+        assert keys(paths, folder) == [str(folder / name) for name in names], paths
+        assert keys(paths, self.work / "elsewhere") == []
+        print("witness: sees a key opened by full path, relative path, open folder and thread")
+
     def opens(self):
         """pid -> the paths it tried to open, including refused opens."""
         found, starting, thread_of = {}, {}, {}
@@ -122,7 +172,8 @@ class Witness:
                 call = re.search(r'open(?:at2?)?\((?:[A-Z_]+|\d+)?(?:<([^>]*)>)?(?:, )?"([^"]*)"', rest)
                 if not call:
                     continue
-                rest = f"{call[1] or ''}/{call[2]}"
+                # strace shows the folder also when the name is a full path.
+                rest = call[2] if call[2].startswith("/") else f"{call[1] or ''}/{call[2]}"
             found.setdefault(int(pid), []).append(re.sub("/+", "/", rest))
         processes = {}
         for pid, paths in found.items():
@@ -272,24 +323,29 @@ def refuses(witness, binary, data, home, expected, may_read=True, host="0", seco
     print("refused:", output.strip().splitlines()[-1])
 
 
-def ask_pages():
-    """Ask as Home's own page does. Every page must exist and give an answer."""
-    answers = {}
-    for method, paths in KEY_PAGES.items():
-        for path in paths:
-            request = urllib.request.Request(
-                f"http://localhost:{PORT}{path}", data=b"{}" if method == "POST" else None, method=method,
-                headers={"Content-Type": "application/json", "Origin": f"http://localhost:{PORT}",
-                         "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"})
-            try:
-                with urllib.request.urlopen(request, timeout=120) as reply:
-                    answers[path] = reply.status, reply.read(4000)
-            except urllib.error.HTTPError as error:
-                answers[path] = error.code, error.read(4000)
-    assert not any(status == 404 for status, _ in answers.values()), f"a page moved: {answers}"
-    assert answers["/healthz"] == (200, b"OK"), answers["/healthz"]
-    assert answers["/home/"][0] == 200 and b"<html" in answers["/home/"][1].lower(), answers["/home/"]
-    return answers
+def ask_pages(witness, data, pid, managed):
+    """Ask as Home's own page does. Every page has one expected answer."""
+    answers, reached = {}, set()
+    for method, path, ordinary, separate in PAGES:
+        before = len(witness.opens()[pid])
+        request = urllib.request.Request(
+            f"http://localhost:{PORT}{path}", method=method,
+            data=json.dumps(BODIES.get(path, {})).encode() if method == "POST" else None,
+            headers={"Content-Type": "application/json", "Origin": f"http://localhost:{PORT}",
+                     "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"})
+        try:
+            with urllib.request.urlopen(request, timeout=120) as reply:
+                status, body = reply.status, reply.read(4000)
+        except urllib.error.HTTPError as error:
+            status, body = error.code, error.read(4000)
+        assert status == (separate if managed else ordinary), (path, status, body)
+        assert not managed or ordinary == separate or body == REFUSED, (path, body)
+        answers[path] = body
+        if any(p.endswith("/device.key") for p in keys(witness.opens()[pid][before:], data)):
+            reached.add(path)
+    assert answers["/healthz"] == b"OK" and b"<html" in answers["/home/"].lower(), answers
+    assert json.loads(answers["/api/auth/passkey/status"])["registered"] is False, answers
+    assert reached == (set() if managed else NEEDS_KEY), reached
 
 
 def managed_start(witness, binary, data, home):
@@ -309,7 +365,7 @@ def managed_start(witness, binary, data, home):
         others = [row for row in tree() if row[1] in (runtime_pid, home_pid) and row[0] != home_pid
                   and program(row[0], row[2]) not in known]
         assert not others, f"an unlisted program runs: {others}"
-        answers = ask_pages()
+        ask_pages(witness, data, home_pid, managed=True)
         opened = witness.opens()
         if not mac:
             # A thread the witness cannot place would hide what it opened.
@@ -324,9 +380,6 @@ def managed_start(witness, binary, data, home):
         assert keys(opened[home_pid], data) == [], f"Home opened {keys(opened[home_pid], data)}"
         print(f"Runtime {runtime_pid} opened {len(keys(opened[runtime_pid], data))} key files, "
               f"Home {home_pid} opened none of its {len(opened[home_pid])} files")
-        for path, (status, body) in answers.items():
-            if (status, body) != ORDINARY[path] and path != "/home/":
-                print(f"  {path}: ordinary {ORDINARY[path][0]} {ORDINARY[path][1][:90]!r}, managed {status} {body[:160]!r}")
 
 
 def gives_up_on_a_kept_lock(witness, binary, data, home):
@@ -372,6 +425,7 @@ with tempfile.TemporaryDirectory(dir=root) as work:
     fixture["sign_install"](home, data, binary, environment, bundle_cid_bin=helper)
     assert not listening(), f"port {PORT} is in use on this computer"
     witness = Witness(home)
+    witness.prove(environment(home))
     start = [str(binary), "home", "--browser", "--no-open"]
 
     # The control: an unmanaged Home is one process and opens the key itself.
@@ -381,11 +435,14 @@ with tempfile.TemporaryDirectory(dir=root) as work:
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
         wait_page(child)
         (only, _), = home_children(binary).items()
-        ORDINARY = ask_pages()
+        ask_pages(witness, data, only, managed=False)
         assert any(p.endswith("/identity/device.key") for p in witness.opens()[only])
         os.kill(only, signal.SIGTERM)
         gone([only])
-    print("control: an unmanaged Home opens identity/device.key in its own process")
+    shown = subprocess.run([binary, "identity", "show"], cwd=home, env=environment(home),
+                           capture_output=True, timeout=60)
+    assert shown.returncode == 0 and re.search(rb"^DID:\s+did:key:\S+", shown.stdout, re.M), shown
+    print(f"control: an unmanaged Home opens identity/device.key in its own process, also for {sorted(NEEDS_KEY)}")
 
     # Real key files, so that only the refusal can keep Home away from them.
     mask = os.umask(0o077)

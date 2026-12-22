@@ -1250,11 +1250,20 @@ installer_mark_managed() {
     (umask 077; mkdir -- "$marker" 2>/dev/null) || [[ -d "$marker" && ! -L "$marker" ]]
 }
 
+managed_home_notice() {
+    info "In a managed Home the part that shows pages does not open this computer's keys."
+    info "It does less than an ordinary Home for now: no sign-in, no passphrase, no private files. See \"What a managed Home does not do yet\" in docs/INSTALL.md."
+}
+
 finish_install() {
     local runtime_bin="${INSTALL_DIR}/elastos"
     if installer_is_managed "$DATA_DIR"; then
         info "Managed Runtime installed: ${runtime_bin}"
-        info "Next, run: elastos setup"
+        local next="elastos setup"
+        if [[ "${ISOLATED:-false}" == true ]]; then
+            next+=" --isolated"
+        fi
+        info "Next, run: ${next}"
         info "Then open Home with: elastos home --browser"
         return 0
     fi
@@ -1795,6 +1804,9 @@ installer_runtime_control "$DATA_DIR" "${INSTALL_DIR}/elastos" true \
 info "Installing binary to $(display_path "${INSTALL_DIR}/elastos")..."
 # Record managed intent before replacing the executable. If installation
 # stops here, the root stays reserved for managed setup on the next retry.
+if [[ "$MANAGED_INSTALL" == true ]]; then
+    managed_home_notice
+fi
 installer_mark_managed "$DATA_DIR" "$MANAGED_INSTALL" \
     || die "Cannot mark this installation as managed. Check the Runtime data directory and retry."
 if [[ "${EXISTING_INSTALL:-true}" == true ]] && ! installer_is_managed "$DATA_DIR"; then

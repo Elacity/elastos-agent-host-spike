@@ -157,6 +157,30 @@ Only one live host may own an ElastOS data home at a time. Do not run Home and
 the operator runtime against the same home at the same time. See the
 [command matrix](COMMAND_MATRIX.md) for each command lane.
 
+### Managed Home
+
+An ordinary install runs Home as one process. That process shows the pages and
+also opens the keys of this computer's Home. `install.sh --managed` installs
+Home differently: one process holds the keys, and a second one shows the pages.
+The one that shows the pages opens no key. This is a choice for people who want
+to try it. The ordinary install stays the default.
+
+What this does not promise: both processes run under your own user account. If
+somebody took over the process that shows the pages, they could still open the
+key files directly.
+
+#### What a managed Home does not do yet
+
+- **Sign in.** Home shows its page, but you cannot create an owner or sign in.
+- **Set a passphrase.** Your recovery key and wallet key cannot be locked with one.
+- **Open private files.** Files that belong to one person stay closed.
+- **Use the wallet, the Browser or an AI model.**
+- **Share or publish.** Pages that sign for you say no: sharing a file,
+  publishing, rooms, and buying or opening paid content.
+- **Keep a key for an outside AI service.** Home does not save or read one.
+
+If you need any of these, use the ordinary install.
+
 ### Source checkout note
 
 A clone contains source code and `components.json`. It does not create a

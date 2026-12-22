@@ -51,8 +51,7 @@ fn managed_home_refuses_every_key_file_reader() {
     let did = fs::read_to_string(root.join("did")).unwrap();
     // The control: each reader reaches its file before the refusal is set.
     for (path, read) in readers() {
-        let error = read(root).err().unwrap_or_default();
-        assert!(!error.contains(REFUSED), "{path}: {error}");
+        read(root).unwrap_or_else(|error| panic!("{path}: {error}"));
     }
     elastos_identity::enter_managed_home();
     assert!(elastos_identity::load_authority_did(root).is_err());
@@ -165,17 +164,57 @@ fn every_place_that_names_a_secret_file_is_listed() {
             "recovery-archive.key",
             "GUARDED",
         ),
-        ("elastos-runtime/src/capability/manager.rs", "signing_key", "RUNTIME"),
-        ("elastos-runtime/src/provider/path_allow.rs", "device.key", "RUNTIME"),
-        ("elastos-server/src/api/home_lock_gateway.rs", "recovery-archive.key", "PRESENCE"),
-        ("elastos-server/src/api/model_provider_config.rs", "secrets", "GUARDED"),
-        ("elastos-server/src/api/server.rs", "identity/device.key", "PRESENCE"),
-        ("elastos-server/src/auth_state_files.rs", "ElastOS/System/Auth/recovery-archive.key", "PRESENCE"),
-        ("elastos-server/src/auth_state_files.rs", "device.key", "PRESENCE"),
-        ("elastos-server/src/collaboration_profile_authority.rs", "device.key", "GUARDED"),
-        ("elastos-server/src/custody_pool_setup.rs", "policy-authority.key", "PRESENCE"),
+        (
+            "elastos-runtime/src/capability/manager.rs",
+            "signing_key",
+            "RUNTIME",
+        ),
+        (
+            "elastos-runtime/src/provider/path_allow.rs",
+            "device.key",
+            "RUNTIME",
+        ),
+        (
+            "elastos-server/src/api/home_lock_gateway.rs",
+            "recovery-archive.key",
+            "PRESENCE",
+        ),
+        (
+            "elastos-server/src/api/model_provider_config.rs",
+            "secrets",
+            "GUARDED",
+        ),
+        (
+            "elastos-server/src/api/server.rs",
+            "identity/device.key",
+            "PRESENCE",
+        ),
+        (
+            "elastos-server/src/auth_state_files.rs",
+            "ElastOS/System/Auth/recovery-archive.key",
+            "PRESENCE",
+        ),
+        (
+            "elastos-server/src/auth_state_files.rs",
+            "device.key",
+            "PRESENCE",
+        ),
+        (
+            "elastos-server/src/collaboration_profile_authority.rs",
+            "device.key",
+            "GUARDED",
+        ),
+        (
+            "elastos-server/src/custody_pool_setup.rs",
+            "policy-authority.key",
+            "PRESENCE",
+        ),
         ("elastos-server/src/home_cmd.rs", "device.key", "PRESENCE"),
-        ("elastos-server/src/publisher_key.rs", "signing.key", "GUARDED"),
+        (
+            "elastos-server/src/publisher_key.rs",
+            "signing.key",
+            "GUARDED",
+        ),
         ("elastos-server/src/room_cmd.rs", "device.key", "RUNTIME"),
         ("elastos-server/src/shares.rs", "signing.key", "GUARDED"),
         ("elastos-server/src/trust_cmd.rs", "private.key", "RUNTIME"),
@@ -183,7 +222,10 @@ fn every_place_that_names_a_secret_file_is_listed() {
     ];
     let mut found = std::collections::BTreeSet::new();
     for (file, source) in crate::start_census_tests::production_sources() {
-        for line in source.lines().filter(|line| !line.trim_start().starts_with("//")) {
+        for line in source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+        {
             for literal in line.split('"').skip(1).step_by(2) {
                 if names_a_secret_file(literal) {
                     found.insert((file.clone(), literal.to_owned()));
@@ -191,8 +233,14 @@ fn every_place_that_names_a_secret_file_is_listed() {
             }
         }
         // The list cannot go stale: a guarded file still has its guard.
-        if listed.iter().any(|(listed, _, why)| *listed == file && *why == "GUARDED") {
-            assert!(source.contains("ensure_key_access()?"), "{file} lost its guard");
+        if listed
+            .iter()
+            .any(|(listed, _, why)| *listed == file && *why == "GUARDED")
+        {
+            assert!(
+                source.contains("ensure_key_access()?"),
+                "{file} lost its guard"
+            );
         }
     }
     let expected = listed
