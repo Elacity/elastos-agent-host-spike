@@ -1,0 +1,224 @@
+"""Path 15: the app kit, files and images (KIT-1).
+
+A real app asks for a file. The person chooses one in Home, the app shows it as text or as a picture, and nothing
+else of the person's files is within its reach. As the owner and as a guest, in Home's own page at desktop and phone
+size, in an installed Home that runs `elastos gateway` with its apps in their second process.
+"""
+import base64
+import copy
+import http.cookiejar
+import json
+import os
+import shutil
+import struct
+import subprocess
+import zlib
+from pathlib import Path
+
+from v3home import ROOT, Case, NoResult, edit_manifest, one_line
+
+APP = "files-demo"
+ASKS = [{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}]
+LIMIT_BYTES = 12 * 1024
+
+
+def png(side, noise=False):
+    """A real PNG. With noise it does not compress, so its size follows its sides."""
+    rows = b"".join(b"\0" + (os.urandom(side * 3) if noise else bytes((40, 120, 200)) * side) for _ in range(side))
+
+    def part(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+            + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
+
+
+FILES = {"small.png": png(24), "large.png": png(80, noise=True), "page.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>"}
+
+
+def make_app(home):
+    """The example as a developer gets it: `capsule init`, its code, and the folder it may be given files from."""
+    home.run("capsule", "init", APP)
+    project = home.folder / APP
+    shutil.copyfile(ROOT / "examples/app-files/lib.rs", project / "src/lib.rs")
+    edit_manifest(project, asks=ASKS)
+    home.build_app(project)
+    return project / "dist/bundle"
+
+
+def ship_app(home):
+    """Put the app in the release this Home's publisher signs, so every person here finds it in Home."""
+    shutil.copytree(make_app(home), home.data / "capsules" / APP)
+    path = home.data / "components.json"
+    manifest = json.loads(path.read_text())
+    manifest["external"][APP] = {"install_path": f"capsules/{APP}", "platforms": {}}
+    path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+
+
+class Person:
+    """One person in one window of this Home."""
+
+    def __init__(self, home, name):
+        self.home = copy.copy(home)
+        self.home.jar, self.home.token, self.name = http.cookiejar.CookieJar(), "", name
+        self.home.enrol(name)
+
+    def another_window(self):
+        """The same person signs in once more, from another browser."""
+        other = copy.copy(self)
+        other.home = copy.copy(self.home)
+        other.home.jar, other.home.token = http.cookiejar.CookieJar(), ""
+        begin = other.home.ok("/api/auth/passkey/authenticate/begin", {}, token="",
+                              headers={"x-elastos-passkey-secret": os.urandom(32).hex()})
+        done = other.home.ok("/api/auth/passkey/authenticate/complete", {
+            "ceremony_id": begin["ceremony_id"],
+            "response": self.home.passkey.sign(begin["options"]["publicKey"], self.home.origin)}, token="")
+        other.home.token = done["home_token"]
+        return other
+
+    def keep(self, folder, name, data):
+        """Save a file as Library does."""
+        home, library = self.home, self.home.open_app("library")
+        root = home.ok("/api/apps/home/summary")["browser_state"]["localhost_root"]
+        reply = home.app("/api/provider/object/write", {"uri": f"{root}/{folder}/{name}",
+                                                        "data": base64.b64encode(data).decode()}, token=library)
+        assert reply.status == 200 and reply.json.get("status") == "ok", f"{self.name} cannot save {name}: {reply}"
+
+    def open(self):
+        opened = self.home.ok("/api/apps/home/launch", {"target": APP, "query": {"home_origin": self.home.origin}})
+        assert opened.get("attach_kind") == "component" and opened.get("capsule_id"), \
+            f"{self.name} cannot open the app: {one_line(opened)}"
+        self.app = opened["capsule_id"]
+        return self.home.frame(self.app, "No file chosen yet.")
+
+    def screen(self, want):
+        return self.home.frame(self.app, want)
+
+    def pick(self, choice, screen, app=None):
+        return self.home.post("/api/apps/home/frame/picker", {
+            "app": app or self.app, "action": "choose", "revision": screen["revision"], "choice": choice})
+
+    def choose(self, uri, want, screen):
+        reply = self.pick({"kind": "selected", "uri": uri}, screen)
+        assert reply.status == 200, f"{self.name} cannot share {uri}: {reply}"
+        return self.screen(want)
+
+    def refused(self, choice, screen, status, *words, app=None):
+        reply = self.pick(choice, screen, app)
+        assert reply.status == status and any(word in reply.text for word in words), \
+            f"{self.name} chose {choice}, and Home answered {reply}"
+
+
+def picture(screen):
+    """What Home's page gets to draw: (type, bytes), or None for an empty place."""
+    found = [node for node in screen["nodes"] if node["kind"] == "media-surface"]
+    assert len(found) == 1, f"the screen has {len(found)} pictures"
+    assert "Documents" not in json.dumps(found) and "shared-file:" not in json.dumps(found), \
+        f"Home's page is told where the picture comes from: {one_line(found)}"
+    return found[0]["mime"] and (found[0]["mime"], base64.b64decode(found[0]["bytes"]))
+
+
+def journey(person, words, others):
+    """One person shares files with the app. `words` are in this person's file, `others` in somebody else's."""
+    screen = person.open()
+    # Browsing shows this person's visible files, and only names under their own folder.
+    top = person.pick({"kind": "browse"}, screen).json["entries"]
+    assert {"name": "Documents", "uri": "Documents", "directory": True} in top, f"the picker shows {top}"
+    listed = person.pick({"kind": "browse", "directory": "Documents"}, screen).json["entries"]
+    assert {row["name"] for row in listed} >= {"note.txt", *FILES}, f"the picker shows {listed}"
+    assert all(row["uri"] == f"Documents/{row['name']}" for row in listed), f"the picker shows {listed}"
+
+    # What is not one of the person's own visible files cannot be shared, and nothing of it reaches the app.
+    for uri in ("Documents", "Documents/*", "Documents/../Documents/note.txt", "Documents/none.txt", ".AppData/keys",
+                f"localhost://{others}", f"../{others}", "/etc/hosts"):
+        person.refused({"kind": "selected", "uri": uri}, screen, 409, "the selected file is not available")
+    # A folder that the app did not name in its manifest.
+    person.refused({"kind": "selected", "uri": "Pictures/private.txt"}, screen, 409, "the app cannot read this file")
+    person.refused({"kind": "selected", "uri": "Documents/note.txt"}, {"revision": screen["revision"] + 1}, 409,
+                   "the frame revision is stale")
+
+    person.pick({"kind": "cancelled"}, screen)
+    screen = person.screen("You chose no file.")
+    screen = person.choose("Documents/note.txt", f"The file says: {words}", screen)
+    # One answer for each question: the screen before this one takes no second choice.
+    person.refused({"kind": "selected", "uri": "Documents/small.png"}, {"revision": screen["revision"] - 1}, 409,
+                   "the frame revision is stale")
+
+    screen = person.choose("Documents/small.png", "The file is a picture.", screen)
+    assert picture(screen) == ("image/png", FILES["small.png"]), "Home shows another picture than the chosen one"
+    screen = person.choose("Documents/large.png", "Home refused", screen)
+    assert "media-surface" not in json.dumps(screen), "Home shows a picture over its limit"
+    screen = person.choose("Documents/page.svg", "The file says: <svg", screen)
+    return person.choose("Documents/small.png", "The file is a picture.", screen)
+
+
+def after_sign_out(person):
+    """The person leaves. The app still runs, but what they shared is out of its reach, also in another window."""
+    left = person.another_window()
+    assert picture(left.home.frame(left.app, "The file is a picture.")), "the picture is not there before the sign-out"
+    person.home.ok("/api/auth/sessions/sign-out", {})
+    gone = person.home.get(f"/api/apps/home/frame?app={person.app}")
+    assert gone.status in (401, 403), f"a signed-out window still gets the app's screen: {gone.status}"
+    screen = left.home.get(f"/api/apps/home/frame?app={left.app}").json
+    assert "iVBOR" not in json.dumps(screen), "the picture is still shown after the person who shared it signed out"
+    screen = left.screen("The file is no longer shared.")
+    left.home.press(left.app, "again", screen["revision"])
+    left.screen("Home refused")
+    # The app was not stopped, and its person can share the file again.
+    left.choose("Documents/note.txt", "The file says:", left.home.frame(left.app))
+
+
+def browser(home):
+    """The same in Home's own page, drawn and used in a real browser at two sizes."""
+    real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
+    module = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE") or next(
+        (str(path) for path in (real / ".local/pw/node_modules/playwright-core/index.js",) if path.is_file()), None)
+    node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
+    if not module or not node:
+        raise NoResult("this machine has no browser for tests, so nobody looked at Home's page")
+    files = home.folder / "browser-files"
+    files.mkdir()
+    for name, data in dict(FILES, **{"note.txt": b"seen in a browser"}).items():
+        (files / name).write_bytes(data)
+    done = subprocess.run([node, str(ROOT / "scripts/app-files-browser.mjs"), home.origin, str(files)],
+                          env=dict(home.env, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=module),
+                          capture_output=True, text=True, timeout=600)
+    home.record(home.running, "Home's page in a browser")
+    if "BROWSER DID NOT START" in done.stderr:
+        raise NoResult(f"the browser for tests did not start: {one_line(done.stderr)}")
+    assert done.returncode == 0, f"Home's page: {one_line(done.stderr)}"
+    assert done.stdout.count("PASS ") == 4, f"not every size and person was tried: {one_line(done.stdout)}"
+
+
+with Case("KIT-1") as case:
+    with case.check("KIT-1") as proven:
+        home = case.home().install(ship_app).start()
+        owner = Person(home, "Owner")
+        owner.home.allow_guests()
+        guest = Person(home, "Guest")
+        people = ((owner, "the owner's words"), (guest, "the guest's words"))
+        for person, words in people:
+            person.keep("Documents", "note.txt", words.encode())
+            person.keep("Pictures", "private.txt", b"not for this app")
+            for name, data in FILES.items():
+                person.keep("Documents", name, data)
+        assert len(FILES["small.png"]) < LIMIT_BYTES < len(FILES["large.png"])
+        roots = {person.name: person.home.ok("/api/apps/home/summary")["browser_state"]["localhost_root"]
+                 for person, _ in people}
+        assert len(set(roots.values())) == 2, "the owner and the guest have the same folder"
+        for (person, words), (other, _) in zip(people, people[::-1]):
+            foreign = roots[other.name].split("://", 1)[1] + "/Documents/note.txt"
+            screen = journey(person, words, foreign)
+            # The other person can neither see nor answer this person's app.
+            seen = other.home.get(f"/api/apps/home/frame?app={person.app}")
+            assert "media-surface" not in seen.text, f"{other.name} sees the app of {person.name}"
+            other.refused({"kind": "selected", "uri": "Documents/note.txt"}, screen, 409,
+                          "the frame belongs to another principal", app=person.app)
+        for person, _ in people:
+            after_sign_out(person)
+        home.stop()
+
+        page = case.home("page").install(ship_app).start()
+        browser(page)
+        proven("as the owner and as a guest, the app got only the one file its person chose, never another file, a "
+               "folder or a name; Home showed a picture of up to 12 KiB and refused a larger one; the right ended at "
+               "sign-out; and all of it was used in Home's page at desktop and phone size")

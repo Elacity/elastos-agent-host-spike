@@ -435,6 +435,19 @@ carries another publisher's record. The app reads its parts with
 runs on its app's fuel and memory, and ends when the app stops.
 [examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.
 
+## An app that is handed a file
+
+An app can ask for one file with the `file-picker-intent` block. Name in
+`asks` the folders it may be given files from. The person chooses a file or
+cancels, and the app hears `file-picked` or `cancelled`. It reads the file
+through `elastos://picker/selection` with the grant from the event. It never
+learns the file's name or folder. The grant ends when it is revoked, when the
+app stops, and when the person who shared the file signs out.
+
+With the `media-surface` block an app shows one PNG, JPEG or WebP picture per
+screen, from a file it has read. The limit is 12 KiB, so a normal photo does not
+fit. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
+
 ## Publish with the right gate
 
 The two publish commands enforce different checks:
