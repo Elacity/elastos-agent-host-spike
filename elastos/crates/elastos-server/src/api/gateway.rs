@@ -207,7 +207,7 @@ use gateway_esp::*;
 use gateway_home_external_link::*;
 use gateway_home_runtime::*;
 pub(in crate::api) use gateway_home_runtime::{
-    finish_home_launch, home_launch_client, launch_unconfirmed,
+    finish_home_launch, home_launch_client, launch_unconfirmed, mark_home_launch_dispatched,
 };
 pub(crate) use gateway_home_runtime::{is_wallet_connector_capsule_id, HOME_LAUNCH_LIMIT};
 use gateway_home_shared_content::*;

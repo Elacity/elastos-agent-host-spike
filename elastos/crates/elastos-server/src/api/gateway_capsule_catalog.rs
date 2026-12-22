@@ -859,13 +859,7 @@ async fn finish_catalog_launch<F, T>(launch: F) -> Result<T, (StatusCode, &'stat
 where
     F: std::future::Future<Output = T>,
 {
-    run_home_launch_budget(launch).await.map_err(|_| {
-        (
-            StatusCode::GATEWAY_TIMEOUT,
-            "launch_unconfirmed",
-            "Home could not confirm that the app opened.".to_string(),
-        )
-    })
+    run_home_launch_budget(launch).await
 }
 
 fn catalog_launch_output(
@@ -915,11 +909,10 @@ fn runtime_launch_refusal(
     let launch = launch?;
     match launch.status.as_str() {
         "launched" => None,
-        "unconfirmed" => Some((
-            StatusCode::GATEWAY_TIMEOUT,
-            "launch_unconfirmed",
-            "Home could not confirm that the app opened.".to_string(),
-        )),
+        "unconfirmed" => Some(home_launch_unconfirmed()),
+        "failed" if launch.detail.as_deref() == Some("runtime_launch_deadline") => {
+            Some(home_launch_not_sent())
+        }
         _ => Some((
             StatusCode::BAD_GATEWAY,
             "runtime_launch_failed",
@@ -2405,7 +2398,6 @@ mod tests {
         assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(err.1, "launch_unconfirmed");
         assert_eq!(err.2, "Home could not confirm that the app opened.");
-        assert!(!err.2.contains("home_token"));
         assert_eq!(
             super::super::gateway_home_token::home_launch_signature_calls_for_test(dir.path()),
             before
@@ -2415,8 +2407,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn catalog_launch_deadline_reports_an_unconfirmed_result() {
         let start = tokio::time::Instant::now();
-        let Err((status, code, message)) =
-            finish_catalog_launch(std::future::pending::<()>()).await
+        let Err((status, code, message)) = finish_catalog_launch(async {
+            mark_home_launch_dispatched();
+            std::future::pending::<()>().await
+        })
+        .await
         else {
             panic!("a missing answer cannot confirm a catalog launch");
         };
@@ -2424,7 +2419,24 @@ mod tests {
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(code, "launch_unconfirmed");
         assert_eq!(message, "Home could not confirm that the app opened.");
-        assert!(!message.contains("home_token"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_launch_deadline_before_dispatch_reports_not_started() {
+        let start = tokio::time::Instant::now();
+        let refusal = finish_catalog_launch(std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed().as_secs(), 300);
+        assert_eq!(refusal.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.1, "runtime_launch_deadline");
+        assert_eq!(refusal.2, "The app did not start. Home ran out of time before it could send the request. Try again.");
+        let unsent = GatewayRuntimeLaunchOutcome {
+            status: "failed".into(),
+            detail: Some("runtime_launch_deadline".into()),
+            capsule_id: None,
+        };
+        assert_eq!(runtime_launch_refusal(Some(&unsent)), Some(refusal));
     }
 
     fn catalog_dispatch_body(source: &str) -> &str {

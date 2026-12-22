@@ -104,12 +104,10 @@ function requestHome(type, payload = {}, options = {}) {
     ? Math.min(options.timeoutMs, HOME_GUI_REQUEST_TIMEOUT_MS)
     : HOME_GUI_REQUEST_TIMEOUT_MS;
   let notice;
-  const progress = opening && window.setTimeout(() => {
+  const progress = opening && !options.silent && window.setTimeout(() => {
     notice = document.createElement("div");
-    notice.className = "home-notification-toast";
-    notice.setAttribute("role", "status");
     notice.textContent = `${targetTitle(currentSummary, payload.target)} is still opening.`;
-    document.body.appendChild(notice);
+    document.getElementById("home-launch-progress").appendChild(notice);
   }, 5_000);
   return new Promise((resolve, reject) => {
     const timeout = window.setTimeout(() => {
@@ -121,7 +119,7 @@ function requestHome(type, payload = {}, options = {}) {
     pendingRequests.set(id, { resolve, reject, timeout, opening });
     postToHome({ type, requestId: id, ...payload });
   }).finally(() => {
-    if (opening) window.clearTimeout(progress);
+    if (progress) window.clearTimeout(progress);
     notice?.remove();
   });
 }
@@ -137,7 +135,7 @@ function settleRequest(message) {
   if (message.error) {
     const error = new Error(String(message.error));
     error.status = Number(message.status || 0);
-    error.launchUnconfirmed = pending.opening && error.status === 504;
+    error.launchUnconfirmed = pending.opening && (error.status === 504 || message.launchUnconfirmed === true);
     pending.reject(error);
   } else {
     pending.resolve(message.result);

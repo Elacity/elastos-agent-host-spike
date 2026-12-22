@@ -14433,6 +14433,23 @@ async fn test_home_browser_state_defaults_preserve_protected_plaintext_and_refus
 }
 
 #[cfg(unix)]
+pub(in crate::api) async fn launch_documents_with_runtime(
+    url: &str,
+) -> (StatusCode, serde_json::Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    write_frame_coords(dir.path(), url, "fixture");
+    home_test_post_json(
+        &app,
+        "/api/apps/home/launch",
+        &granted_home_app_token(dir.path()),
+        "http://localhost:61180",
+        json!({"target":"documents"}),
+    )
+    .await
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_home_launch_starts_system_capsule_and_reports_runtime() {
     let dir = tempfile::tempdir().unwrap();

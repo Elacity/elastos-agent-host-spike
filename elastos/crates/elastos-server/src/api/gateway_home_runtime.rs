@@ -64,8 +64,13 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 // take as long: no step of a launch has a shorter limit of its own.
 pub(crate) const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
 const HOME_REPLY_MARGIN: Duration = Duration::from_secs(1);
-tokio::task_local! { static HOME_DEADLINE: tokio::time::Instant; }
 const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
+
+struct HomeLaunchBudget {
+    deadline: tokio::time::Instant,
+    dispatched: std::cell::Cell<bool>,
+}
+tokio::task_local! { static HOME_BUDGET: HomeLaunchBudget; }
 
 pub(in crate::api) type HomeLaunchAnswer<T> = Result<T, (StatusCode, Json<serde_json::Value>)>;
 type HomeLaunchResult = HomeLaunchAnswer<Json<HomeLaunchResponse>>;
@@ -82,42 +87,79 @@ pub(super) async fn home_launch(
 pub(in crate::api) async fn finish_home_launch<T>(
     launch: impl std::future::Future<Output = HomeLaunchAnswer<T>>,
 ) -> HomeLaunchAnswer<T> {
-    run_home_launch_budget(launch)
-        .await
-        .map_err(|_| launch_unconfirmed())?
+    run_home_launch_budget(launch).await.map_err(launch_json)?
+}
+
+fn launch_json(
+    (status, code, error): (StatusCode, &'static str, String),
+) -> (StatusCode, Json<serde_json::Value>) {
+    let body = serde_json::json!({ "code": code, "error": error });
+    (status, Json(body))
+}
+
+/// Runtime may have opened the app: neither a success nor a failure.
+pub(in crate::api) fn launch_unconfirmed() -> (StatusCode, Json<serde_json::Value>) {
+    launch_json(home_launch_unconfirmed())
+}
+
+pub(super) fn home_launch_not_sent() -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "runtime_launch_deadline",
+        "The app did not start. Home ran out of time before it could send the request. Try again."
+            .into(),
+    )
+}
+
+pub(super) fn home_launch_unconfirmed() -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        "launch_unconfirmed",
+        "Home could not confirm that the app opened.".into(),
+    )
+}
+
+pub(in crate::api) fn mark_home_launch_dispatched() {
+    let _ = HOME_BUDGET.try_with(|budget| budget.dispatched.set(true));
 }
 
 /// Home 300 s budget. Nested POST waits remaining time minus 1 s.
 /// Catalog launch uses the same budget so its POST cannot outlive Home.
 pub(super) async fn run_home_launch_budget<F, T>(
     launch: F,
-) -> Result<T, tokio::time::error::Elapsed>
+) -> Result<T, (StatusCode, &'static str, String)>
 where
     F: std::future::Future<Output = T>,
 {
-    if HOME_DEADLINE.try_with(|_| ()).is_ok() {
+    if HOME_BUDGET.try_with(|_| ()).is_ok() {
         return Ok(launch.await);
     }
     let start = tokio::time::Instant::now();
     let deadline = start + HOME_LAUNCH_LIMIT;
-    match tokio::time::timeout_at(deadline, HOME_DEADLINE.scope(deadline, launch)).await {
-        Ok(value) => Ok(value),
-        Err(elapsed) => {
-            tracing::warn!(
-                elapsed_ms = start.elapsed().as_millis() as u64,
-                limit_s = HOME_LAUNCH_LIMIT.as_secs(),
-                "Home launch timed out"
-            );
-            Err(elapsed)
-        }
-    }
-}
-
-/// Runtime may have opened the app: neither a success nor a failure.
-pub(in crate::api) fn launch_unconfirmed() -> (StatusCode, Json<serde_json::Value>) {
-    let body = serde_json::json!({"code": "launch_unconfirmed",
-        "error": "Home could not confirm that the app opened."});
-    (StatusCode::GATEWAY_TIMEOUT, Json(body))
+    let budget = HomeLaunchBudget {
+        deadline,
+        dispatched: std::cell::Cell::new(false),
+    };
+    HOME_BUDGET
+        .scope(budget, async {
+            tokio::time::timeout_at(deadline, launch)
+                .await
+                .map_err(|_| {
+                    let dispatched = HOME_BUDGET.with(|budget| budget.dispatched.get());
+                    tracing::warn!(
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        limit_s = HOME_LAUNCH_LIMIT.as_secs(),
+                        dispatched,
+                        "Home launch timed out"
+                    );
+                    if dispatched {
+                        home_launch_unconfirmed()
+                    } else {
+                        home_launch_not_sent()
+                    }
+                })
+        })
+        .await
 }
 
 async fn launch_home_app(
@@ -961,8 +1003,8 @@ async fn post_runtime_capsule(
     let start = tokio::time::Instant::now();
     // Catalog launch now runs inside Home's 300 s budget. Helper tests with
     // no enclosing request still get the full budget.
-    let remaining = HOME_DEADLINE
-        .try_with(|end| end.saturating_duration_since(start))
+    let remaining = HOME_BUDGET
+        .try_with(|budget| budget.deadline.saturating_duration_since(start))
         .unwrap_or(HOME_LAUNCH_LIMIT);
     let limit = remaining.saturating_sub(HOME_REPLY_MARGIN);
     if limit.is_zero() {
@@ -970,11 +1012,16 @@ async fn post_runtime_capsule(
         anyhow::bail!("runtime_launch_deadline");
     }
     // A lost reply after dispatch leaves the outcome open. Never replay the grant.
-    let transport = |error: reqwest::Error| {
+    let failure = |error: reqwest::Error| {
+        let kind = if error.is_decode() {
+            "decode"
+        } else {
+            "transport"
+        };
         let connect = error.is_connect();
         tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, limit_s = limit.as_secs_f64(),
             timeout = error.is_timeout(), connect, cause = ?error.without_url(),
-            "Home capsule launch transport error");
+            "Home capsule launch {kind} error");
         let (status, detail) = if connect {
             ("failed", "runtime_unavailable")
         } else {
@@ -986,16 +1033,16 @@ async fn post_runtime_capsule(
             detail: Some(detail.into()),
         }
     };
-    let response = client
+    let post = client
         .post(format!("{api_url}/api/capsules"))
         .timeout(limit)
         .header(AUTHORIZATION, format!("Bearer {home_token}"))
-        .json(&request)
-        .send()
-        .await;
-    let response = match response {
+        .json(&request);
+    // Only the launch POST can start the app. Health and attach cannot.
+    mark_home_launch_dispatched();
+    let response = match post.send().await {
         Ok(response) => response,
-        Err(error) => return Ok(transport(error)),
+        Err(error) => return Ok(failure(error)),
     };
     let status = response.status();
     if !status.is_success() {
@@ -1008,7 +1055,7 @@ async fn post_runtime_capsule(
     }
     let payload = match response.json::<GatewayRuntimeLaunchResponse>().await {
         Ok(payload) => payload,
-        Err(error) => return Ok(transport(error)),
+        Err(error) => return Ok(failure(error)),
     };
     Ok(GatewayRuntimeLaunchOutcome {
         status: "launched".to_string(),
@@ -2847,8 +2894,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn home_launch_deadline_reports_an_unconfirmed_result() {
         let start = tokio::time::Instant::now();
-        let pending = std::future::pending::<HomeLaunchResult>();
-        let Err((status, Json(body))) = finish_home_launch(pending).await else {
+        let Err((status, Json(body))): HomeLaunchResult = finish_home_launch(async {
+            mark_home_launch_dispatched();
+            std::future::pending().await
+        })
+        .await
+        else {
             panic!("a missing answer cannot confirm a launch");
         };
         assert_eq!(start.elapsed().as_secs(), 300);
@@ -2858,31 +2909,63 @@ mod tests {
         assert!(body.get("route").is_none());
     }
 
-    #[test]
-    fn home_launch_unconfirmed_status_is_not_launched() {
-        let launch = GatewayRuntimeLaunchOutcome {
-            status: "unconfirmed".to_string(),
-            capsule_id: None,
-            detail: Some("launch_unconfirmed".to_string()),
+    #[tokio::test(start_paused = true)]
+    async fn home_launch_deadline_before_dispatch_reports_not_started() {
+        let start = tokio::time::Instant::now();
+        let Err((status, Json(body))): HomeLaunchResult = finish_home_launch(async {
+            // A refused POST at the reply margin still counts as unsent at 300 s.
+            tokio::time::advance(Duration::from_secs(299)).await;
+            let client = home_launch_client().unwrap();
+            let err = post_runtime_capsule(
+                &client,
+                "http://127.0.0.1:0",
+                "fixture",
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), "runtime_launch_deadline");
+            std::future::pending().await
+        })
+        .await
+        else {
+            panic!("a stalled startup cannot launch the app");
         };
-        assert_ne!(launch.status, "launched");
-        let response = HomeLaunchResponse {
-            expires_at: 0,
-            target: "documents".to_string(),
-            window_policy: None,
-            title: "Documents".to_string(),
-            route: String::new(),
-            attach_kind: "component".to_string(),
-            role: CapsuleRole::App,
-            target_kind: HomeTargetKind::App,
-            viewer: None,
-            viewer_title: None,
-            launch_status: Some(launch.status.clone()),
-            launch_detail: launch.detail.clone(),
-            capsule_id: None,
+        assert_eq!(start.elapsed().as_secs(), 300);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "runtime_launch_deadline");
+        assert_eq!(body["error"], "The app did not start. Home ran out of time before it could send the request. Try again.");
+        assert!(body.get("route").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_launch_unconfirmed_status_is_not_launched() {
+        use super::super::gateway_tests::home_system::launch_documents_with_runtime;
+        let (warnings, _guard) = capture_launch_warnings();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/api/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(serde_json::json!({"token":"fixture"})) }),
+            )
+            .route("/api/capsules", post(|| async { r#"{"id":"incomplete"# }));
+        let (status, body) = tokio::select! {
+            _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
+            result = launch_documents_with_runtime(&url) => result,
         };
-        assert_eq!(response.launch_status.as_deref(), Some("unconfirmed"));
-        assert_ne!(response.launch_status.as_deref(), Some("launched"));
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["launch_status"], "unconfirmed", "{body}");
+        assert_eq!(body["launch_detail"], "launch_unconfirmed");
+        assert!(body.get("capsule_id").is_none());
+        let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("Home capsule launch decode error"), "{log}");
+        assert!(
+            !log.contains("Home capsule launch transport error"),
+            "{log}"
+        );
     }
 
     fn assert_unconfirmed(outcome: GatewayRuntimeLaunchOutcome) {
@@ -2924,7 +3007,7 @@ mod tests {
         time::pause();
         let start = Instant::now();
         let mut refusal = None;
-        let _: HomeLaunchResult = finish_home_launch(async {
+        let deadline: HomeLaunchResult = finish_home_launch(async {
             time::advance(Duration::from_secs(100)).await;
             let mut post = std::pin::pin!(launch());
             let _stream = tokio::select! {
@@ -2945,6 +3028,11 @@ mod tests {
             std::future::pending().await
         })
         .await;
+        let Err((status, Json(body))) = deadline else {
+            panic!("a stalled reply cannot confirm a launch");
+        };
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["code"], "launch_unconfirmed");
         assert_eq!(refusal.unwrap().to_string(), "runtime_launch_deadline");
         assert!(next().await.is_err());
         let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
@@ -2952,7 +3040,8 @@ mod tests {
         for field in fields.split_whitespace() {
             assert!(log.contains(field), "{field}: {log}");
         }
-        assert!(!log.contains("fixture-token"));
+        assert!(log.contains("Home capsule launch transport error"), "{log}");
+        assert!(!log.contains(&url), "{log}");
     }
 
     #[tokio::test]

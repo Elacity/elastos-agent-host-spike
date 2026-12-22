@@ -1011,6 +1011,7 @@ async fn launch_answer(
         false => (StatusCode::GATEWAY_TIMEOUT, "launch_unconfirmed".into()),
     };
     let request = request.timeout(super::gateway::HOME_LAUNCH_LIMIT);
+    super::gateway::mark_home_launch_dispatched();
     let answer = request.send().await.map_err(lost)?;
     let status = answer.status();
     let content_type = answer.headers().get("content-type").cloned();
@@ -1830,6 +1831,14 @@ mod launch_answer_tests {
         // Bound but not listening: Runtime never got the request.
         let refused = ask().await.unwrap_err();
         assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+        // Once a request went out, the end of the budget is "not confirmed".
+        let late = super::super::gateway::finish_home_launch::<()>(async {
+            let _ = ask().await;
+            tokio::time::pause();
+            std::future::pending().await
+        });
+        assert_eq!(late.await.unwrap_err().0, StatusCode::GATEWAY_TIMEOUT);
+        tokio::time::resume();
 
         let listener = socket.listen(1).unwrap();
         for (answer, status) in [

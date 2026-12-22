@@ -411,8 +411,8 @@ export function iframeAllowForLaunch() {
   return COMMON_IFRAME_ALLOW.join("; ");
 }
 
-export async function launchHomeTarget(targetId, query = {}) {
-  const launched = await requireWindowHooks().launchTarget(targetId, query);
+export async function launchHomeTarget(targetId, query = {}, options) {
+  const launched = await requireWindowHooks().launchTarget(targetId, query, options);
   if (!launched || typeof launched !== "object") {
     throw new Error("Home launch returned no result");
   }
@@ -1490,7 +1490,7 @@ function renderTargetLaunchError(targetId, error) {
     title,
     headline: error?.launchUnconfirmed ? `${title} may be open` : `Could not open ${title}`,
     copy: error?.launchUnconfirmed
-      ? "Home did not get a complete reply. Check your open apps before you try again."
+      ? "It may still be opening. If it does not appear, try again."
       : error?.userMessage || "The app did not start. Close this window and try again.",
     subjectLabel: "App",
     subjectValue: title,
@@ -1914,7 +1914,7 @@ function launchFailureError(launched) {
   } else if (launched.launch_status === "unconfirmed") {
     error.launchUnconfirmed = true;
   } else if (detail === "runtime_launch_deadline") {
-    error.userMessage = "Home ran out of time before it could send the request. Try again.";
+    error.userMessage = "The app did not start. Home ran out of time before it could send the request. Try again.";
   } else if (detail === "runtime_unavailable") {
     error.userMessage = "Home could not reach Runtime. Open Home again.";
   } else if (detail === "runtime_attach_failed") {
