@@ -1,0 +1,2 @@
+delta = 23
+reason = "SEC-AUD joins the staged epoch and key writes with strict loading of the saved revocation list, and waits at most one second for the store lock"

@@ -1,0 +1,196 @@
+"""Path 12: security audit records (SEC-AUD).
+
+A real Home writes its signed audit record, and `elastos security verify-audit` checks it. The test
+tampers with the saved files the way a person with access to the disk could, and every change must be
+refused. Then it rotates the permission key and shows that an earlier permission no longer works.
+"""
+import contextlib
+import json
+import socket
+import subprocess
+import urllib.error
+import urllib.request
+
+from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, Reply, said
+
+REVIEW = ROOT / "docs/security-audit/SEC-AUD-record.sig.json"
+REVIEWER = ""  # the public key of the person who signs the review; set it together with the signed file
+WORDS = ("Internet", "network", "Carrier", "DID")
+CONTENT = {"resource": "elastos://content/status", "action": "read", "reason": "acceptance test"}
+
+
+def check(home):
+    code, out, err = home.command("security", "verify-audit")
+    return code == 0, said(out) if code == 0 else said(err or out), out
+
+
+def accepted(home, when):
+    good, why, out = check(home)
+    assert good, f"{when}, the Home's own record is refused: {why}"
+    shown = out.split("Signing key:")[0]
+    assert not [word for word in WORDS if word in shown], f"the answer is not in plain words: {shown}"
+    first, last = out.split("Records:")[1].split("\n")[0].split(" to ")
+    return int(first), int(last)
+
+
+def refused(home, want, what):
+    good, why, _ = check(home)
+    assert not good, f"{what} is accepted"
+    assert want in why, f"{what} is refused with the wrong words: {why}"
+    assert not [word for word in WORDS if word in why], f"the refusal is not in plain words: {why}"
+
+
+def tampering(home):
+    """Change the saved record in every way that matters, one at a time, and put it back."""
+    state = home.data / "ElastOS/System/Auth/auth-state.json"
+    mark = state.with_name("audit-chain-required.json")
+    saved, saved_mark = state.read_bytes(), mark.read_bytes()
+    count = len(json.loads(saved)["audit"])
+    assert count >= 3, f"a sign-in and an approval left only {count} records"
+
+    def with_change(want, what, change):
+        content = json.loads(saved)
+        change(content["audit"], content["audit_chain"])
+        state.write_text(json.dumps(content))
+        refused(home, want, what)
+        state.write_bytes(saved)
+
+    def reorder(*lists):
+        for rows in lists:
+            rows[0], rows[1] = rows[1], rows[0]
+
+    def cut(place, *lists):
+        for rows in lists:
+            del rows[place]
+
+    with_change("was changed", "a record with other words in it",
+                lambda events, _: events[1].update(reason="nothing happened"))
+    with_change("missing or out of order", "a record with one line cut out", lambda *lists: cut(1, *lists))
+    with_change("newest records are missing", "a record without its last line", lambda *lists: cut(-1, *lists))
+    with_change("missing or out of order", "a record in another order", lambda *lists: reorder(*lists))
+    state.write_bytes(saved[:len(saved) // 2])
+    refused(home, "cannot be read", "half a record")
+    state.write_bytes(saved)
+    mark.unlink()
+    refused(home, "end mark of the audit record is missing", "a record without its end mark")
+    mark.write_bytes(saved_mark)
+    return saved
+
+
+class Runtime:
+    """`elastos serve` in the same Home: the place where a program asks for and uses a permission."""
+
+    def __init__(self, home):
+        self.home, coords = home, home.data / "runtime-coords.json"
+        with contextlib.closing(socket.socket()) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with (home.folder / "serve.log").open("ab") as log:
+            home.process = subprocess.Popen([str(home.elastos), "serve", "--addr", f"127.0.0.1:{port}"], stdout=log,
+                                            stderr=log, env=home.env, cwd=home.folder, start_new_session=True)
+        home.log = home.folder / "serve.log"
+
+        def ready():
+            assert home.process.poll() is None, f"the Runtime stopped while starting: {home.last_log()}"
+            try:
+                facts = json.loads(coords.read_text())
+                self.url, self.secret = facts["api_url"], facts["attach_secret"]
+                return facts["pid"] == home.process.pid and self.send("/api/health").status == 200
+            except (OSError, ValueError, KeyError):
+                return False
+        if not home.until(ready):
+            raise NoResult(f"the Runtime did not answer in {LIMIT} s: {home.last_log()}")
+
+    def send(self, path, body=None, token=None, permission=None):
+        sent = {"Content-Type": "application/json"}
+        if token:
+            sent["Authorization"] = f"Bearer {token}"
+        if permission:
+            sent["X-Capability-Token"] = permission
+        request = urllib.request.Request(self.url + path, headers=sent,
+                                         data=None if body is None else json.dumps(body).encode())
+        try:
+            answer = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=LIMIT)
+        except urllib.error.HTTPError as error:
+            answer = error
+        with answer:
+            return Reply(answer.status, answer.read(), answer.headers)
+
+    def session(self, scope):
+        reply = self.send("/api/auth/attach", {"secret": self.secret, "scope": scope})
+        assert reply.status == 200, f"a program cannot attach: {reply}"
+        return reply.json["token"]
+
+    def grant(self, program):
+        """The program asks, the owner's shell allows it: the permission."""
+        asked = self.send("/api/capability/request", CONTENT, program)
+        assert asked.status == 200 and asked.json["status"] == "pending", f"a program cannot ask: {asked}"
+        given = self.send("/api/capability/grant", {"request_id": asked.json["request_id"]}, self.session("shell"))
+        assert given.status == 200 and given.json["token"], f"the shell cannot allow it: {given}"
+        return given.json["token"]
+
+    def use(self, program, permission):
+        return self.send("/api/provider/content/status", {}, program, permission)
+
+
+def rotation(home):
+    """A permission given before a key rotation is refused after the restart, because of the rotation."""
+    epoch = home.data / "capability_store/epoch"
+    runtime = Runtime(home)
+    program = runtime.session("client")
+    permission = runtime.grant(program)
+    used = runtime.use(program, permission)
+    assert used.status == 200, f"a fresh permission does not work: {used}"
+    home.stop()
+    # The control: after a plain restart the signature still counts, and only the ended session is refused.
+    runtime = Runtime(home)
+    plain = runtime.use(runtime.session("client"), permission)
+    assert plain.status == 403 and "wrong capsule" in plain.text, f"a plain restart already broke the key: {plain}"
+    home.stop()
+    before = int(epoch.read_text()) if epoch.exists() else 0
+    _, last = accepted(home, "before the rotation")
+    out = home.run("emergency", "rotate", "--reason", "acceptance test")
+    assert "Added to this Home's audit record" in out, f"the rotation is not in the audit record: {said(out)}"
+    assert int(epoch.read_text()) == before + 1, "the revocation number on disk did not go up by one"
+    assert accepted(home, "after the rotation")[1] == last + 1, "the rotation did not add exactly one record"
+    runtime = Runtime(home)
+    program = runtime.session("client")
+    old = runtime.use(program, permission)
+    assert old.status == 403 and "invalid token signature" in old.text, \
+        f"a permission from before the rotation is not refused for its signature: {old}"
+    used = runtime.use(program, runtime.grant(program))
+    assert used.status == 200, f"a new permission does not work after the rotation: {used}"
+    home.stop()
+
+
+with Case("SEC-AUD") as case:
+    with case.check("SEC-AUD") as proven:
+        home = case.home().install()
+        if not home.has_command("security", "verify-audit"):
+            raise NotConnected("the installed program has no `elastos security verify-audit`, so nobody can check the "
+                               "signed audit record")
+        refused(home, "no audit record yet", "a Home that nobody has set up")
+        home.start()
+        home.enrol()
+        home.allow_guests()
+        _, first_end = accepted(home, "while Home runs")
+        home.step_up("home.publisher-trust.approve", {"request_id": "none", "did": "none", "fingerprint": "none"})
+        _, second_end = accepted(home, "after an approval")
+        assert second_end > first_end, "the owner's approval is not in the record"
+        home.stop()
+        older = tampering(home)
+        _, end = accepted(home, "with every file put back")
+        rotation(home)
+        assert accepted(home, "after all restarts")[1] > end, "the later events are not in the record"
+        (home.data / "ElastOS/System/Auth/auth-state.json").write_bytes(older)
+        refused(home, "An older copy was put back", "an older copy of the record")
+        junk = home.folder / "review.json"
+        junk.write_text("{}")
+        code, _, _ = home.command("security", "verify-audit", junk, "--repo", ROOT, "--custodian", "nobody")
+        assert code != 0, "a review record that nobody signed is accepted"
+        if not REVIEW.is_file():
+            raise NotConnected("everything about the Home's own record works. The signed security review does not "
+                               "exist yet: four review reports and one person's signature are missing")
+        code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
+        assert code == 0, f"the signed review does not verify: {said(err or out)}"
+        proven("a real Home's signed audit record and the signed review verify; every change is refused")

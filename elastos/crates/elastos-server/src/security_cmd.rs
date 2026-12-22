@@ -49,16 +49,22 @@ pub enum SecurityCommand {
     Lock,
     /// Wrap the recovery key and retain the object provider's copy
     WrapKeys,
-    /// Verify a custodian-signed security review record against a repository checkout
-    /// (`elastos security verify-audit <file> --custodian <did> [--repo <dir>]`)
+    /// Check this Home's signed audit record, or a signed review of the program's source
+    ///
+    /// Without a file, it checks the record this Home keeps of sign-ins, approvals and other
+    /// security events. It only reads, so Home may be running. A changed, removed or reordered
+    /// record is refused.
+    ///
+    /// With a file, it checks a signed security review against a source folder.
     VerifyAudit {
-        /// Signed audit record envelope file
-        file: PathBuf,
-        /// Repository checkout directory to verify against
-        #[arg(long, value_name = "DIR", default_value = ".")]
+        /// Signed review record to check against a source folder
+        #[arg(requires = "custodians")]
+        file: Option<PathBuf>,
+        /// Source folder that the review covers
+        #[arg(long, value_name = "DIR", default_value = ".", requires = "file")]
         repo: PathBuf,
-        /// Trusted custodian did:key pin (repeat for multiple custodians)
-        #[arg(long = "custodian", value_name = "DID", required = true)]
+        /// Public key of the person who signs reviews (repeat for more than one)
+        #[arg(long = "custodian", value_name = "KEY", requires = "file")]
         custodians: Vec<String>,
     },
 }
@@ -80,8 +86,35 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
             file,
             repo,
             custodians,
-        } => run_verify_audit(&file, &repo, &custodians),
+        } => match file {
+            Some(file) => run_verify_audit(&file, &repo, &custodians),
+            None => run_verify_home_audit(),
+        },
     }
+}
+
+fn run_verify_home_audit() -> anyhow::Result<()> {
+    let dir = elastos_server::sources::default_data_dir();
+    let record = elastos_server::home_audit::check_home_audit(&dir)
+        .map_err(|error| anyhow::anyhow!("This Home's audit record is not intact. {error}"))?;
+    println!(
+        "This Home's audit record is intact: no kept record was changed, removed or reordered.\n\
+         \x20 Records:      {} to {}\n\
+         \x20 Last record:  {}, {}\n\
+         \x20 Check value:  {}\n\
+         \x20 Signing key:  {}\n\
+         Write down the last record number and the check value. If a later check shows a lower number, older files were put back.",
+        record.first,
+        record.last,
+        record.last_type,
+        record.last_at,
+        record.check_value,
+        record
+            .signer
+            .strip_prefix("did:key:")
+            .unwrap_or(&record.signer),
+    );
+    Ok(())
 }
 
 fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -460,6 +493,11 @@ fn run_emergency_at(cmd: EmergencyCommand, data_dir: &std::path::Path) -> anyhow
                 cfg!(all(unix, not(elastos_unsupported_os_check))),
                 "This platform cannot safely rotate the capability signing key."
             );
+            use elastos_server::home_audit::{record_key_rotation, REASON_LIMIT};
+            anyhow::ensure!(
+                reason.len() <= REASON_LIMIT,
+                "Give a shorter reason: at most {REASON_LIMIT} bytes."
+            );
             std::fs::create_dir_all(data_dir).context("Home could not open its data directory.")?;
 
             let store = Arc::new(capability::CapabilityStore::new());
@@ -475,6 +513,12 @@ fn run_emergency_at(cmd: EmergencyCommand, data_dir: &std::path::Path) -> anyhow
             println!("  New public key: {}", hex::encode(new_pub));
             println!("  Epoch advanced: all prior tokens invalidated.");
             println!("  Reason: {}", reason);
+            let recorded = record_key_rotation(data_dir, &reason, &hex::encode(new_pub)).context(
+                "The key was rotated, but Home could not add this to its audit record. Restart Home, then run elastos security verify-audit.",
+            )?;
+            if recorded {
+                println!("  Added to this Home's audit record.");
+            }
             println!();
             println!("Restart the runtime to apply the new key.");
         }

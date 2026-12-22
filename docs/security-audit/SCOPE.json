@@ -34,7 +34,7 @@
   ],
   "enclave-wipe": [
     "elastos/crates/elastos-server/src/enclave/key.rs", "elastos/crates/elastos-server/src/enclave/manager.rs", "elastos/crates/elastos-server/src/enclave/mod.rs",
-    "elastos/crates/elastos-server/src/enclave/store.rs", "elastos/crates/elastos-server/src/enclave/wipe.rs", "elastos/crates/elastos-server/src/home_key_custody.rs"
+    "elastos/crates/elastos-server/src/enclave/recovery.rs", "elastos/crates/elastos-server/src/enclave/store.rs", "elastos/crates/elastos-server/src/enclave/wipe.rs", "elastos/crates/elastos-server/src/home_key_custody.rs"
   ],
   "paid-proof": [
     "elastos/crates/elastos-protected-content-contracts/src/canonical.rs", "elastos/crates/elastos-protected-content-contracts/src/creator_mint_wire.rs", "elastos/crates/elastos-protected-content-contracts/src/custody_envelope.rs",
@@ -65,7 +65,7 @@
     "elastos/crates/elastos-protected-content-runtime/src/policy_seal.rs", "elastos/crates/elastos-protected-content-runtime/src/pool_client.rs", "elastos/crates/elastos-protected-content-runtime/src/pool_session.rs",
     "elastos/crates/elastos-protected-content-runtime/src/pool_session_values.rs", "elastos/crates/elastos-protected-content-runtime/src/remote_seal.rs", "elastos/crates/elastos-protected-content-runtime/src/remote_seal_client.rs",
     "elastos/crates/elastos-protected-content-runtime/src/remote_seal_wire.rs",
-    "elastos/crates/elastos-server/src/access_gate.rs", "elastos/crates/elastos-server/src/protected_content_play_receipt.rs", "elastos/crates/elastos-server/src/protected_content_runtime.rs",
+    "elastos/crates/elastos-server/src/access_gate.rs", "elastos/crates/elastos-server/src/protected_content_play_receipt.rs", "elastos/crates/elastos-server/src/protected_content_pool_open.rs", "elastos/crates/elastos-server/src/protected_content_runtime.rs",
     "elastos/crates/elastos-server/src/protected_content_runtime/creator.rs", "elastos/crates/elastos-server/src/protected_content_runtime/custody.rs", "elastos/crates/elastos-server/src/protected_content_runtime/library_publish.rs",
     "elastos/crates/elastos-server/src/protected_content_runtime/listing.rs", "elastos/crates/elastos-server/src/protected_content_runtime/remote_dash_source.rs", "elastos/crates/elastos-server/src/protected_content_runtime/unfinished_mint.rs",
     "elastos/crates/elastos-server/src/protected_content_runtime/viewer.rs", "elastos/crates/elastos-server/src/runtime.rs"

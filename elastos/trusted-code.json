@@ -66,6 +66,8 @@
     "elastos/crates/elastos-server/src/auth/object_adapter.rs",
     "elastos/crates/elastos-server/src/crypto.rs",
     "elastos/crates/elastos-server/src/audit_record.rs",
+    "elastos/crates/elastos-server/src/home_audit.rs",
+    "elastos/crates/elastos-server/src/auth/reads/audit_check.rs",
     "elastos/crates/elastos-server/src/signature_envelope.rs",
     "elastos/crates/elastos-server/src/auth/envelope_bound.rs",
     "elastos/crates/elastos-server/src/auth/verified_launch_token_signer.rs",

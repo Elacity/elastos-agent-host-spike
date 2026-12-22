@@ -17,6 +17,13 @@ const SURFACES: [&str; 5] = [
 ];
 const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
 const REPORTS: &str = "docs/security-audit/reports/";
+const SCOPE: &str = "docs/security-audit/SCOPE.json";
+const TRUSTED: &str = "elastos/trusted-code.json";
+/// Decision files that trusted-code.json cannot list, because they use `include!`.
+const DECISIONS: [&str; 2] = [
+    "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
+    "elastos/crates/elastos-server/src/api/gateway.rs",
+];
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -244,6 +251,93 @@ fn closed(root: &Path) -> Result<(), AuditRecordError> {
     require(found, "Missing Open Findings section")
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Scope {
+    admission: Vec<String>,
+    confinement: Vec<String>,
+    embedded_loader: Vec<String>,
+    enclave_wipe: Vec<String>,
+    paid_proof: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Trusted {
+    schema: String,
+    files: Vec<String>,
+}
+
+/// The files each surface must cover, in the order of [`SURFACES`]. A trusted-code
+/// file that belongs to a surface but is not listed there is refused.
+fn coverage(
+    root: &Path,
+    manifest: &[u8],
+    inventory: &[u8],
+) -> Result<[Vec<String>; 5], AuditRecordError> {
+    let object = |bytes: &[u8]| bytes.trim_ascii_start().starts_with(b"{");
+    require(object(manifest), "Expected a scope object")?;
+    require(object(inventory), "Expected a trusted code object")?;
+    let scope: Scope = serde_json::from_slice(manifest)
+        .map_err(|_| AuditRecordError("Invalid audit scope fields"))?;
+    let trusted: Trusted = serde_json::from_slice(inventory)
+        .map_err(|_| AuditRecordError("Invalid trusted code fields"))?;
+    require(
+        trusted.schema == "elastos.trusted-code/v1",
+        "Unknown trusted code schema",
+    )?;
+    require(!trusted.files.is_empty(), "Empty trusted code list")?;
+    require(trusted.files.len() <= 1024, "Too many trusted files")?;
+    let mut groups = [
+        scope.admission,
+        scope.confinement,
+        scope.embedded_loader,
+        scope.enclave_wipe,
+        scope.paid_proof,
+    ];
+    // Crate prefixes omit elastos/crates/elastos-. Keep this policy independent of SCOPE.json.
+    let prefixes: [&str; 5] = [
+        "bundle-identity runtime/src/signature/ server/src/bundle_admission
+         server/src/release_closure server/src/installed_release server/src/provider_install
+         server/src/agent_admission server/src/runtime.rs server/src/loader_census",
+        "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
+         compute/src/providers/component/worker.rs server/src/server_infra
+         server/src/confine_helper",
+        "module-record/ elastos/tests/fixtures/module-record-guest/",
+        "server/src/enclave/ server/src/home_key_custody",
+        "protected-content- server/src/protected_content_ server/src/access_gate
+         server/src/runtime.rs",
+    ];
+    for (paths, rules) in groups.iter_mut().zip(prefixes) {
+        require(!paths.is_empty(), "Empty audit surface")?;
+        require(paths.len() <= 256, "Too many files on one surface")?;
+        paths.sort_unstable();
+        let unique = paths.windows(2).all(|pair| pair[0] != pair[1]);
+        require(unique, "Duplicate audit path")?;
+        for path in paths.iter() {
+            read(root, path)?;
+        }
+        for file in &trusted.files {
+            let relative = file.strip_prefix("elastos/crates/elastos-").unwrap_or(file);
+            if rules
+                .split_ascii_whitespace()
+                .any(|p| relative.starts_with(p))
+            {
+                require(
+                    paths.binary_search(file).is_ok(),
+                    "Trusted file missing from its surface",
+                )?;
+            }
+        }
+    }
+    for decision in DECISIONS {
+        require(
+            groups[0].iter().any(|p| p == decision),
+            "Missing admission decision file",
+        )?;
+    }
+    Ok(groups)
+}
+
 pub fn verify_signed_audit_record(
     envelope_bytes: &[u8],
     pins: &[&str],
@@ -297,8 +391,17 @@ pub fn verify_signed_audit_record(
     let names = surfaces.each_ref().map(|s| s.name.as_str());
     let complete = SURFACES.iter().all(|s| names.contains(s));
     require(complete, "Incomplete audit scope")?;
+    let scope = coverage(root, &read(root, SCOPE)?.bytes, &read(root, TRUSTED)?.bytes)?;
     for s in surfaces {
         require(!s.files.is_empty(), "Missing audited files")?;
+        let mut signed: Vec<&str> = s.files.iter().map(|f| f.path.as_str()).collect();
+        signed.sort_unstable();
+        let expected = SURFACES
+            .iter()
+            .zip(&scope)
+            .find(|(name, _)| **name == s.name);
+        let same = expected.is_some_and(|(_, paths)| signed.iter().eq(paths.iter()));
+        require(same, "Audited files differ from the audit scope")?;
         for f in &s.files {
             require(
                 read(root, &f.path)?.digest() == f.sha256,
@@ -350,9 +453,21 @@ pub(crate) mod tests {
         fs::write(root.join("SECURITY.md"), "## Open Findings").unwrap();
         fs::create_dir_all(root.join(REPORTS)).unwrap();
         let path = "source 📄.rs";
-        fs::write(root.join(path), b"source").unwrap();
-        let files = json!([{"path":path, "sha256":hex::encode(Sha256::digest(b"source"))}]);
+        let paths = [&[path][..], &DECISIONS].concat();
+        for path in &paths {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), b"source").unwrap();
+        }
+        let digest = hex::encode(Sha256::digest(b"source"));
+        let files = paths
+            .iter()
+            .map(|path| json!({"path":path, "sha256":digest}))
+            .collect::<Vec<_>>();
         let surfaces = SURFACES.map(|name| json!({"name":name,"files":files}));
+        let scope = SURFACES.map(|name| (name.to_string(), json!(paths)));
+        fs::write(root.join(SCOPE), Value::from_iter(scope).to_string()).unwrap();
+        let trusted = json!({"schema":"elastos.trusted-code/v1","files":[path]});
+        fs::write(root.join(TRUSTED), trusted.to_string()).unwrap();
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
             fs::write(root.join(&report), family).unwrap();
@@ -549,6 +664,12 @@ pub(crate) mod tests {
 
         let (dir, mut v) = setup();
         let mut report = v.clone();
+        let scope_file = dir.path().join(SCOPE);
+        let mut scope: Value = serde_json::from_slice(&fs::read(&scope_file).unwrap()).unwrap();
+        let mut scoped = |path: &str| {
+            scope["admission"][0] = json!(path);
+            fs::write(&scope_file, scope.to_string()).unwrap();
+        };
         for path in [
             "", "/a", "a//b", "./a", "a/../b", "a\\b", "C:/a", "x?", "a#", "[::1]", "grok.md.",
             "grok.md ", "dir./a", "dir /a",
@@ -557,17 +678,46 @@ pub(crate) mod tests {
             let err = check(dir.path(), &report).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
             v["surfaces"][0]["files"][0]["path"] = json!(path);
+            scoped(path);
             let err = check(dir.path(), &v).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
         }
         symlink_dir(dir.path(), dir.path().join("link")).unwrap();
         v["surfaces"][0]["files"][0]["path"] = json!("link/source 📄.rs");
+        scoped("link/source 📄.rs");
         let err = check(dir.path(), &v).unwrap_err();
         assert_eq!(err.0, "Cannot read audit evidence");
         symlink_file("grok.md", dir.path().join(REPORTS).join("link.md")).unwrap();
         report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}link.md"));
         let err = check(dir.path(), &report).unwrap_err();
         assert_eq!(err.0, "Cannot read audit evidence");
+    }
+
+    #[test]
+    fn signed_files_match_the_scope() {
+        let (dir, v) = setup();
+        let root = dir.path();
+        let differ = "Audited files differ from the audit scope";
+        let mut row = v.clone();
+        row["surfaces"][1]["files"].as_array_mut().unwrap().pop();
+        assert_eq!(check(root, &row).unwrap_err().0, differ);
+        let mut row = v.clone();
+        let files = row["surfaces"][1]["files"].as_array_mut().unwrap();
+        files.push(files[0].clone());
+        assert_eq!(check(root, &row).unwrap_err().0, differ);
+        let trusted = root.join(TRUSTED);
+        let listed = fs::read(&trusted).unwrap();
+        let file = "elastos/crates/elastos-server/src/enclave/key.rs";
+        let more = json!({"schema":"elastos.trusted-code/v1","files":[file]});
+        fs::write(&trusted, more.to_string()).unwrap();
+        assert_eq!(
+            check(root, &v).unwrap_err().0,
+            "Trusted file missing from its surface"
+        );
+        fs::write(&trusted, listed).unwrap();
+        check(root, &v).unwrap();
+        fs::remove_file(root.join(SCOPE)).unwrap();
+        assert_eq!(check(root, &v).unwrap_err().0, "Cannot read audit evidence");
     }
 
     #[test]
@@ -615,97 +765,15 @@ mod scope_tests {
     use super::*;
     use serde_json::{json, Value};
 
-    const SCOPE: &str = "docs/security-audit/SCOPE.json";
-    const TRUSTED: &str = "elastos/trusted-code.json";
-
     fn repo() -> &'static Path {
         let server = Path::new(env!("CARGO_MANIFEST_DIR"));
         server.ancestors().nth(3).unwrap()
     }
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-    struct Scope {
-        admission: Vec<String>,
-        confinement: Vec<String>,
-        embedded_loader: Vec<String>,
-        enclave_wipe: Vec<String>,
-        paid_proof: Vec<String>,
-    }
-
-    #[derive(Deserialize)]
-    struct Trusted {
-        schema: String,
-        files: Vec<String>,
-    }
-
     fn coverage(root: &Path, manifest: &[u8], inventory: &[u8]) -> Result<(), AuditRecordError> {
-        let object = |bytes: &[u8]| bytes.trim_ascii_start().starts_with(b"{");
-        require(object(manifest), "Expected a scope object")?;
-        require(object(inventory), "Expected a trusted code object")?;
-        let scope: Scope = serde_json::from_slice(manifest)
-            .map_err(|_| AuditRecordError("Invalid audit scope fields"))?;
-        let trusted: Trusted = serde_json::from_slice(inventory)
-            .map_err(|_| AuditRecordError("Invalid trusted code fields"))?;
-        require(
-            trusted.schema == "elastos.trusted-code/v1",
-            "Unknown trusted code schema",
-        )?;
-        require(!trusted.files.is_empty(), "Empty trusted code list")?;
-        require(trusted.files.len() <= 1024, "Too many trusted files")?;
-        let mut groups = [
-            scope.admission,
-            scope.confinement,
-            scope.embedded_loader,
-            scope.enclave_wipe,
-            scope.paid_proof,
-        ];
-        // Crate prefixes omit elastos/crates/elastos-. Keep this policy independent of SCOPE.json.
-        let prefixes: [&str; 5] = [
-            "bundle-identity runtime/src/signature/ server/src/bundle_admission
-             server/src/release_closure server/src/installed_release server/src/provider_install
-             server/src/agent_admission server/src/runtime.rs server/src/loader_census",
-            "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
-             compute/src/providers/component/worker.rs server/src/server_infra
-             server/src/confine_helper",
-            "module-record/ elastos/tests/fixtures/module-record-guest/",
-            "server/src/enclave/ server/src/home_key_custody",
-            "protected-content- server/src/protected_content_ server/src/access_gate
-             server/src/runtime.rs",
-        ];
-        for (paths, rules) in groups.iter_mut().zip(prefixes) {
-            require(!paths.is_empty(), "Empty audit surface")?;
-            require(paths.len() <= 256, "Too many files on one surface")?;
-            paths.sort_unstable();
-            let unique = paths.windows(2).all(|pair| pair[0] != pair[1]);
-            require(unique, "Duplicate audit path")?;
-            for path in paths.iter() {
-                read(root, path)?;
-            }
-            for file in &trusted.files {
-                let relative = file.strip_prefix("elastos/crates/elastos-").unwrap_or(file);
-                if rules
-                    .split_ascii_whitespace()
-                    .any(|p| relative.starts_with(p))
-                {
-                    require(
-                        paths.binary_search(file).is_ok(),
-                        "Trusted file missing from its surface",
-                    )?;
-                }
-            }
-        }
-        for decision in [
-            "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
-            "elastos/crates/elastos-server/src/api/gateway.rs",
-        ] {
-            require(
-                groups[0].iter().any(|p| p == decision),
-                "Missing admission decision file",
-            )?;
-        }
+        let groups = super::coverage(root, manifest, inventory)?;
         // Pin the sorted path lists in surface order, including files outside trusted-code.json.
-        const REVIEWED: &str = "c4017f13f8aec1343fdee4018ec355594c542f39ffef1d4a07d5da6b891ab7c3";
+        const REVIEWED: &str = "d09689f0f2f447140cdda5fffd98b85febccc152886e955b714e5be28f196942";
         let mut hash = Sha256::new();
         serde_json::to_writer(&mut hash, &groups).unwrap();
         let actual = hex::encode(hash.finalize());
@@ -722,6 +790,22 @@ mod scope_tests {
             coverage(root, &scope.unwrap().bytes, &trusted.bytes),
             Ok(())
         );
+    }
+
+    /// A record of every file in the scope still fits in one signed envelope.
+    #[test]
+    fn a_record_of_the_whole_scope_can_be_signed() {
+        let (_dir, mut record) = super::tests::setup();
+        let (scope, _) = lists();
+        for (surface, name) in SURFACES.iter().enumerate() {
+            let files = scope[name].as_array().unwrap().iter();
+            let files = files.map(|path| json!({"path":path, "sha256":"0".repeat(64)}));
+            record["surfaces"][surface]["files"] = files.collect();
+        }
+        let finding = record["findings"][0].clone();
+        record["findings"] = json!(vec![finding; 40]);
+        let record = serde_json::from_value(record).unwrap();
+        sign_audit_record(&SigningKey::from_bytes(&[61; 32]), &record).unwrap();
     }
 
     fn lists() -> (Value, Value) {

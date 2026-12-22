@@ -204,6 +204,28 @@ and [replicas on your own devices (#498)](https://github.com/elastos/elastos-run
 own that work. The [target storage model](docs/STORAGE_AND_ACCESS.md) explains
 working copies, revisions, heads, keys, and replicas.
 
+## This Home's audit record
+
+Home keeps a signed record of security events: sign-ins, passkey changes, owner
+approvals, agent stops and key rotations. Each entry is signed with this Home's
+device key and holds the hash of the entry before it. A separate signed end mark
+says where the record ends. Home checks the record at every start, and
+`elastos security verify-audit` checks it at any time without changing it.
+
+The check refuses a record with a changed, removed, added or reordered entry, an
+older copy of the record, and a missing end mark. Home keeps the newest 512
+entries; a signed anchor ties them to the entries before.
+
+The device key is on the same computer. Someone who can read that key can sign a
+new record, and someone who puts back an older copy of both files gets an older
+record that checks out. So write down the last record number and the check value
+that the command prints, and keep them in another place.
+
+This record is not an independent audit. The security review of the source is a
+separate signed file, checked by the same command. No such signed review exists
+yet. [Its scope](docs/security-audit/SCOPE.json) and
+[its rules](docs/security-audit/PROTOCOL.md) are in this repository.
+
 ## Open Findings
 
 The following security-relevant findings remain open in the current runtime and are documented here for transparency.

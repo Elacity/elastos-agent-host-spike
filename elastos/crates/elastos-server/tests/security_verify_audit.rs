@@ -19,6 +19,11 @@ const SURFACES: [&str; 5] = [
 const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
 const REPORTS: &str = "docs/security-audit/reports/";
 const SOURCE_FILE: &str = "source 📄.rs";
+const FILES: [&str; 3] = [
+    SOURCE_FILE,
+    "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
+    "elastos/crates/elastos-server/src/api/gateway.rs",
+];
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -38,11 +43,19 @@ impl Fixture {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(repo.join(REPORTS)).unwrap();
         fs::write(repo.join("SECURITY.md"), "## Open Findings\n").unwrap();
-        fs::write(repo.join(SOURCE_FILE), b"source").unwrap();
+        for path in FILES {
+            fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+            fs::write(repo.join(path), b"source").unwrap();
+        }
+        let scope = SURFACES.map(|name| (name.to_string(), json!(FILES)));
+        let scope = Value::from_iter(scope).to_string();
+        fs::write(repo.join("docs/security-audit/SCOPE.json"), scope).unwrap();
+        let trusted = json!({"schema": "elastos.trusted-code/v1", "files": [SOURCE_FILE]});
+        fs::write(repo.join("elastos/trusted-code.json"), trusted.to_string()).unwrap();
         let key = SigningKey::from_bytes(&[61; 32]);
         let custodian_did = encode_signing_key_did(&key);
         let hash = hex::encode(Sha256::digest(b"source"));
-        let files = json!([{"path": SOURCE_FILE, "sha256": hash}]);
+        let files = FILES.map(|path| json!({"path": path, "sha256": hash}));
         let surfaces = SURFACES.map(|name| json!({"name": name, "files": files}));
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
@@ -246,7 +259,7 @@ fn verify_audit_rejects_wrong_signer_and_invalid_custodians() {
     );
     fail(&fx.run(&fx.envelope, r, &[], None), "--custodian");
     // Invalid custodian DID values (empty, malformed, upper-case).
-    for bad in ["", "not-a-did", &fx.custodian_did.to_ascii_uppercase()] {
+    for bad in ["", "not-a-key", &fx.custodian_did.to_ascii_uppercase()] {
         fail(
             &fx.run(&fx.envelope, r, &[bad], None),
             "Invalid custodian list",
@@ -281,6 +294,14 @@ fn verify_audit_rejects_missing_surface_and_open_findings() {
     four_surfaces["surfaces"].as_array_mut().unwrap().pop();
     fx.write_signed(&fx.key, &four_surfaces, DOMAIN);
     fail(&fx.verify(), "Invalid audit fields");
+    // A file of the scope that the signed record leaves out.
+    let mut left_out = fx.record.clone();
+    left_out["surfaces"][2]["files"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    fx.write_signed(&fx.key, &left_out, DOMAIN);
+    fail(&fx.verify(), "Audited files differ from the audit scope");
     // Open finding in record.findings.
     let mut open_finding = fx.record.clone();
     open_finding["findings"][0]["status"] = json!("Open");
