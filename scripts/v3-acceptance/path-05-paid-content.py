@@ -2,8 +2,9 @@
 
 A real paid app, a real signed Home, and a chain that exists only in this process: two local servers
 that answer who holds the item. The wallets are made by Home for this test and are deleted with it.
-No live chain, no money. The shared runner builds the shipped program and gives this file its Home:
-  scripts/v3-installed-binary-acceptance.sh --path 5 --require-all
+No live chain, no money. The shared runner builds the shipped program and gives this file its Home.
+--tree names the checkout to test, so run it from any checkout that has the runner:
+  scripts/v3-installed-binary-acceptance.sh --tree THIS_CHECKOUT --path 5 --require-all
 """
 import http.cookiejar
 import http.server
@@ -220,7 +221,6 @@ def paid_path(home, chain):
         assert reply.status == 200, f"the holder cannot start the paid app: {reply}"
         first = Screen(home, reply.json["id"])
         assert first.open and first.proof, f"the app did not accept its proof: {first.why!r}"
-        started = time.monotonic()
         old = first.proof
         assert first.press("again").open and first.proof != old, "a second check gave no new proof"
         first.paste(old).locked("does not match the expected challenge nonce", "an earlier proof")
@@ -238,8 +238,9 @@ def paid_path(home, chain):
         second = Screen(home, reply.json["id"])
         second.locked("item does not match", "an app whose code sells another item")
         first.paste(second.proof).locked("item does not match", "a proof from another app")
-        stopped = home.post("/api/apps/home/frame/press", {"app": first.app, "action": "none", "revision": 0})
-        assert stopped.status != 200, "an unknown button was accepted"
+        unknown = home.post("/api/apps/home/frame/press", {"app": first.app, "action": "none",
+                                                           "revision": first.revision})
+        assert unknown.status != 200 and "does not declare this action" in unknown.text, f"an unknown button: {unknown}"
         reply = home.launch(cid)
         assert reply.status == 200 and reply.json["id"] != first.app, f"no second session: {reply}"
         again = Screen(home, reply.json["id"])
@@ -251,10 +252,18 @@ def paid_path(home, chain):
         again.paste(changed).locked("signature is invalid", "a proof with a changed signature")
 
         # 5. A proof ends after 60 seconds, though everything else in it is right.
-        assert first.press("first").open, "the first proof was refused while it was still good"
-        time.sleep(max(0, 62 - (time.monotonic() - started)))
-        first.press("first").locked("has expired", "a proof older than a minute")
-        assert first.press("again").open, "a fresh proof is refused"
+        began = time.monotonic()
+        reply = home.launch(cid)
+        assert reply.status == 200, f"no third session: {reply}"
+        third = Screen(home, reply.json["id"])
+        opened = time.monotonic()  # the first proof was made between `began` and now
+        good = third.press("first")
+        if time.monotonic() - began > 55:
+            raise NoResult("this machine is too slow to use a proof within its minute")
+        assert good.open, f"the first proof was refused while it was still good: {good.why!r}"
+        time.sleep(max(0, 62 - (time.monotonic() - opened)))
+        third.press("first").locked("has expired", "a proof older than a minute")
+        assert third.press("again").open, "a fresh proof is refused"
 
         # 6. The item is sold while the app runs. The next check says so, and it does not start again.
         chain.holders = set()
