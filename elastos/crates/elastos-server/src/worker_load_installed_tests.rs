@@ -33,9 +33,13 @@ pub(super) fn stop_target_worker_binary() -> &'static [u8] {
 }
 
 fn build_worker(feature: Option<&str>) -> Vec<u8> {
-    // Both builds write one executable path. Hold it until the bytes are read.
-    static BUILD: Mutex<()> = Mutex::new(());
-    let _guard = BUILD.lock().unwrap_or_else(|err| err.into_inner());
+    // Both builds write one executable path, and some tests are processes of
+    // their own. Hold it across processes until the bytes are read.
+    let held = std::env::current_exe()
+        .unwrap()
+        .with_file_name("worker-build.lock");
+    let held = fs::File::create(held).unwrap();
+    held.lock().unwrap();
     let mut command = Command::new(env!("CARGO"));
     command
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))

@@ -330,14 +330,18 @@ impl AppPort {
     ) -> V2Result<ProviderInvokeOut> {
         let streamed = body.is_some();
         let provider = uses_provider_invoke(&request);
-        let names = request.resource.len() + request.operation.len();
-        if provider && names > V2_BRIDGE_FRAME_MAX
-            || request.params.len() > invoke_body_limit(&request)
-        {
+        let bounded = if provider {
+            refuse_unbounded_invoke_request(&request)
+        } else if request.params.len() > invoke_body_limit(&request) {
+            Err(V2BusError::Invalid("invoke body is over the cap".into()))
+        } else {
+            Ok(())
+        };
+        if let Err(refusal) = bounded {
             if let Some(mut body) = body {
                 let _ = accessor.with(|mut access| body.close(&mut access));
             }
-            return Err(V2BusError::Invalid("invoke body is over the cap".into()));
+            return Err(refusal);
         }
         let bytes = match body {
             Some(body) if provider => {
@@ -668,4 +672,4 @@ async fn present(state: &Mutex<ComponentState>, blocks: Vec<Block>) -> V2Result<
 
 #[cfg(test)]
 #[path = "app_bus_tests.rs"]
-mod tests;
+pub(super) mod tests;

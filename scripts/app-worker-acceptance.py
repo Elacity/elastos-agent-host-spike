@@ -69,9 +69,10 @@ class InstalledHome(unittest.TestCase):
         self.runtime.parent.mkdir(mode=0o700, parents=True)
         shutil.copyfile(BIN / "elastos", self.runtime)
         self.runtime.chmod(0o700)
-        # One marker per test feature. The worker's limits change with the second.
+        # One marker per test feature: the last two change the worker's limits.
         for program in ("elastos", WORKER):
-            for marker in (b"injected v2 task panic", b"elastos-worker-stop-grace"):
+            for marker in (b"injected v2 task panic", b"elastos-worker-stop-grace",
+                           b"elastos-worker-stop-target-fuel"):
                 self.assertNotIn(marker, (BIN / program).read_bytes(),
                                  f"{program} was built with test features")
         fixture = load("holder-canary-fixture")
@@ -168,6 +169,9 @@ class InstalledHome(unittest.TestCase):
                 return False
 
         until("the gateway", healthy, 120)
+        self.open_home_again()
+
+    def open_home_again(self):
         ours, theirs = pty.openpty()
         self.addCleanup(os.close, ours)
         self.host = subprocess.Popen(
@@ -394,9 +398,32 @@ class InstalledHome(unittest.TestCase):
         self.one_loss_ends_one_app(opened["id"], pid)
         # The child starts its own copy. Without it, no other one is used.
         worker.unlink()
+        self.refused()
+
+    def test_a_repaired_worker_reaches_a_home_that_is_already_open(self):
+        """The refusal says to run `elastos setup`. Setup replaces the file in
+        this data folder; the next open must then be enough."""
+        installed = self.data / "bin" / WORKER
+        saved = installed.read_bytes()
+        installed.unlink()
+        self.open_home()
+        self.refused()
+        without = self.child
+        installed.write_bytes(saved)
+        installed.chmod(0o700)
+        self.end_host()
+        self.open_home_again()
+        self.assertNotEqual(self.child, without, "the child Runtime without a worker was kept")
+        status, opened = self.launch()
+        self.assertEqual(status, 200, f"{opened} {self.log()}")
+        self.running(opened["id"])
+        self.assertEqual(len(self.workers()), 1, self.family())
+
+    def refused(self, why=""):
         status, reply = self.launch()
-        self.assertGreaterEqual(status, 400, reply)
-        self.assertIn("app_worker_unavailable", json.dumps(reply))
+        self.assertGreaterEqual(status, 400, f"{why}: {reply}")
+        self.assertIn("app_worker_unavailable", json.dumps(reply), why)
+        self.assertEqual(self.workers(), {})
 
     def test_a_missing_or_changed_worker_refuses_the_launch(self):
         self.serve()
@@ -408,10 +435,7 @@ class InstalledHome(unittest.TestCase):
             if damage == "changed":
                 worker.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
                 worker.chmod(0o700)
-            status, reply = self.launch()
-            self.assertGreaterEqual(status, 400, f"{damage}: {reply}")
-            self.assertIn("app_worker_unavailable", json.dumps(reply), damage)
-            self.assertEqual(self.workers(), {})
+            self.refused(damage)
             self.assert_no_guest_here()
 
 

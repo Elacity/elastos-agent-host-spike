@@ -67,6 +67,7 @@ fn folder(home: &Path, manifest: &str) -> std::path::PathBuf {
     folder
 }
 
+#[cfg(unix)]
 const WORKER: &str = "elastos-component-worker";
 
 /// The app worker of this checkout. A server-only test run builds it here.
@@ -279,8 +280,7 @@ fn documented_stage_then_run_and_explicit_development_commands() {
     );
     assert!(staged.status.success(), "{}", text(&staged));
     let run = command(signed_home.path(), &["run", path]);
-    assert!(run.status.success(), "{}", text(&run));
-    assert!(text(&run).contains("Component capsule 'cli-component' exited"));
+    assert_ran_or_refused(&run, "Component capsule 'cli-component' exited");
 
     let dev_home = tempfile::tempdir().unwrap();
     assert_isolated_home(dev_home.path());
@@ -314,8 +314,19 @@ fn documented_stage_then_run_and_explicit_development_commands() {
     #[cfg(unix)]
     install_worker(data_dir, false);
     let run = command(dev_home.path(), &dev_run);
-    assert!(run.status.success(), "{}", text(&run));
-    assert!(text(&run).contains("Development Component capsule 'cli-component' exited"));
+    assert_ran_or_refused(&run, "Development Component capsule 'cli-component' exited");
+}
+
+/// An app runs only in its own process. Windows has none yet, so there every
+/// run is refused with that reason.
+fn assert_ran_or_refused(run: &Output, exited: &str) {
+    assert_eq!(run.status.success(), cfg!(unix), "{}", text(run));
+    let expected = if cfg!(unix) {
+        exited
+    } else {
+        "app_worker_unavailable"
+    };
+    assert!(text(run).contains(expected), "{}", text(run));
 }
 
 /// Operator coordinates the CLI accepts as live: a loopback health answer and

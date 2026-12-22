@@ -1971,14 +1971,22 @@ pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
 
 #[cfg(unix)]
 fn managed_runtime_dependency_sha256() -> String {
+    dependency_sha256_of(crate::binaries::find_installed_provider_binary)
+}
+
+/// The app worker counts too: after `elastos setup` repairs it, the next open
+/// starts a child Runtime that gets the repaired copy.
+#[cfg(unix)]
+fn dependency_sha256_of(find: impl Fn(&str) -> Option<PathBuf>) -> String {
     let mut input = String::new();
     for name in MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS
         .iter()
         .chain(MANAGED_RUNTIME_REQUIRED_COMPONENTS.iter())
+        .chain([&APP_WORKER])
     {
         input.push_str(name);
         input.push('\n');
-        match crate::binaries::find_installed_provider_binary(name) {
+        match find(name) {
             Some(path) => {
                 input.push_str(&path.display().to_string());
                 input.push('\n');
@@ -2638,8 +2646,29 @@ mod tests {
         assert!(!child_data_dir.join("model-catalog.json").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_or_changed_app_worker_changes_the_child_runtimes_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker = tmp.path().join(APP_WORKER);
+        let hash = || {
+            dependency_sha256_of(|name| {
+                (name == APP_WORKER && worker.is_file()).then(|| worker.clone())
+            })
+        };
+        let missing = hash();
+        std::fs::write(&worker, b"worker").unwrap();
+        let installed = hash();
+        std::fs::write(&worker, b"updated").unwrap();
+        assert_eq!(
+            std::collections::HashSet::from([missing, installed, hash()]).len(),
+            3
+        );
+    }
+
     /// Home opens apps in the child Runtime, so that one needs the app worker.
     /// A changed parent copy is not passed on, and an earlier copy goes.
+    #[cfg(unix)]
     #[test]
     fn subordinate_managed_runtime_gets_only_a_verified_app_worker() {
         let tmp = tempfile::tempdir().unwrap();

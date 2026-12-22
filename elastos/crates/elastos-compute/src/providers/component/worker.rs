@@ -118,6 +118,9 @@ fn v1_fuel() -> u64 {
 
 #[cfg(feature = "stop-target-fuel")]
 fn v1_fuel() -> u64 {
+    // Names this build. The acceptance test refuses a program that holds it.
+    #[used]
+    static MARK: [u8; 31] = *b"elastos-worker-stop-target-fuel";
     u64::MAX
 }
 
@@ -403,17 +406,25 @@ fn run_v2(
                 }
             }
             Err(err) => Err(io::Error::other(err)),
-            Ok(Err(_)) => Ok(
-                cancellation(stop_armed, cancel_armed, deadline_armed).unwrap_or(
-                    if limited.load(Ordering::Acquire) {
-                        Outcome::Limited
-                    } else {
-                        stop.failed()
-                    },
-                ),
-            ),
+            Ok(Err(_error)) => {
+                #[cfg(test)]
+                GUEST_ERROR.set(Some(_error.to_string()));
+                let failed = if limited.load(Ordering::Acquire) {
+                    Outcome::Limited
+                } else {
+                    stop.failed()
+                };
+                Ok(cancellation(stop_armed, cancel_armed, deadline_armed).unwrap_or(failed))
+            }
         }
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What the last v2 guest of this thread returned. The outcome drops it.
+    pub(super) static GUEST_ERROR: std::cell::Cell<Option<String>> =
+        const { std::cell::Cell::new(None) };
 }
 
 enum GuestBytes {

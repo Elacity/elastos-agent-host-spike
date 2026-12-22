@@ -1902,6 +1902,8 @@ impl ComponentProvider {
         let handle = self
             .register(id.clone(), manifest, sealed, Execution::Worker(endpoint))
             .await?;
+        #[cfg(test)]
+        let endings = self.endings.clone();
         let instances = self.instances.clone();
         let slot = self.compile_slot.clone();
         tokio::spawn(async move {
@@ -1966,6 +1968,10 @@ impl ComponentProvider {
                 }
                 Err(cause) => WorkerFinish::Driver(cause),
             };
+            #[cfg(test)]
+            if let WorkerFinish::Driver(DriverCause::Failed(text)) = &end {
+                endings.write().await.insert(id.clone(), text.clone());
+            }
             let published = end.activation();
             order.observe_outcome(Some(&published));
             let mut entries = instances.write().await;
@@ -10168,10 +10174,17 @@ mod tests {
         .expect("v2 task must end within the test bound")
     }
 
+    /// The same refusal in this process and across the worker's two ends.
     async fn assert_invoke_refused_before_the_body_drains(bytes: Vec<u8>, needle: &str) {
+        let worker = super::app_bus::tests::joined_and(true);
+        for provider in [ComponentProvider::new(), worker] {
+            assert_invoke_refused_by(provider, bytes.clone(), needle).await;
+        }
+    }
+
+    async fn assert_invoke_refused_by(provider: ComponentProvider, bytes: Vec<u8>, needle: &str) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let provider = ComponentProvider::new();
         provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
             seen.lock().expect("calls").push(line.to_string());
             Ok(provider_invoke_ok())

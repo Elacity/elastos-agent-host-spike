@@ -25,7 +25,7 @@ def workers(home):
     found = {}
     for pid, command in home.children():
         if sys.platform != "darwin":
-            if command.split(" ")[0].endswith(f"/bin/{WORKER}"):
+            if command.startswith(str(home.data)) and command.endswith(f"/bin/{WORKER}"):
                 found[pid] = command
             continue
         try:
@@ -57,8 +57,14 @@ with Case("CORE-3") as case:
             launched = home.launch(cid)
             assert launched.status == 200, f"the app does not start: {launched}"
             app = launched.json["id"]
-            home.press(app, "increment", home.frame(app, "Presses: 0")["revision"])
-            return app, home.frame(app, "Presses: 1")
+            return app, press(app, home.frame(app, "Presses: 0"), "Presses: 1")
+
+        def press(app, screen, want):
+            """The app's own process gets the press and presents a later screen."""
+            home.press(app, "increment", screen["revision"])
+            later = home.frame(app, want)
+            assert later["revision"] > screen["revision"], "the press did not bring a later screen"
+            return later
 
         first, _ = start()
         if not workers(home):
@@ -74,16 +80,18 @@ with Case("CORE-3") as case:
             assert confined(pid) is True, "an app's worker process is not confined by the operating system"
 
         os.kill(lost, signal.SIGKILL)
-        home.until(lambda: lost not in dict(home.children()))
+        assert home.until(lambda: lost not in dict(home.children()), 60), "the killed worker is still there"
 
-        def gone():
+        def ended():
             reply = home.get(f"/api/apps/home/frame?app={first}")
-            return reply.status != 200 or not reply.json.get("nodes")
+            assert reply.status == 200, f"asking for the lost app's screen answered {reply}"
+            return reply.json["nodes"] == []
 
-        home.until(gone)
+        assert home.until(ended, 60), "the app whose worker was killed still shows its screen"
+        refused = home.post("/api/apps/home/frame/press", {"app": first, "action": "increment", "revision": 2})
+        assert (refused.status, refused.text) == (409, "the app is not running"), f"a press on it answered {refused}"
         # The other app is alive: its guest answers one more press.
-        home.press(second, "increment", screen["revision"])
-        home.frame(second, "Presses: 2")
+        press(second, screen, "Presses: 2")
         assert set(workers(home)) == {kept}, "the other app's worker process changed"
         assert home.get("/healthz").status == 200, "Home stopped when an app's worker was killed"
         proven("each app runs in its own confined worker under elastos gateway; killing one app's worker "

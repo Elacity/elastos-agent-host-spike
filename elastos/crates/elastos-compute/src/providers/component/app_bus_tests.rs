@@ -1,5 +1,5 @@
 //! Real guests, with the two ends joined by channels instead of a process.
-use super::super::worker::{run_v1_app, run_v2_app, WorkerStop};
+use super::super::worker::{run_v1_app, run_v2_app, WorkerStop, GUEST_ERROR};
 use super::*;
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -7,7 +7,7 @@ use tokio::task::JoinSet;
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 /// The driver's part in one task: move messages, answer calls, pass Stop on.
-async fn join_ends(mut job: WorkerJob) -> WorkerEnd {
+async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
     let (to_home, mut from_worker) = mpsc::unbounded_channel();
     let start = job.bus.start_message().unwrap();
     let port = AppPort::new(start, move |message| {
@@ -20,7 +20,8 @@ async fn join_ends(mut job: WorkerJob) -> WorkerEnd {
     let mut guest = tokio::task::spawn_blocking({
         let (port, stop) = (port.clone(), stop.clone());
         move || {
-            if v2 {
+            GUEST_ERROR.set(None);
+            let end = if v2 {
                 run_v2_app(bytes, &stop, &port, || {
                     let _ = ready.send(());
                     Ok(())
@@ -29,14 +30,21 @@ async fn join_ends(mut job: WorkerJob) -> WorkerEnd {
                 run_v1_app(bytes, &stop, &port, || {
                     let _ = ready.send(());
                 })
-            }
+            };
+            (end, GUEST_ERROR.take())
         }
     });
     let mut jobs = JoinSet::new();
     let mut stopping = false;
     loop {
         tokio::select! {
-            end = &mut guest => return Ok(end.unwrap().unwrap()),
+            end = &mut guest => {
+                let (end, error) = end.unwrap();
+                return match error.filter(|_| name_error) {
+                    Some(error) => Err(DriverCause::Failed(error)),
+                    None => Ok(end.unwrap()),
+                };
+            }
             Some(message) = from_worker.recv() => {
                 if let Some(job) = job.bus.receive(message).unwrap() {
                     jobs.spawn(job);
@@ -58,9 +66,14 @@ async fn join_ends(mut job: WorkerJob) -> WorkerEnd {
 }
 
 fn joined() -> ComponentProvider {
-    ComponentProvider::in_workers(Arc::new(|_| {
-        Box::pin(async {
-            let start: WorkerStart = Box::new(|job| Box::pin(join_ends(job)));
+    joined_and(false)
+}
+
+/// With `name_error`, a guest's own error ends the run by its text.
+pub(in super::super) fn joined_and(name_error: bool) -> ComponentProvider {
+    ComponentProvider::in_workers(Arc::new(move |_| {
+        Box::pin(async move {
+            let start: WorkerStart = Box::new(move |job| Box::pin(join_ends(job, name_error)));
             Ok(start)
         })
     }))
