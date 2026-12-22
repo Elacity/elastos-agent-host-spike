@@ -1568,7 +1568,7 @@ ns['main']()
     #[test]
     fn a_kept_good_hash_never_lets_changed_bytes_start() {
         use crate::program_digest::tests::{
-            full_reads, needs_fine_times, plant, rely_on_this_machine,
+            full_reads, let_the_clock_move, needs_fine_times, plant, rely_on_this_machine,
         };
         let _relied = rely_on_this_machine();
         let folder = tempfile::tempdir().unwrap();
@@ -1589,6 +1589,7 @@ ns['main']()
         admitted.prepare().unwrap();
 
         // Changed bytes: the launch check reads them and refuses.
+        let_the_clock_move();
         std::fs::write(&install, b"forged program").unwrap();
         assert!(admit().is_err());
 
