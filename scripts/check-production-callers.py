@@ -797,6 +797,8 @@ def manifest(path):
             lib = value.strip('" ')
         elif section == "bin" and key in ("name", "path"):
             bins[-1][key] = value.strip('" ')
+        elif section == "bin" and key == "required-features":
+            bins[-1][key] = re.findall(r'"([^"]+)"', value)
         elif section == "features":
             features[key] = re.findall(r'"([^"]+)"', value)
         elif section.endswith("dependencies") and "dev-" not in section and "build-" not in section:
@@ -859,7 +861,9 @@ def analyse(root, config):
             source.load(crate, library, info["on"])
     for package in config["shipped"]:
         info = shipped[(root / package).resolve()]
-        for path in [entry.get("path", "src/main.rs") for entry in info["bins"]] or ["src/main.rs"]:
+        # Cargo does not build a program whose required features are off, so its main() starts nothing.
+        for path in [entry.get("path", "src/main.rs") for entry in info["bins"]
+                     if set(entry.get("required-features", ())) <= info["on"]] if info["bins"] else ["src/main.rs"]:
             crate = info["name"].replace("-", "_") + "#" + Path(path).stem
             source.load(crate, info["root"] / path, info["on"])
             roots += source.modules[(crate,)].items["main"]

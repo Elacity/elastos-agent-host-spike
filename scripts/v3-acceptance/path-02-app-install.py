@@ -85,7 +85,7 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     _, bundle = home.new_app(title="The first app")
     signed, signature = home.sign(bundle)
 
-    with case.check("CORE-1") as proven:
+    with case.check("CORE-1"):
         home.refused(bundle, signature, "bundle_signature_not_accepted", "bundle_trust_set_empty")
         home.trust_publisher(signed)
         changed = copy(bundle, "changed")
@@ -124,9 +124,11 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         add(home, folder, whole)
         for name, content, title in (("notes-demo", cid, "The first app"), ("needs-part", whole, "The second app")):
             works(home, home.open_from_launcher(name, content), title)
-        proven("only a signed, unchanged app of an approved publisher installs, a person can add it to Home only "
-               "with the owner's yes and open it from the launcher, and the parts it needs must be there under "
-               "their exact content and name")
+        # CORE-1 also promises this, and nothing above looks at it: a program that a provider starts itself is the
+        # signed one; the Runtime process that runs apps starts did-provider and wallet-provider, and refuses each when
+        # its file was changed; and an approved publisher cannot take the name of a release app.
+        raise NotConnected("everything tested here works, but the test is incomplete and cannot close CORE-1: programs "
+                           "started by providers, the providers of the second process, and release names are missing")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")
