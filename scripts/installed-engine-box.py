@@ -339,7 +339,8 @@ IMAGES = {}
 def image_digest(pid):
     """The digest of the file the kernel runs. One unchanged file is read once."""
     path = macos_executable(pid)
-    require(path is not None, "the live process has no readable program file")
+    if path is None:  # it ended, as a missing /proc entry says on Linux
+        raise ProcessLookupError("the live process has no readable program file")
     info = os.stat(path)
     key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     if key not in IMAGES:
@@ -425,6 +426,68 @@ def macos_facts(pid, runtime, role, data, weight, engine_socket, rows):
     return {"below_runtime_watcher": True, "root_folder": True, "open_descriptors": count}
 
 
+def macos_live_rules(watcher):
+    """The Seatbelt rules the watcher gave the live process, from the watcher's own start data."""
+    text = subprocess.check_output(["ps", "-wwE", "-o", "command=", "-p", str(watcher)], text=True, timeout=10,
+                                   env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    _, found, rest = text.partition(" ELASTOS_CHILD_WATCH=")
+    require(found, "the watcher's start data is not readable")
+    arguments = [bytes(value) for value in json.JSONDecoder().raw_decode(rest)[0][3]]
+    require(arguments[0] == b"-p", "the watcher's start data has no rules")
+    return arguments[1].decode()
+
+
+# macOS answers "refused" about another process even where its rules allow some
+# connections or signals. So a child of the harness tries them, before and after it
+# takes on the live process's own rules.
+TRY_UNDER_RULES = """
+import ctypes, json, os, socket, sys
+rules, port, unix_path, other = sys.stdin.read(), int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+def connect(family, address):
+    with socket.socket(family) as client:
+        client.connect(address)
+def fork():
+    child = os.fork()
+    if child == 0:
+        os._exit(0)
+    os.waitpid(child, 0)
+def tries():
+    results = {}
+    for name, call in (("connect to an address", lambda: connect(socket.AF_INET, ("127.0.0.1", port))),
+                       ("connect to another program's Unix socket", lambda: connect(socket.AF_UNIX, unix_path)),
+                       ("signal another process", lambda: os.kill(other, 0)), ("start another process", fork)):
+        try:
+            call()
+            results[name] = "allowed"
+        except PermissionError:
+            results[name] = "refused"
+        except OSError as error:
+            results[name] = f"errno {error.errno}"
+    return results
+before, error = tries(), ctypes.c_char_p()
+if ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_init(rules.encode(), ctypes.c_uint64(0), ctypes.byref(error)):
+    sys.exit("the rules did not apply")
+print(json.dumps([before, tries()]))
+"""
+
+
+def macos_try_rules(rules, role):
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder, socket.socket() as address, \
+            socket.socket(socket.AF_UNIX) as unix:
+        address.bind(("127.0.0.1", 0))
+        unix.bind(folder + "/s")
+        for listener in (address, unix):
+            listener.listen(8)
+        reply = subprocess.run([sys.executable, "-I", "-c", TRY_UNDER_RULES, str(address.getsockname()[1]), folder + "/s",
+                                str(os.getpid())], input=rules, text=True, stdout=subprocess.PIPE, timeout=20)
+    require(reply.returncode == 0, "the live process's rules could not be tried")
+    before, after = json.loads(reply.stdout)
+    require(set(before.values()) == {"allowed"}, "the harness cannot make these calls itself, so it cannot judge")
+    for name, answer in after.items():
+        require(answer == "refused", f"{role} can {name}")
+    return after
+
+
 def macos_probe(pid, role, allowed, refused, folder):
     results = {}
 
@@ -442,11 +505,8 @@ def macos_probe(pid, role, allowed, refused, folder):
     refuse("write in the Home folder", b"file-write-create", folder)
     refuse("run another program", b"process-exec*", "/bin/sh")
     refuse("start another process", b"process-fork")
-    refuse("signal another process", b"signal")
     refuse("ask the Keychain service", b"mach-lookup", "com.apple.SecurityServer", 2)
-    if role == ENGINE:
-        refuse("connect a socket", b"network-outbound")
-    return results
+    return {**results, **macos_try_rules(macos_live_rules(macos_rows()[pid]["parent"]), role)}
 
 
 # --- One check for both systems ---------------------------------------------
@@ -572,8 +632,10 @@ def socket_folders(runtime):
 
 class BoxObserver:
     """Watch one Home and check the box while one of its prompts is running."""
-    def __init__(self, child, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER)):
+    def __init__(self, child, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER), done=None):
+        """`done` is a file this leaves once it has an answer, good or bad."""
         self.child, self.data, self.arguments = child, Path(data), (data, engine_sha, provider_sha, roles)
+        self.done = done
         self.folders = set()
         self.receipt, self.error, self.stop = None, None, threading.Event()
         self.unread = "engine and provider were never seen running together"
@@ -594,13 +656,17 @@ class BoxObserver:
                 require({folder.name.rsplit("-", 1)[0] for folder in folders} == {"engine-bind", "em"},
                         "the Runtime's private socket folders are not readable")
                 self.receipt, self.folders = receipt, folders
-                return
+                return self.finish()
             except BoxError as error:
                 self.error = str(error)
-                return
-            except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as error:
+                return self.finish()
+            except (OSError, ValueError, LookupError, StopIteration, subprocess.SubprocessError) as error:
                 # A process that ended while it was read is no answer; look again.
                 self.unread = f"the live process could not be read: {type(error).__name__}"
+
+    def finish(self):
+        if self.done:
+            Path(self.done).touch()
 
     def __enter__(self):
         self.thread.start()

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check CI release/cache decisions without builds, Docker, or publication."""
+import contextlib
 import base64
 import errno
 from datetime import date
@@ -4686,6 +4687,37 @@ class InstalledJourneyTests(unittest.TestCase):
                     self.execute(home, data, evidence, box=box, cleared=cleared)
                 record = json.loads((evidence / "installed-journeys.json").read_text())
                 self.assertEqual(record["results"]["engine_box"], "failed")
+
+    def test_only_the_ordinary_journey_is_told_to_send_longer_prompts(self):
+        for memory_gib in (0, 1):
+            with self.subTest(memory_gib=memory_gib), tempfile.TemporaryDirectory() as temp:
+                home, data, evidence, _ = self.fixture(Path(temp), "linux")
+                owner = mock.Mock(outside=[], error=None, failure=None, control=home / "finite-control")
+                owner.start.return_value = mock.Mock(pid=12345, failure=None, poll=mock.Mock(return_value=None))
+                owner.finish.return_value = {"status": "passed"}
+                with contextlib.suppress(RuntimeError):  # the 1 GiB unit itself is a stand-in here
+                    self.execute(home, data, evidence, memory_gib=memory_gib, finite=mock.Mock(return_value=owner))
+                record = json.loads((evidence / "installed-journeys.json").read_text())
+                if memory_gib == 1:
+                    # No engine may start there, so a missing box is not a failure.
+                    self.box.assert_not_called()
+                    self.assertEqual(record["engine_box"]["status"], "not_applicable")
+                    self.assertNotIn("engine_box", record["results"])
+                else:
+                    done = self.box.call_args.kwargs["done"]
+                    self.assertEqual(self.node.call_args.kwargs["env"]["CI_ENGINE_BOX_DONE"], str(done))
+                    self.assertNotIn("CI_ENGINE_BOX_DONE", self.gateway.call_args.kwargs["env"])
+
+    def test_timing_evidence_is_the_greetings_alone(self):
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        line = "[model-provider] local timing stage={} elapsed_ms={}\n"
+        first = line.format("run_started", 1) + "other\n" + line.format("terminal_applied", 9)
+        with tempfile.TemporaryDirectory() as temp:
+            log, copy = Path(temp) / "log", Path(temp) / "copy"
+            for more in ("", line.format("run_started", 2) + line.format("terminal_applied", 8)):
+                log.write_text(first + more)
+                self.assertEqual(journey["greeting_log"](log, copy).read_text(), first)
+                self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
 
     def test_a_runtime_that_never_starts_keeps_its_own_error(self):
         with tempfile.TemporaryDirectory() as temp:

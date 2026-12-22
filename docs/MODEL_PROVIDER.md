@@ -108,7 +108,9 @@ of an installed Home from outside, while the engine answers a prompt. It then
 asks the operating system what those two processes may do. On Linux it makes
 the system calls in the live process; on macOS it asks Seatbelt about the live
 process. The same question must be answered "allowed" for the file the engine
-needs, and for the harness itself.
+needs, and for the harness itself. macOS gives no exact answer about another
+process's connections and signals, so there the harness takes on the live
+process's own rules and tries those calls itself.
 
 | | Linux x86_64 and aarch64 | macOS on Apple silicon |
 | --- | --- | --- |

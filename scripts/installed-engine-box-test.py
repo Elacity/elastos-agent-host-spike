@@ -190,6 +190,30 @@ class RefusedPaths(unittest.TestCase):
                 (data / path).write_text("x")
 
 
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt rules are the macOS question")
+class LiveRules(unittest.TestCase):
+    """Rules that open a little are caught by trying, where asking macOS misses them."""
+    CLOSED = "(version 1)(deny default)(deny network*)(allow file-read*)(allow sysctl-read)"
+
+    def test_each_opening_is_caught(self):
+        self.assertEqual(set(BOX["macos_try_rules"](self.CLOSED, ENGINE).values()), {"refused"})
+        for rule, message in (("(allow network-outbound (remote ip))", "connect to an address"),
+                              ("(allow network-outbound (remote unix-socket))", "Unix socket"),
+                              ("(allow signal)", "signal another process"),
+                              ("(allow signal (target pgrp))", "signal another process"),
+                              ("(allow process-fork)", "start another process")):
+            with self.subTest(rule=rule), self.assertRaisesRegex(BoxError, "engine can .*" + message):
+                BOX["macos_try_rules"](self.CLOSED + rule, ENGINE)
+
+    def test_the_rules_come_from_the_watchers_start_data(self):
+        data = json.dumps([5, 6, 7, [list(b"-p"), list(self.CLOSED.encode()), list(b"/engine")], "(watcher rules)"])
+        with mock.patch.object(subprocess, "check_output", return_value=f"/copy/provider ELASTOS_CHILD_WATCH={data} A=b\n"):
+            self.assertEqual(BOX["macos_live_rules"](2), self.CLOSED)
+        with mock.patch.object(subprocess, "check_output", return_value="/copy/provider\n"), \
+                self.assertRaisesRegex(BoxError, "not readable"):
+            BOX["macos_live_rules"](2)
+
+
 class LiveAnswers(unittest.TestCase):
     """The live question must say "open" for a process that has no box."""
     def setUp(self):
@@ -321,7 +345,7 @@ class Observer(unittest.TestCase):
         held = {base / name for name in folders}
         for folder in held:
             folder.mkdir()
-        observer = BOX["BoxObserver"](mock.Mock(pid=1), base, "a", "b")
+        observer = BOX["BoxObserver"](mock.Mock(pid=1), base, "a", "b", done=base / "done")
         observer.stop = mock.Mock()
         observer.stop.wait.side_effect = [False] * 3 + [True]
         with mock.patch.dict(BOX["BoxObserver"].watch.__globals__, {
@@ -343,6 +367,13 @@ class Observer(unittest.TestCase):
                              ("failed", "the prompt ended before the box was read"))
         self.assertEqual(self.watch([set()] * 3)[0].result()["status"], "failed")
 
+    def test_the_done_file_says_there_is_an_answer(self):
+        for journal, folders, done in (([{"run-1"}] * 2, ("engine-bind-abc123", "em-abc123"), True),
+                                       ([{"run-1"}] * 2, ("em-abc123",), True),  # a failed check is an answer
+                                       ([{"run-1"}, set()] * 3, ("engine-bind-abc123", "em-abc123"), False)):
+            with self.subTest(folders=folders, done=done):
+                self.assertEqual(self.watch(journal, folders)[0].done.exists(), done)
+
     def test_a_folder_left_after_stop_is_not_clean(self):
         observer, held = self.watch([{"run-1"}, {"run-1"}])
         engine, broker = sorted(held, key=lambda folder: folder.name, reverse=True)
@@ -351,6 +382,20 @@ class Observer(unittest.TestCase):
         self.assertFalse(observer.cleared(), "a broker folder alone still counts")
         broker.rmdir()
         self.assertTrue(observer.cleared())
+
+    def test_a_process_that_ends_mid_read_is_looked_at_again(self):
+        for error in (ProcessLookupError("gone"), KeyError(7), StopIteration()):
+            with self.subTest(error=type(error).__name__):
+                base = self.temporary()
+                observer = BOX["BoxObserver"](mock.Mock(pid=1), base, "a", "b")
+                observer.stop = mock.Mock()
+                observer.stop.wait.side_effect = [False, False, True]
+                folders = {base / "engine-bind-abc123", base / "em-abc123"}
+                with mock.patch.dict(BOX["BoxObserver"].watch.__globals__, {
+                        "unfinished": lambda _: {"run-1"}, "socket_folders": lambda _: folders,
+                        "check_box": mock.Mock(side_effect=[error, {"engine": {}}])}):
+                    observer.watch()
+                self.assertEqual(observer.result()["status"], "passed")
 
     def test_unreadable_folders_fail(self):
         self.assertEqual(self.watch([{"run-1"}] * 2, folders=("engine-bind-abc123",))[0].result()["status"], "failed")
