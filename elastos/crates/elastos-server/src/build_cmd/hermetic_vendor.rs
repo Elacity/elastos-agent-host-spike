@@ -541,10 +541,10 @@ checksum = "{hash}"
             )
             .unwrap();
         };
-        let build = || {
+        let build = |out: &str| {
             run_with_options(BuildOptions {
                 dir: "hello".into(),
-                out: Some("out".into()),
+                out: Some(out.into()),
                 hermetic: true,
                 builder_image: Some(
                     format!("builder@sha256:{}", "a".repeat(64))
@@ -557,11 +557,12 @@ checksum = "{hash}"
         let mut bytes = archive("demo-1.0.0/src/lib.rs", tar::EntryType::Regular);
         seed(&bytes);
         nix::sys::stat::umask(nix::sys::stat::Mode::S_IRWXG | nix::sys::stat::Mode::S_IRWXO);
-        let result = build();
+        let result = build("out");
         assert!(result.is_ok(), "{result:?}");
         fs::remove_file("called").unwrap();
         let refuse = |reason: &str| {
-            let err = build().unwrap_err();
+            let err = build("refused").unwrap_err();
+            assert!(!Path::new("refused").exists(), "bundle left for {reason}");
             assert!(
                 !Path::new("called").exists(),
                 "runtime started for {reason}"

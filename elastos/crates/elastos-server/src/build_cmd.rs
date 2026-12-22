@@ -172,6 +172,9 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
 
 fn encode_and_scan(core: &[u8], forbidden: &[String]) -> anyhow::Result<Vec<u8>> {
     let component = encode::componentize_core(core, Some(ELASTOS_BUS_V2_CONTRACT))?;
+    // The Runtime's own check, so a build never reports a component that Home would refuse.
+    elastos_server::validate_component_imports_for_contract(&component, ELASTOS_BUS_V2_CONTRACT)
+        .map_err(anyhow::Error::msg)?;
     scan_forbidden_host_paths(&component, forbidden)?;
     Ok(component)
 }
@@ -1611,8 +1614,24 @@ exit 1
             assert!(!out.exists());
         };
         refuse_leak("cargo-home");
+        // Home refuses a component with two module records, so the build must too.
+        let mut two_records = bus_v2_core();
+        for _ in 0..2 {
+            use wasm_encoder::Section;
+            wasm_encoder::CustomSection {
+                name: "elastos.module.v1".into(),
+                data: (&[][..]).into(),
+            }
+            .append_to(&mut two_records);
+        }
+        fs::write(root.join("core.wasm"), two_records).unwrap();
+        refuse(&image, "more than one");
         fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
-        refuse("", "digest");
+        // Without --builder-image the command asks for the embedded pin.
+        refuse(
+            "",
+            "cannot inspect the local builder image digest for docker.io/library/rust@sha256:",
+        );
         refuse("builder:latest", "sha256");
         let link = project.join("src/link");
         symlink("lib.rs", &link).unwrap();
@@ -1624,9 +1643,12 @@ exit 1
         missing_input("hermetic builds require a regular Cargo.lock file");
         fs::write(lock, "lock").unwrap();
         fs::rename(root.join("deps"), root.join("unused")).unwrap();
+        missing_input("cannot read Cargo.lock for offline vendor");
+        fs::write(project.join("vendor"), "").unwrap();
         missing_input(
             "hermetic builds require --vendor <DIR> or a vendor directory in the capsule",
         );
+        fs::remove_file(project.join("vendor")).unwrap();
         fs::rename(root.join("unused"), project.join("vendor")).unwrap();
         fs::write(root.join("wrong"), "").unwrap();
         refuse(&image, "digest");

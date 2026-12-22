@@ -274,21 +274,31 @@ destination exists, choose a fresh path. The JSON result contains
 `bundle_dir`, `bundle_cid` and `component_sha256`. The `cid` from
 `stage-bundle` without a signature should match `bundle_cid`.
 
-For cross-host builds, use Docker or Podman with the pinned `linux/amd64`
-builder already available locally. Apple Silicon needs support for running
-that platform. The CLI checks the local image digest. If the CLI has no
-embedded digest, supply `--builder-image REF@sha256:<64 hex digits>`.
-Prepare the locked crates before the offline build.
+For cross-host builds, use Docker or Podman. The build runs in the official
+`linux/amd64` Rust image pinned in `tools/capsule-builder/builder-pin.json`.
+Apple Silicon needs support for running that platform, such as Rosetta in the
+Podman machine. The image has no `wasm32-unknown-unknown` library, so the CLI
+takes it from your own Rust 1.95.0 install and refuses it unless every file
+matches the pin. Fetch the image, the library and the locked crates first.
 
 ```bash
+docker pull --platform=linux/amd64 "$(jq -r .builder_image tools/capsule-builder/builder-pin.json)"
+rustup target add wasm32-unknown-unknown --toolchain 1.95.0
 cargo fetch --locked --manifest-path hello/Cargo.toml
 elastos capsule build --hermetic hello --out hello-hermetic --json
 ```
 
-The builder uses `--vendor DIR`, then `hello/vendor` if present, or checks
-the cached crate archives against `Cargo.lock`. The container compiles with
-network access disabled. Compare both the CID and the Component SHA-256
-for the same source and image on macOS arm64 and Linux x86_64.
+`--builder-image REF@sha256:<64 hex digits>` selects another local image,
+which must bring its own library. The builder uses `--vendor DIR`, then
+`hello/vendor` if present, or checks the cached crate archives against
+`Cargo.lock`. A vendor folder you supply is used as it is: only the cached
+archives are checked. The container compiles with network access disabled.
+
+The bundle CID and Component SHA-256 should match for the same source on
+macOS arm64 and Linux x86_64. CI builds the Linux half and compares it with
+`tools/capsule-builder/macos-receipt.json`. That receipt was made on a Mac
+Studio; it is not a live CI build. It records its inputs, and CI fails with
+the steps to make it again when one of them changes.
 
 ### Content scaffold
 

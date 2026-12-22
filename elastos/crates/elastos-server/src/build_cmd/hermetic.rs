@@ -7,7 +7,19 @@ use anyhow::Result;
 const PIN: &str = include_str!("../../../../../tools/capsule-builder/builder-pin.json");
 
 #[derive(Debug, Clone)]
-pub struct BuilderImage(String);
+pub struct BuilderImage {
+    reference: String,
+    /// The pinned official image has no wasm32 library. It comes from the
+    /// local Rust install, checked against the pin. An image the caller names
+    /// must bring its own.
+    wasm_std: Option<WasmStd>,
+}
+
+#[derive(Debug, Clone)]
+struct WasmStd {
+    channel: String,
+    tree_sha256: String,
+}
 
 impl std::str::FromStr for BuilderImage {
     type Err = &'static str;
@@ -23,10 +35,10 @@ impl std::str::FromStr for BuilderImage {
         {
             return Err(INVALID);
         }
-        Ok(Self(format!(
-            "{name}@sha256:{}",
-            digest.to_ascii_lowercase()
-        )))
+        Ok(Self {
+            reference: format!("{name}@sha256:{}", digest.to_ascii_lowercase()),
+            wasm_std: None,
+        })
     }
 }
 
@@ -42,15 +54,23 @@ impl std::fmt::Display for MissingBuilderDigest {
 impl std::error::Error for MissingBuilderDigest {}
 
 pub(super) fn builder_image(image: Option<BuilderImage>) -> Result<BuilderImage> {
-    if let Some(image) = image {
-        return Ok(image);
+    match image {
+        Some(image) => Ok(image),
+        None => pinned_image(PIN),
     }
-    let pin: serde_json::Value = serde_json::from_str(PIN)?;
-    pin["builder_image"]
-        .as_str()
-        .ok_or(MissingBuilderDigest)?
+}
+
+fn pinned_image(pin: &str) -> Result<BuilderImage> {
+    let pin: serde_json::Value = serde_json::from_str(pin)?;
+    let field = |name: &str| pin[name].as_str().ok_or(MissingBuilderDigest);
+    let mut image: BuilderImage = field("builder_image")?
         .parse()
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::msg)?;
+    image.wasm_std = Some(WasmStd {
+        channel: field("rust_channel")?.to_owned(),
+        tree_sha256: field("wasm_std_tree_sha256")?.to_owned(),
+    });
+    Ok(image)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -65,9 +85,12 @@ pub(super) fn run_hermetic_cargo(
     _: Option<&Path>,
     image: BuilderImage,
 ) -> Result<Vec<u8>> {
+    let library = image.wasm_std.map_or_else(String::new, |pin| {
+        format!(" and the Rust {} library {}", pin.channel, pin.tree_sha256)
+    });
     anyhow::bail!(
-        "building with {} requires docker or podman on Linux or macOS",
-        image.0
+        "building with {}{library} requires docker or podman on Linux or macOS",
+        image.reference
     )
 }
 
@@ -93,9 +116,13 @@ mod platform {
     use nix::errno::Errno;
     use nix::fcntl::{open, openat, AtFlags, OFlag};
     use nix::sys::stat::{fstatat, Mode, SFlag};
+    use sha2::{Digest, Sha256};
 
     use super::super::{self as build, BUILD_ENV, TARGET};
-    use super::{hermetic_vendor, BuilderImage, Path};
+    use super::{hermetic_vendor, BuilderImage, Path, WasmStd};
+
+    // The wasm32 library is about 90 MB, more than one capsule may hold.
+    const WASM_STD_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
     const CONFIG: &str = r#"[net]
 offline = true
@@ -211,14 +238,14 @@ directory = "/vendor"
         }
     }
 
-    fn stage(dir: &Path, dest: &Path, entry: Option<&Path>) -> Result<()> {
+    fn stage(dir: &Path, dest: &Path, entry: Option<&Path>, bytes: u64) -> Result<()> {
         let dir = build::directory_for_nofollow(dir);
         let root = open(dir, READ | OFlag::O_DIRECTORY, Mode::empty())?;
         Staging {
             dest,
             entry: entry.map(build::lexical_normal),
             entries: BUNDLE_WALK_BUDGET.max_entries,
-            bytes: BUNDLE_WALK_BUDGET.max_total_bytes,
+            bytes,
         }
         .copy_dir(root, Path::new(""))
     }
@@ -228,10 +255,71 @@ directory = "/vendor"
         dest_workspace: &Path,
         entry: &Path,
     ) -> Result<()> {
-        stage(dir, dest_workspace, Some(entry))?;
+        let limit = BUNDLE_WALK_BUDGET.max_total_bytes;
+        stage(dir, dest_workspace, Some(entry), limit)?;
         ensure!(
             dest_workspace.join("Cargo.lock").is_file(),
             "hermetic builds require a regular Cargo.lock file"
+        );
+        Ok(())
+    }
+
+    /// SHA-256 over each file in path order: relative path, NUL, content digest.
+    fn tree_sha256(root: &Path) -> Result<String> {
+        fn files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+            for item in fs::read_dir(dir)? {
+                let item = item?;
+                if item.file_type()?.is_dir() {
+                    files(&item.path(), found)?;
+                } else {
+                    found.push(item.path());
+                }
+            }
+            Ok(())
+        }
+        let mut found = Vec::new();
+        files(root, &mut found)?;
+        let mut names = found
+            .iter()
+            .map(|path| Ok((build::path_text(path.strip_prefix(root)?)?, path)))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        let mut tree = Sha256::new();
+        for (name, path) in names {
+            let mut content = Sha256::new();
+            std::io::copy(&mut File::open(path)?, &mut content)?;
+            tree.update(name.as_bytes());
+            tree.update([0]);
+            tree.update(content.finalize());
+        }
+        Ok(hex::encode(tree.finalize()))
+    }
+
+    /// Copy the wasm32 library out of the local Rust install, then check the
+    /// copy, so the container sees exactly the bytes that were checked.
+    pub(super) fn stage_wasm_std(rustup: &Path, pin: &WasmStd, dest: &Path) -> Result<()> {
+        let fix = format!("Run rustup target add {TARGET} --toolchain {}", pin.channel);
+        let prefix = format!("{}-", pin.channel);
+        let mut installed = Vec::new();
+        for item in fs::read_dir(rustup.join("toolchains"))
+            .with_context(|| format!("no Rust {} install found. {fix}", pin.channel))?
+        {
+            let item = item?;
+            let library = item.path().join("lib/rustlib").join(TARGET);
+            if item.file_name().to_string_lossy().starts_with(&prefix) && library.is_dir() {
+                installed.push(library);
+            }
+        }
+        installed.sort();
+        let library = installed
+            .first()
+            .with_context(|| format!("Rust {} has no {TARGET} library. {fix}", pin.channel))?;
+        stage(library, dest, None, WASM_STD_MAX_BYTES)
+            .with_context(|| format!("cannot copy the {TARGET} library"))?;
+        ensure!(
+            tree_sha256(dest)? == pin.tree_sha256,
+            "the {TARGET} library of Rust {} does not match builder-pin.json. Reinstall that toolchain",
+            pin.channel
         );
         Ok(())
     }
@@ -374,7 +462,8 @@ directory = "/vendor"
                     "vendor directory contains the build directory"
                 );
                 forbidden.push(build::path_text(&path)?);
-                stage(source, &dest, None).context("cannot stage --vendor directory")?;
+                stage(source, &dest, None, BUNDLE_WALK_BUDGET.max_total_bytes)
+                    .context("cannot stage --vendor directory")?;
                 dest
             }
             None if workspace.join("vendor").try_exists()? => workspace.join("vendor"),
@@ -398,7 +487,23 @@ directory = "/vendor"
             "hermetic builds require --vendor <DIR> or a vendor directory in the capsule"
         );
         let runtime = resolve_container_runtime()?;
-        inspect(&runtime, &image.0)?;
+        inspect(&runtime, &image.reference)?;
+        let mut wasm_std = None;
+        if let Some(pin) = &image.wasm_std {
+            let rustup = std::env::var_os("RUSTUP_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(PathBuf::from(build::home_folder()?).join(".rustup"));
+            let dest = root.join("wasm-std");
+            stage_wasm_std(&rustup, pin, &dest)?;
+            wasm_std = Some((
+                dest,
+                format!(
+                    "/usr/local/rustup/toolchains/{}-x86_64-unknown-linux-gnu/lib/rustlib/{TARGET}:ro",
+                    pin.channel
+                ),
+            ));
+        }
         let config = root.join("config");
         let target = root.join("target");
         let config_file = config.join("config.toml");
@@ -431,11 +536,14 @@ directory = "/vendor"
             ))
             .args(["--tmpfs", "/tmp:rw,nosuid", "-w", "/workspace"]);
         for (path, mount) in [
-            (workspace, "/workspace:ro"),
-            (vendor, "/vendor:ro"),
-            (config, "/cargo-config:ro"),
-            (target.clone(), "/target:rw"),
-        ] {
+            (workspace, "/workspace:ro".to_owned()),
+            (vendor, "/vendor:ro".to_owned()),
+            (config, "/cargo-config:ro".to_owned()),
+            (target.clone(), "/target:rw".to_owned()),
+        ]
+        .into_iter()
+        .chain(wasm_std)
+        {
             let path = build::path_text(&path)?;
             ensure!(!path.contains(':'), "container mount path contains a colon");
             command.arg("-v").arg(format!("{path}:{mount}"));
@@ -461,7 +569,7 @@ directory = "/vendor"
         let status = command
             .arg("-e")
             .arg(format!("CARGO_ENCODED_RUSTFLAGS={flags}"))
-            .arg(image.0)
+            .arg(image.reference)
             .args([
                 "cargo",
                 "build",
@@ -487,9 +595,71 @@ directory = "/vendor"
 mod tests {
     #[test]
     fn hermetic_missing_digest_is_a_typed_error() {
-        let err = super::builder_image(None).unwrap_err();
+        let mut pin: serde_json::Value = serde_json::from_str(super::PIN).unwrap();
+        pin["builder_image"] = serde_json::Value::Null;
+        let err = super::pinned_image(&pin.to_string()).unwrap_err();
         assert!(err.is::<super::MissingBuilderDigest>());
         assert!(err.to_string().contains("--builder-image REF@sha256:"));
+    }
+
+    #[test]
+    fn hermetic_default_is_the_embedded_pin_and_a_named_image_brings_its_own_library() {
+        let pin: serde_json::Value = serde_json::from_str(super::PIN).unwrap();
+        let image = super::builder_image(None).unwrap();
+        assert_eq!(pin["builder_image"].as_str(), Some(&*image.reference));
+        let wasm_std = image.wasm_std.unwrap();
+        assert_eq!(pin["rust_channel"].as_str(), Some(&*wasm_std.channel));
+        assert_eq!(
+            pin["wasm_std_tree_sha256"].as_str(),
+            Some(&*wasm_std.tree_sha256)
+        );
+        let named = format!("builder@sha256:{}", "a".repeat(64));
+        let named = super::builder_image(Some(named.parse().unwrap())).unwrap();
+        assert!(named.wasm_std.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hermetic_wasm_library_must_match_the_pin() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        // The digest of a.rlib = "a" and lib/b.rlib = "b", computed outside this code.
+        let pin = super::WasmStd {
+            channel: "1.95.0".into(),
+            tree_sha256: "d4b70da4e863f8ec36cb22d65dfa9f7d98cc49e6ad63d463f4f94668001efa29".into(),
+        };
+        let attempt = |name: &str| {
+            let dest = root.path().join(name);
+            super::platform::stage_wasm_std(root.path(), &pin, &dest)
+                .map_err(|err| format!("{err:#}"))
+        };
+        assert!(attempt("absent").unwrap_err().contains("rustup target add"));
+        let toolchains = root.path().join("toolchains");
+        fs::create_dir_all(toolchains.join("1.95.0-host/lib/rustlib")).unwrap();
+        assert!(attempt("no-target")
+            .unwrap_err()
+            .contains("rustup target add"));
+        let library = toolchains.join("1.95.0-host/lib/rustlib/wasm32-unknown-unknown");
+        fs::create_dir_all(library.join("lib")).unwrap();
+        fs::write(library.join("a.rlib"), "a").unwrap();
+        fs::write(library.join("lib/b.rlib"), "b").unwrap();
+        attempt("good").unwrap();
+        assert_eq!(fs::read(root.path().join("good/lib/b.rlib")).unwrap(), b"b");
+        let refused = |name: &str| {
+            let err = attempt(name).unwrap_err();
+            assert!(err.contains("does not match builder-pin.json"), "{err}");
+        };
+        fs::write(library.join("lib/b.rlib"), "c").unwrap();
+        refused("changed");
+        fs::write(library.join("lib/b.rlib"), "b").unwrap();
+        fs::write(library.join("lib/extra.rlib"), "").unwrap();
+        refused("extra");
+        fs::remove_file(library.join("lib/extra.rlib")).unwrap();
+        fs::remove_file(library.join("a.rlib")).unwrap();
+        refused("missing-file");
+        std::os::unix::fs::symlink("lib/b.rlib", library.join("a.rlib")).unwrap();
+        assert!(attempt("link").unwrap_err().contains("symlink"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

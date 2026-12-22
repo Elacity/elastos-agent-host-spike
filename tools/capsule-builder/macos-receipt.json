@@ -1,0 +1,13 @@
+{
+  "note": "Made on a Mac Studio with elastos capsule build --hermetic. Not a live CI build.",
+  "host_os": "darwin",
+  "host_arch": "arm64",
+  "starter_source_sha256": "63ad545b1fdb5bfe2dc3d427f619a36fd3f2227fe1cd7ea2794014df53025d50",
+  "cargo_lock_sha256": "7a010f1e7b6b1d8e54d08fff49ae5d003541df92db49566971abbaa0abe12a06",
+  "builder_pin_sha256": "3aa8c2feaaba39ed6db4407b4e5228ffdc745adebbced1b72ddb2e95c50c385b",
+  "wasm_std_tree_sha256": "b70df955babe746256000867d493d72d9a3e6eb63eb51aefa5fc11e4ad3ab049",
+  "elastos_version": "elastos 2.0.2-dev",
+  "builder_image": "docker.io/library/rust@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb",
+  "bundle_cid": "bafybeig6xo3zbvidaodirgf2jwo3nnauyqbhye4epqozjwqwsu2juayf2i",
+  "component_sha256": "c69c967e92e20e1a9b7c4cb14010dea2b00d8ffa7dacf74c17bd8ea9ca311805"
+}
