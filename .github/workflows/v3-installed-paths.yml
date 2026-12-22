@@ -4,8 +4,9 @@ name: v3 checks in the installed program
 # the v3 plan (scripts/v3-installed-binary-acceptance.sh). The table is the
 # answer to "which v3 checks really work"; unit tests cannot say that.
 #
-# This is the Linux half. A check is closed only when it passes here and on a Mac
-# for the same commit: scripts/v3-acceptance/combine.py puts both together.
+# This is the Linux x86-64 third. A check is closed only when it passes here, on a
+# Mac (ARM64) and on Linux ARM64 for the same commit: scripts/v3-acceptance/combine.py
+# puts the three together.
 #
 # It reports and blocks nothing: it is not a required check and no pull request
 # waits for it, so a change of the product alone does not start it before it is
