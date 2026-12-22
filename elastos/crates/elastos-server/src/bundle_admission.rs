@@ -2113,6 +2113,18 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     })
 }
 
+/// The CIDs this walked bundle pins, in manifest order. Publishing and
+/// installing read pins here so they do not parse `requires` again.
+/// [`admit_bundle_manifest`] is the one closed check: an unpinned requirement
+/// or a refused key is an error, not an empty list.
+pub fn pinned_provider_cids(bundle: &CheckedBundle) -> Result<Vec<String>, BundleRefusal> {
+    Ok(admit_bundle_manifest(bundle)?
+        .pins
+        .into_iter()
+        .map(|(_, cid)| cid)
+        .collect())
+}
+
 /// The path rules of `ResourceId::normalize` (elastos-runtime
 /// `capability/token.rs`): after the scheme, drop empty and `.` segments.
 /// The ask guard uses it to tell a spelling the Runtime's own normalizer

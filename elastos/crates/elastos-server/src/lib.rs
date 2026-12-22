@@ -19,6 +19,7 @@ pub mod bundle_admission;
 pub(crate) mod bundle_revocation;
 #[cfg(test)]
 mod bundle_start_tests;
+pub mod capability_summary;
 pub(crate) mod capsule_record;
 pub mod carrier;
 #[cfg(test)]
@@ -65,6 +66,8 @@ mod loader_census_tests;
 pub mod managed;
 #[cfg(test)]
 mod managed_tests;
+pub mod marketplace_capsule_discovery;
+pub mod marketplace_capsule_publish;
 pub mod provider_install;
 mod release_closure;
 #[cfg(test)]
@@ -171,6 +174,7 @@ mod supervisor_protocol;
 mod test_clock;
 #[cfg(all(test, unix))]
 mod test_support;
+pub mod third_party_install;
 pub mod tls_provider;
 pub mod update;
 pub mod update_controller;

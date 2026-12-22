@@ -73,6 +73,8 @@ use crate::sources::{
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 /// Runtime target for one opaque message addressed by peer DID.
 const DID_MESSAGE_TARGET: &str = "did-message";
+#[path = "carrier_bundle_transfer.rs"]
+mod bundle_transfer;
 #[path = "carrier_content_stream.rs"]
 mod content_stream;
 pub use content_stream::{receive_content_stream, request_content_stream};
@@ -893,7 +895,26 @@ impl CarrierGossipSender {
     }
 }
 
+use crate::marketplace_capsule_discovery::*;
+pub(crate) struct Market(pub Mutex<MarketplaceCapsuleDiscovery>, CarrierGossipSender);
+type MarketPeers = HashMap<iroh::EndpointId, Weak<Market>>;
+static MARKETS: std::sync::LazyLock<Mutex<MarketPeers>> =
+    std::sync::LazyLock::new(Default::default);
+pub(crate) async fn market(endpoint: &Endpoint) -> Result<Arc<Market>> {
+    let peers = MARKETS.lock().await;
+    let market = peers.get(&endpoint.id()).and_then(Weak::upgrade);
+    market.context("discovery_unavailable")
+}
+pub(crate) async fn announce_capsule(endpoint: &Endpoint, n: &CapsuleAnnouncementV1) -> Result<()> {
+    market(endpoint).await?.1.broadcast(notice_frame(n)?).await
+}
+fn notice_frame(n: &CapsuleAnnouncementV1) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &serde_json::json!({"sender_id": "","sender_nick": "","content": serde_json::to_string(n)?,"ts": now_secs(),"nonce": random_gossip_nonce() }),
+    )?)
+}
 pub struct GossipState {
+    publication_root: PathBuf,
     endpoint: Endpoint,
     gossip: Gossip,
     gossip_handler: CarrierGossipHandler,
@@ -939,6 +960,7 @@ impl GossipState {
             browser_exit_reservations: browser_exit::BrowserExitReservations::default(),
             browser_engine_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             endpoint,
+            publication_root: PathBuf::new(),
             gossip_handler: CarrierGossipHandler::new(gossip.clone()),
             gossip,
             topic_joins: HashMap::new(),
@@ -1442,7 +1464,9 @@ async fn register_topic_state(
     sender: CarrierGossipSender,
     receiver_task: tokio::task::JoinHandle<()>,
 ) {
-    state.joined_topics.insert(topic_name.to_string());
+    if topic_name != TOPIC {
+        state.joined_topics.insert(topic_name.to_string());
+    }
     state.topic_joins.insert(topic_name.to_string(), join);
     state.senders.insert(topic_name.to_string(), sender);
     if let Some(existing) = state
@@ -1534,7 +1558,7 @@ async fn rebuild_carrier_gossip(state: &mut GossipState) -> Result<usize> {
     let mut rejoined = 0;
     for (topic, join) in topics {
         match rejoin_topic(state, &topic, join).await {
-            Ok(()) => rejoined += 1,
+            Ok(()) => rejoined += usize::from(topic != TOPIC),
             Err(err) => warn!("carrier: gossip rebuild could not rejoin '{topic}': {err:#}"),
         }
     }
@@ -1547,7 +1571,7 @@ async fn join_gossip_topic_direct(
     bootstrap_peers: Vec<iroh::EndpointId>,
 ) -> Result<()> {
     #[cfg(test)]
-    {
+    if topic_name != TOPIC {
         state.last_direct_join_peers = Some(bootstrap_peers.clone());
     }
     let topic = topic_hash(topic_name);
@@ -1586,7 +1610,33 @@ async fn join_gossip_topic_direct(
     let topic_key = topic_name.to_string();
     let sender_for_recv = sender.clone();
     let local_did = state.did.clone();
+    let market = if topic_name == TOPIC {
+        let service = Arc::new(Market(Default::default(), sender.clone()));
+        let mut peers = MARKETS.lock().await;
+        peers.retain(|_, p| p.strong_count() > 0);
+        peers.insert(state.endpoint.id(), Arc::downgrade(&service));
+        Some((service, state.publication_root.clone()))
+    } else {
+        None
+    };
     let receiver_task = tokio::spawn(async move {
+        if let Some((service, home)) = market {
+            let mut rx = iroh_receiver;
+            while let Some(event) = rx.next().await {
+                if let Ok(iroh_gossip::api::Event::Received(msg)) = &event {
+                    if let Ok(frame) = serde_json::from_slice::<GossipMessage>(&msg.content) {
+                        let _ = service.0.lock().await.receive(&frame.content);
+                    }
+                } else if matches!(event, Ok(iroh_gossip::api::Event::NeighborUp(_))) {
+                    for n in bundle_transfer::restore(&home) {
+                        if let Ok(data) = notice_frame(&n) {
+                            let _ = service.1.broadcast(data).await;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         recv_loop(
             iroh_receiver,
             buffers,
@@ -2459,6 +2509,8 @@ async fn start_carrier_node_with_network(
         state.direct_only = network == CarrierNodeNetwork::Isolated;
         state.community_hub = community_hub;
         state.relay_lookups = Some(policy);
+        state.publication_root = data_dir.clone();
+        join_gossip_topic(&mut state, TOPIC).await?;
         state.gossip_handler.clone()
     };
 
@@ -2878,6 +2930,16 @@ where
                     .await?;
                 }
             }
+        }
+        "capsule_bundle_fetch" => {
+            let _slot = bundle_transfer::serve_published_bundle(
+                send,
+                data_dir,
+                &transport.sending_runtime_did,
+                &msg.data,
+            )
+            .await?;
+            context.hooks.finish(send, true).await?;
         }
         "provider_invoke" => {
             let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
@@ -9526,6 +9588,11 @@ impl Provider for CarrierGossipProvider {
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
         let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        let join = matches!(op, "gossip_join" | "gossip_join_exact");
+        let leave = matches!(op, "gossip_leave" | "gossip_rejoin");
+        if request["topic"] == TOPIC && (join || leave) {
+            return Ok(serde_json::json!({"status":"error","code":"reserved_topic"}));
+        }
         if matches!(op, "gossip_rejoin" | "gossip_rebuild") {
             let topic = request["topic"].as_str().unwrap_or_default().to_string();
             return Ok(self.recover_gossip(op == "gossip_rebuild", topic).await);
@@ -10767,7 +10834,17 @@ fn carrier_provider_invoke_result(response: serde_json::Value) -> Result<serde_j
     }
 }
 
+pub fn record_published_bundle(data_dir: &Path, cid: &str) -> Result<()> {
+    let cid = elastos_bundle_identity::LabCid::from_str(cid)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    bundle_transfer::PublishedCapsuleStore::record(data_dir, &cid)
+}
+
 impl CarrierClient {
+    pub async fn fetch_published_bundle_to_tempdir(&self, cid: &str) -> Result<tempfile::TempDir> {
+        bundle_transfer::fetch_from_peer(&self.conn, cid).await
+    }
+
     /// Connects to a peer through an existing long-lived endpoint.
     ///
     /// The caller's endpoint owns discovery, its address book, and its relay

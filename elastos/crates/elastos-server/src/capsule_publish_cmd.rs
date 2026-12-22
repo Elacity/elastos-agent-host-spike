@@ -45,3 +45,21 @@ pub async fn run_publish(path: PathBuf) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+pub async fn signed(app: PathBuf, key: PathBuf, provider: Option<PathBuf>) -> anyhow::Result<()> {
+    use elastos_server::{
+        carrier, marketplace_capsule_publish::publish_signed_third_party_bundle as publish,
+        publisher_key,
+    };
+    let home = publisher_key::publisher_key_data_dir()?;
+    anyhow::ensure!(
+        key == publisher_key::publisher_key_path(&home) && key.is_file(),
+        "Choose this Home's publisher key."
+    );
+    let (sk, did) = elastos_identity::load_existing_did(&home)?;
+    let node = carrier::start_carrier_node(&sk, &did, home.clone()).await?;
+    let result = publish(&home, &node.endpoint, &app, provider.as_deref()).await;
+    carrier::CarrierRuntimeService::new(node).shutdown().await?;
+    println!("{}", serde_json::to_string(&result?)?);
+    Ok(())
+}

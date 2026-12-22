@@ -138,6 +138,9 @@ pub(in crate::api) use gateway_inspect_actions::{
 pub(crate) use gateway_tests::seams;
 #[path = "gateway_marketplace_buy.rs"]
 mod gateway_marketplace_buy;
+#[path = "gateway_marketplace_capsules.rs"]
+mod gateway_marketplace_capsules;
+use gateway_marketplace_capsules::capsules;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
@@ -1627,6 +1630,9 @@ fn gateway_routes(
                 gateway_capsule_catalog::ModelPreparationOwner::default(),
             )),
         )
+        .route("/api/apps/marketplace/capsules", get(capsules))
+        .route("/api/apps/marketplace/capsules/publish", post(capsules))
+        .route("/api/apps/marketplace/capsules/install", post(capsules))
         .route("/api/apps/marketplace/channels", get(marketplace_channels))
         .route(
             "/api/apps/marketplace/items",
@@ -2295,3 +2301,167 @@ pub(crate) use gateway_tests::provider_install::{
     approve_bundle_for_start_test, bundle_card_for_start_test, decide_bundle_for_start_test,
     provider_lifecycle_for_start_test,
 };
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result<()> {
+    use crate::carrier::{self, CarrierGossipProvider, CarrierNode};
+    use elastos_runtime::provider::Provider;
+    use serde_json::{json, Value};
+    use std::fs;
+    use tower::ServiceExt;
+    type Home = (tempfile::TempDir, CarrierNode, Router, String);
+    async fn home() -> anyhow::Result<Home> {
+        let app = MARKETPLACE_CAPSULE_ID;
+        let person = gateway_tests::r8d_passkey_rows::passkey_person(app);
+        let dir = person.parent.path();
+        let (key, did) = elastos_identity::load_existing_did(dir)?;
+        let peer = carrier::start_isolated_carrier_node_with_registry(&key, &did, dir.into(), None)
+            .await?;
+        let state = GatewayState {
+            data_dir: dir.into(),
+            cache_dir: dir.into(),
+            carrier_endpoint: Some(peer.endpoint.clone()),
+            ..person.child_state()
+        };
+        let token = issue_home_projection_launch_token_with_context(dir, app, app, &person.ctx)?;
+        Ok((person.parent, peer, gateway_router(state), token))
+    }
+    async fn call(home: &Home, path: &str, body: Value, status: u16) -> anyhow::Result<Value> {
+        let request = axum::http::Request::builder()
+            .method(if path.is_empty() { "GET" } else { "POST" })
+            .uri(format!("/api/apps/marketplace/capsules{path}"))
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", home.3.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))?;
+        let response = home.2.clone().oneshot(request).await?;
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 131072).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+    let (publisher, buyer) = (home().await?, home().await?);
+    let (a, b, first, second) = (publisher.0.path(), buyer.0.path(), &publisher.1, &buyer.1);
+    let components = br#"{"external":{},"profiles":{}}"#;
+    fs::write(b.join("components.json"), components)?;
+    let port = first.endpoint.bound_sockets()[0].port();
+    second.memory_lookup.add_endpoint_info(
+        iroh::EndpointAddr::new(first.endpoint.id()).with_ip_addr(([127, 0, 0, 1], port).into()),
+    );
+    let gossip = CarrierGossipProvider::new(second.gossip_state.clone());
+    let topic = "__elastos_internal/marketplace-capsules-v1";
+    gossip.send_raw(&json!({"op":"gossip_join_peers","topic":topic,"peers":[first.endpoint.id().to_string()]})).await?;
+    let empty = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(empty["capsules"], json!([]));
+    for op in "gossip_leave gossip_join gossip_join_exact gossip_rejoin".split_whitespace() {
+        let result = gossip.send_raw(&json!({"op":op,"topic":topic})).await?;
+        assert_eq!(result["code"], "reserved_topic");
+    }
+    let drafts = a.join("marketplace-drafts");
+    let (app, provider) = (drafts.join("app"), drafts.join("provider"));
+    for folder in [&provider, &app] {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(provider.join("tool"), b"fixture")?;
+    fs::write(provider.join("capsule.json"), json!({"schema": "elastos.capsule/v1","version": "0.1.0","name": "notes-service",
+        "role":"provider","type":"native-provider","execution":"native-provider","runtime_abi":"elastos.provider-stdio/v1",
+        "entrypoint":"tool","provides":"elastos://acme-notes/*","authority":{"reason":"Read notes","audit_events":["notes.read"],
+        "capabilities":[{"resource":"elastos://acme-notes/*","actions":["read"],"operations":["get"]}],
+        "rights": [{"id": "storage","rules": ["Store notes"]}]}}).to_string())?;
+    let pin = crate::stage_cmd::bundle_cid(&provider)?;
+    let mut m: Value =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("notes"))?;
+    m["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+    m["wit_world_sha256"] = json!(elastos_common::elastos_bus_v2_wit_sha256());
+    m["asks"] = json!([{"resource":"elastos://acme-notes/*","actions":["read"]}]);
+    m["requires"] = json!([{"name":"notes-service","kind":"capsule","cid":pin}]);
+    fs::write(app.join("capsule.json"), m.to_string())?;
+    let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+    fs::write(app.join("app.component.wasm"), wat::parse_str(wat)?)?;
+    let wrong = call(&publisher, "/publish", json!({"path":".."}), 400).await?;
+    assert_eq!(wrong["code"], "invalid_draft");
+    let refused = call(&publisher, "/publish", json!({}), 400).await?;
+    assert_eq!(refused["code"], "provider_pin_mismatch");
+    assert!(!a.join("marketplace-published-capsules.json").exists());
+    let published = call(&publisher, "/publish", json!({"provider":true}), 200).await?;
+    let cid = crate::stage_cmd::bundle_cid(&app)?;
+    assert!(fs::read_to_string(a.join("marketplace-published-capsules.json"))?.contains(&cid));
+    let sender = CarrierGossipProvider::new(first.gossip_state.clone());
+    let mut forged = published.clone();
+    forged["payload"]["name"] = json!("fake");
+    let frame = json!({"op":"gossip_send","topic":topic,"message":forged.to_string()});
+    assert_eq!(sender.send_raw(&frame).await?["status"], "ok");
+    let bad = call(&buyer, "/install", forged, 400).await?;
+    assert_eq!(bad["code"], "invalid_announcement");
+    let mut rows = json!([]);
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        rows = call(&buyer, "", Value::Null, 200).await?["capsules"].take();
+        if rows[0]["bundle_cid"] == cid {
+            break;
+        }
+    }
+    assert_eq!(rows[0]["announcement"], published);
+    assert_eq!(rows[0]["trust_state"], "untrusted");
+    assert_eq!(rows[0]["human_asks"], "Read all of the acme-notes service.");
+    let summary = rows[0]["provider"]["human_summary"].as_str().unwrap();
+    assert!(summary.contains("acme-notes") && summary.contains("isolated storage"));
+    let refusal = call(&buyer, "/install", published.clone(), 409).await?;
+    assert_eq!(refusal["code"], "publisher_trust_required");
+    let auth = b.join("ElastOS/System/Auth");
+    let ledger = auth.join("installed-capsules.json");
+    assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
+    let key = crate::publisher_key::open_publisher_key(a)?;
+    let (did, fp) = (key.did(), key.fingerprint());
+    let trust =
+        format!("[[trusted_publishers]]\ndid = '{did}'\nfingerprint = '{fp}'\napproved_at = 1\n");
+    fs::write(b.join("config.toml"), trust)?;
+    let mismatch = "announcement_manifest_mismatch";
+    let invalid = "invalid_announcement";
+    let domain = "elastos.marketplace.capsule-announcement.v1";
+    for (field, value, code) in [
+        ("/asks", json!([]), mismatch),
+        ("/detached_signature", json!("wrong"), mismatch),
+        ("/provider/rights", json!([]), mismatch),
+        ("/provider/operations", json!(["other"]), mismatch),
+        ("/name", json!("WaLLetApp"), "resident_name_reserved"),
+        ("/name", json!("HOMES"), "resident_name_reserved"),
+        ("/name", json!("MaRketPlace"), "resident_name_reserved"),
+        ("/holder_did", json!("[::1]?#"), invalid),
+        ("/bundle_cid", json!("../bundle"), invalid),
+        ("/name", json!(""), invalid),
+        ("/version", json!("v".repeat(65)), invalid),
+        ("/description", json!("d".repeat(4097)), invalid),
+        ("/published_at", json!(u64::MAX), invalid),
+        ("/name", json!("x".repeat(129)), invalid),
+        ("/published_at", json!(1), invalid),
+    ] {
+        let mut bait = published.clone();
+        *bait["payload"].pointer_mut(field).unwrap() = value;
+        let bytes = serde_json::to_vec(&bait["payload"])?;
+        let sig = crate::crypto::domain_separated_sign(key.signing_key(), domain, &bytes);
+        bait["signature"] = json!(sig.0);
+        assert_eq!(call(&buyer, "/install", bait, 400).await?["code"], code);
+    }
+    assert!(!b.join("capsules/by-cid").exists());
+    assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
+    let full: BTreeMap<_, _> = (0..128).map(|i| (i.to_string(), json!({}))).collect();
+    fs::write(&ledger, serde_json::to_vec(&full)?)?;
+    let over = call(&buyer, "/install", published.clone(), 400).await?;
+    assert_eq!(over["code"], "install_store_full");
+    assert!(!b.join("capsules/by-cid").exists());
+    fs::write(&ledger, b"{}")?;
+    call(&buyer, "/install", published, 200).await?;
+    for id in [&pin, &cid] {
+        assert!(b.join("capsules/by-cid").join(id).is_dir());
+    }
+    assert_eq!(crate::provider_install::pending(b)?[0].bundle_cid, pin);
+    assert!(fs::read_to_string(ledger)?.contains(&cid));
+    assert_eq!(fs::read(b.join("components.json"))?, components);
+    let final_rows = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(final_rows["capsules"].as_array().unwrap().len(), 1);
+    assert_eq!(final_rows["capsules"][0]["trust_state"], "trusted");
+    tokio::join!(publisher.1.shutdown(), buyer.1.shutdown());
+    Ok(())
+}

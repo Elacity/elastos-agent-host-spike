@@ -186,7 +186,7 @@ pub(crate) fn validate_store(_: &Store) -> anyhow::Result<()> {
 #[rustfmt::skip]
 pub(crate) fn with_store<T>(_: &Path, _: bool, _: impl FnOnce(&mut Store) -> anyhow::Result<(T, bool)>) -> anyhow::Result<T> { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "provider install custody is unsupported").into()) }
 #[rustfmt::skip]
-fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
+pub(crate) fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
     let authority = surface.authority.as_ref().context("provider authority missing")?;
     let scheme = surface.provider_scheme()?;
     anyhow::ensure!(authority.capabilities.iter().map(|c| c.operations.len()).sum::<usize>() <= MAX_OPERATIONS,
@@ -265,6 +265,10 @@ fn added_rights(new: &BundleAuthoritySurface, old: &BundleAuthoritySurface) -> V
     entries
 }
 
+pub(crate) fn split_ask_entry(ask: &str) -> Option<(&str, &str)> {
+    ask.strip_suffix(')')?.rsplit_once(" (")
+}
+
 fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
     let mut delta = new.clone();
     if new.scheme == old.scheme {
@@ -275,9 +279,9 @@ fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
         .asks
         .iter()
         .filter_map(|ask| {
-            let (resource, actions) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+            let (resource, actions) = split_ask_entry(ask)?;
             let prior = old.asks.iter().find_map(|ask| {
-                let (r, a) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+                let (r, a) = split_ask_entry(ask)?;
                 (r == resource).then_some(a)
             });
             let added: Vec<_> = actions

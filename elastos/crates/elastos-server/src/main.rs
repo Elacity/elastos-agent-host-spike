@@ -254,6 +254,12 @@ enum Commands {
     Publish {
         /// Path to capsule directory
         path: PathBuf,
+        #[arg(long, requires = "key")]
+        bundle: bool,
+        #[arg(long, requires = "bundle", help = "This Home's publisher/signing.key")]
+        key: Option<PathBuf>,
+        #[arg(long, requires = "bundle")]
+        provider: Option<PathBuf>,
     },
 
     /// Publish a signed runtime release
@@ -1615,7 +1621,15 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             return trust_cmd::run_verify(path, public_key, cid, provenance).await;
         }
 
-        Commands::Publish { path } => {
+        Commands::Publish {
+            path,
+            key,
+            provider,
+            bundle,
+        } => {
+            if let (true, Some(key)) = (bundle, key) {
+                return capsule_publish_cmd::signed(path, key, provider).await;
+            }
             return capsule_publish_cmd::run_publish(path).await;
         }
 
