@@ -30,7 +30,31 @@ fixture_git = importlib.util.module_from_spec(git_env_spec)
 git_env_spec.loader.exec_module(fixture_git)
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-SOURCE = WORKFLOW.read_text()
+ENGINE_WORKFLOW = WORKFLOW.with_name("engine-llama-amd64.yml")
+ENGINE_CALL = "    uses: ./.github/workflows/engine-llama-amd64.yml\n    with:\n"
+
+
+def with_called_engine(source, called):
+    """ci.yml with the engine job of the shared workflow in place of its call.
+
+    Every rule below reads that job as it runs, as if it stood in ci.yml."""
+    call = re.search(r"(?ms)^  engine-llama-amd64:\n    name: engine-llama-amd64\n(.*?)" + re.escape(ENGINE_CALL)
+                     + r"      ref: ([^\n]+)\n      use-cache: ([^\n]+)\n\n", source)
+    if not call or source.count(ENGINE_CALL) != 1:
+        raise AssertionError("ci.yml must call the shared engine workflow once, with its commit and cache rule")
+    if call[3] != re.search(r"(?m)^  CI_USE_CACHE: (.*)$", source)[1]:
+        raise AssertionError("the engine workflow must get ci.yml's own cache rule")
+    guard, needs = re.fullmatch(r"(?s)(.*?)(    needs: [^\n]+\n)", call[1]).groups()
+    head, job = called.split("\njobs:\n  engine-llama-amd64:\n", 1)
+    if re.findall(r"(?m)^  \w+:$", head.split("\non:\n", 1)[1].split("\n\n", 1)[0]) != ["  workflow_call:"]:
+        raise AssertionError("the engine workflow may only be called")
+    if re.search(r"(?m)^  [\w-]+:\n", job):
+        raise AssertionError("the engine workflow has one job")
+    job = job.replace("    timeout-minutes: 45\n", guard + "    timeout-minutes: 45\n" + needs, 1)
+    return source.replace(call[0], "  engine-llama-amd64:\n" + job.replace("${{ inputs.ref }}", call[2]) + "\n")
+
+
+SOURCE = with_called_engine(WORKFLOW.read_text(), ENGINE_WORKFLOW.read_text())
 # CI source-gate steps run sections of this script; it owns the command list.
 SOURCE_GATE = (WORKFLOW.parents[2] / "scripts/test-source-gate.sh").read_text()
 HOSTED_REDTEAM_STEP = (
@@ -82,7 +106,7 @@ STATIC_BOX_GUARD = ("${{ github.event_name == 'push' || github.event_name == 'sc
 PR_ONLY_JOBS = {"pr-substance"}
 POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'schedule' }}"
 # Every job the required check sums up: all but itself and cancel-on-failure.
-REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
+REQUIRED_NEEDS = ("source-gate", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
@@ -732,13 +756,17 @@ def validate_no_indirect_cache_writers(sources):
     """Only the guarded save sites can write the Actions cache, in any workflow."""
     for name, source in sources.items():
         workflow_jobs = jobs(source)
-        blocks = [step for job in workflow_jobs for step in steps(job, workflow_jobs)]
+        # A job without steps may only be the call of the shared engine job, which is read here as a file of its own.
+        blocks = [step for job, block in workflow_jobs.items() if ENGINE_CALL not in block for step in steps(job, workflow_jobs)]
         for action in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", source):
+            if action == "./.github/workflows/" + ENGINE_WORKFLOW.name:
+                continue  # read above, one job, checked as a part of ci.yml
             if action == LOCAL_CACHE_ACTION:
                 continue  # sccache on local disk; validate_cache_credential_scope forbids its GHA backend
             if action not in REVIEWED_ACTIONS:
                 raise AssertionError(f"{name} uses an unreviewed action implementation that may write the Actions cache: {action}")
-            if REVIEWED_ACTIONS[action] == GUARDED and name != "ci.yml":
+            # The shared engine job stands in SOURCE, where validate_cache_writers checks each of its saves.
+            if REVIEWED_ACTIONS[action] == GUARDED and name not in ("ci.yml", ENGINE_WORKFLOW.name):
                 raise AssertionError(f"{name} writes a cache outside ci.yml's guarded saves: {action}")
         for step in blocks:
             action = re.search(r"(?m)^\s*(?:- )?uses: (\S+)", step)
@@ -1930,7 +1958,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(
             job_level_if("cc2-repro-macos"),
             "(needs.cc2-macos-paths.outputs.run == 'true') && " + SPARK_SKIP)
-        for job in ("source-gate", "test-behaviour", "cargo-audit", "lint"):
+        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertEqual(job_level_if(job), "", job)
         self.assertNotIn(SPARK_SKIP, job_level_if("cancel-on-failure"))
 
@@ -1985,7 +2013,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertTrue(upstream_assets_run(SOURCE, manual, ""))
         self.assertFalse(upstream_assets_run(SOURCE, develop, ""))
         self.assertTrue(upstream_assets_run(SOURCE, develop, "true"))
-        for job in ("source-gate", "test-behaviour", "cargo-audit", "lint"):
+        for job in ("source-gate", "production-callers", "test-behaviour", "cargo-audit", "lint"):
             self.assertTrue(job_runs(job, spark), job)
         same_repo = event_context(
             "pull_request", "refs/pull/9/merge", "branch", "", "spark/lane",
@@ -2099,11 +2127,13 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_ci_actions_and_sccache_release_are_immutable(self):
         action = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
-        for path in (WORKFLOW, WORKFLOW.parent / "release-package.yml", action):
-            for uses in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", path.read_text()):
+        # SOURCE is ci.yml as it runs, with the shared engine job in place of its call.
+        for name, text in (("ci.yml", SOURCE), (ENGINE_WORKFLOW.name, ENGINE_WORKFLOW.read_text()), (action.name, action.read_text()),
+                           ("release-package.yml", (WORKFLOW.parent / "release-package.yml").read_text())):
+            for uses in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", text):
                 if uses == LOCAL_CACHE_ACTION:
                     continue
-                self.assertRegex(uses, r"^[\w./-]+@[0-9a-f]{40}$", str(path))
+                self.assertRegex(uses, r"^[\w./-]+@[0-9a-f]{40}$", name)
         setup_source = action.read_text()
         self.assertIn("sccache-v0.18.0-x86_64-unknown-linux-musl", setup_source)
         self.assertIn("45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89", setup_source)
@@ -3011,10 +3041,11 @@ class ReleasePolicyTests(unittest.TestCase):
                 validate_cache_writers(changed)
 
     def test_no_action_writes_the_cache_outside_the_guarded_saves(self):
-        sources = {path.name: path.read_text() for path in WORKFLOWS}
+        sources = {path.name: path.read_text() for path in WORKFLOWS} | {"ci.yml": SOURCE}
         self.assertEqual(
             set(sources),
-            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml", "v3-installed-paths.yml"},
+            {"canary-holder-linux.yml", "ci.yml", "engine-llama-amd64.yml", "examples-nightly.yml", "release-package.yml",
+             "v3-installed-paths.yml"},
         )
         validate_no_indirect_cache_writers(sources)
         node = "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4\n        with:\n"
@@ -3292,6 +3323,7 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
+            "production-callers": ("production-callers", "ubuntu-24.04"),
             "fork-gate": ("fork-gate", "ubuntu-24.04"),
             "pr-substance": ("pr-substance", "ubuntu-24.04"),
             "required": ("required", "ubuntu-24.04"),
@@ -3376,11 +3408,12 @@ class ReleasePolicyTests(unittest.TestCase):
             return result.returncode, cancels, len(polls) - len(list(queue.iterdir()))
 
     def test_compile_jobs_start_beside_the_source_gate(self):
-        # The whole job graph. Only these two wait for source-gate: test-behaviour is not a
-        # compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
+        # The whole job graph. Only these two wait for source-gate and its part with a clock of
+        # its own, production-callers: test-behaviour is not a compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
         # wait for fork-gate, which holds them only on a fork pull request.
         expected = {
-            "source-gate": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None, "test-behaviour": "source-gate",
+            "source-gate": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
+            "test-behaviour": "[source-gate, production-callers]",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate", "windows-check": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
@@ -3390,24 +3423,33 @@ class ReleasePolicyTests(unittest.TestCase):
             "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
-            "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "source-home-macos": "[source-gate, production-callers]", "update-hop-linux": "[installed-app-paths, fork-gate]",
             "update-hop-linux-arm64": "[installed-app-paths, fork-gate]",
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
-            "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
+            "required": "[source-gate, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
-        # source-gate has no outputs to wait for, and its failure fails the run.
-        self.assertNotRegex(JOBS["source-gate"], r"(?m)^    (?:outputs|if|continue-on-error):")
-        self.assertNotIn("needs.source-gate", SOURCE)
+        # Neither has outputs to wait for, and a failure of either fails the run.
+        for job in ("source-gate", "production-callers"):
+            self.assertNotRegex(JOBS[job], r"(?m)^    (?:outputs|if|continue-on-error):")
+            self.assertNotIn(f"needs.{job}", SOURCE)
+        checkout, callers = steps("production-callers")
+        self.assertIn("actions/checkout@", checkout)
+        self.assertNotRegex(callers, r"(?m)^        (?:if|continue-on-error):")
+        self.assertIn("\n          ./scripts/test-source-gate.sh callers\n", callers)
+        self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
+        self.assertNotIn("test-source-gate.sh callers", JOBS["source-gate"])
 
-    def run_fork_gate(self, conclusions):
-        """Run fork-gate's wait against successive source-gate conclusions; return (status, polls used)."""
+    def run_fork_gate(self, conclusions, attempts=(1, 1)):
+        """Run fork-gate's wait against successive conclusions of (source-gate, production-callers), None while
+        a job runs and "absent" before it appears; return (status, polls used). The stand-in for GitHub answers only
+        the listing of the latest state of every job, whichever attempt it comes from."""
         step, = steps("fork-gate")
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
@@ -3415,12 +3457,15 @@ class ReleasePolicyTests(unittest.TestCase):
             shims, queue = root / "shims", root / "polls"
             shims.mkdir()
             queue.mkdir()
-            for index, conclusion in enumerate(conclusions):
-                (queue / f"{index:03}").write_text(json.dumps({"jobs": [
-                    {"name": "lint", "conclusion": None}, {"name": "source-gate", "conclusion": conclusion}]}))
+            for index, pair in enumerate(conclusions):
+                (queue / f"{index:03}").write_text(json.dumps({"jobs": [{"name": "lint", "conclusion": None}] + [
+                    {"name": name, "conclusion": conclusion, "run_attempt": attempt}
+                    for name, conclusion, attempt in zip(("source-gate", "production-callers"), pair, attempts)
+                    if conclusion != "absent"]}))
             (shims / "sleep").write_text("#!/bin/bash\n")
             (shims / "gh").write_text(textwrap.dedent("""\
                 #!/bin/bash
+                [ "$2" = "repos/Elacity/elastos-runtime/actions/runs/7/jobs?filter=latest&per_page=100" ] || exit 9
                 next="$(ls "$POLL_DIR" | sort | sed -n 1p)"
                 [ -n "$next" ] || exit 9
                 jq -r "$4" "$POLL_DIR/$next" && rm "$POLL_DIR/$next"
@@ -3430,7 +3475,7 @@ class ReleasePolicyTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
                                     env={**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}",
                                          "GITHUB_REPOSITORY": "Elacity/elastos-runtime", "GITHUB_RUN_ID": "7",
-                                         "GITHUB_RUN_ATTEMPT": "1", "POLL_DIR": str(queue)})
+                                         "GITHUB_RUN_ATTEMPT": str(max(attempts)), "POLL_DIR": str(queue)})
             return result.returncode, len(conclusions) - len(list(queue.iterdir()))
 
     def test_fork_pull_requests_compile_only_after_a_passing_source_gate(self):
@@ -3443,10 +3488,17 @@ class ReleasePolicyTests(unittest.TestCase):
                     "github.repository": "Elacity/elastos-runtime", "github.event.pull_request.head.repo.full_name": head})
                 self.assertEqual(evaluate(field(step, "if"), context), event == "pull_request" and head == "someone/fork",
                                  f"fork-gate waits only on a fork pull request ({event}, {head})")
-        self.assertEqual(self.run_fork_gate([None, None, "success"]), (0, 3))
+        good, still, absent = ("success", "success"), (None, None), ("absent", "absent")
+        # Both must succeed: one success beside a job that still runs, or is not listed yet, waits on.
+        for waiting in (absent, still, ("success", None), (None, "success"), ("success", "absent"), ("absent", "success")):
+            self.assertEqual(self.run_fork_gate([still, waiting, good]), (0, 3), waiting)
         for conclusion in ("failure", "timed_out", "cancelled", "skipped"):
-            self.assertEqual(self.run_fork_gate([None, conclusion, "success"]), (1, 2),
-                             f"a source-gate {conclusion} must stop a fork pull request's compile jobs")
+            for pair in ((conclusion, None), (None, conclusion), (conclusion, "success"), ("success", conclusion)):
+                self.assertEqual(self.run_fork_gate([still, pair, good]), (1, 2),
+                                 f"{pair} must stop a fork pull request's compile jobs")
+        # "Re-run failed jobs": one passed in the first attempt and is not run again, the other passes in the second.
+        for attempts, waiting in (((1, 2), ("success", None)), ((2, 1), (None, "success"))):
+            self.assertEqual(self.run_fork_gate([waiting, good], attempts), (0, 2), attempts)
 
     def run_required(self, context, results, upstream="false", installed="true", archive=None, cc2=None):
         """Run the required job's check as Actions would for this context; return its exit status.
@@ -3614,6 +3666,9 @@ class ReleasePolicyTests(unittest.TestCase):
             ("a comment-only PR", pr, {**mac, **assets, "pr-substance": "failure"}, "false", 1),
             ("pr-substance skipped on a PR", pr, {**mac, **assets, "pr-substance": "skipped"}, "false", 1),
             ("failed source-gate skips test-behaviour", pr, {**mac, **assets, "source-gate": "failure", "test-behaviour": "skipped"}, "false", 1),
+            ("failed production-callers", pr, {**mac, **assets, "production-callers": "failure"}, "false", 1),
+            ("timed out production-callers", pr, {**mac, **assets, "production-callers": "timed_out"}, "false", 1),
+            ("skipped production-callers", pr, {**mac, **assets, "production-callers": "skipped"}, "false", 1),
             ("fork PR whose gate failed", pr, {**mac, **assets, "source-gate": "failure", "fork-gate": "failure",
                                                **{job: "skipped" for job in FULL_PROOF_JOBS | {"lint", "lab-standin"}}}, "false", 1),
             ("a full proof skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos": "skipped"}, "false", 1),
@@ -3975,14 +4030,15 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 2))
         # A failed source-gate cancels the compile jobs that start beside it; a watcher that
         # ignored it would see them finish and exit after two quiet polls, cancelling nothing.
-        for conclusion in ("failure", "timed_out"):
-            gate_failed = ("source-gate", "completed", conclusion)
+        for name, conclusion in ((name, conclusion) for name in ("source-gate", "production-callers")
+                                 for conclusion in ("failure", "timed_out")):
+            gate_failed = (name, "completed", conclusion)
             finished = [watch, gate_failed, ("lint", "completed", "success")]
             status, cancels, used = self.run_cancel_watcher(
                 [[watch, gate_failed, ("lint", "in_progress", None),
                   ("source-home-linux (ubuntu-24.04)", "in_progress", None)], finished, finished])
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1),
-                             f"a source-gate {conclusion} must cancel the pull request run")
+                             f"a {name} {conclusion} must cancel the pull request run")
         # A completed gate before dependent jobs appear is not the end of the run.
         done = [watch, gate, ("source-home-macos", "completed", "success"), ("lint", "completed", "cancelled")]
         status, cancels, used = self.run_cancel_watcher([[watch, gate], [watch, gate, macos], done, done])
@@ -4355,6 +4411,65 @@ class ReleasePolicyTests(unittest.TestCase):
         component = manifest["external"]["llama-server"]["platforms"]["linux-arm64"]
         if "checksum" in component:
             self.assertEqual(component["checksum"], "sha256:" + pin)
+
+    def test_the_shared_engine_job_is_read_as_a_part_of_ci(self):
+        source, called = WORKFLOW.read_text(), ENGINE_WORKFLOW.read_text()
+        self.assertNotIn("\n    uses:", JOBS["engine-llama-amd64"])
+        pins = {field(text, "CI_LLAMA_AMD64_SHA256") for text in (source, called)}
+        recipes = json.loads((WORKFLOW.parents[2] / "scripts/release-upstream-recipes.json").read_text())["recipes"]
+        pins |= {row["source"]["checksum"].removeprefix("sha256:") for row in recipes
+                 if (row["component"], row["platform"]) == ("llama-server", "linux-amd64")}
+        self.assertEqual(len(pins), 1)
+        job = called.split("\njobs:\n", 1)[1]
+        for name, changed_source, changed_called in (
+                ("no call", source.replace(ENGINE_CALL, "", 1), called),
+                ("another cache rule", source.replace("      use-cache: ${{ github.ref_type != 'tag'", "      use-cache: ${{ true", 1), called),
+                ("a trigger of its own", source, called.replace("  workflow_call:\n", "  push:\n  workflow_call:\n", 1)),
+                ("a second job", source, called + job.replace("  engine-llama-amd64:\n", "  other:\n", 1))):
+            with self.subTest(name=name):
+                self.assertNotEqual((changed_source, changed_called), (source, called))
+                with self.assertRaises(AssertionError):
+                    with_called_engine(changed_source, changed_called)
+        # A save in the shared file is held to the same writer rule as one in ci.yml.
+        widened = called.replace("github.event_name == 'push' && (github.ref", "(github.ref", 1)
+        self.assertNotEqual(widened, called)
+        with self.assertRaises(AssertionError):
+            validate_cache_writers(with_called_engine(source, widened))
+
+    def test_path_14_gets_its_engine_and_model_together_or_not_at_all(self):
+        source = (WORKFLOW.parent / "v3-installed-paths.yml").read_text()
+        workflow_jobs = jobs(source)
+        self.assertEqual(source.count("uses: ./.github/workflows/engine-llama-amd64.yml\n"), 1)
+        # A failed engine job must not take the other rows of the table with it.
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "engine-llama-amd64")
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "if"), "${{ !cancelled() }}")
+        all_steps = steps("v3-installed-paths", workflow_jobs)
+        download, = [step for step in all_steps if "actions/download-artifact@" in step]
+        check, = [step for step in all_steps if "V3_ENGINE_ARCHIVE=" in step]
+        install, = [step for step in all_steps if "scripts/v3-installed-binary-acceptance.sh --out" in step]
+        self.assertLess(all_steps.index(download), all_steps.index(check))
+        self.assertLess(all_steps.index(check), all_steps.index(install))
+        for step in (download, check):
+            self.assertEqual(field(step, "continue-on-error"), "true")
+        self.assertNotIn("V3_ENGINE", install)
+        script, repo = run_script(check), WORKFLOW.parents[2]
+        for engine, model, given in ((0, 0, True), (1, 0, False), (0, 1, False)):
+            with self.subTest(engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
+                root, env_file = Path(directory), Path(directory) / "env"
+                (root / "scripts/build").mkdir(parents=True)
+                shutil.copy2(repo / "scripts/release-upstream-recipes.json", root / "scripts")
+                (root / "scripts/build/build-llama-server-bundle.sh").write_text(
+                    f'[[ "$CI_LLAMA_AMD64_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || exit 9\nexit {engine}\n')
+                for path, status in ((root / "scripts/pinned-model-consumer-proof.sh", model), (root / "sudo", 0)):
+                    path.write_text(f"#!/bin/sh\nexit {status}\n")
+                    path.chmod(0o700)
+                env_file.write_text("")
+                done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True, timeout=30, env={
+                    **os.environ, "PATH": directory + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": directory,
+                    "GITHUB_ENV": str(env_file)})
+                self.assertEqual(done.returncode == 0, given, done.stderr)
+                names = [line.split("=")[0] for line in env_file.read_text().splitlines()]
+                self.assertEqual(names, ["V3_ENGINE_ARCHIVE", "V3_ENGINE_MODEL"] if given else [])
 
     def test_engine_archive_rejects_missing_malformed_and_wrong_ci_pins(self):
         builder = WORKFLOW.parents[2] / "scripts/build/build-llama-server-bundle.sh"
