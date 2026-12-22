@@ -58,13 +58,16 @@ impl FileState {
     }
 
     /// Whether a later write must show in these values. A missing value, a
-    /// time without a fraction (a file system that counts whole seconds), and
-    /// a time that is recent or ahead of the clock all say no.
+    /// status-change time without a fraction (a file system that counts whole
+    /// seconds), and one that is recent or ahead of the clock all say no. A
+    /// whole modified time says nothing: archives and copies set it that way.
     fn shows_every_change(&self, now: SystemTime) -> bool {
-        let known = self.device != 0 && self.inode != 0 && self.size != 0;
-        let fine = [self.modified, self.changed]
-            .iter()
-            .all(|(seconds, fraction)| *seconds > 0 && *fraction > 0);
+        let known = self.device != 0
+            && self.inode != 0
+            && self.size != 0
+            && self.modified.0 > 0
+            && self.changed.0 > 0;
+        let fine = self.changed.1 > 0;
         let changed = SystemTime::UNIX_EPOCH
             + Duration::new(self.changed.0.max(0) as u64, self.changed.1.max(0) as u32);
         known && fine && now.duration_since(changed).is_ok_and(|age| age >= SETTLED)
@@ -339,14 +342,22 @@ pub(crate) mod tests {
                 },
             ),
             (
-                "whole modified seconds",
+                "no modified time",
                 FileState {
-                    modified: (1_700_000_000, 0),
+                    modified: (0, 0),
                     ..good.clone()
                 },
             ),
         ] {
             assert!(!state.shows_every_change(now), "{what}");
         }
+        let restored = FileState {
+            modified: (1_600_000_000, 0),
+            ..good
+        };
+        assert!(
+            restored.shows_every_change(now),
+            "a program restored from an archive"
+        );
     }
 }

@@ -301,7 +301,7 @@ function showV2App(id) {
   if (shownV2App) {
     homeV2Frame.dataset.app = shownV2App;
     homeV2Frame.hidden = false;
-    if (typeof refreshV2Frame === "function") refreshV2Frame();
+    if (typeof refreshV2Frame === "function") refreshV2Frame(changed);
     const close = homeV2CloseButton(homeV2Frame);
     if (changed && close && typeof close.focus === "function") close.focus();
   } else {

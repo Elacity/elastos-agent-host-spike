@@ -636,6 +636,47 @@ test("opening another app does not wait behind the first app's unanswered read",
   }
 });
 
+test("a newly opened app never shows what was painted before it", async () => {
+  const panel = root();
+  panel.dataset.app = "AppA";
+  const words = (text) => ({ nodes: [{ kind: "paragraph", spans: [{ style: "plain", text }] }] });
+  const asked = [];
+  let refresh;
+  const timer = startHomeFrame(
+    panel,
+    () => new Promise((answer) => asked.push(answer)),
+    60000,
+    { deadlineMs: 60000, onRefresh: (repoll) => { refresh = repoll; } },
+  );
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  try {
+    asked[0](words("first app"));
+    await settle();
+    assert.ok(texts(panel).includes("first app"));
+
+    // Another app opens and has painted nothing yet.
+    panel.dataset.app = "AppB";
+    refresh(true);
+    assert.ok(!texts(panel).includes("first app"));
+    await settle();
+
+    // The same app is closed and opened again while its old read is out.
+    delete panel.dataset.app;
+    panel.dataset.app = "AppB";
+    refresh(true);
+    await settle();
+    assert.equal(asked.length, 3);
+    asked[1](words("old document"));
+    await settle();
+    assert.ok(!texts(panel).includes("old document"));
+    asked[2](words("new document"));
+    await settle();
+    assert.ok(texts(panel).includes("new document"));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
 test("button blocks render as native buttons with action, spans and disabled state", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";

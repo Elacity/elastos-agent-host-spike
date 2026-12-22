@@ -13055,11 +13055,12 @@ pub(crate) mod tests {
                 let body = axum::body::to_bytes(answer.into_body(), 4096)
                     .await
                     .unwrap();
-                let frame = serde_json::from_slice::<serde_json::Value>(&body);
-                (
-                    status,
-                    frame.map_or(0, |frame| frame["revision"].as_u64().unwrap()),
-                )
+                if status != 200 {
+                    return (status, 0, 0);
+                }
+                let frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let nodes = frame["nodes"].as_array().unwrap().len();
+                (status, frame["revision"].as_u64().unwrap(), nodes)
             })
         };
         let paint = |id: &CapsuleId, person: &str| {
@@ -13078,7 +13079,9 @@ pub(crate) mod tests {
         assert!(!early.is_finished(), "answered before the app painted");
         paint(&id, "guest");
         let painted = Instant::now();
-        assert_eq!(early.await.unwrap(), (200, 1));
+        assert_eq!(early.await.unwrap(), (200, 1, 1));
+        // Promptness only. The time from the click is the installed Home's to
+        // prove (scripts/perf-gate.py).
         assert!(painted.elapsed() < Duration::from_millis(500));
 
         // Signing out during the wait gets no frame, even once one exists.
@@ -13092,13 +13095,13 @@ pub(crate) mod tests {
         // An app that never paints answers empty inside the page's own limit.
         let (_, token) = open("silent").await;
         let asked = Instant::now();
-        assert_eq!(read(&token).await.unwrap(), (200, 0));
+        assert_eq!(read(&token).await.unwrap(), (200, 0, 0));
         assert!(asked.elapsed() < Duration::from_millis(1400));
         // An app that is not open has nothing to wait for.
         let stranger = sessions.create_session(SessionType::Shell, None).await;
         shells.note_frame(&stranger.token, "stranger");
         let asked = Instant::now();
-        assert_eq!(read(&stranger.token).await.unwrap(), (200, 0));
+        assert_eq!(read(&stranger.token).await.unwrap(), (200, 0, 0));
         assert!(asked.elapsed() < Duration::from_millis(500));
     }
 

@@ -613,7 +613,14 @@ async fn home_frame_comes_from_the_managed_runtime() {
 
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "managed-frame-owner",
+    );
     let other = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("Other"),
@@ -1072,7 +1079,14 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
 
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "home-press-owner",
+    );
     let other = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("Other"),
@@ -2378,7 +2392,14 @@ fn recent_session_labels(
 async fn a_frame_poll_that_gets_401_attaches_once_more() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "frame-poll-401",
+    );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),
@@ -2694,7 +2715,14 @@ async fn a_frame_poll_sends_nothing_to_a_dead_or_open_runtime() {
 async fn an_evicted_frame_shell_gets_401_and_the_poll_attaches_once() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "evicted-frame-shell",
+    );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),
@@ -2866,7 +2894,14 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
 
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "ordinary-attaches",
+    );
     let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
     let bytes = wat::parse_str(include_str!(
         "../../../../../tests/fixtures/components/v2-resident.wat"
@@ -3015,6 +3050,74 @@ async fn forty_runtime_restarts_keep_at_most_32_frame_shells() {
     let keys = super::super::gateway_home_system::frame_shell_keys().await;
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert!(keys[0].contains("rev-39"), "{keys:?}");
+}
+
+/// The app Runtime is another program and does not hear of a sign-out. A first
+/// read it was holding must still bring the signed-out page nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn signing_out_ends_a_first_frame_read_in_the_app_runtime() {
+    use elastos_compute::providers::bus2_ui::{Block, Span};
+    use elastos_compute::ComputeProvider;
+
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let person = |name: &str| {
+        passkey_authority_with_name_role_credential(
+            dir.path(),
+            Some(name),
+            crate::auth::RuntimePrincipalRole::Admin,
+            name,
+        )
+    };
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    let secret = "frame-first-read-sign-out";
+    let (api_url, task, _, _, _) = spawn_frame_runtime(dir.path(), runtime.clone(), secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+
+    for (name, leaves) in [("first-read-stays", false), ("first-read-leaves", true)] {
+        let owner = person(name);
+        let principal = owner.principal_id.as_str();
+        let handle = started_v2_resident(&provider).await;
+        register_documents_resident(&runtime, handle.id.as_str(), principal).await;
+        let read = {
+            let (app, token) = (app.clone(), owner.home_token.clone());
+            tokio::spawn(async move { frame_body(&app, &token, "app=documents").await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!read.is_finished(), "{name}: the read waits for the paint");
+        if leaves {
+            let request = test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header("x-elastos-home-token", owner.home_token.as_str())
+                .body(Body::empty())
+                .unwrap();
+            let left = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(left.status(), StatusCode::OK);
+        }
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            Some(principal),
+            vec![Block::Paragraph {
+                spans: vec![Span::Plain("private words".into())],
+            }],
+        );
+        let (status, body) = read.await.unwrap();
+        assert_eq!(body.contains("private words"), !leaves, "{name}: {body}");
+        assert_eq!(status == StatusCode::OK, !leaves, "{name}: {status} {body}");
+        ComputeProvider::stop(provider.as_ref(), &handle)
+            .await
+            .unwrap();
+    }
+    task.abort();
 }
 
 /// Signing out drops that person's cached frame shell. Another person's

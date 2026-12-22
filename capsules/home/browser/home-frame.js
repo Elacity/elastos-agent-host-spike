@@ -1056,12 +1056,20 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const el = statusNode(root, root && root.ownerDocument, options.status);
     if (el) el.textContent = message;
   };
-  const repoll = () => {
+  // `opened` says a person just opened this app. Nothing painted for another
+  // app stays up while it starts, and no answer asked for before counts.
+  const repoll = (opened = false) => {
+    const now = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+    const last = painted.get(root);
+    if (now && last && last.app !== now) {
+      const authorized =
+        typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
+      paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized, options.submit, options.change);
+    }
     if (hidden()) return;
     if (busy) {
       again = true;
-      const now = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (reading && reading.app !== now) reading.drop();
+      if (reading && (opened === true || reading.app !== now)) reading.drop();
       return;
     }
     tick();
