@@ -613,7 +613,14 @@ async fn home_frame_comes_from_the_managed_runtime() {
 
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "managed-frame-owner",
+    );
     let other = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("Other"),
@@ -1072,7 +1079,14 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
 
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "home-press-owner",
+    );
     let other = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("Other"),
@@ -2378,7 +2392,14 @@ fn recent_session_labels(
 async fn a_frame_poll_that_gets_401_attaches_once_more() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "frame-poll-401",
+    );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),
@@ -2694,7 +2715,14 @@ async fn a_frame_poll_sends_nothing_to_a_dead_or_open_runtime() {
 async fn an_evicted_frame_shell_gets_401_and_the_poll_attaches_once() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "evicted-frame-shell",
+    );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),
@@ -2866,7 +2894,14 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
 
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Own credential: parallel sign-out tests drop the default principal's shells
+    // from the process-wide frame cache.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "ordinary-attaches",
+    );
     let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
     let bytes = wat::parse_str(include_str!(
         "../../../../../tests/fixtures/components/v2-resident.wat"
