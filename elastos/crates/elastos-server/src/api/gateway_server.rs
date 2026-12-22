@@ -105,7 +105,7 @@ pub(crate) async fn start_gateway_server_with_shutdown(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     serve_gateway(
-        bind_gateway(addr).await?,
+        bind_direct_gateway(addr, on_ready, io::stderr()).await?,
         provider_registry,
         collaboration,
         cache_dir,
@@ -119,6 +119,19 @@ pub(crate) async fn start_gateway_server_with_shutdown(
 pub(crate) struct GatewayListeners {
     pub(crate) addr: String,
     listeners: Vec<TcpListener>,
+}
+
+// Another Home can claim the port between the browser probe and this bind.
+async fn bind_direct_gateway(
+    addr: &str,
+    on_ready: Option<fn(&str)>,
+    output: impl io::Write,
+) -> io::Result<GatewayListeners> {
+    bind_gateway(addr).await.inspect_err(|error| {
+        if on_ready.is_some() {
+            crate::update_controller::browser_home_port_hint(error, output);
+        }
+    })
 }
 
 fn ipv6_unavailable(error: &io::Error) -> bool {
@@ -1174,6 +1187,28 @@ mod trusted_gateway_tests {
         .await
         .unwrap();
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_busy_bind_explains_the_fixed_port_only_for_browser_home() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = held.local_addr().unwrap();
+        let mut output = Vec::new();
+        for ready in [None, Some(unexpected_ready as fn(&str))] {
+            let Err(error) = bind_direct_gateway(&addr.to_string(), ready, &mut output).await
+            else {
+                panic!("the held port must refuse the direct bind");
+            };
+            assert_port_in_use(&error.into(), addr.port());
+            if ready.is_none() {
+                assert!(output.is_empty());
+            }
+        }
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "elastos home --browser uses port 8090. For another address, use elastos gateway --addr localhost:8091.\n"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn browser_home_ready_is_skipped_when_port_is_occupied() {

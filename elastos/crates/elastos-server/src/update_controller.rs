@@ -3106,6 +3106,10 @@ pub const BROWSER_HOME_PORT: u16 = 8090;
 /// refuses to start. A Runtime that still owns this Home's data is left to the host
 /// lock, which names it.
 pub fn refuse_browser_home_port_in_use(data_dir: &Path, port: u16) -> Result<()> {
+    check_browser_home_port(data_dir, port, std::io::stderr())
+}
+
+fn check_browser_home_port(data_dir: &Path, port: u16, output: impl Write) -> Result<()> {
     if crate::host_lock::active_host_process(data_dir)?.is_some() {
         return Ok(());
     }
@@ -3121,8 +3125,20 @@ pub fn refuse_browser_home_port_in_use(data_dir: &Path, port: u16) -> Result<()>
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
         )
     });
-    anyhow::ensure!(!in_use, port_in_use_error(port));
+    if in_use {
+        let error = port_in_use_error(port);
+        browser_home_port_hint(&error, output);
+        return Err(error.into());
+    }
     Ok(())
+}
+
+// Keep the shared AddrInUse text intact for the supervisor and HTTP clients.
+// Only the browser command needs to explain which launcher accepts --addr.
+pub(crate) fn browser_home_port_hint(error: &std::io::Error, mut output: impl Write) {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        let _ = writeln!(output, "elastos home --browser uses port {BROWSER_HOME_PORT}. For another address, use elastos gateway --addr localhost:8091.");
+    }
 }
 
 pub(crate) fn port_in_use_error(port: u16) -> std::io::Error {

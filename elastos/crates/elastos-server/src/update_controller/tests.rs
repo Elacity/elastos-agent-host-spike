@@ -1598,6 +1598,22 @@ fn approved_home_readiness_urls_keep_the_exact_listener_origin_and_path() {
 }
 
 #[test]
+fn browser_home_only_suggests_another_address_for_the_gateway_command() {
+    let mut output = Vec::new();
+    browser_home_port_hint(&std::io::ErrorKind::PermissionDenied.into(), &mut output);
+    assert!(output.is_empty());
+    let data = tempfile::tempdir().unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let error = check_browser_home_port(data.path(), port, &mut output).unwrap_err();
+    assert_eq!(error.to_string(), port_in_use_error(port).to_string());
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "elastos home --browser uses port 8090. For another address, use elastos gateway --addr localhost:8091.\n"
+    );
+}
+
+#[test]
 fn browser_home_refuses_a_port_another_program_holds_on_either_loopback() {
     let data = tempfile::tempdir().unwrap();
     let expected = |port: u16| {
