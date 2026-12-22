@@ -84,6 +84,11 @@ impl ModuleBundle {
         parts.map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
     }
 
+    #[cfg(test)]
+    pub(super) fn has_compiled(&self) -> bool {
+        !self.compiled.lock().expect("parts").is_empty()
+    }
+
     /// What `inputs` copies to the guest, for its fuel charge.
     pub(super) fn input_bytes(&self) -> u64 {
         let parts: usize = self.dependencies.values().map(Vec::len).sum();
@@ -260,7 +265,10 @@ fn run_child(
     });
     let result = call_child(&mut store, &module, input);
     run.fuel = store.get_fuel().unwrap_or(0).min(lent);
-    result
+    match result {
+        Err(_) if run.fuel == 0 => Err("the part used up the computing time its app could lend"),
+        result => result,
+    }
 }
 
 fn call_child(
@@ -600,6 +608,16 @@ fn child_sandbox() {
     ] {
         assert_eq!(call("", body), Err(why));
     }
+}
+
+/// How long one call of `bytes` runs when nothing outside it ends it.
+#[cfg(test)]
+pub(super) fn time_alone(bytes: &[u8]) -> std::time::Duration {
+    let slot = Arc::new(Semaphore::new(1));
+    let module = compile_child(bytes, slot.try_acquire_owned().unwrap()).unwrap();
+    let began = std::time::Instant::now();
+    let _ = execute(module, b"A");
+    began.elapsed()
 }
 
 #[cfg(test)]

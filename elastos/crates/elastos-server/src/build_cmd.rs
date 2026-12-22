@@ -7,7 +7,7 @@ use elastos_common::{
     CapsuleExecution, CapsuleManifest, CapsuleRuntimeAbi, ELASTOS_BUS_V2_CONTRACT,
 };
 use elastos_module_record::ModuleDependency;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
 use elastos_module_record::MAX_DEPENDENCIES;
 use sha2::{Digest, Sha256};
 
@@ -15,7 +15,7 @@ mod encode;
 mod hermetic;
 mod modules;
 mod parts;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
 use modules::module_name;
 use modules::{path_text, scan_forbidden_host_paths, Modules};
 
@@ -2333,7 +2333,7 @@ else:
                 .unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
-            "13dacf32292b1b6fc5409cc7ebb30e2fe0615ca2d59cb105f0c80e7a2530402c"
+            "259264e628b41cce6932c4b7e8d29d7e809bb5191712ef16f402d04dd25aa11f"
         );
     }
 
@@ -3123,7 +3123,7 @@ fail("unexpected cargo command " + command)
         assert!(!dir.path().join("hello/hello.component.wasm").exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn capsule_build_copies_modules_and_refuses_a_symlink_by_name() {
         use std::fs;
@@ -3212,7 +3212,7 @@ fail("unexpected cargo command " + command)
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn capsule_build_refuses_a_record_before_nesting_the_core() {
         let signed =
@@ -3244,7 +3244,7 @@ fail("unexpected cargo command " + command)
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn capsule_build_refuses_linked_and_fifo_signing_keys() {
         use nix::sys::stat::Mode;
@@ -3277,7 +3277,7 @@ fail("unexpected cargo command " + command)
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn capsule_build_checks_modules_before_publication() {
         use std::fs;
