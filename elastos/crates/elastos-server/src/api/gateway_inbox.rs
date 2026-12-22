@@ -208,26 +208,13 @@ pub(super) async fn append_inbox_requests(
                     (Some(request.clone()), "Update details could not be read. Review the full request below or deny this update.\n")
                 }
             };
-            let summary =
-                crate::capability_summary::summarize_provider_install(&request, delta.as_ref());
+            let shown = delta.as_ref().unwrap_or(&request);
             notifications.entries.push(HomeNotificationEntrySummary {
-                id: format!("provider-install-request:{}", request.bundle_cid),
-                source_app: "inbox".into(),
-                kind: "provider_install_request".into(),
-                title: format!(
-                    "{} {}",
-                    if delta.is_some() { "Update" } else { "Install" },
-                    request.scheme
-                ),
-                body: format!("{notice}{}", summary.render()),
-                action_ref: Some(HomeNotificationActionSummary {
-                    app: "inbox".into(),
-                    action_id: format!("provider-install-approve:{}", request.bundle_cid),
-                }),
-                request_binding: serde_json::to_value(&request).ok(),
-                severity: "attention".into(),
-                read: false,
-                created_at: 0,
+                id: format!("provider-install-request:{}", request.bundle_cid), source_app: "inbox".into(),
+                kind: "provider_install_request".into(), title: format!("{} {}", if delta.is_some() { "Update" } else { "Install" }, request.scheme),
+                body: format!("{notice}Scheme: {}\nOperations: {}\nAsks: {}\nRights: {}\nBundle CID: {}\nPublisher: {}", shown.scheme, shown.operations.iter().map(|op| op.escape_debug().to_string()).collect::<Vec<_>>().join(", "), shown.asks.join(", "), shown.rights.iter().map(|right| right.escape_debug().to_string()).collect::<Vec<_>>().join(", "), request.bundle_cid, request.publisher_did),
+                action_ref: Some(HomeNotificationActionSummary { app: "inbox".into(), action_id: format!("provider-install-approve:{}", request.bundle_cid) }),
+                request_binding: serde_json::to_value(&request).ok(), severity: "attention".into(), read: false, created_at: 0,
                 ..Default::default()
             });
             notifications.unread_count += 1;

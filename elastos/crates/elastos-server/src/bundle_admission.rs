@@ -190,6 +190,7 @@ impl BundleRefusal {
     pub(crate) fn advice(&self) -> Option<String> {
         match self {
             BundleRefusal::Requirement { refusal, .. } => refusal.advice(),
+            BundleRefusal::MemberKindRefused(why) if why.starts_with(kind_word(BundleKind::Provider)) => Some(crate::app_install::NEEDS_HELPER.into()),
             BundleRefusal::InstalledFromAnotherPublisher => Some("These files are installed from another publisher. Remove that app first. Its saved data stays.".into()),
             // Removing the app would not help: the other publisher's app has a
             // folder of its own, and there the saved data looks lost.
@@ -778,36 +779,14 @@ struct SeenPin {
     pins: Vec<(String, String)>,
 }
 
-/// Depth, cycles and the member cap. Tests of the walk call this form.
-/// `open` runs the first time a pin is reached. A later reach at a greater
-/// depth measures that pin's own pins again and does not open it again.
-#[cfg(test)]
+/// Depth, cycles and the member cap for a start and an install. `open` runs
+/// the first time a pin is reached. A later reach at a greater depth measures
+/// that pin's own pins again and does not open it again.
 pub(crate) fn judge_closure<T: Clone>(
     root_pin: &str,
     root_name: &str,
     root_pins: Vec<(String, String, T)>,
     deeper: T,
-    open: impl FnMut(usize, &str, &str, T) -> Result<Vec<(String, String, T)>, BundleRefusal>,
-) -> Result<(), BundleRefusal> {
-    judge_closure_revisit(
-        root_pin,
-        root_name,
-        root_pins,
-        deeper,
-        |_, _, _| Ok(()),
-        open,
-    )
-}
-
-/// Like [`judge_closure`], and `revisit` runs on every later reach of a pin
-/// that was already opened. The start uses it to refuse a provider met again
-/// below the root.
-pub(crate) fn judge_closure_revisit<T: Clone>(
-    root_pin: &str,
-    root_name: &str,
-    root_pins: Vec<(String, String, T)>,
-    deeper: T,
-    mut revisit: impl FnMut(usize, &str, &str) -> Result<(), BundleRefusal>,
     mut open: impl FnMut(usize, &str, &str, T) -> Result<Vec<(String, String, T)>, BundleRefusal>,
 ) -> Result<(), BundleRefusal> {
     futures_lite::future::block_on(judge_closure_async(
@@ -815,21 +794,18 @@ pub(crate) fn judge_closure_revisit<T: Clone>(
         root_name,
         root_pins,
         deeper,
-        |depth, name, pin| std::future::ready(revisit(depth, &name, &pin)),
         |depth, name, pin, token| std::future::ready(open(depth, &name, &pin, token)),
     ))
 }
 
 async fn judge_closure_async<
     T: Clone,
-    R: std::future::Future<Output = Result<(), BundleRefusal>>,
     F: std::future::Future<Output = Result<Vec<(String, String, T)>, BundleRefusal>>,
 >(
     root_pin: &str,
     root_name: &str,
     root_pins: Vec<(String, String, T)>,
     deeper: T,
-    mut revisit: impl FnMut(usize, String, String) -> R,
     mut open: impl FnMut(usize, String, String, T) -> F,
 ) -> Result<(), BundleRefusal> {
     let stored = |pins: &[(String, String, T)]| {
@@ -865,9 +841,6 @@ async fn judge_closure_async<
                     seen_pin.name.clone(),
                 )));
             }
-            revisit(depth, name.clone(), pin.clone())
-                .await
-                .map_err(refused)?;
             if depth > seen_pin.depth {
                 seen_pin.depth = depth;
                 let again = seen_pin.pins.clone();
@@ -1509,7 +1482,6 @@ async fn close_release(
             row: None,
             bundle_cid: None,
         },
-        |_, _, _| std::future::ready(Ok(())),
         move |_, name, pin, closed| async move {
             let mut state = state_ref.lock().await;
             let (budget, session, members) = &mut *state;
@@ -2264,18 +2236,6 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     })
 }
 
-/// The CIDs this walked bundle pins, in manifest order. Publishing and
-/// installing read pins here so they do not parse `requires` again.
-/// [`admit_bundle_manifest`] is the one closed check: an unpinned requirement
-/// or a refused key is an error, not an empty list.
-pub fn pinned_provider_cids(bundle: &CheckedBundle) -> Result<Vec<String>, BundleRefusal> {
-    Ok(admit_bundle_manifest(bundle)?
-        .pins
-        .into_iter()
-        .map(|(_, cid)| cid)
-        .collect())
-}
-
 /// The path rules of `ResourceId::normalize` (elastos-runtime
 /// `capability/token.rs`): after the scheme, drop empty and `.` segments.
 /// The ask guard uses it to tell a spelling the Runtime's own normalizer
@@ -2891,10 +2851,7 @@ pub(crate) mod tests {
         );
         assert_eq!(cycle.code(), diamond.code());
         let runtime = include_str!("runtime.rs");
-        let revisit = "judge_closure_revisit(";
-        assert!(revisit.contains("judge_closure_revisit"));
-        assert!(!"fn other() {}".contains(revisit));
-        assert!(runtime.contains(revisit));
+        assert!(runtime.contains("judge_closure("));
         assert!(!runtime.contains("seen.get_mut"));
         let old_walker = ["fn follow", "_pin("].concat();
         assert!(!include_str!("bundle_admission.rs").contains(&old_walker));

@@ -2927,7 +2927,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   // Everything a person needs before Install: who published it, whether they
-  // approved that publisher, and what the app and its helper ask for.
+  // approved that publisher, and what the app asks for.
   function showFoundDetail(appId) {
     const app = state.foundApps.find((candidate) => candidate.id === appId);
     if (!app) return;
@@ -2937,7 +2937,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       footerNote: app.trusted ? "You approved this publisher" : "New publisher",
       body: `${aboutSection(app.description)}
         ${requestSection("What it asks for", app.asks)}
-        ${app.helper.length ? requestSection("Its helper", app.helper) : ""}
         ${app.trusted ? "" : requestSection("Before it installs", ["Home asks you to approve this publisher. Check that the key matches the one the publisher gave you."])}`,
       actions: foundAction(app) ? foundButton(app, "modal-btn primary") : "",
     });

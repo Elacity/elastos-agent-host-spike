@@ -311,8 +311,6 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
     let revocations = crate::bundle_revocation::load_revocations(&dir)?;
     let approved = crate::runtime::read_trusted_publishers_bounded(&dir);
-    // A store that cannot be read has its own notice, and the apps stay listed.
-    let asked = crate::provider_install::waiting(&dir).unwrap_or_default();
     let mut rows = Vec::with_capacity(apps.len());
     for app in apps {
         let mut row = catalog_capsule_summary(
@@ -334,8 +332,6 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
                     "Review the permissions for version {} in Inbox.",
                     update.version
                 );
-            } else if asked.iter().any(|a| app.helpers.contains(a)) {
-                row.description = "Approve its helper in Inbox before you open it.".into();
             }
         }
         row.revoked = Some(revoked);

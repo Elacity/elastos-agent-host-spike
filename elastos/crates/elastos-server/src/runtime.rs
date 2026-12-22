@@ -5721,7 +5721,7 @@ impl Runtime {
     /// is kept in the launch's memory and goes with it. The content and the
     /// page get no instance, and the
     /// handle returned is the core's. A page is not started by its own CID.
-    /// A program pins programs and, at its own root, an optional provider.
+    /// Under a program only programs may be pinned.
     ///
     /// Nothing in the store is trusted. The slot is walked again under the
     /// staging limits and must recompute to `cid`; the signature file that is
@@ -5844,12 +5844,10 @@ impl Runtime {
         let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
             self.admit_closure_member(data_dir, &asked, view, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
-        // program pins programs and, at its own root, an optional Provider.
-        // Content pins exactly one bundle, its viewer, which must be a page.
-        // A page is reached through the content that pins it and is not
-        // started by its own CID.
-        let root_kind = admitted.kind();
-        let below_root = match (root_kind, admitted.pins().len()) {
+        // program pins programs. Content pins exactly one bundle, its
+        // viewer, which must be a page. A page is reached through the
+        // content that pins it and is not started by its own CID.
+        let below_root = match (admitted.kind(), admitted.pins().len()) {
             (BundleKind::Program, _) => BundleKind::Program,
             (BundleKind::Content, 1) if allow_content => BundleKind::Page,
             (BundleKind::Content, pins) if allow_content => {
@@ -5904,8 +5902,7 @@ impl Runtime {
         let mut starts = (admitted.kind() == BundleKind::Program).then_some(admitted);
         // Depth, cycles and the member cap are the install's judge. This
         // start only admits each pin and holds it to the kind its place allows.
-        let seen_inert_cids = std::cell::RefCell::new(std::collections::HashSet::new());
-        let mut admit_pin = |depth, name: &str, pin: &str, (expected, core): (BundleKind, bool)| {
+        let mut admit_pin = |_, name: &str, pin: &str, (expected, core): (BundleKind, bool)| {
             let pinned = pin
                 .parse::<LabCid>()
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
@@ -5918,13 +5915,8 @@ impl Runtime {
                     member.manifest().name.clone(),
                 ));
             }
-            let found = member.kind();
-            let root_program_optional = !core
-                && depth == 2
-                && root_kind == BundleKind::Program
-                && expected == BundleKind::Program
-                && found == BundleKind::Provider;
-            if found != expected && !root_program_optional {
+            if member.kind() != expected {
+                let found = member.kind();
                 return Err(match core {
                     true => BundleRefusal::ViewerCoreInvalid(format!(
                         "the viewer pins {}, not a program",
@@ -5934,16 +5926,6 @@ impl Runtime {
                 });
             }
             let pins = member.take_pins();
-            if found == BundleKind::Provider {
-                if !pins.is_empty() {
-                    return Err(BundleRefusal::MemberKindRefused(format!(
-                        "{} pins nothing",
-                        bundle_admission::kind_word(found)
-                    )));
-                }
-                seen_inert_cids.borrow_mut().insert(pin.to_string());
-                return Ok(Vec::new());
-            }
             let page = member.kind() == BundleKind::Page;
             if page {
                 kept_page = Some(crate::page_launch::Page {
@@ -5967,20 +5949,11 @@ impl Runtime {
                 .map(|(name, pin)| (name, pin, next))
                 .collect())
         };
-        bundle_admission::judge_closure_revisit(
+        bundle_admission::judge_closure(
             &root_pin,
             &root_name,
             root_pins,
             (BundleKind::Program, false),
-            |depth, _name, pin| {
-                if depth > 2 && seen_inert_cids.borrow().contains(pin) {
-                    return Err(bundle_admission::misplaced(
-                        BundleKind::Provider,
-                        Some(BundleKind::Program),
-                    ));
-                }
-                Ok(())
-            },
             &mut admit_pin,
         )?;
         drop(trust);

@@ -33,7 +33,6 @@ pub(super) async fn capsules(
                 publisher_did: did,
                 app_name: name,
                 install_number,
-                ..Default::default()
             };
             // The task finishes the removal even when the page closes.
             let name = removal.app_name.clone();
@@ -58,13 +57,7 @@ pub(super) async fn capsules(
                     (StatusCode::CONFLICT, json!({"code":"publisher_trust_required","publisher_did":publisher_did,"fingerprint":fingerprint,"human_summary":human_summary}))
                 }
                 InstallOutcome::PermissionsWaiting => (StatusCode::CONFLICT, json!({"code":"app_update_pending"})),
-                InstallOutcome::Installed(app) => {
-                    // The owner may have approved the same helper before.
-                    let asked = crate::provider_install::waiting(home).unwrap_or_default();
-                    let mut answer = json!(app);
-                    answer["helper_waiting"] = json!(asked.iter().any(|a| app.helpers.contains(a)));
-                    (StatusCode::OK, answer)
-                }
+                InstallOutcome::Installed(app) => (StatusCode::OK, json!(app)),
             });
         }
         let rows = carrier::market(ep).await?.0.lock().await.entries().to_vec();
@@ -75,11 +68,8 @@ pub(super) async fn capsules(
         let listings: Vec<_> = rows
             .iter()
             .filter(|n| {
-                let helper = n.payload.provider.iter().map(|helper| &helper.bundle_cid);
-                // A withdrawn helper stops its app too.
-                std::iter::once(&n.payload.bundle_cid).chain(helper).all(|cid| {
-                    !withdrawn.contains_key(&(n.payload.publisher_did.clone(), cid.clone()))
-                })
+                let app = (n.payload.publisher_did.clone(), n.payload.bundle_cid.clone());
+                !withdrawn.contains_key(&app)
             })
             .map(|n| {
                 let p = &n.payload;
@@ -105,7 +95,7 @@ pub(super) async fn capsules(
         Ok((status, v)) => (status, Json(v)).into_response(),
         Err(e) => {
             let code = e.to_string();
-            let codes = "announcement_manifest_mismatch resident_name_reserved installed_from_another_publisher install_store_full app_cannot_open provider_pin_mismatch invalid_announcement app_requires_bus_v2 publisher_mismatch publisher_not_reached publisher_busy transfer_failed offer_ended";
+            let codes = "announcement_manifest_mismatch resident_name_reserved installed_from_another_publisher install_store_full app_cannot_open invalid_announcement app_requires_bus_v2 publisher_mismatch publisher_not_reached publisher_busy transfer_failed offer_ended";
             let safe = codes
                 .split_whitespace()
                 .find(|&c| c == code)

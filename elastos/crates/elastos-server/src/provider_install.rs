@@ -186,7 +186,7 @@ pub(crate) fn validate_store(_: &Store) -> anyhow::Result<()> {
 #[rustfmt::skip]
 pub(crate) fn with_store<T>(_: &Path, _: bool, _: impl FnOnce(&mut Store) -> anyhow::Result<(T, bool)>) -> anyhow::Result<T> { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "provider install custody is unsupported").into()) }
 #[rustfmt::skip]
-pub(crate) fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
+fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
     let authority = surface.authority.as_ref().context("provider authority missing")?;
     let scheme = surface.provider_scheme()?;
     anyhow::ensure!(authority.capabilities.iter().map(|c| c.operations.len()).sum::<usize>() <= MAX_OPERATIONS,
@@ -265,10 +265,6 @@ fn added_rights(new: &BundleAuthoritySurface, old: &BundleAuthoritySurface) -> V
     entries
 }
 
-pub(crate) fn split_ask_entry(ask: &str) -> Option<(&str, &str)> {
-    ask.strip_suffix(')')?.rsplit_once(" (")
-}
-
 fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
     let mut delta = new.clone();
     if new.scheme == old.scheme {
@@ -279,9 +275,9 @@ fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
         .asks
         .iter()
         .filter_map(|ask| {
-            let (resource, actions) = split_ask_entry(ask)?;
+            let (resource, actions) = ask.strip_suffix(')')?.rsplit_once(" (")?;
             let prior = old.asks.iter().find_map(|ask| {
-                let (r, a) = split_ask_entry(ask)?;
+                let (r, a) = ask.strip_suffix(')')?.rsplit_once(" (")?;
                 (r == resource).then_some(a)
             });
             let added: Vec<_> = actions
@@ -455,12 +451,6 @@ pub(crate) fn record_staged_provider(
         crate::bundle_admission::BundleKind::Provider,
         || Ok(()),
     )
-}
-/// The helpers whose approval card waits in Inbox.
-pub(crate) fn waiting(data: &Path) -> anyhow::Result<Vec<String>> {
-    with_store(data, false, |store| {
-        Ok((store.pending.keys().cloned().collect(), false))
-    })
 }
 #[cfg(test)]
 #[rustfmt::skip]
@@ -1451,17 +1441,9 @@ fn remove_cids_from_store(store: &mut Store, cids: &[String]) -> bool {
 
 /// Remove an installed provider, including its approval and signed slot.
 pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result<()> {
-    uninstall_held(&lock_lifecycle(data).await?, data, cid).await
-}
-
-/// The same for a caller that holds the lock and looked at the list of apps.
-pub(crate) async fn uninstall_held(
-    held: &ProviderLifecycle,
-    data: &Path,
-    cid: &str,
-) -> anyhow::Result<()> {
     let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
     let cid = parsed.to_string();
+    let held = lock_lifecycle(data).await?;
     let hosts = &held.1;
     let cids = std::slice::from_ref(&cid);
     with_store(data, false, |store| {

@@ -1,6 +1,4 @@
-use crate::{
-    auth::now_ts, capability_summary::*, crypto, provider_install::InstallRequest, publisher_key,
-};
+use crate::{auth::now_ts, capability_summary::*, crypto, publisher_key};
 use anyhow::{ensure, Result};
 use elastos_bundle_identity::LabCid;
 use elastos_common::ManifestAsk;
@@ -30,10 +28,6 @@ pub(crate) struct Listing {
     pub description: Option<String>,
     pub bus_contract: String,
     pub asks: Vec<ManifestAsk>,
-    pub provider: Option<InstallRequest>,
-    pub provider_authority: Option<elastos_common::ProviderAuthority>,
-    pub provides: Option<String>,
-    pub provider_asks: Option<Vec<ManifestAsk>>,
 }
 impl Listing {
     pub fn trusted(&self, rows: &[elastos_runtime::bootstrap::TrustedPublisher]) -> bool {
@@ -47,9 +41,6 @@ impl Listing {
         v["trust_state"] = json!(if trusted { "trusted" } else { "untrusted" });
         v["install_state"] = json!("available");
         v["human_asks"] = json!(summarize_app_asks(&self.name, &self.asks).render());
-        if let Some(p) = &self.provider {
-            v["provider"]["human_summary"] = json!(summarize_provider_install(p, None).render());
-        }
         v
     }
 }
@@ -107,11 +98,7 @@ fn verify_notice(n: &CapsuleAnnouncementV1) -> Result<()> {
             && p.bus_contract == elastos_common::ELASTOS_BUS_V2_CONTRACT
             && p.publisher_fingerprint == publisher_key::fingerprint(&key)
             && crate::carrier::did_to_public_key(&p.holder_did).is_some()
-            && p.bundle_cid.parse::<LabCid>().is_ok()
-            && p.provider
-                .as_ref()
-                .is_none_or(|r| r.publisher_did == p.publisher_did
-                    && r.bundle_cid.parse::<LabCid>().is_ok()),
+            && p.bundle_cid.parse::<LabCid>().is_ok(),
         "invalid_announcement"
     );
     let bytes = serde_json::to_vec(&json!(p))?;

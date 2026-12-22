@@ -69,7 +69,7 @@ pub fn run_catalog(cmd: CatalogCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn signed(app: PathBuf, key: PathBuf, provider: Option<PathBuf>) -> anyhow::Result<()> {
+pub fn signed(app: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     use anyhow::Context;
     use elastos_server::{
         marketplace_capsule_publish::publish_signed_third_party_bundle, publisher_key,
@@ -81,7 +81,7 @@ pub fn signed(app: PathBuf, key: PathBuf, provider: Option<PathBuf>) -> anyhow::
     );
     let (_, did) = elastos_identity::load_existing_did(&home)
         .context("Start Home once before you publish an app")?;
-    let notice = publish_signed_third_party_bundle(&home, did, &app, provider.as_deref())?;
+    let notice = publish_signed_third_party_bundle(&home, did, &app)?;
     println!("{}", serde_json::to_string(&notice)?);
     eprintln!("Published. Other people see it while this Home is running.");
     Ok(())

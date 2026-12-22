@@ -290,14 +290,15 @@ pub async fn refresh_publisher_catalog(
                 .pending_update
                 .as_ref()
                 .is_some_and(|p| p.cid == entry.bundle_cid)
-            || revoked.contains_key(&(app.publisher_did.clone(), entry.bundle_cid.clone()))
+            || revoked.contains_key(&(app.publisher_did, entry.bundle_cid.clone()))
         {
             continue;
         }
         // Nothing of such an update is fetched. The publisher's other apps go on.
-        let is_app = |cid: &str| catalog.entries.iter().any(|e| e.bundle_cid == cid);
-        if let Err(error) = app_install::keeps_helpers(&dir, &app, &entry.requires_cids, is_app) {
-            held_back = Err(error);
+        let mut pins = entry.requires_cids.clone();
+        pins.retain(|cid| !catalog.entries.iter().any(|e| &e.bundle_cid == cid));
+        if !app_install::only_apps(&dir, &pins)? {
+            held_back = Err(anyhow::anyhow!(app_install::NEEDS_HELPER));
             continue;
         }
         let mut order = Vec::new();

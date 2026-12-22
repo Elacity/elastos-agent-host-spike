@@ -6,7 +6,7 @@ const row = {
   bundle_cid: "bafynotes", name: "notes", version: "0.1.0", description: null,
   publisher_did: "did:key:zPublisher", publisher_fingerprint: "ab12-cd34", trust_state: "untrusted",
   install_state: "available", human_asks: "Read all of the acme-notes service.\nSave files in its own folder.",
-  provider: null, announcement: { payload: { name: "notes" }, signature: "s" },
+  announcement: { payload: { name: "notes" }, signature: "s" },
 };
 const answer = (status, body) => async () => ({ ok: status === 200, status, json: async () => body });
 
@@ -55,14 +55,13 @@ test("every answer has a plain sentence, and a refusal never looks like success"
   const [app] = foundApps({ capsules: [row] });
   const done = await installFoundApp({ fetch: answer(200, {}), token: "t", app });
   assert.deepEqual(done, { done: true, message: "notes is installed." });
-  const helped = await installFoundApp({ fetch: answer(200, { helper_waiting: true }), token: "t", app });
-  assert.match(helped.message, /Approve its helper in Inbox/);
   for (const [status, body, words] of [
     [400, { code: "offer_ended" }, /offer has ended/],
     [400, { code: "invalid_announcement" }, /not what its publisher announced/],
     [400, { code: "announcement_manifest_mismatch" }, /not what its publisher announced/],
     [400, { code: "installed_from_another_publisher" }, /from another publisher\. Remove that one first\./],
     [400, { code: "publisher_not_reached", message: null }, /may be offline/],
+    [400, { code: "capsule_request_refused", message: "This app needs a helper program of its own. Home cannot install such apps yet." }, /helper program of its own/],
     [400, { code: "publisher_busy", message: null }, /is busy/],
     [400, { code: "transfer_failed", message: null }, /did not arrive completely/],
     [400, { code: "app_requires_bus_v2", message: null }, /older version of Home/],

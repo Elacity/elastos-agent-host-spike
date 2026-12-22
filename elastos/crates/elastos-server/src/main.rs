@@ -270,8 +270,6 @@ enum Commands {
         bundle: bool,
         #[arg(long, requires = "bundle", help = "This Home's publisher/signing.key")]
         key: Option<PathBuf>,
-        #[arg(long, requires = "bundle")]
-        provider: Option<PathBuf>,
     },
 
     /// Publish or refresh signed app catalogs
@@ -1677,14 +1675,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             return Ok(());
         }
 
-        Commands::Publish {
-            path,
-            key,
-            provider,
-            bundle,
-        } => {
+        Commands::Publish { path, key, bundle } => {
             if let (true, Some(key)) = (bundle, key) {
-                return capsule_publish_cmd::signed(path, key, provider);
+                return capsule_publish_cmd::signed(path, key);
             }
             return capsule_publish_cmd::run_publish(path).await;
         }
@@ -1817,6 +1810,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             // The Runtime is made as `run` makes it, so the keys asked here
             // are the keys a start of this Home would ask.
             let data_dir = default_data_dir();
+            elastos_server::app_install::check_folder(&data_dir, &folder)?;
             let runtime = create_runtime(data_dir.join("storage")).await?;
             let staged =
                 elastos_server::stage_cmd::stage_bundle(&runtime, &data_dir, &folder, &signature)

@@ -20,7 +20,6 @@ export function foundApps(body) {
       asked: row.trust_state === "asked",
       installState: String(row.install_state || "available"),
       asks: sentences(row.human_asks, "It asks for nothing."),
-      helper: row.provider ? sentences(row.provider.human_summary, "It comes with a helper.") : [],
       announcement: row.announcement,
     }));
 }
@@ -46,7 +45,6 @@ const REFUSALS = {
   offer_ended: "This offer has ended. The publisher has to publish the app again.",
   invalid_announcement: "This offer is not what its publisher announced. The app was not installed.",
   announcement_manifest_mismatch: "This app is not what its publisher announced. It was not installed.",
-  provider_pin_mismatch: "This app is not what its publisher announced. It was not installed.",
   publisher_mismatch: "Someone else signed this app. It was not installed.",
   resident_name_reserved: "This app uses the name of an app that belongs to Home. It was not installed.",
   installed_from_another_publisher: "This app is installed from another publisher. Remove that one first. Its saved data stays.",
@@ -67,9 +65,7 @@ export async function installFoundApp({ fetch, token, app }) {
   });
   const body = await response.json().catch(() => ({}));
   if (response.ok) {
-    return { done: true, message: body.helper_waiting
-      ? `${app.name} is installed. Approve its helper in Inbox before you open it.`
-      : `${app.name} is installed.` };
+    return { done: true, message: `${app.name} is installed.` };
   }
   if (body.code === "publisher_trust_required") {
     return { waiting: true, message: "Home asks if you trust this publisher. The app installs when you agree." };

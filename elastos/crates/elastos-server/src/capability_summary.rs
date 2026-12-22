@@ -1,6 +1,5 @@
-//! One plain-word formatter for capsule asks and provider install cards.
+//! One plain-word formatter for what an app asks for.
 
-use crate::provider_install::{split_ask_entry, InstallRequest};
 use elastos_common::ManifestAsk;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,39 +39,6 @@ pub(crate) fn summarize_app_asks(name: &str, asks: &[ManifestAsk]) -> HumanCapab
     if out.lines.is_empty() {
         out.push("This app declares no asks.");
     }
-    out
-}
-
-/// Bundle CID and publisher always come from the full `request`.
-pub(crate) fn summarize_provider_install(
-    request: &InstallRequest,
-    update: Option<&InstallRequest>,
-) -> HumanCapabilitySummary {
-    let shown = update.unwrap_or(request);
-    let mut out = HumanCapabilitySummary::default();
-    if !shown.scheme.is_empty() {
-        let scheme = esc(&shown.scheme);
-        out.push(format!("This provider offers the {scheme} service."));
-    }
-    if !shown.operations.is_empty() {
-        let ops: Vec<_> = shown.operations.iter().map(|op| esc(op)).collect();
-        let label = if update.is_some() && shown.operations != request.operations {
-            "Added operations"
-        } else {
-            "Supported operations"
-        };
-        out.push(format!("{label}: {}.", ops.join(", ")));
-    }
-    for ask in &shown.asks {
-        let (res, raw) = split_ask_entry(ask).unwrap_or((ask, ""));
-        let acts = raw.split(',').map(str::trim).filter(|s| !s.is_empty());
-        out.push(describe_ask(res, &acts.collect::<Vec<_>>()));
-    }
-    for right in &shown.rights {
-        out.push(describe_right(right));
-    }
-    out.push(format!("Bundle CID: {}", esc(&request.bundle_cid)));
-    out.push(format!("Publisher: {}", esc(&request.publisher_did)));
     out
 }
 
@@ -135,31 +101,6 @@ fn resource_phrase(resource: &str) -> Option<String> {
     })
 }
 
-fn describe_right(right: &str) -> String {
-    let (id, detail) = match right.split_once(':') {
-        Some((id, rest)) => (id.trim(), Some(rest.trim())),
-        None => (right.trim(), None),
-    };
-    let visible = esc(id);
-    let count = id.strip_prefix("and ");
-    let count = count.and_then(|s| s.strip_suffix(" more"));
-    let overflow = detail.is_none()
-        && count.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let base = match id {
-        "storage" => "Keep files in its own isolated storage".into(),
-        "bound-executable" => "Run its signed program".into(),
-        "model-gpu" => "Use this device's graphics hardware".into(),
-        "engine" => "Run a local AI model runner".into(),
-        _ if overflow => visible,
-        _ if visible.is_empty() => "Requested right: (empty)".into(),
-        _ => format!("Requested right: {visible}"),
-    };
-    match detail {
-        Some(detail) if !detail.is_empty() => format!("{base}: {}", esc(detail)),
-        _ => format!("{base}."),
-    }
-}
-
 fn esc(text: &str) -> String {
     text.escape_debug().to_string()
 }
@@ -171,17 +112,6 @@ mod tests {
 
     fn one(resource: &str) -> String {
         describe_ask(resource, &["read"])
-    }
-
-    fn card(scheme: &str, ops: &[&str], rights: &[&str]) -> InstallRequest {
-        InstallRequest {
-            bundle_cid: "bafy-new".into(),
-            publisher_did: "did:key:publisher".into(),
-            scheme: scheme.into(),
-            operations: ops.iter().map(|op| (*op).into()).collect(),
-            asks: vec![],
-            rights: rights.iter().map(|right| (*right).into()).collect(),
-        }
     }
 
     #[test]
@@ -201,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_asks_scopes_rights_and_escaping() {
+    fn summarizes_asks_and_scopes() {
         assert_eq!(
             summarize_app_asks("notes", &[]).render(),
             "This app declares no asks."
@@ -234,65 +164,14 @@ elastos://*|Read the requested resource elastos://*.
             summarize_app_asks("notes", &[all]).render(),
             "Read, write, run, message, delete, administer and buy through the n/p service."
         );
-        let req = InstallRequest {
-            bundle_cid: "cid\nPublisher: fake".into(),
-            publisher_did: "did:key:real\nBundle CID: fake".into(),
-            scheme: "acme".into(),
-            operations: vec!["get".into()],
-            asks: vec![
-                "localhost://Users/m/N\nPublisher: x [read]".into(),
-                "elastos://w/b (sign, transfer)".into(),
-            ],
-            rights: vec!["storage: ok\nPublisher: x".into(), "and 2 more".into()],
-        };
+    }
+
+    #[test]
+    fn a_name_cannot_draw_a_line_of_its_own() {
+        let text = one("localhost://Users/m/N\nPublisher: x\u{2028}\u{202e}y");
         assert_eq!(
-            summarize_provider_install(&req, None).render(),
-            "This provider offers the acme service.\nSupported operations: get.\nUse the exact personal item N\\nPublisher: x [read] for m.\nUse (sign) and use (transfer) the w/b service.\nKeep files in its own isolated storage: ok\\nPublisher: x\nand 2 more.\nBundle CID: cid\\nPublisher: fake\nPublisher: did:key:real\\nBundle CID: fake"
+            text,
+            "Read the exact personal item N\\nPublisher: x\\u{2028}\\u{202e}y for m."
         );
-        for line in "\
-model-gpu|Use this device's graphics hardware.
-engine|Run a local AI model runner.
-and 2 more: x|Requested right: and 2 more: x
-and a more|Requested right: and a more.
-|Requested right: (empty)."
-            .lines()
-        {
-            let (right, want) = line.split_once('|').expect(line);
-            assert_eq!(describe_right(right), want, "{right}");
-        }
-    }
-
-    #[test]
-    fn capability_summary_update_card_labels_added_operations() {
-        let request = card("updated", &["get", "put"], &["storage"]);
-        let update = card("updated", &["put"], &["storage"]);
-        let delta = summarize_provider_install(&request, Some(&update)).render();
-        assert!(delta.contains("Added operations: put."), "{delta}");
-        assert!(!delta.contains("Supported operations:"), "{delta}");
-        let full = "Supported operations: get, put.";
-        let install = summarize_provider_install(&request, None).render();
-        assert!(install.contains(full), "{install}");
-        let fallback = summarize_provider_install(&request, Some(&request)).render();
-        assert!(fallback.contains(full), "{fallback}");
-    }
-
-    #[test]
-    fn capability_summary_escapes_unicode_separators_and_bidi() {
-        let ops = [
-            "get put",
-            "a:b",
-            "emoji 😀",
-            "get\u{2028}Rights: none",
-            "put\u{202e}x",
-        ];
-        let request = card("notes", &ops, &["storage: ok\u{2029}Publisher: x"]);
-        let text = summarize_provider_install(&request, None).render();
-        let want = "get put, a:b, emoji 😀, get\\u{2028}Rights: none, put\\u{202e}x.";
-        assert!(text.contains(want), "{text}");
-        assert!(text.contains("ok\\u{2029}Publisher: x"), "{text}");
-        assert!(
-            !text.contains('\u{2028}') && !text.contains('\u{2029}') && !text.contains('\u{202e}')
-        );
-        assert_eq!(text.lines().count(), 5, "{text}");
     }
 }

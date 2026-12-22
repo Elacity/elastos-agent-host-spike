@@ -22,7 +22,6 @@ const offer = () => ({
   publisher_did: publisher, publisher_fingerprint: "ab12-cd34-ef56-7890",
   trust_state: home.trusted ? "trusted" : home.asked ? "asked" : "untrusted", install_state: home.installed ? "installed" : "available",
   human_asks: "Read and write \"note.txt\" in its own folder.\nRead all of the acme-notes service.",
-  provider: { human_summary: "Its helper stores notes on this Home." },
   announcement: { payload: { name: "notes-demo" }, signature: "s" },
 });
 const installedApp = {
@@ -42,7 +41,7 @@ function answer(path, body) {
       return [409, { code: "publisher_trust_required" }];
     }
     home.installed = true;
-    return [200, { active_cid: "bafynotes", helper_waiting: true }];
+    return [200, { active_cid: "bafynotes" }];
   }
   if (path === "/api/apps/marketplace/capsules/remove") {
     home.installed = false;
@@ -107,7 +106,7 @@ try {
     const detail = app.locator("#detail-content");
     const text = await detail.innerText();
     for (const words of ["ab12-cd34-ef56-7890", "New publisher", "Read and write \"note.txt\" in its own folder.",
-      "Read all of the acme-notes service.", "Its helper stores notes on this Home.", offer().description,
+      "Read all of the acme-notes service.", offer().description,
       "Home asks you to approve this publisher"]) {
       assert.ok(text.includes(words), `${name}: the details do not show "${words}": ${text}`);
     }
@@ -130,7 +129,7 @@ try {
     await row.locator(".store-pill").click();
     await app.getByText("Home asks if you trust this publisher.").waitFor();
     home.trusted = true;
-    await app.getByText("notes-demo is installed. Approve its helper in Inbox").waitFor();
+    await app.getByText("notes-demo is installed.").waitFor();
     const sent = home.calls.filter((call) => call.path.endsWith("/install"));
     assert.equal(sent.length, 3);
     assert.deepEqual(JSON.parse(sent[2].body), offer().announcement);

@@ -922,7 +922,7 @@ async fn refresh_home_catalog(
                         RefreshError::Unavailable.to_string(),
                     )
                 }
-                None if error.to_string() == crate::app_install::HELPERS_CHANGED => {
+                None if error.to_string() == crate::app_install::NEEDS_HELPER => {
                     (StatusCode::CONFLICT, error.to_string())
                 }
                 None => {
@@ -990,11 +990,11 @@ async fn install_home_app(
             })),
         )
             .into_response(),
-        Err(error) if error.to_string() == app_install::HELPERS_CHANGED => (
+        Err(error) if error.to_string() == app_install::NEEDS_HELPER => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "code": "app_helpers_changed",
-                "error": app_install::HELPERS_CHANGED
+                "code": "app_needs_helper",
+                "error": app_install::NEEDS_HELPER
             })),
         )
             .into_response(),
@@ -1052,7 +1052,6 @@ async fn remove_home_app(
         publisher_did: app.publisher_did,
         app_name: app.app_name,
         install_number: app.install_number,
-        ..Default::default()
     };
     // The task finishes the removal even when the caller goes away.
     let removed = tokio::spawn(async move {
@@ -2715,20 +2714,31 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     m["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
     m["wit_world_sha256"] = json!(elastos_common::elastos_bus_v2_wit_sha256());
     m["asks"] = json!([{"resource":"elastos://acme-notes/*","actions":["read"]}]);
+    let plain = m.to_string();
     m["requires"] = json!([{"name":"notes-service","kind":"capsule","cid":pin}]);
     fs::write(app.join("capsule.json"), m.to_string())?;
     let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
     fs::write(app.join("app.component.wasm"), wat::parse_str(wat)?)?;
-    let publish = |helper: Option<&std::path::Path>| {
+    let publish = || {
         let holder = crate::carrier::public_key_to_did(&first.endpoint.id())?;
-        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(
-            a, holder, &app, helper,
-        )
+        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(a, holder, &app)
     };
-    let refused = publish(None).err().unwrap();
-    assert_eq!(refused.to_string(), "provider_pin_mismatch");
+    let refused = publish().err().unwrap().to_string();
+    assert_eq!(refused, crate::app_install::NEEDS_HELPER);
     assert!(!a.join("marketplace-published-capsules.json").exists());
-    let published = json!(publish(Some(&provider))?);
+    // A publisher's Home without this rule offers it all the same.
+    let with_helper = crate::stage_cmd::bundle_cid(&app)?;
+    let key = crate::publisher_key::open_publisher_key(a)?;
+    let slots = a.join("marketplace-published");
+    fs::create_dir_all(slots.join(&with_helper))?;
+    for file in ["capsule.json", "app.component.wasm"] {
+        fs::copy(app.join(file), slots.join(&with_helper).join(file))?;
+    }
+    let seal = slots.join(format!("{with_helper}.sig.json"));
+    crate::publisher_key::sign_bundle(a, &app, Some(&seal))?;
+    fs::write(app.join("capsule.json"), plain)?;
+    let published = json!(publish()?);
+    crate::carrier::record_published_bundle(a, &with_helper)?;
     let cid = crate::stage_cmd::bundle_cid(&app)?;
     assert!(fs::read_to_string(a.join("marketplace-published-capsules.json"))?.contains(&cid));
     let sender = CarrierGossipProvider::new(first.gossip_state.clone());
@@ -2751,8 +2761,6 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     assert_eq!(rows[0]["announcement"], published);
     assert_eq!(rows[0]["trust_state"], "untrusted");
     assert_eq!(rows[0]["human_asks"], "Read all of the acme-notes service.");
-    let summary = rows[0]["provider"]["human_summary"].as_str().unwrap();
-    assert!(summary.contains("acme-notes") && summary.contains("isolated storage"));
     let refusal = call(&buyer, "/install", published.clone(), 409).await?;
     assert_eq!(refusal["code"], "publisher_trust_required");
     let asked = call(&buyer, "", Value::Null, 200).await?;
@@ -2760,7 +2768,6 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let auth = b.join("ElastOS/System/Auth");
     let ledger = auth.join("installed-apps.json");
     assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
-    let key = crate::publisher_key::open_publisher_key(a)?;
     let (did, fp) = (key.did(), key.fingerprint());
     let trust =
         format!("[[trusted_publishers]]\ndid = '{did}'\nfingerprint = '{fp}'\napproved_at = 1\n");
@@ -2768,11 +2775,26 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let mismatch = "announcement_manifest_mismatch";
     let invalid = "invalid_announcement";
     let domain = "elastos.marketplace.capsule-announcement.v1";
+    let signed = |mut bait: Value| -> anyhow::Result<Value> {
+        let bytes = serde_json::to_vec(&bait["payload"])?;
+        let sig = crate::crypto::domain_separated_sign(key.signing_key(), domain, &bytes);
+        bait["signature"] = json!(sig.0);
+        Ok(bait)
+    };
+    let mut helped = published.clone();
+    helped["payload"]["bundle_cid"] = json!(with_helper);
+    let seal: Value = serde_json::from_slice(&fs::read(&seal)?)?;
+    helped["payload"]["detached_signature"] = seal["signature"].clone();
+    let refused = call(&buyer, "/install", signed(helped)?, 400).await?;
+    assert_eq!(refused["message"], crate::app_install::NEEDS_HELPER);
+    // The publisher answers that this one is not offered any more.
+    let mut ended = published.clone();
+    ended["payload"]["bundle_cid"] = json!(pin);
+    let refused = call(&buyer, "/install", signed(ended)?, 400).await?;
+    assert_eq!(refused["code"], "offer_ended");
     for (field, value, code) in [
         ("/asks", json!([]), mismatch),
         ("/detached_signature", json!("wrong"), mismatch),
-        ("/provider/rights", json!([]), mismatch),
-        ("/provider/operations", json!(["other"]), mismatch),
         ("/name", json!("WaLLetApp"), "resident_name_reserved"),
         ("/name", json!("HOMES"), "resident_name_reserved"),
         ("/name", json!("MaRketPlace"), "resident_name_reserved"),
@@ -2787,10 +2809,8 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     ] {
         let mut bait = published.clone();
         *bait["payload"].pointer_mut(field).unwrap() = value;
-        let bytes = serde_json::to_vec(&bait["payload"])?;
-        let sig = crate::crypto::domain_separated_sign(key.signing_key(), domain, &bytes);
-        bait["signature"] = json!(sig.0);
-        assert_eq!(call(&buyer, "/install", bait, 400).await?["code"], code);
+        let refused = call(&buyer, "/install", signed(bait)?, 400).await?;
+        assert_eq!(refused["code"], code);
     }
     assert!(!b.join("capsules/by-cid").exists());
     assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
@@ -2815,79 +2835,20 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     assert!(!b.join("capsules/by-cid").exists());
     fs::remove_file(&ledger)?;
     // What the list refuses is refused before anything is stored.
-    for (name, version, told) in [
-        ("NOTES", "0.0.1", crate::app_install::SAME_NAME),
-        ("notes", "0.0.0", crate::app_install::HELPERS_CHANGED),
-    ] {
-        let mut old = listed(name.into())?;
-        (old.active_cid, old.active_version) = (pin.clone(), version.into());
-        crate::app_install::list_app_for_test(b, old)?;
-        let refused = call(&buyer, "/install", published.clone(), 400).await?;
-        assert_eq!(refused["message"], told);
-        assert!(!b.join("capsules/by-cid").exists());
-        assert!(crate::provider_install::waiting(b)?.is_empty());
-        fs::remove_file(&ledger)?;
-    }
-    // Another app of this publisher came with another helper of the same name.
-    let slots = b.join("capsules/by-cid");
-    let earlier = a.join("earlier");
-    fs::create_dir_all(&earlier)?;
-    fs::write(earlier.join("tool"), b"earlier")?;
-    fs::copy(provider.join("capsule.json"), earlier.join("capsule.json"))?;
-    let used = crate::stage_cmd::bundle_cid(&earlier)?;
-    fs::create_dir_all(&slots)?;
-    fs::rename(&earlier, slots.join(&used))?;
-    let mut twin = listed("twin".into())?;
-    (twin.active_cid, twin.helpers) = (used.clone(), [used.clone()].into());
-    crate::app_install::list_app_for_test(b, twin)?;
+    crate::app_install::list_app_for_test(b, listed("NOTES".into())?)?;
     let refused = call(&buyer, "/install", published.clone(), 400).await?;
-    assert_eq!(refused["message"], crate::app_install::HELPER_IN_USE);
-    assert_eq!(fs::read_dir(&slots)?.count(), 1);
+    assert_eq!(refused["message"], crate::app_install::SAME_NAME);
+    assert!(!b.join("capsules/by-cid").exists());
     fs::remove_file(&ledger)?;
-    // Storing can fail after the helper's turn. The helper's files were here
-    // already, and still nobody is asked about it.
-    for (id, from) in [(&cid, None), (&pin, Some(&provider))] {
-        fs::create_dir_all(slots.join(id))?;
-        match from {
-            Some(from) => {
-                for file in ["tool", "capsule.json"] {
-                    fs::copy(from.join(file), slots.join(id).join(file))?;
-                }
-            }
-            None => fs::write(slots.join(id).join("other"), b"other files")?,
-        }
-    }
-    call(&buyer, "/install", published.clone(), 400).await?;
-    assert!(crate::provider_install::waiting(b)?.is_empty());
-    fs::remove_dir_all(slots.join(&cid))?;
     let row = call(&buyer, "/install", published, 200).await?;
     assert_eq!(row["active_cid"], cid);
-    assert_eq!(row["helper_waiting"], true);
-    for id in [&pin, &cid] {
-        assert!(b.join("capsules/by-cid").join(id).is_dir());
-    }
+    assert!(b.join("capsules/by-cid").join(&cid).is_dir());
     // An installed app is no part of the release, so its list stays as it was.
     assert_eq!(fs::read(b.join("components.json"))?, components);
-    assert_eq!(crate::provider_install::pending(b)?[0].bundle_cid, pin);
     // One list holds the app, the one Home launches, updates and removes from.
     assert!(!auth.join("installed-capsules.json").exists());
     let apps = crate::app_install::list_installed_apps(b)?;
     assert_eq!((apps.len(), &apps[0].active_cid), (1, &cid));
-    // The helper goes with the only app that uses it, and not before.
-    let unshared = |apps: &[_]| crate::app_install::unshared_services(apps, &apps[0]);
-    assert_eq!(unshared(&apps), std::slice::from_ref(&pin));
-    let mut twin = apps[0].clone();
-    twin.app_name = "twin".into();
-    let twin = crate::app_install::list_app_for_test(b, twin)?;
-    assert!(unshared(&crate::app_install::list_installed_apps(b)?).is_empty());
-    // A removal leaves the helper that another app still needs.
-    crate::app_install::begin_removal(b, &twin)?;
-    assert!(crate::app_install::left_helpers(b, &twin)?.is_empty());
-    // The list is read again when the helper is about to go, so an app that was
-    // installed since then keeps it.
-    crate::app_install::drop_unlisted_helpers(b, std::slice::from_ref(&pin)).await?;
-    assert!(b.join("capsules/by-cid").join(&pin).is_dir());
-    crate::app_install::end_removal(b, &twin)?;
     let mine = call(&buyer, "", Value::Null, 200).await?;
     assert_eq!(mine["capsules"][0]["install_state"], "installed");
     // The page showed an earlier installation, so this one stays.
@@ -2903,8 +2864,6 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     app["install_number"] = json!(number);
     let gone = call(&buyer, "/remove", app, 200).await?;
     assert_eq!(gone["saved_data"], "kept");
-    assert!(crate::provider_install::pending(b)?.is_empty());
-    assert!(!b.join("capsules/by-cid").join(&pin).exists());
     assert!(crate::app_install::list_installed_apps(b)?.is_empty());
     let final_rows = call(&buyer, "", Value::Null, 200).await?;
     assert_eq!(final_rows["capsules"].as_array().unwrap().len(), 1);

@@ -3969,10 +3969,10 @@ async fn content_named_by_cid_starts_its_viewers_one_program() {
 
 /// K-places. Each kind has its places and no other. Content pins exactly
 /// one bundle and that is a page; a page pins exactly one bundle and that is
-/// a program; a page is not started by its own CID; under a program, content
-/// and a page are refused (a program may also pin an optional provider).
-/// Content is passive, an ask included; a page asks for nothing and holds no
-/// key outside the list.
+/// a program; a page is not started by its own CID; under a program only
+/// programs sit (content pinned by a program is a shape this start does not
+/// take). Content is passive, an ask included; a page asks for nothing and
+/// holds no key outside the list.
 #[tokio::test]
 async fn each_kind_of_bundle_has_its_places_and_no_other() {
     let publisher = key(83);
@@ -4093,8 +4093,8 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
         );
     }
 
-    // Under a program, content and a page are refused. A program may also
-    // pin an optional provider; that pin is covered by its own row.
+    // Under a program only programs sit. Content pinned by a program is a
+    // shape this start does not take; so is a page.
     for (name, pinned, found) in [("pictures", &content, "content"), ("page", &page, "a page")] {
         let root = manifest_pinning("root", &[(name, pinned)]);
         let cid = home.staged("root", &root, &quiet, &publisher).await;
@@ -6990,9 +6990,7 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         .contains("authority"));
 }
 
-/// R-provider-inert: a provider stays inert as a root. Content and a page
-/// still refuse a provider pin. A program may pin one; the provider is
-/// checked and not started.
+/// R-provider-inert: every pin position refuses an admitted provider by kind.
 #[tokio::test]
 async fn provider_pins_stay_inert_under_program_content_and_page() {
     let publisher = key(123);
@@ -7014,8 +7012,16 @@ async fn provider_pins_stay_inert_under_program_content_and_page() {
             &publisher,
         )
         .await;
-    assert_eq!(home.run(&program, None).await.unwrap().0, "program");
-    assert!(home.calls().is_empty());
+    assert_eq!(
+        home.run(&program, None).await.unwrap_err(),
+        under(
+            "example-provider",
+            crate::bundle_admission::misplaced(
+                crate::bundle_admission::BundleKind::Provider,
+                Some(crate::bundle_admission::BundleKind::Program)
+            )
+        )
+    );
     let content = home
         .staged(
             "content",
@@ -7055,11 +7061,7 @@ async fn provider_pins_stay_inert_under_program_content_and_page() {
         if matches!(*refusal, BundleRefusal::ViewerCoreInvalid(ref why) if why.contains("a provider")))
     );
     assert!(home.calls().is_empty());
-    let listed = home.runtime.list_capsules().await;
-    assert!(
-        listed.iter().all(|entry| entry.name != "example-provider"),
-        "{listed:?}"
-    );
+    assert!(home.runtime.list_capsules().await.is_empty());
 }
 
 /// S3 staging reads only the admitted surface, and every CID keeps its own decision.
@@ -7137,7 +7139,7 @@ async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_ci
         .collect();
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].0, format!("provider-install-request:{cid}"));
-    assert_eq!(cards[0].2, format!("This provider offers the example service.\nSupported operations: get, put.\nRead and write the test/bus/probe service.\nRun its signed program.\nKeep files in its own isolated storage.\nBundle CID: {cid}\nPublisher: {signer}"));
+    assert_eq!(cards[0].2, format!("Scheme: example\nOperations: get, put\nAsks: {PROBE} (read, write)\nRights: bound-executable, storage\nBundle CID: {cid}\nPublisher: {signer}"));
     assert!(!cards[0].2.contains("HOSTILE"));
     crate::api::gateway::approve_bundle_for_start_test(&home.data(), &cid).await;
     home.stage(&source, &publisher).await;
@@ -7736,7 +7738,7 @@ int main(void) {
             card["body"]
                 .as_str()
                 .unwrap()
-                .starts_with("This provider offers the updated service.\nAdded operations: put.\nKeep files in its own isolated storage:"),
+                .starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
             "{card}"
         );
         crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, false).await;
@@ -7796,11 +7798,11 @@ int main(void) {
         assert_eq!(card["title"], "Update updated");
         let body = card["body"].as_str().unwrap();
         assert!(
-            body.starts_with("This provider offers the updated service.\nAdded operations: put.\nKeep files in its own isolated storage:"),
+            body.starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
             "poll walked the bundle instead of using the stored delta card: {card}"
         );
         assert!(!body.contains("Update details could not be read"), "{card}");
-        assert!(!body.contains("Run its signed program"), "{card}");
+        assert!(!body.contains("bound-executable"), "{card}");
         // Removing the stored card exercises the legacy unreadable-bundle fallback.
         install::with_store(&home.data(), false, |s| {
             s.update_cards.remove(&new);
@@ -8081,13 +8083,10 @@ int main(void) {
             card["body"]
                 .as_str()
                 .unwrap()
-                .starts_with("This provider offers the updated service.\nAdded operations: put.\nKeep files in its own isolated storage:"),
+                .starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
             "{card}"
         );
-        assert!(!card["body"]
-            .as_str()
-            .unwrap()
-            .contains("Run its signed program"));
+        assert!(!card["body"].as_str().unwrap().contains("bound-executable"));
         approve(&home, &new).await;
         crate::test_support::on_provider_runtime(install::start_all_approved_providers(
             &home.runtime,
@@ -13830,7 +13829,6 @@ async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<(
                 publisher_did: app.publisher_did,
                 app_name: app.app_name,
                 install_number: app.install_number,
-                ..Default::default()
             };
             begin_removal(&data, &removal)?;
         } else {
@@ -14360,12 +14358,11 @@ async fn catalog_refresh_body_limit_is_exactly_1024_bytes() -> anyhow::Result<()
     Ok(())
 }
 
-/// An update keeps the helpers of the version in use. One that brings another
-/// helper, or leaves it out, is refused before any of it is fetched, and the
-/// publisher's other app is updated all the same.
+/// An app of another publisher that brings a helper of its own is refused on
+/// every way in, before any of it is stored. Its other apps are updated.
 #[cfg(unix)]
 #[tokio::test]
-async fn an_update_keeps_the_helpers_an_app_came_with() -> anyhow::Result<()> {
+async fn an_app_with_a_helper_of_its_own_is_not_installed() -> anyhow::Result<()> {
     use crate::app_catalog::publish_catalog_app;
     use crate::app_install::*;
     use serde_json::json;
@@ -14380,107 +14377,67 @@ async fn an_update_keeps_the_helpers_an_app_came_with() -> anyhow::Result<()> {
     home.runtime
         .configure_capsule_admission(&data, &[], false)
         .await?;
-    let helper = |version: &str| {
-        let folder = remote.join(format!("notes-service-{version}"));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("tool"), b"fixture").unwrap();
-        let manifest = json!({"schema": "elastos.capsule/v1", "version": version, "name": "notes-service",
-            "role": "provider", "type": "native-provider", "execution": "native-provider",
-            "runtime_abi": "elastos.provider-stdio/v1", "entrypoint": "tool",
-            "provides": "elastos://acme-notes/*",
-            "authority": {"reason": "Read notes", "audit_events": ["notes.read"], "capabilities": [
-                {"resource": "elastos://acme-notes/*", "actions": ["read"], "operations": ["get"]}],
-                "rights": [{"id": "storage", "rules": ["Store notes"]}]}});
-        std::fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
-        folder
-    };
     let bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
     ))?;
-    let app = |name: &str, version: &str, helper: Option<&std::path::Path>| {
-        let asks = json!([{"resource": "elastos://acme-notes/*", "actions": ["read"]}]);
-        let mut app: serde_json::Value = serde_json::from_str(&v2_manifest(name, asks)).unwrap();
+    let app = |name: &str, version: &str, helper: Option<&str>| {
+        let mut app: serde_json::Value =
+            serde_json::from_str(&v2_manifest(name, json!([]))).unwrap();
         app["version"] = json!(version);
-        if let Some(helper) = helper {
-            app["requires"] = json!([{"name": "notes-service", "kind": "capsule", "cid": bundle_cid(helper).unwrap()}]);
+        if let Some(cid) = helper {
+            app["requires"] = json!([{"name": "example-provider", "kind": "capsule", "cid": cid}]);
         }
         home.bundle(&format!("{name}-{version}"), &app.to_string(), &bytes)
     };
-    let install = async |folder: &std::path::Path| -> anyhow::Result<String> {
-        let seal = remote.join("seal.json");
-        let cid = crate::publisher_key::sign_bundle(remote, folder, Some(&seal))?.cid;
-        crate::stage_cmd::stage_bundle(&home.runtime, &data, folder, &seal).await?;
-        Ok(cid)
-    };
-    let refresh = || {
-        CATALOG_LOOPBACK.scope(
-            remote.to_owned(),
-            crate::app_catalog_sync::refresh_publisher_catalog(
-                &home.runtime,
-                &data,
-                key.did(),
-                &source,
-            ),
-        )
-    };
-    let active = |name: &str| {
-        let apps = list_installed_apps(&data).unwrap();
-        apps.into_iter().find(|app| app.app_name == name).unwrap()
-    };
-    let service = helper("0.1.0");
-    let pin = install(&service).await?;
-    // The one that comes last in the list has no helper.
-    for (name, helper) in [("notes-app", Some(service.as_path())), ("tasks-app", None)] {
-        let cid = install(&app(name, "0.1.0", helper)).await?;
+    for name in ["notes-app", "tasks-app"] {
+        let folder = app(name, "0.1.0", None);
+        check_folder(&data, &folder)?;
+        let cid = home.stage(&folder, key.signing_key()).await;
         install_or_update_staged_app(&home.runtime, &data, &cid).await?;
     }
-    assert!(active("notes-app").helpers.iter().eq([&pin]));
-
-    // The same helper: the update lands.
-    publish_catalog_app(remote, &app("notes-app", "0.2.0", Some(&service)))?;
-    refresh().await?;
-    let kept = active("notes-app");
-    assert_eq!(kept.active_version, "0.2.0");
-    assert!(kept.helpers.iter().eq([&pin]));
-
-    let newer = helper("0.2.0");
-    for (version, helper) in [("0.3.0", Some(newer.as_path())), ("0.4.0", None)] {
-        let next = app("notes-app", version, helper);
-        publish_catalog_app(remote, &next)?;
-        publish_catalog_app(remote, &app("tasks-app", version, None))?;
-        let refused = refresh().await.unwrap_err();
-        assert_eq!(refused.to_string(), HELPERS_CHANGED, "{version}");
-        assert!(!home.slot_file(&bundle_cid(&next)?, "capsule.json").exists());
-        assert!(!home.slot_file(&bundle_cid(&newer)?, "tool").exists());
-        assert_eq!(active("notes-app").active_cid, kept.active_cid);
-        assert_eq!(active("tasks-app").active_version, version);
-    }
-    assert_eq!(
-        crate::provider_install::waiting(&data)?,
-        std::slice::from_ref(&pin)
-    );
-
-    // A version that somebody stored by hand is refused by the list itself.
-    install(&newer).await?;
-    let next = install(&app("notes-app", "0.5.0", Some(&newer))).await?;
-    let refused = install_or_update_staged_app(&home.runtime, &data, &next).await;
-    assert_eq!(refused.unwrap_err().to_string(), HELPERS_CHANGED);
-
-    // The helper goes with the app, also when nobody answered its question.
-    let listed = active("notes-app");
-    let removal = Removal {
-        publisher_did: listed.publisher_did,
-        app_name: listed.app_name,
-        install_number: listed.install_number,
-        ..Default::default()
+    let version = |name: &str| {
+        let apps = list_installed_apps(&data).unwrap();
+        let app = apps.into_iter().find(|app| app.app_name == name).unwrap();
+        app.active_version
     };
-    begin_removal(&data, &removal)?;
-    let left = left_helpers(&data, &removal)?;
-    assert_eq!(left, std::slice::from_ref(&pin));
-    drop_unlisted_helpers(&data, &left).await?;
-    end_removal(&data, &removal)?;
-    assert!(!crate::provider_install::waiting(&data)?.contains(&pin));
-    assert!(!home.slot_file(&pin, "tool").exists());
+    let provider = home.bundle("helper", &provider_manifest().to_string(), b"fixture");
+    let helper = bundle_cid(&provider)?;
+    // Refresh: first the helper is not on this Home, then somebody stored it.
+    for next in ["0.2.0", "0.3.0"] {
+        let folder = app("notes-app", next, Some(&helper));
+        publish_catalog_app(remote, &folder)?;
+        publish_catalog_app(remote, &app("tasks-app", next, None))?;
+        let refresh = crate::app_catalog_sync::refresh_publisher_catalog(
+            &home.runtime,
+            &data,
+            key.did(),
+            &source,
+        );
+        let refused = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
+        assert_eq!(refused.unwrap_err().to_string(), NEEDS_HELPER);
+        assert!(!home
+            .slot_file(&bundle_cid(&folder)?, "capsule.json")
+            .exists());
+        assert_eq!(
+            (version("notes-app"), version("tasks-app")),
+            ("0.1.0".into(), next.into())
+        );
+        home.stage(&provider, key.signing_key()).await;
+    }
+    // The terminal says it before it stores the app and before it asks the
+    // owner, and Home itself refuses one that is here.
+    let folder = app("new-app", "0.1.0", Some(&helper));
+    assert_eq!(
+        check_folder(&data, &folder).unwrap_err().to_string(),
+        NEEDS_HELPER
+    );
+    let cid = home.stage(&folder, key.signing_key()).await;
+    let told = describe_staged_app(&data, &cid).unwrap_err();
+    assert_eq!(told.to_string(), NEEDS_HELPER);
+    let refused = install_or_update_staged_app(&home.runtime, &data, &cid).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(told_to_owner(&refused).as_deref(), Some(NEEDS_HELPER));
+    assert_eq!(list_installed_apps(&data)?.len(), 2);
     Ok(())
 }
 
@@ -15725,418 +15682,4 @@ async fn catalog_refresh_reports_an_unreachable_runtime_sweep_as_unavailable() -
         .join("ElastOS/System/Auth/publisher-catalog-cursors.json")
         .exists());
     Ok(())
-}
-
-/// A signed Bus v2 program may pin a signed provider bundle. Starting the
-/// program does not start the provider. A program that pins content or a
-/// page is still refused by member kind.
-#[tokio::test]
-async fn program_may_pin_optional_provider_and_refuses_content_or_page() {
-    let publisher = key(163);
-    let home = Home::trusting(&[&publisher]).await;
-    empty_installed_inventory(&home.data());
-    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
-    let v2_bytes = wat::parse_str(include_str!(
-        "../../../tests/fixtures/components/v2-resident.wat"
-    ))
-    .unwrap();
-    let provider_cid = home
-        .staged(
-            "example-provider",
-            &provider_manifest().to_string(),
-            b"native fixture",
-            &publisher,
-        )
-        .await;
-    let mut app: serde_json::Value =
-        serde_json::from_str(&v2_manifest("acme-notes", serde_json::json!([]))).unwrap();
-    app["requires"] = serde_json::json!([{
-        "name": "example-provider",
-        "kind": "capsule",
-        "cid": provider_cid
-    }]);
-    let app_cid = home
-        .staged("acme-notes", &app.to_string(), &v2_bytes, &publisher)
-        .await;
-    let app_slot = bundle_slot(&home.data(), &app_cid.parse().unwrap());
-    let walked =
-        elastos_bundle_identity::checked_bundle_within(&app_slot, BUNDLE_WALK_BUDGET).unwrap();
-    assert_eq!(
-        crate::bundle_admission::pinned_provider_cids(&walked).unwrap(),
-        vec![provider_cid.clone()]
-    );
-    let started = home
-        .runtime
-        .start_resident_by_bundle(&home.data(), &app_cid, person())
-        .await;
-    assert!(
-        started.is_ok(),
-        "a program may pin an optional provider, got {:?}",
-        started.as_ref().err()
-    );
-    let (handle, accepted) = started.unwrap();
-    assert_eq!(handle.manifest.name, "acme-notes");
-    assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
-    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
-    let listed = home.runtime.list_capsules().await;
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    assert_eq!(listed[0].session_id, handle.id.as_str());
-    let stopped = home
-        .runtime
-        .stop_capsule_by_id(handle.id.as_str())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
-
-    let nested = home
-        .staged(
-            "needed",
-            &manifest("needed"),
-            &quiet_component(),
-            &publisher,
-        )
-        .await;
-    let mut pinning_provider = provider_manifest();
-    pinning_provider["name"] = serde_json::json!("pinning-provider");
-    pinning_provider["requires"] = serde_json::json!([{
-        "name": "needed",
-        "kind": "capsule",
-        "cid": nested
-    }]);
-    let pinning_cid = home
-        .staged(
-            "pinning-provider",
-            &pinning_provider.to_string(),
-            b"native fixture",
-            &publisher,
-        )
-        .await;
-    let mut nested_app: serde_json::Value =
-        serde_json::from_str(&v2_manifest("notes-nested", serde_json::json!([]))).unwrap();
-    nested_app["requires"] = serde_json::json!([{
-        "name": "pinning-provider",
-        "kind": "capsule",
-        "cid": pinning_cid
-    }]);
-    let nested_cid = home
-        .staged(
-            "notes-nested",
-            &nested_app.to_string(),
-            &v2_bytes,
-            &publisher,
-        )
-        .await;
-    let nested_err = home
-        .runtime
-        .start_resident_by_bundle(&home.data(), &nested_cid, person())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        nested_err.to_string(),
-        "bundle_member_kind_refused: a provider pins nothing (requirement pinning-provider)"
-    );
-
-    let core = home
-        .staged(
-            "v1-core",
-            &manifest("v1-core"),
-            &quiet_component(),
-            &publisher,
-        )
-        .await;
-    let page_cid = home
-        .staged(
-            "page",
-            &page_manifest("page", &[("v1-core", &core)]).to_string(),
-            b"page bytes",
-            &publisher,
-        )
-        .await;
-    let content_cid = home
-        .staged(
-            "content",
-            &content_manifest("content", &[("page", &page_cid)]).to_string(),
-            b"content bytes",
-            &publisher,
-        )
-        .await;
-    for (name, pinned, found) in [
-        ("content", content_cid.as_str(), "content"),
-        ("page", page_cid.as_str(), "a page"),
-    ] {
-        let mut pinned_app: serde_json::Value =
-            serde_json::from_str(&v2_manifest("notes-odd", serde_json::json!([]))).unwrap();
-        pinned_app["name"] = serde_json::json!(format!("notes-{name}"));
-        pinned_app["requires"] = serde_json::json!([{
-            "name": name,
-            "kind": "capsule",
-            "cid": pinned
-        }]);
-        let cid = home
-            .staged(
-                &format!("notes-{name}"),
-                &pinned_app.to_string(),
-                &v2_bytes,
-                &publisher,
-            )
-            .await;
-        let err = home
-            .runtime
-            .start_resident_by_bundle(&home.data(), &cid, person())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "bundle_member_kind_refused: {found} is pinned where a program must be (requirement {name})"
-            )
-        );
-    }
-}
-
-/// A nested program may not pin a provider. Deleting `depth == 2` from the
-/// root-only provider rule makes this start succeed.
-#[tokio::test]
-async fn nested_program_pinning_a_provider_is_refused() {
-    let publisher = key(164);
-    let home = Home::trusting(&[&publisher]).await;
-    let quiet = quiet_component();
-    let provider = home
-        .staged(
-            "provider",
-            &provider_manifest().to_string(),
-            b"native fixture",
-            &publisher,
-        )
-        .await;
-    let nested = home
-        .staged(
-            "nested",
-            &manifest_pinning("nested", &[("example-provider", &provider)]),
-            &quiet,
-            &publisher,
-        )
-        .await;
-    assert_eq!(home.run(&nested, None).await.unwrap().0, "nested");
-    let root = home
-        .staged(
-            "root",
-            &manifest_pinning("root", &[("nested", &nested)]),
-            &quiet,
-            &publisher,
-        )
-        .await;
-    assert_eq!(
-        home.run(&root, None).await.unwrap_err().to_string(),
-        "bundle_member_kind_refused: a provider is pinned where a program must be (requirement example-provider)"
-    );
-}
-
-/// The program under a content launch may not pin a provider. That pin sits
-/// below the viewer, so the refusal names the program's place, not the core.
-#[tokio::test]
-async fn content_core_pinning_a_provider_is_refused() {
-    let publisher = key(165);
-    let home = Home::trusting(&[&publisher]).await;
-    let provider = home
-        .staged(
-            "provider",
-            &provider_manifest().to_string(),
-            b"native fixture",
-            &publisher,
-        )
-        .await;
-    let core = home
-        .staged(
-            "core",
-            &manifest_pinning("core", &[("example-provider", &provider)]),
-            &quiet_component(),
-            &publisher,
-        )
-        .await;
-    let page = home
-        .staged(
-            "page",
-            &page_manifest("page", &[("core", &core)]).to_string(),
-            b"page",
-            &publisher,
-        )
-        .await;
-    let content = home
-        .staged(
-            "content",
-            &content_manifest("content", &[("page", &page)]).to_string(),
-            b"content",
-            &publisher,
-        )
-        .await;
-    assert_eq!(
-        home.run(&content, None).await.unwrap_err().to_string(),
-        "bundle_member_kind_refused: a provider is pinned where a program must be (requirement example-provider)"
-    );
-}
-
-/// The same diamond must refuse in both `requires` orders. A revisit of a
-/// provider already admitted at the root must not skip the depth-3 kind check.
-#[tokio::test]
-async fn diamond_provider_pin_is_refused_in_both_require_orders() {
-    let publisher = key(166);
-    let home = Home::trusting(&[&publisher]).await;
-    empty_installed_inventory(&home.data());
-    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
-    let v2_bytes = wat::parse_str(include_str!(
-        "../../../tests/fixtures/components/v2-resident.wat"
-    ))
-    .unwrap();
-    let provider = home
-        .staged(
-            "provider",
-            &provider_manifest().to_string(),
-            b"native fixture",
-            &publisher,
-        )
-        .await;
-    let nested = home
-        .staged(
-            "nested",
-            &manifest_pinning("nested", &[("example-provider", &provider)]),
-            &quiet_component(),
-            &publisher,
-        )
-        .await;
-    let refused = "bundle_member_kind_refused: a provider is pinned where a program must be (requirement example-provider)";
-    for (name, pins) in [
-        (
-            "diamond-provider-first",
-            serde_json::json!([
-                {"name": "example-provider", "kind": "capsule", "cid": provider},
-                {"name": "nested", "kind": "capsule", "cid": nested}
-            ]),
-        ),
-        (
-            "diamond-program-first",
-            serde_json::json!([
-                {"name": "nested", "kind": "capsule", "cid": nested},
-                {"name": "example-provider", "kind": "capsule", "cid": provider}
-            ]),
-        ),
-    ] {
-        let mut app: serde_json::Value =
-            serde_json::from_str(&v2_manifest(name, serde_json::json!([]))).unwrap();
-        app["requires"] = pins;
-        let cid = home
-            .staged(name, &app.to_string(), &v2_bytes, &publisher)
-            .await;
-        let err = home
-            .runtime
-            .start_resident_by_bundle(&home.data(), &cid, person())
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), refused, "{name}");
-        assert!(home.calls().is_empty(), "{name}");
-        let listed = home.runtime.list_capsules().await;
-        assert!(
-            listed.iter().all(|entry| entry.name != "example-provider"),
-            "{name}: {listed:?}"
-        );
-    }
-}
-
-/// A root program may pin a program and a provider together, in either order.
-#[tokio::test]
-async fn program_may_pin_a_program_and_a_provider_in_either_order() {
-    let publisher = key(167);
-    let home = Home::trusting(&[&publisher]).await;
-    let quiet = quiet_component();
-    let provider = home
-        .staged(
-            "provider",
-            &provider_manifest().to_string(),
-            b"native fixture",
-            &publisher,
-        )
-        .await;
-    let helper = home
-        .staged("helper", &manifest("helper"), &quiet, &publisher)
-        .await;
-    for (name, pins) in [
-        (
-            "both-provider-first",
-            [
-                ("example-provider", provider.as_str()),
-                ("helper", helper.as_str()),
-            ],
-        ),
-        (
-            "both-program-first",
-            [
-                ("helper", helper.as_str()),
-                ("example-provider", provider.as_str()),
-            ],
-        ),
-    ] {
-        let cid = home
-            .staged(name, &manifest_pinning(name, &pins), &quiet, &publisher)
-            .await;
-        assert_eq!(home.run(&cid, None).await.unwrap().0, name);
-        assert!(home.calls().is_empty(), "{name}");
-    }
-}
-
-/// `pinned_provider_cids` uses the same closed manifest checks as admission.
-#[test]
-fn pinned_provider_cids_refuses_unpinned_requirement_and_unknown_key() {
-    use crate::bundle_admission::{pinned_provider_cids, BundleRefusal};
-    use elastos_bundle_identity::checked_bundle_within as walk;
-
-    let write = |manifest: &str| {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("capsule.json"), manifest).unwrap();
-        fs::write(dir.path().join(ENTRYPOINT), quiet_component()).unwrap();
-        let walked = walk(dir.path(), BUNDLE_WALK_BUDGET).unwrap();
-        (dir, walked)
-    };
-
-    let pinned = manifest_pinning("pinning", &[("needed", ASKS_NOTHING_CID)]);
-    let (_dir, walked) = write(&pinned);
-    assert_eq!(
-        pinned_provider_cids(&walked).unwrap(),
-        vec![ASKS_NOTHING_CID.to_string()]
-    );
-
-    let both = manifest_pinning(
-        "both",
-        &[
-            ("helper", ASKS_NOTHING_CID),
-            ("example-provider", crate::bundle_admission::tests::CID_B),
-        ],
-    );
-    let (_dir, walked) = write(&both);
-    assert_eq!(
-        pinned_provider_cids(&walked).unwrap(),
-        vec![
-            ASKS_NOTHING_CID.to_string(),
-            crate::bundle_admission::tests::CID_B.to_string()
-        ]
-    );
-
-    let unpinned = manifest_with(
-        "loose-root",
-        "requires",
-        serde_json::json!([{"name": "loose", "kind": "capsule"}]),
-    );
-    let (_dir, walked) = write(&unpinned);
-    assert_eq!(
-        pinned_provider_cids(&walked).unwrap_err(),
-        BundleRefusal::RequirementUnpinned("loose".to_string())
-    );
-
-    let mut unknown: serde_json::Value = serde_json::from_str(&manifest("odd-key")).unwrap();
-    unknown["capabilities"] = serde_json::json!([]);
-    let (_dir, walked) = write(&unknown.to_string());
-    assert_eq!(
-        pinned_provider_cids(&walked).unwrap_err(),
-        BundleRefusal::ManifestFieldRefused("capabilities".to_string())
-    );
 }

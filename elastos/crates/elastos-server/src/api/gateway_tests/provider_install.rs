@@ -137,27 +137,6 @@ impl Home {
 }
 
 #[tokio::test]
-async fn provider_install_inbox_card_uses_human_readable_capability_summary() {
-    let home = Home::new();
-    install::plant_pending_install_for_test(
-        home.dir.path(),
-        InstallRequest {
-            bundle_cid: "bafy-acme-notes".into(),
-            publisher_did: "did:key:publisher".into(),
-            scheme: "acme-notes".into(),
-            operations: vec!["get".into(), "put".into()],
-            asks: vec!["localhost://Users/me/Notes (read)".into()],
-            rights: vec!["storage".into()],
-        },
-    );
-    let (status, summary) = home.call(&home.token, None).await;
-    assert_eq!(status, StatusCode::OK, "{summary}");
-    let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0]["body"], "This provider offers the acme-notes service.\nSupported operations: get, put.\nRead the exact personal item Notes for me.\nKeep files in its own isolated storage.\nBundle CID: bafy-acme-notes\nPublisher: did:key:publisher");
-}
-
-#[tokio::test]
 async fn provider_install_approve_saves_bound_grant_and_spends_step_up() {
     let home = Home::new();
     let request = home.stage();
@@ -166,7 +145,7 @@ async fn provider_install_approve_saves_bound_grant_and_spends_step_up() {
     let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["title"], "Install example");
-    assert_eq!(cards[0]["body"], format!("This provider offers the example service.\nSupported operations: get.\nRead all of the network/photos service.\nKeep files in its own isolated storage.\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"));
+    assert_eq!(cards[0]["body"], format!("Scheme: example\nOperations: get\nAsks: elastos://network/photos/* (read)\nRights: storage\nBundle CID: {TEST_CIDV1}\nPublisher: did:key:publisher"));
     assert_eq!(cards[0]["request_binding"], request);
     assert_eq!(cards[0]["source_app"], "inbox");
     assert_eq!(cards[0]["read"], false);
@@ -465,9 +444,7 @@ async fn provider_install_operations_cannot_create_extra_fact_labels() {
         6,
         "An operation created a false authority fact: {body}"
     );
-    assert!(body.contains("Supported operations: get\\nRights: none\\r\\nPublisher: attacker."));
-    let forged = |l: &str| l.starts_with("Rights:") || l.starts_with("Publisher: attacker");
-    assert!(!body.lines().any(forged), "forged fact label: {body}");
+    assert!(body.contains("Operations: get\\nRights: none\\r\\nPublisher: attacker"));
     assert_eq!(cards[0]["request_binding"]["operations"][0], operation);
 }
 
