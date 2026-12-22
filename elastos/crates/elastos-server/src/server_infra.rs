@@ -15218,6 +15218,7 @@ fn main() {
             "did-provider",
             "wallet-provider",
             "ipfs-provider",
+            "kubo",
             "availability-provider",
             "custody-provider",
             "model-provider",
