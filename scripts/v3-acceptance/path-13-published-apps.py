@@ -2,7 +2,6 @@
 import json
 import os
 import subprocess
-import sys
 
 import v3home
 from notes_app import APP, SAVE, SHOW, build
@@ -59,9 +58,7 @@ def approve_publisher(home, offer):
 
 def click_through(home, offer):
     """The same journey in a real browser: every step is a click on the page of this person's installed Home. It needs
-    `node` and, in ELASTOS_PLAYWRIGHT_MODULE, a browser library. The Linux test machines have no browser."""
-    if sys.platform != "darwin":
-        return "the clicks in a real browser are tried on macOS only"
+    `node` and, in ELASTOS_PLAYWRIGHT_MODULE, a browser library. Without them there is no result, never a pass."""
     if not os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"):
         raise NoResult("no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
     done = subprocess.run(
