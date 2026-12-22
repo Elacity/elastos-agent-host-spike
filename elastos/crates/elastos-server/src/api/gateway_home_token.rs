@@ -223,6 +223,7 @@ pub(in crate::api) struct RequiredHomeLaunchToken {
 pub(crate) struct RuntimeWalletAuthority {
     context: VerifiedWalletInvocationContext,
     root: crate::auth::ResolvedPrincipalRoot,
+    principal_did: Option<String>,
 }
 
 impl RuntimeWalletAuthority {
@@ -241,6 +242,7 @@ impl RuntimeWalletAuthority {
             self.context.proof_binding_id().map(ToString::to_string),
             self.context.grant_id().to_string(),
         )
+        .with_principal_did(self.principal_did.clone())
     }
 
     #[cfg(test)]
@@ -250,7 +252,11 @@ impl RuntimeWalletAuthority {
     ) -> Self {
         let root =
             crate::auth::ResolvedPrincipalRoot::for_test_principal(context.principal_id(), kind);
-        Self { context, root }
+        Self {
+            context,
+            root,
+            principal_did: None,
+        }
     }
 
     /// The authority a persisted transaction effect was created under, rebuilt
@@ -265,7 +271,11 @@ impl RuntimeWalletAuthority {
         context: VerifiedWalletInvocationContext,
     ) -> anyhow::Result<Self> {
         let root = wallet_principal_root(data_dir, context.principal_id())?;
-        Ok(Self { context, root })
+        Ok(Self {
+            context,
+            root,
+            principal_did: None,
+        })
     }
 }
 
@@ -1783,7 +1793,11 @@ pub(in crate::api) fn runtime_wallet_authority(
     )
     .map_err(|err| anyhow::anyhow!("invalid verified Wallet authority: {err}"))?;
     let root = required.context.root().clone();
-    Ok(RuntimeWalletAuthority { context, root })
+    Ok(RuntimeWalletAuthority {
+        context,
+        root,
+        principal_did: required.context.principal_did.clone(),
+    })
 }
 
 pub(in crate::api) fn require_home_launch_token_binding(
@@ -4425,6 +4439,9 @@ mod tests {
             let required = verify(token).unwrap();
             assert_eq!(required.grant.principal_did(), Some(person.as_str()));
             assert_eq!(required.context.principal_did(), Some(person.as_str()));
+            // Inbox reads the session from its wallet authority.
+            let inbox = runtime_wallet_authority(data, &required).unwrap();
+            assert_eq!(inbox.home_launch_context(), required.context);
         }
         let mismatch = "home launch token authority context mismatch";
         check(&token, Some(did.clone()), mismatch);
