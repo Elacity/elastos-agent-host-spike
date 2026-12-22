@@ -15,6 +15,7 @@ pub mod auth;
 pub(crate) mod auth_state_files;
 pub mod binaries;
 pub mod browser_app_hosts;
+pub mod build_list;
 pub mod bundle_admission;
 pub(crate) mod bundle_revocation;
 #[cfg(test)]
