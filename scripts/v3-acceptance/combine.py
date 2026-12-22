@@ -78,7 +78,8 @@ HELPER = "elastos-component-worker"
 
 
 def perf(receipts, commit):
-    """{"Mac": state, "Linux": state} of PERF-1, worked out again from the single readings of its gate."""
+    """{"Mac": state, "Linux": state} of PERF-1, worked out from the rounds that its gate measured and from the sizes of
+    the installed apps. The receipt's own summary and verdict are not read."""
     budgets = json.loads(git("show", f"{commit}:{BUDGETS}") or "{}")
     tree = git("rev-parse", f"{commit}^{{tree}}") or b""
     mib = 1024 * 1024
@@ -89,28 +90,28 @@ def perf(receipts, commit):
     found = {"Darwin arm64": [], "Linux x86_64": [], "Linux aarch64": []}
     source = {"commit": commit, "clean": True, "tree": tree.decode().strip()}
     for receipt in receipts:
-        machine, results = receipt["machine"].split(",")[0], receipt["results"]
+        machine, rounds, basis = receipt["machine"].split(",")[0], receipt["rounds"], receipt["helper_basis"]
         measured_by = dict(receipt.get("gate_parts_sha256") or {}, **{GATE: receipt.get("gate_sha256")})
         if machine not in found or receipt["source"] != source or not all(limits.values()) or \
-                {name: row["limit"] for name, row in results.items()} != limits or \
                 not {BROWSER, BUDGETS} <= set(measured_by) or \
                 not all(same(commit, path, sha256) for path, sha256 in measured_by.items()) or \
                 not re.fullmatch(r"sha256:[0-9a-f]{64}", receipt.get("runtime_sha256") or ""):
             continue
-        # As the gate judges: the worst reading counts, and for time the median.
-        counted = {name: statistics.median(row["values"]) if name == "open" else max(row["values"])
-                   for name, row in results.items() if row["values"]}
-        holds = all(0 < counted.get(name, 0) <= limit and min(results[name]["values"]) > 0
-                    for name, limit in limits.items())
-        by_home = receipt["helper_basis"].startswith("started by Home")
+        read = {"package": list(receipt["packages"].values()),
+                "open": [row.get("open_ms") for row in rounds],
+                "idle": [row.get("idle", {}).get("total") for row in rounds],
+                "helper": [max((program["bytes"] for program in row.get("idle_after_first_app", {}).get("programs", ())
+                                if program["program"] == HELPER), default=None) for row in rounds]}
+        good = {name: [value for value in values if value and value > 0] for name, values in read.items()}
+        by_home = basis.startswith("started by Home")
         # Five rounds, and every reading in every one of them: a helper that is gone in four rounds was not measured.
-        whole = len(receipt["rounds"]) >= 5 and all(
-            row.get("open_ms") and row.get("idle", {}).get("total") and
-            (not by_home or any(program["program"] == HELPER and program["bytes"] > 0
-                                for program in row.get("idle_after_first_app", {}).get("programs", ())))
-            for row in receipt["rounds"])
-        found[machine].append("FAIL" if not holds or receipt["not_running"] else "NO RESULT" if not whole else
-                              "PASS" if by_home else "NOT CONNECTED")
+        whole = len(rounds) >= 5 and all(good[name] and len(good[name]) == len(read[name])
+                                         for name in read if name != "helper" or by_home)
+        # As the gate judges: the worst reading counts, and for time the median.
+        over = any(values and (statistics.median(values) if name == "open" else max(values)) > limits[name]
+                   for name, values in good.items())
+        wrong = over or any(row.get("not_running") for row in rounds) or basis.startswith("installed, but")
+        found[machine].append("FAIL" if wrong else "NO RESULT" if not whole else "PASS" if by_home else "NOT CONNECTED")
     state = {machine: min(states, key=ORDER.index) if states else "NO RESULT" for machine, states in found.items()}
     return {"Mac": state["Darwin arm64"], "Linux": min(state["Linux x86_64"], state["Linux aarch64"], key=ORDER.index)}
 

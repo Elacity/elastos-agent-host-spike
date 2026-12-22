@@ -102,8 +102,17 @@ trusted() {
 callers() {
   # Every v3 module and entry point needs a caller the shipped program reaches.
   # CALLERS_BASE names the base commit, so the list of known cases cannot grow.
-  python3 -I scripts/check-production-callers-test.py
-  python3 -I scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}
+  # It reads Cargo.toml with tomllib, which Python has from 3.11 on; macOS ships 3.9.
+  local python
+  for python in python3.12 python3.11 python3 ""; do
+    [[ -z "$python" ]] || ! "$python" -I -c 'import tomllib' 2>/dev/null || break
+  done
+  if [[ -z "$python" ]]; then
+    echo "production callers: NOTHING WAS CHECKED. This needs Python 3.11 or later, and there is none here" >&2
+    return 1
+  fi
+  "$python" -I scripts/check-production-callers-test.py
+  "$python" -I scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}
   # The installed-program table must never turn a missing or broken test into a pass.
   python3 -I scripts/v3-installed-binary-acceptance-test.py
 }

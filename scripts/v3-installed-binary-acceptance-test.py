@@ -564,7 +564,6 @@ esac
         parts = {path.relative_to(tree).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in (gate, browser, tree / "elastos/perf-budgets.json")}
         measured_by = parts.pop("scripts/perf-gate.py")
-        limits = {"package": 2 * mib, "open": 500, "helper": 24 * mib, "idle": 250 * mib}
         systems = ("Darwin arm64", "Linux x86_64", "Linux aarch64")
 
         def state(change=None, on="Linux aarch64", machines=systems):
@@ -573,10 +572,12 @@ esac
                 receipt = {"source": dict(source), "machine": f"{machine}, 8 cores", "gate_sha256": measured_by,
                            "gate_parts_sha256": dict(parts),
                            "runtime_sha256": "sha256:" + "e" * 64,
-                           "helper_basis": "started by Home, running Documents", "not_running": [],
-                           "rounds": [{"open_ms": 9, "idle": {"total": 9}, "idle_after_first_app": {"programs": [
-                               {"program": "elastos-component-worker", "bytes": 9}]}} for _ in range(5)], "results": {
-                               name: {"values": [9] * 5, "counted": 9, "limit": limit} for name, limit in limits.items()}}
+                           "helper_basis": "started by Home, running Documents", "packages": {"documents": 9},
+                           "rounds": [{"open_ms": 9, "idle": {"total": 9}, "not_running": [],
+                                       "idle_after_first_app": {"programs": [
+                                           {"program": "elastos-component-worker", "bytes": 9}]}} for _ in range(5)],
+                           "results": {name: {"values": [9], "counted": 9, "holds": True}
+                                       for name in ("package", "open", "helper", "idle")}}  # its own verdict
                 if change and machine == on:
                     change(receipt)
                 paths += ["--perf", str(self.root / f"{machine}.json")]
@@ -585,14 +586,37 @@ esac
                                       options=["--main", "main", *paths])
             self.assertEqual(done.returncode, 0, done.stderr)
             return rows["PERF-1"], "PERF-1     closed" in done.stdout
+
+        def each(*path):
+            """Give every round its own value at this place; None leaves it out."""
+            def put(values):
+                def change(receipt):
+                    for row, value in zip(receipt["rounds"], values):
+                        for name in path[:-1]:
+                            row = row[name]
+                        row[path[-1]] = value
+                return change
+            return put
+        opened, idle = each("open_ms"), each("idle", "total")
+        helpers = each("idle_after_first_app", "programs")
+
+        def helper(size):
+            return [{"program": "elastos-component-worker", "bytes": size}]
         self.assertEqual(state(), ("PASS", True))
+        self.assertEqual(state(lambda r: r.pop("results")), ("PASS", True))  # nobody reads the gate's own verdict
         self.assertEqual(state(machines=()), ("NO RESULT", False))
         self.assertEqual(state(machines=systems[:2]), ("NO RESULT", False))
         for name, change, wanted in (
-                ("too slow", lambda r: r["results"]["open"].update(values=[9, 9, 501, 501, 501]), "FAIL"),
-                ("too large once", lambda r: r["results"]["idle"].update(values=[9, 9, 9, 9, 251 * mib]), "FAIL"),
-                ("a reading of nothing", lambda r: r["results"]["open"].update(values=[0, 0, 9, 9, 9]), "FAIL"),
-                ("no reading", lambda r: r["results"]["helper"].update(values=[]), "FAIL"),
+                ("too slow, though its summary says 9", opened([9, 9, 501, 501, 501]), "FAIL"),
+                ("too large once", idle([9, 9, 9, 9, 251 * mib]), "FAIL"),
+                ("a helper too large once", helpers([helper(9)] * 4 + [helper(25 * mib)]), "FAIL"),
+                ("an app too large", lambda r: r["packages"].update(big=3 * mib), "FAIL"),
+                ("one opening value", opened([9, None, None, None, None]), "NO RESULT"),
+                ("one idle value", idle([9, None, None, None, None]), "NO RESULT"),
+                ("a reading of nothing", opened([0, 0, 9, 9, 9]), "NO RESULT"),
+                ("a helper in one round of five", helpers([helper(9), [], [], [], []]), "NO RESULT"),
+                ("no app measured", lambda r: r.update(packages={}), "NO RESULT"),
+                ("one round", lambda r: r.update(rounds=r["rounds"][:1]), "NO RESULT"),
                 ("another tree", lambda r: r["source"].update(tree="d" * 40), "NO RESULT"),
                 ("no program", lambda r: r.update(runtime_sha256=None), "NO RESULT"),
                 ("another gate", lambda r: r.update(gate_sha256="d" * 64), "NO RESULT"),
@@ -602,15 +626,12 @@ esac
                 ("a browser script nobody names", lambda r: r["gate_parts_sha256"].pop(
                     "scripts/perf-gate-home.mjs"), "NO RESULT"),
                 ("no parts", lambda r: r.pop("gate_parts_sha256"), "NO RESULT"),
-                ("Home not whole", lambda r: r.update(not_running=["shell"]), "FAIL"),
+                ("Home not whole", each("not_running")([[], ["shell"]]), "FAIL"),
+                ("apps run without the helper", lambda r: r.update(
+                    helper_basis="installed, but Home ran Documents without it"), "FAIL"),
                 ("helper alone", lambda r: r.update(helper_basis="the program alone"), "NOT CONNECTED"),
-                ("one round", lambda r: r.update(rounds=r["rounds"][:1]), "NO RESULT"),
-                ("a helper in one round of five", lambda r: [row["idle_after_first_app"].update(programs=[])
-                                                             for row in r["rounds"][1:]], "NO RESULT"),
-                ("a round without its opening", lambda r: r["rounds"][2].pop("open_ms"), "NO RESULT"),
                 ("other commit", lambda r: r["source"].update(commit="d" * 40), "NO RESULT"),
-                ("local changes", lambda r: r["source"].update(clean=False), "NO RESULT"),
-                ("other limits", lambda r: r["results"]["open"].update(limit=9000), "NO RESULT")):
+                ("local changes", lambda r: r["source"].update(clean=False), "NO RESULT")):
             for machine in systems:
                 with self.subTest(f"{name} on {machine}"):
                     self.assertEqual(state(change, machine), (wanted, False))
