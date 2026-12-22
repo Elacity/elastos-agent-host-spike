@@ -106,8 +106,15 @@ class CallersTest(unittest.TestCase):
         bins = ('[[bin]]\nname = "server"\npath = "src/main.rs"\n[[bin]]\nname = "tool"\npath = "src/tool.rs"\n')
         self.plant(SERVER + "Cargo.toml", "[dependencies]", bins + "[dependencies]")
         self.assertEqual(self.check()[0], 0, self.check()[1])
-        self.plant(SERVER + "Cargo.toml", 'src/tool.rs"\n', 'src/tool.rs"\nrequired-features = ["off"]\n')
-        self.caught("entry-point: Vault::lock")
+        built = (self.root / SERVER / "Cargo.toml").read_text()
+        for needs in ('["off"]', "['off']", '["on",  # a comment\n  "off",\n]', "[\n'on', 'off']"):
+            with self.subTest(needs):
+                self.write(SERVER + "Cargo.toml", built.replace(
+                    'src/tool.rs"\n', f'src/tool.rs"\nrequired-features = {needs}\n'))
+                self.caught("entry-point: Vault::lock")
+        self.write(SERVER + "Cargo.toml", built.replace(
+            'src/tool.rs"\n', 'src/tool.rs"\nrequired-features = ["on"]\n'))
+        self.assertEqual(self.check()[0], 0, self.check()[1])
 
     def test_a_new_public_function_that_only_tests_reach_is_reported(self):
         """In a file where something else is reached. It fails nothing until UNREACHED_BLOCKS is set."""
@@ -120,7 +127,10 @@ class CallersTest(unittest.TestCase):
         self.write(callers.UNREACHED, "# known\n" + self.check("--unreached")[1])
         code, known = self.check()
         self.assertEqual((code, "new public function" in known), (0, False), known)
-        self.plant(SERVER + "src/api.rs", "pub fn report() {}", "pub fn report() {}\n    pub fn another() {}")
+        # The same name in another module is another function.
+        self.plant(SERVER + "src/api.rs", "\npub mod probe {", "\npub mod second { pub fn report() {} }\npub mod probe {")
+        self.assertIn("1 new and 1 known", self.check()[1].replace("\n", " ")) if not callers.UNREACHED_BLOCKS else None
+        self.plant(SERVER + "src/api.rs", "pub fn report() {}\n", "pub fn report() {}\n    pub fn another() {}\n")
         with unittest.mock.patch.object(callers, "UNREACHED_BLOCKS", True):
             self.caught("another")
 

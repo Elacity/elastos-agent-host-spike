@@ -47,6 +47,13 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:
+    raise SystemExit("check-production-callers: needs Python 3.11 or later, to read Cargo.toml (tomllib). This is "
+                     f"Python {sys.version.split()[0]}, so NOTHING WAS CHECKED here. GitHub and the Linux machines "
+                     "have it.") from None
+
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = "scripts/production-callers.json"
 ALLOW = "scripts/production-callers-allow.json"
@@ -784,41 +791,18 @@ class Graph:
 
 # -- Cargo ----------------------------------------------------------------------------------------
 def manifest(path):
-    """The few Cargo.toml facts this needs, read without a TOML library (macOS ships Python 3.9)."""
-    section, deps, features, name, lib, bins, default = "", {}, {}, None, None, [], []
-    text = re.sub(r"\[\s*\n([^\]]*)\]", lambda m: "[" + re.sub(r"#[^\n]*|\n", " ", m.group(1)) + "]",
-                  path.read_text(encoding="utf-8"))
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            section = line.split("#")[0].strip().strip("[]").strip()
-            if section == "bin":
-                bins.append({})
-            continue
-        found = re.match(r'([\w-]+)(?:\.workspace)?\s*=\s*(.*)', line)
-        if not found:
-            continue
-        key, value = found.groups()
-        if section == "package" and key == "name":
-            name = value.strip('" ')
-        elif section == "lib" and key == "path":
-            lib = value.strip('" ')
-        elif section == "bin" and key in ("name", "path"):
-            bins[-1][key] = value.strip('" ')
-        elif section == "bin" and key == "required-features":
-            bins[-1][key] = re.findall(r'"([^"]+)"', value)
-        elif section == "features":
-            features[key] = re.findall(r'"([^"]+)"', value)
-        elif section.endswith("dependencies") and "dev-" not in section and "build-" not in section:
-            where = re.search(r'path\s*=\s*"([^"]+)"', value)
-            if where:
-                deps[key] = {"path": (path.parent / where.group(1)).resolve(),
-                             "optional": "optional = true" in value,
-                             "default": "default-features = false" not in value,
-                             "features": re.findall(r'"([^"]+)"', (re.search(
-                                 r"features\s*=\s*\[([^\]]*)\]", value) or [None, ""])[1])}
-    return {"name": name, "deps": deps, "features": features, "lib": lib, "bins": bins,
-            "root": path.parent}
+    """The few Cargo.toml facts this needs."""
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    package = data["package"]["name"]
+    deps, tables = {}, [data, *data.get("target", {}).values()]
+    for name, dep in (pair for table in tables for pair in table.get("dependencies", {}).items()):
+        if isinstance(dep, dict) and "path" in dep:
+            deps[name] = {"path": (path.parent / dep["path"]).resolve(), "optional": dep.get("optional", False),
+                          "default": dep.get("default-features", True), "features": dep.get("features", [])}
+    bins = [{"path": entry.get("path") or ("src/main.rs" if entry["name"] == package else f"src/bin/{entry['name']}.rs"),
+             "needs": set(entry.get("required-features", ()))} for entry in data.get("bin", ())]
+    return {"name": package, "deps": deps, "features": data.get("features", {}), "lib": data.get("lib", {}).get("path"),
+            "bins": bins or [{"path": "src/main.rs", "needs": set()}], "root": path.parent}
 
 
 def enabled(features, wanted):
@@ -870,8 +854,7 @@ def analyse(root, config):
     for package in config["shipped"]:
         info = shipped[(root / package).resolve()]
         # Cargo does not build a program whose required features are off, so its main() starts nothing.
-        for path in [entry.get("path", "src/main.rs") for entry in info["bins"]
-                     if set(entry.get("required-features", ())) <= info["on"]] if info["bins"] else ["src/main.rs"]:
+        for path in [entry["path"] for entry in info["bins"] if entry["needs"] <= info["on"]]:
             crate = info["name"].replace("-", "_") + "#" + Path(path).stem
             source.load(crate, info["root"] / path, info["on"])
             roots += source.modules[(crate,)].items["main"]
@@ -908,8 +891,7 @@ def analyse(root, config):
             lines = (root / file).read_text(encoding="utf-8").splitlines()
             for item in items:
                 if item not in live and lines[item.line - 1].lstrip().startswith("pub "):
-                    source.unreached[f"{file} {item.owner}::{item.name}" if item.owner
-                                     else f"{file} {item.name}"] = item.line
+                    source.unreached[f"{file} {item.key}"] = item.line
 
     # The declared v3 entry points.
     index = defaultdict(list)

@@ -538,13 +538,15 @@ esac
         self.assertIn("this is not main's newest commit", both(again=False).stdout)
         self.assertRegex(both().stdout, r"CC-4 +closed")
         # A runner that main does not have can show something, but closes nothing.
-        other = self.root / "another-checkout"
-        subprocess.run(["git", "clone", "-q", str(tree), str(other)], check=True)
-        self.run_py = other / "scripts/v3-acceptance/run.py"
-        with (self.run_py.parent / "v3home.py").open("a") as file:
-            file.write("# another runner\n")
-        self.save(other)
-        self.assertIn("this runner is not the one on main", both("origin/main").stdout)
+        for part in ("v3home.py", "combine.py"):
+            with self.subTest(part):
+                other = self.root / f"checkout-with-another-{part}"
+                subprocess.run(["git", "clone", "-q", str(tree), str(other)], check=True)
+                self.run_py = other / "scripts/v3-acceptance/run.py"
+                with (self.run_py.parent / part).open("a") as file:
+                    file.write("# not the one on main\n")
+                self.save(other)
+                self.assertIn("this runner is not the one on main", both("origin/main").stdout)
 
     def test_perf_1_needs_its_measurement_on_three_systems(self):
         tree, mib = self.root / "harness", 1024 * 1024
@@ -571,7 +573,9 @@ esac
                 receipt = {"source": dict(source), "machine": f"{machine}, 8 cores", "gate_sha256": measured_by,
                            "gate_parts_sha256": dict(parts),
                            "runtime_sha256": "sha256:" + "e" * 64,
-                           "helper_basis": "started by Home, running Documents", "not_running": [], "results": {
+                           "helper_basis": "started by Home, running Documents", "not_running": [],
+                           "rounds": [{"open_ms": 9, "idle": {"total": 9}, "idle_after_first_app": {"programs": [
+                               {"program": "elastos-component-worker", "bytes": 9}]}} for _ in range(5)], "results": {
                                name: {"values": [9] * 5, "counted": 9, "limit": limit} for name, limit in limits.items()}}
                 if change and machine == on:
                     change(receipt)
@@ -600,7 +604,10 @@ esac
                 ("no parts", lambda r: r.pop("gate_parts_sha256"), "NO RESULT"),
                 ("Home not whole", lambda r: r.update(not_running=["shell"]), "FAIL"),
                 ("helper alone", lambda r: r.update(helper_basis="the program alone"), "NOT CONNECTED"),
-                ("one round", lambda r: r["results"]["open"].update(values=[9]), "NO RESULT"),
+                ("one round", lambda r: r.update(rounds=r["rounds"][:1]), "NO RESULT"),
+                ("a helper in one round of five", lambda r: [row["idle_after_first_app"].update(programs=[])
+                                                             for row in r["rounds"][1:]], "NO RESULT"),
+                ("a round without its opening", lambda r: r["rounds"][2].pop("open_ms"), "NO RESULT"),
                 ("other commit", lambda r: r["source"].update(commit="d" * 40), "NO RESULT"),
                 ("local changes", lambda r: r["source"].update(clean=False), "NO RESULT"),
                 ("other limits", lambda r: r["results"]["open"].update(limit=9000), "NO RESULT")):

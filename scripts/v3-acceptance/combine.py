@@ -74,6 +74,7 @@ def inspect(path, result):
 
 
 GATE, BROWSER, BUDGETS = "scripts/perf-gate.py", "scripts/perf-gate-home.mjs", "elastos/perf-budgets.json"
+HELPER = "elastos-component-worker"
 
 
 def perf(receipts, commit):
@@ -101,9 +102,15 @@ def perf(receipts, commit):
                    for name, row in results.items() if row["values"]}
         holds = all(0 < counted.get(name, 0) <= limit and min(results[name]["values"]) > 0
                     for name, limit in limits.items())
-        found[machine].append("FAIL" if not holds or receipt["not_running"] else
-                              "NO RESULT" if min(len(results[name]["values"]) for name in ("open", "idle")) < 5 else
-                              "PASS" if receipt["helper_basis"].startswith("started by Home") else "NOT CONNECTED")
+        by_home = receipt["helper_basis"].startswith("started by Home")
+        # Five rounds, and every reading in every one of them: a helper that is gone in four rounds was not measured.
+        whole = len(receipt["rounds"]) >= 5 and all(
+            row.get("open_ms") and row.get("idle", {}).get("total") and
+            (not by_home or any(program["program"] == HELPER and program["bytes"] > 0
+                                for program in row.get("idle_after_first_app", {}).get("programs", ())))
+            for row in receipt["rounds"])
+        found[machine].append("FAIL" if not holds or receipt["not_running"] else "NO RESULT" if not whole else
+                              "PASS" if by_home else "NOT CONNECTED")
     state = {machine: min(states, key=ORDER.index) if states else "NO RESULT" for machine, states in found.items()}
     return {"Mac": state["Darwin arm64"], "Linux": min(state["Linux x86_64"], state["Linux aarch64"], key=ORDER.index)}
 
@@ -144,7 +151,8 @@ def main(argv=None):
                 states[system] = state if old == "NOT TRIED" else min(old, state, key=ORDER.index)
     on_main = (git("rev-parse", "--verify", f"{options.main}^{{commit}}") or b"").decode().strip() == commit
     runner = all(same(commit, f"scripts/{name}", run.digest(run.HERE.parent / name)) for name in (
-        "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-installed-binary-acceptance.sh"))
+        "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-acceptance/combine.py",
+        "v3-installed-binary-acceptance.sh"))
     ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"])
             for result in results for row in result["rows"] if row["ran"]}
     seen["PERF-1"] = perf([json.loads(path.read_text()) for path in options.perf], commit)
