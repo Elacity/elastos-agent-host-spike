@@ -2755,6 +2755,7 @@ impl Runtime {
     }
 
     /// Whose identity a running app has, by its id.
+    #[cfg(test)]
     pub(crate) fn bridge_principal_did(&self, session_id: &str) -> Option<String> {
         self.bridge_principal_dids
             .read()

@@ -2088,19 +2088,22 @@ fn record_capability_grants(
     bodies: &[FnBody],
     label: &str,
 ) {
-    let needle = [".grant", "("].concat();
-    let mut from = 0;
-    while let Some(rel) = code[from..].find(&needle) {
-        let dot = from + rel;
-        let after = dot + needle.len();
-        from = after;
-        if source::receiver_before(code, dot).is_empty() && !method_call_receiver(code, dot) {
-            continue;
+    // The second mints the same grant, bound to the identity it is for.
+    for name in [".grant", ".grant_for_principal_did"] {
+        let needle = [name, "("].concat();
+        let mut from = 0;
+        while let Some(rel) = code[from..].find(&needle) {
+            let dot = from + rel;
+            let after = dot + needle.len();
+            from = after;
+            if source::receiver_before(code, dot).is_empty() && !method_call_receiver(code, dot) {
+                continue;
+            }
+            if code[after..].trim_start().starts_with(')') {
+                continue;
+            }
+            add_site(found, file, bodies, dot, label);
         }
-        if code[after..].trim_start().starts_with(')') {
-            continue;
-        }
-        add_site(found, file, bodies, dot, label);
     }
 }
 

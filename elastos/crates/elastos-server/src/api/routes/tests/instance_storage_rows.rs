@@ -630,7 +630,11 @@ async fn two_runs_of_one_agent_at_once_keep_separate_storage_grants() {
     // not show that this token is still live. This read does not count a use.
     assert!(
         home.capability_manager
-            .can_still_validate_for_caller(&used.token, &used.session)
+            .can_still_validate_for_principal(
+                &used.token,
+                &used.session,
+                used.token.principal_did()
+            )
             .await,
         "the first run's storage grant is still live"
     );

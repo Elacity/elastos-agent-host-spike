@@ -183,6 +183,7 @@ fn submit_with_bounds(
             ),
             capsule_id: "capsule:agent-host".to_string(),
             session_id: "session:agent-1".to_string(),
+            principal_did: None,
             principal_id: Some(requester.to_string()),
             manifest_capabilities: bounds.unwrap_or_else(|| {
                 (if requester == "agent:narrow" {
@@ -2249,6 +2250,7 @@ async fn plan_inflight_row(
         pending_store: store.clone(),
         capsule_id: session.clone(),
         session_id: session.clone(),
+        principal_did: None,
         principal_id: Some(agent.clone()),
         manifest_capabilities: [
             "elastos://availability/*",
@@ -2594,6 +2596,7 @@ async fn plant_approved(
         pending_store: store.clone(),
         capsule_id: session.clone(),
         session_id: session.clone(),
+        principal_did: None,
         principal_id: Some(agent.clone()),
         manifest_capabilities: [
             "elastos://availability/*",
@@ -2771,6 +2774,7 @@ async fn dispatch_without_an_open_instance(bound_then_gone: bool) {
         ),
         capsule_id: session.to_string(),
         session_id: session.to_string(),
+        principal_did: None,
         principal_id: Some(agent.to_string()),
         manifest_capabilities: Vec::new(),
         data_dir: Some(dir.path().to_path_buf()),
@@ -3439,6 +3443,7 @@ async fn a_hundred_timeouts_leave_no_flight_and_no_instance() {
             pending_store: plant.store.clone(),
             capsule_id: session.clone(),
             session_id: session.clone(),
+            principal_did: None,
             principal_id: Some(plant.agent.clone()),
             manifest_capabilities: [
                 "elastos://availability/*",
@@ -4272,6 +4277,7 @@ async fn three_hundred_spent_grants_still_let_stop_settle() {
             pending_store: plant.store.clone(),
             capsule_id: plant.session.clone(),
             session_id: plant.session.clone(),
+            principal_did: None,
             principal_id: Some(plant.agent.clone()),
             manifest_capabilities: [
                 "elastos://availability/*",
