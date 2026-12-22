@@ -957,6 +957,12 @@ fn gateway_routes(
         .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
     #[cfg(unix)]
     let routes = routes.merge(key_routes.layer(Extension(key_tasks)));
+    // The System app still reads and saves through its original URL.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let save_www = post(gateway_home_system_www::save)
+        .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let save_www = post(|| async { StatusCode::NOT_IMPLEMENTED });
     routes
         .route(
             "/api/auth/sessions/refresh",
@@ -1276,22 +1282,12 @@ fn gateway_routes(
             let route = get(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
-        .route("/api/home/system/carrier-www", {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let route = post(gateway_home_system_www::save)
-                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
-            route
-        })
+        .route("/api/home/system/carrier-www", save_www.clone())
         .route("/api/apps/system/www-policy", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let route = get(gateway_home_system_www::read)
-                .post(gateway_home_system_www::save)
-                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
+            let route = save_www.get(gateway_home_system_www::read);
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
-                .post(|| async { StatusCode::NOT_IMPLEMENTED });
+            let route = save_www.get(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
         .route(

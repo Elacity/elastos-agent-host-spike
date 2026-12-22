@@ -68,6 +68,16 @@ async fn needs(state: &GatewayState, app: &str) -> Vec<Need> {
         for host in chain_hosts(state, None).await {
             add(Some(host), "purchases", None);
         }
+        // A publisher is asked only when the copy that Home knows stopped
+        // answering, so its address is named once Home refused it.
+        let refused = crate::carrier_www::recent_refusals(home);
+        let sources = crate::sources::load_trusted_sources(home).map(|config| config.sources);
+        for source in sources.unwrap_or_default() {
+            for gateway in crate::sources::normalize_gateways(&source.gateways) {
+                let host = host(&gateway).filter(|host| refused.iter().any(|(h, ..)| h == host));
+                add(host, "apps", None);
+            }
+        }
     }
     needs
 }

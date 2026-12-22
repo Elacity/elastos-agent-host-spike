@@ -153,6 +153,42 @@ mod web1 {
         Ok(())
     }
 
+    /// An ordinary Home, with no address of its own to listen on, keeps
+    /// running. The changed list opens nothing, and the log says why.
+    #[test]
+    fn web1_binary_ordinary_home_names_a_changed_gateway_policy() -> Result<()> {
+        for (config, policy, expected) in [
+            ("", Some("{}"), "Carrier node failed"),
+            (
+                "[[carrier.web_gateway.allowlist]]\norigin = 'https://gateway.example'\n",
+                None,
+                "Home does not use the unsigned [carrier.web_gateway] section",
+            ),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let home = temp.path();
+            let data = prepare(home)?;
+            fs::write(
+                data.join("config.toml"),
+                format!("dev_mode = true\n{config}"),
+            )?;
+            match policy {
+                Some(changed) => fs::write(data.join(POLICY), changed)?,
+                None => fs::remove_file(data.join(POLICY))?,
+            }
+            let mut process = gateway(home, data)?;
+            assert!(process.child.try_wait()?.is_none(), "Home stopped");
+            let log = fs::read_to_string(home.join("gateway.log"))?;
+            assert!(log.contains(expected), "{log}");
+            assert_eq!(
+                log.contains("Carrier node failed"),
+                policy.is_some(),
+                "{log}"
+            );
+        }
+        Ok(())
+    }
+
     // A fresh, disposable WebAuthn credential for this Home. Register the
     // public key with fmt=none and sign the gateway's own step-up challenge.
     fn credential(key: &SigningKey, origin: &str, begin: &Value, register: bool) -> Result<Value> {

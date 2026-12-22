@@ -1334,23 +1334,43 @@ pub async fn live_source_bootstrap_ticket(
     data_dir: &Path,
     source: &TrustedSource,
 ) -> Option<String> {
+    lookup_source_bootstrap_ticket(data_dir, source).await.ok()
+}
+
+enum BootstrapFailure {
+    NotConfigured,
+    Rejected,
+}
+
+async fn lookup_source_bootstrap_ticket(
+    data_dir: &Path,
+    source: &TrustedSource,
+) -> Result<String, BootstrapFailure> {
     use web_gateway_policy::{build_pinned_gateway_client, load_from_data_dir};
-    let publisher = source.publisher_node_id.parse::<iroh::PublicKey>().ok()?;
+    use BootstrapFailure::{NotConfigured, Rejected};
+    let mut entries = load_from_data_dir(data_dir).map_err(|_| Rejected)?;
+    let publisher = source.publisher_node_id.parse::<iroh::PublicKey>();
     #[cfg(test)]
     let pem = std::fs::read_to_string(data_dir.join("fixture-ca.pem")).ok();
     #[cfg(not(test))]
     let pem: Option<String> = None;
-    let mut entries = load_from_data_dir(data_dir).ok()?;
+    let mut failure = NotConfigured;
     for gateway in normalize_gateways(&source.gateways) {
-        let Some(entry) = entries.iter().find(|e| {
-            e.is_origin(&gateway) && did_to_public_key(&e.gateway_did) == Some(publisher)
-        }) else {
+        let Some(entry) = entries.iter().find(|e| e.is_origin(&gateway)) else {
             continue;
         };
+        // Ticket-only sources need a publisher ID only for a listed origin.
+        let publisher = publisher.as_ref().map_err(|_| Rejected)?;
+        if did_to_public_key(&entry.gateway_did).as_ref() != Some(publisher) {
+            continue;
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if crate::carrier_www::check_allowed(data_dir, &entry.origin).is_err() {
             continue;
         }
+        // Home may ask this gateway, so what goes wrong from here is a failed
+        // refresh. Without such a gateway the holder's result stands.
+        failure = Rejected;
         let lookup = build_pinned_gateway_client(entry, pem.as_deref());
         let client = match while_owner_allows(data_dir, &entry.origin, lookup).await {
             Some(Err(_)) => continue,
@@ -1359,8 +1379,11 @@ pub async fn live_source_bootstrap_ticket(
         };
         // An invalid signature ends the refresh. A valid rotation can keep
         // other gateways, but the client belongs to the exact entry we resolved.
-        let url = entry.origin.join(SOURCE_BOOTSTRAP_PATH).ok()?;
-        let current = load_from_data_dir(data_dir).ok()?;
+        let url = entry
+            .origin
+            .join(SOURCE_BOOTSTRAP_PATH)
+            .map_err(|_| Rejected)?;
+        let current = load_from_data_dir(data_dir).map_err(|_| Rejected)?;
         let retained = current.contains(entry);
         entries = current;
         if !retained {
@@ -1382,10 +1405,10 @@ pub async fn live_source_bootstrap_ticket(
             continue;
         };
         if let Some(ticket) = verified_source_bootstrap_ticket(source, &document) {
-            return Some(ticket);
+            return Ok(ticket);
         }
     }
-    None
+    Err(failure)
 }
 
 enum TrustedSourceBootstrapRefresh {
@@ -1393,20 +1416,6 @@ enum TrustedSourceBootstrapRefresh {
     Rejected,
     Current,
     Fresh(String),
-}
-
-/// The signed gateways of this source whose hosts the owner allows now.
-fn allowed_source_gateways(data_dir: &Path, source: &TrustedSource) -> Result<Vec<url::Url>> {
-    let publisher = source.publisher_node_id.parse::<iroh::PublicKey>()?;
-    let mut entries = web_gateway_policy::load_from_data_dir(data_dir)?;
-    let gateways = normalize_gateways(&source.gateways);
-    entries.retain(|entry| {
-        let named = gateways.iter().any(|gateway| entry.is_origin(gateway));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let named = named && crate::carrier_www::check_allowed(data_dir, &entry.origin).is_ok();
-        named && did_to_public_key(&entry.gateway_did) == Some(publisher)
-    });
-    Ok(entries.into_iter().map(|entry| entry.origin).collect())
 }
 
 async fn refresh_trusted_source_replica_ticket(
@@ -1426,13 +1435,19 @@ async fn refresh_trusted_source_replica_ticket(
     let Some(source) = config.source_named(Some(source_name.as_str())).cloned() else {
         return TrustedSourceBootstrapRefresh::NotConfigured;
     };
-    // With no gateway the owner allowed there was nothing to ask, so the read
-    // that failed stays retryable. A changed list is still a refusal.
-    if allowed_source_gateways(data_dir, &source).is_ok_and(|gateways| gateways.is_empty()) {
-        return TrustedSourceBootstrapRefresh::NotConfigured;
-    }
-    let Some(live) = live_source_bootstrap_ticket(data_dir, &source).await else {
-        return TrustedSourceBootstrapRefresh::Rejected;
+    let live = match lookup_source_bootstrap_ticket(data_dir, &source).await {
+        Ok(ticket) => ticket,
+        Err(BootstrapFailure::NotConfigured) => {
+            // Inbox then tells an owner which address would have helped.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            for gateway in normalize_gateways(&source.gateways) {
+                if let Ok(url) = url::Url::parse(&gateway) {
+                    let _ = crate::carrier_www::check_allowed(data_dir, &url);
+                }
+            }
+            return TrustedSourceBootstrapRefresh::NotConfigured;
+        }
+        Err(BootstrapFailure::Rejected) => return TrustedSourceBootstrapRefresh::Rejected,
     };
     if live == current_ticket {
         return TrustedSourceBootstrapRefresh::Current;
@@ -2341,6 +2356,7 @@ pub async fn start_carrier_node_with_registry_bound(
 ) -> Result<CarrierNode> {
     // Startup checks local policy only. DNS belongs to the outbound dial.
     web_gateway_policy::load_from_data_dir(&data_dir)?;
+    web_gateway_policy::warn_of_unsigned_section(&data_dir);
     let selected = relay::ClientSettings::configured()?;
     let network = if selected.relay.is_some() {
         CarrierNodeNetwork::Public
@@ -24365,6 +24381,126 @@ pub(crate) mod tests {
         )
         .with_discovery_wait(Duration::from_millis(400));
         (provider, invoker, registry, data_dir, cid.to_string())
+    }
+
+    #[tokio::test]
+    async fn web1_ticket_only_source_needs_no_gateway_configuration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let node = iroh::SecretKey::from_bytes(&[49; 32]).public();
+        let ticket = encode_ticket_for(iroh::EndpointAddr::from(node));
+        let holder = public_key_to_did(&node)?;
+        let sources = crate::sources::trusted_sources_path(dir.path());
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.trusted-sources/v1", "default_source":"official",
+            "sources":[{"name":"official", "connect_ticket":ticket}]
+        }))?;
+        std::fs::write(&sources, &bytes)?;
+        let config = load_trusted_sources(dir.path())?;
+        assert_eq!(config.default_source().unwrap().connect_ticket, ticket);
+        assert!(matches!(
+            refresh_trusted_source_replica_ticket(dir.path(), &holder, &ticket).await,
+            TrustedSourceBootstrapRefresh::NotConfigured
+        ));
+        assert_eq!(std::fs::read(&sources)?, bytes);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            // A gateway for another source does not require this source to have a node ID.
+            web_gateway_policy::tests::write_config(dir.path(), &format!(
+                "[[carrier.web_gateway.allowlist]]\norigin='https://other.invalid'\ngateway_did='{holder}'"
+            ));
+            assert!(matches!(
+                refresh_trusted_source_replica_ticket(dir.path(), &holder, &ticket).await,
+                TrustedSourceBootstrapRefresh::NotConfigured
+            ));
+            assert_eq!(std::fs::read(&sources)?, bytes);
+            // Selecting that origin does require a valid publisher ID.
+            crate::carrier_www::set_policy(dir.path(), true, Some(vec!["other.invalid".into()]))?;
+            let mut config = config;
+            config.sources[0]
+                .gateways
+                .push("https://OTHER.invalid/".into());
+            let selected = serde_json::to_vec(&config)?;
+            std::fs::write(&sources, &selected)?;
+            assert!(matches!(
+                refresh_trusted_source_replica_ticket(dir.path(), &holder, &ticket).await,
+                TrustedSourceBootstrapRefresh::Rejected
+            ));
+            assert_eq!(std::fs::read(sources)?, selected);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn web1_unconfigured_gateway_keeps_trusted_source_fetch_retryable() -> Result<()> {
+        use web_gateway_policy::tests::{tls_fixture, write_config};
+        let (local, did) = elastos_identity::derive_did(&[48; 32]);
+        let (holder, publisher, ticket, _) = holder_tickets_for_secret([49; 32]);
+        let node = iroh::SecretKey::from_bytes(&holder.to_bytes()).public();
+        let origin = "https://publisher.invalid";
+        let (_, pem, pin) = tls_fixture();
+        let (provider, invoker, _registry, dir, cid) = availability_provider_with_trusted_source(
+            ticket.clone(),
+            node.to_string(),
+            publisher.clone(),
+            (origin.into(), pem, pin),
+            local,
+            did.clone(),
+            vec![],
+        )
+        .await;
+        invoker.transit_tickets.lock().unwrap().push(ticket);
+        let provider = provider.with_discovery_wait(Duration::ZERO);
+        let request = serde_json::json!({"op":"fetch", "cid":cid});
+        let home = dir.path();
+        let sources = crate::sources::trusted_sources_path(home);
+        let before = std::fs::read(&sources)?;
+        let check = async |expected: &str| {
+            let response = provider.send_raw(&request).await.unwrap();
+            assert_eq!(response["code"], expected, "{response}");
+            assert_eq!(
+                response["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("trusted-source bootstrap refresh rejected"),
+                expected == "carrier_fetch_failed",
+                "{response}"
+            );
+            assert_eq!(std::fs::read(&sources).unwrap(), before);
+        };
+
+        // The signing fixture also writes unsigned TOML. An ordinary Home has neither.
+        let policy = home.join("carrier/web-gateway-policy.sig.json");
+        std::fs::remove_file(&policy)?;
+        std::fs::remove_file(home.join("config.toml"))?;
+        std::fs::remove_file(home.join("carrier/www-policy.json"))?;
+        check("carrier_fetch_in_transit").await;
+        let sign = |url: &str, gateway_did: &str| {
+            write_config(
+                home,
+                &format!(
+                    "[[carrier.web_gateway.allowlist]]\norigin='{url}'\ngateway_did='{gateway_did}'"
+                ),
+            );
+        };
+        sign("https://other.invalid", &publisher);
+        check("carrier_fetch_in_transit").await;
+        sign(origin, &did);
+        check("carrier_fetch_in_transit").await;
+        sign(origin, &publisher);
+        check("carrier_fetch_in_transit").await;
+        // The read stays retryable, and an owner sees which address it needed.
+        let refusals = crate::carrier_www::recent_refusals(home);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].0, "publisher.invalid");
+        assert_eq!(
+            refusals[0].1,
+            crate::carrier_www::WwwRefusal::PolicyUnavailable
+        );
+        std::fs::remove_file(home.join("config.toml"))?;
+        std::fs::write(policy, b"{}")?;
+        check("carrier_fetch_failed").await;
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -14,12 +14,14 @@ export function webAccessRequest(answer) {
   const needs = Array.isArray(answer?.needs) ? answer.needs : [];
   const items = needs.filter((need) => need.purpose === "items").map((need) => need.host);
   const purchases = needs.filter((need) => need.purpose === "purchases").map((need) => need.host);
-  const hosts = [...new Set([...items, ...purchases])];
+  const apps = needs.filter((need) => need.purpose === "apps").map((need) => need.host);
+  const hosts = [...new Set([...items, ...purchases, ...apps])];
   if (!hosts.length) return null;
   const canAllow = answer.can_allow === true;
   const wants = [
     ...(items.length ? [`show other people's items from ${joinNames(items)}`] : []),
     ...(purchases.length ? [`check prices and purchases at ${joinNames(purchases)}`] : []),
+    ...(apps.length ? [`get apps from ${joinNames(apps)}`] : []),
   ];
   return {
     hosts,

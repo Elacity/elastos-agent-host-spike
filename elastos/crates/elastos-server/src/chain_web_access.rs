@@ -62,6 +62,14 @@ pub struct OwnerAllowedChain {
 /// Home's own question, never an app's: which hosts would these requests need?
 pub(crate) const ADDRESSES_OP: &str = "web_access_addresses";
 
+/// An installed Home runs apps in a second process with a folder of its own.
+/// The owner has one list, in the Home that signed for that process. When that
+/// Home cannot be proven, the second process has no list and is refused.
+pub(crate) fn owner_home(data_dir: &Path) -> PathBuf {
+    let parent = crate::installed_release::verified_managed_home_capsule_parent(data_dir);
+    parent.ok().flatten().unwrap_or_else(|| data_dir.into())
+}
+
 impl OwnerAllowedChain {
     /// `protected_network` is the network record Runtime sent the helper.
     pub fn new(
@@ -77,7 +85,7 @@ impl OwnerAllowedChain {
         Self {
             chain: Arc::new(CapsuleProvider::with_scheme(bridge.clone(), "chain")),
             bridge,
-            home: home.into(),
+            home: owner_home(home),
             compared_network: network["id"].as_str().map(str::to_owned),
             evidence,
         }

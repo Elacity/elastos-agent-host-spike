@@ -54,6 +54,7 @@ impl AllowlistEntry {
     }
 }
 
+const UNSIGNED_SECTION: &str = "Home does not use the unsigned [carrier.web_gateway] section in config.toml. Remove it, then allow each address in System > Models > Web access.";
 const DOMAIN: &str = "elastos.web-gateway-policy.v1";
 pub(crate) const FILE: &str = "web-gateway-policy.sig.json";
 
@@ -82,13 +83,6 @@ fn load_section(data_dir: &Path) -> Result<Option<WebGatewaySection>> {
         None
     };
     let Some(bytes) = bytes else {
-        anyhow::ensure!(
-            crate::config_file::read(data_dir)?
-                .get("carrier")
-                .and_then(|c| c.get("web_gateway"))
-                .is_none(),
-            "Remove the unsigned [carrier.web_gateway] section from config.toml. Web gateways require carrier/web-gateway-policy.sig.json signed by this Home."
-        );
         return Ok(None);
     };
     let policy = SignaturePolicy {
@@ -104,6 +98,15 @@ fn load_section(data_dir: &Path) -> Result<Option<WebGatewaySection>> {
     serde_json::from_slice(&payload)
         .map(Some)
         .map_err(|error| anyhow::anyhow!("web gateway allow-list is invalid: {error}"))
+}
+
+/// An older `[carrier.web_gateway]` section allows nothing. It must not stop a
+/// Home that was updated either, so its operator reads this in the log.
+pub(super) fn warn_of_unsigned_section(data_dir: &Path) {
+    let section = |config: toml::Table| Some(config.get("carrier")?.get("web_gateway")?.clone());
+    if crate::config_file::read(data_dir).is_ok_and(|config| section(config).is_some()) {
+        tracing::warn!("{UNSIGNED_SECTION}");
+    }
 }
 
 /// The signed list with the gateways of Home's trusted sources added, for each
@@ -448,19 +451,15 @@ pub(super) mod tests {
         crate::crypto::encode_signing_key_did(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
     }
 
+    /// An unsigned section never opens a gateway, and never stops Home.
     #[test]
-    fn web1_refuses_unsigned_gateway() {
+    fn web1_ignores_unsigned_gateway() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
             gateway("https://gateway.example"),
         )
         .unwrap();
-        assert_eq!(
-            load_from_data_dir(dir.path()).unwrap_err().to_string(),
-            "Remove the unsigned [carrier.web_gateway] section from config.toml. Web gateways require carrier/web-gateway-policy.sig.json signed by this Home."
-        );
-        std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
         assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
         assert!(!dir.path().join("carrier").join(FILE).try_exists().unwrap());
     }

@@ -21286,9 +21286,8 @@ async fn web1_https_owner_journey() -> anyhow::Result<()> {
         Some(&source.connect_ticket)
     );
     // With no list at all, the owner's save alone makes the source reachable.
-    // The fixture's unsigned section would refuse a new list, as it should.
+    // The unsigned section that is still in config.toml changes nothing.
     std::fs::remove_file(&path)?;
-    std::fs::remove_file(home.join("config.toml"))?;
     assert_eq!(fetch(home, &source).await, None);
     let mut trusted = crate::sources::TrustedSourcesConfig::empty();
     trusted.sources.push(source.clone());
@@ -21389,6 +21388,18 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     let (_, market) = read(MARKET, &owner_marketplace).await;
     assert_eq!(market["needs"][0]["purpose"], "items");
     assert_ne!(market["needs"][0]["host"], PRICES);
+    // A publisher's address is asked for only after Home refused it.
+    const PUBLISHER: &str = "publisher.example";
+    let mut trusted = crate::sources::TrustedSourcesConfig::empty();
+    trusted.sources.push(serde_json::from_value(
+        json!({"name":"Test","gateways":[format!("https://{PUBLISHER}/")]}),
+    )?);
+    crate::sources::save_trusted_sources(home, &trusted)?;
+    assert_eq!(read(MARKET, &owner_marketplace).await.1, market);
+    let publisher = format!("https://{PUBLISHER}").parse()?;
+    assert!(crate::carrier_www::check_allowed(home, &publisher).is_err());
+    let (_, seen) = read(MARKET, &owner_marketplace).await;
+    assert_eq!(seen["needs"][1], json!({"host":PUBLISHER,"purpose":"apps"}));
 
     let allow = async |path, actor: &str, token: &str, host: &str| {
         let mut body = json!({"hosts":[host]});

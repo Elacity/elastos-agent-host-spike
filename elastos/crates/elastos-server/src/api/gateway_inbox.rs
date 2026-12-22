@@ -136,6 +136,9 @@ pub(super) async fn append_inbox_requests(
                 let why = match reason {
                     WwwOff => format!("www is off. Home blocked {host}."),
                     HostNotAllowed => format!("The host {host} is not allowed."),
+                    PolicyUnavailable if !crate::carrier_www::was_saved(&state.data_dir) => {
+                        format!("Home needs an owner's permission to use {host}.")
+                    }
                     PolicyUnavailable => {
                         format!("The www policy is unavailable. Home blocked {host}.")
                     }

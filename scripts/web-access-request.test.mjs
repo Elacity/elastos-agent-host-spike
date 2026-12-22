@@ -28,6 +28,8 @@ test("Marketplace names the address of each thing it cannot do", () => {
   const request = market({ needs: all, can_allow: true });
   assert.deepEqual(request.hosts, ["index.example", "a.example", "b.example"]);
   assert.equal(request.text, "Marketplace needs your permission to show other people's items from index.example, and to check prices and purchases at a.example and b.example.");
+  assert.equal(market({ needs: [{ host: "apps.example", purpose: "apps" }], can_allow: true }).text,
+    "Marketplace needs your permission to get apps from apps.example.");
   assert.equal(market({ needs: [], can_allow: true }), null);
 });
 
