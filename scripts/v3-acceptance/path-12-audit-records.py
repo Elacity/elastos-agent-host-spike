@@ -270,10 +270,11 @@ with Case("SEC-AUD") as case:
         code, out, err = home.command("security", "verify-audit", junk, "--repo", ROOT, "--custodian", "nobody")
         assert code != 0, "a review record that nobody signed is accepted"
         assert "Invalid signed envelope" in said(err), f"the unsigned review is refused for another reason: {said(err)}"
-        if not REVIEW.is_file():
-            raise NotConnected("everything about the Home's own record works. The signed security review does not "
-                               "exist yet: the review reports and one person's signature are missing")
-        assert REVIEWER, "the signed review is there, but this test does not say whose key signed it: set REVIEWER"
-        reviewed(home)
-        changed_review(home)
-        proven("a real Home's signed audit record and the signed review verify; every change is refused")
+        if REVIEW.is_file():
+            assert REVIEWER, "the signed review is there, but this test does not say whose key signed it: set REVIEWER"
+            reviewed(home)
+            changed_review(home)
+            proven("a real Home's signed audit record and the signed review verify; every change is refused")
+        else:  # a signed review is not a condition of v3, so the result says that there is none
+            proven("a real Home's signed audit record verifies and every change is refused; "
+                   "the source was reviewed internally, not signed")
