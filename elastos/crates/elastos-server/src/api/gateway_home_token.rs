@@ -1630,7 +1630,10 @@ pub(super) fn require_gateway_launch(
     let envelope: HomeLaunchTokenEnvelope = serde_json::from_value(verified)?;
     let launch = &envelope.payload.launch_context;
     let actor = &launch.executable_actor;
-    if (actor == "home-cli" && launch.selected_resource == "home-launch") || actor == "home-shell" {
+    if (actor == "home-cli" && launch.selected_resource == "home-launch")
+        || actor == "home-shell"
+        || actor == APP_CHANGE_ACTOR
+    {
         anyhow::bail!("home_launch_grant_scope_mismatch");
     }
     let required = require_home_launch_token_for_any_from_with_origin(

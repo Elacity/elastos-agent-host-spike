@@ -44,9 +44,19 @@ pub(super) async fn capsules(
             let field = |name: &str| app[name].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("invalid_app"));
             let (did, name, home) = (field("publisher_did")?, field("app_name")?, home.clone());
             let owner = context.principal_id().to_owned();
+            // The page shows one installation. It removes that one, as it is now.
+            let app = crate::app_install::list_installed_apps(&home)?
+                .into_iter()
+                .find(|app| app.publisher_did == did && app.app_name == name)
+                .ok_or_else(|| anyhow::anyhow!("app_not_installed"))?;
+            let removal = crate::app_install::Removal {
+                publisher_did: did,
+                app_name: name,
+                install_number: app.install_number,
+            };
             // The task finishes the removal even when the page closes.
             tokio::spawn(async move {
-                gateway_home_runtime::remove_home_app(&home, &owner, &did, &name, false).await
+                gateway_home_runtime::remove_home_app(&home, &owner, removal, false).await
             })
             .await??;
             return Ok((StatusCode::OK, json!({"removed": true, "saved_state": "kept"})));

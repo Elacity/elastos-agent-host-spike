@@ -13752,7 +13752,8 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
 #[cfg(unix)]
 #[tokio::test]
 async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<()> {
-    use crate::app_install::{install_or_update_staged_app, take_installed_app};
+    use crate::app_install::Removal;
+    use crate::app_install::{begin_removal, install_or_update_staged_app, list_installed_apps};
     let publisher = key(164);
     let home = Home::trusting(&[&publisher]).await;
     let data = home.data();
@@ -13782,7 +13783,13 @@ async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<(
         })
         .await?;
         if removed {
-            take_installed_app(&data, &did, "notes-app")?;
+            let app = list_installed_apps(&data)?.remove(0);
+            let removal = Removal {
+                publisher_did: app.publisher_did,
+                app_name: app.app_name,
+                install_number: app.install_number,
+            };
+            begin_removal(&data, &removal, None)?;
         } else {
             install_or_update_staged_app(&home.runtime, &data, &new).await?;
         }

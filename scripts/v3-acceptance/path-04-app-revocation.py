@@ -35,7 +35,7 @@ def approved(home, sentence, *args):
     program = home.installed()
     waiting = subprocess.Popen([str(home.elastos), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, env=home.env, cwd=home.folder)
-    base, deadline = "/api/home/cli-mint/", time.monotonic() + LIMIT
+    base, deadline, answered = "/api/home/cli-mint/", time.monotonic() + LIMIT, False
     while waiting.poll() is None and time.monotonic() < deadline:
         asked = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
         if asked:
@@ -44,10 +44,12 @@ def approved(home, sentence, *args):
             begun = home.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
             home.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
                                            response=home.passkey.sign(begun["options"]["publicKey"], home.origin)))
+            answered = True
             break
         time.sleep(0.2)
     out, err = waiting.communicate(timeout=LIMIT)
     home.record(program, f"command {args[0]} {args[1]}")
+    assert answered or waiting.returncode, "the command went on without asking the owner"
     return waiting.returncode, out, err
 
 
@@ -74,9 +76,9 @@ def listed(home, name=APP):
 
 
 def stopped(home, app):
-    """Home has no screen of this app any more. A running app always shows one here."""
-    reply = home.get(f"/api/apps/home/frame?app={app}")
-    return reply.status != 200 or not reply.json.get("nodes")
+    """Home answers that this app has no screen. A running app always shows one here."""
+    screen = home.ok(f"/api/apps/home/frame?app={app}")
+    return screen["revision"] == 0 and screen["nodes"] == []
 
 
 def stays_closed(home, cid):

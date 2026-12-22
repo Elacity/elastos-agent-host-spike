@@ -208,6 +208,8 @@ pub(crate) use gateway_creator_recovery::{
 use gateway_custody::*;
 use gateway_esp::*;
 use gateway_home_external_link::*;
+#[cfg(test)]
+pub(crate) use gateway_home_runtime::finish_left_removals;
 pub(crate) use gateway_home_runtime::is_wallet_connector_capsule_id;
 pub use gateway_home_runtime::record_home_revocations;
 use gateway_home_runtime::*;
@@ -934,6 +936,9 @@ async fn refresh_home_catalog(
 #[serde(deny_unknown_fields)]
 struct AppInstallRequest {
     cid: String,
+    /// The number of the list the owner approved this for.
+    #[serde(default)]
+    number: Option<u64>,
 }
 
 async fn install_home_app(
@@ -942,16 +947,17 @@ async fn install_home_app(
     Json(request): Json<AppInstallRequest>,
 ) -> Response {
     use crate::app_install;
-    let change = AppChange::Install {
+    let change = request.number.map(|number| AppChange::Install {
         cid: request.cid.clone(),
-    };
-    if change.owner(&state.data_dir, &headers).is_err() {
+        number,
+    });
+    if AppChange::owner(change.as_ref(), &state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let runtime = app_admission_runtime(&dir).await?;
-        app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
+        app_install::install_approved_app(&runtime, &dir, &request.cid, request.number).await
     }
     .await;
     match result {
@@ -983,6 +989,8 @@ async fn install_home_app(
 struct AppRemoveRequest {
     publisher_did: String,
     app_name: String,
+    /// The installation the owner means. A newer one is left alone.
+    install_number: u64,
     #[serde(default)]
     delete_saved_state: bool,
 }
@@ -992,22 +1000,28 @@ async fn remove_home_app(
     headers: HeaderMap,
     Json(app): Json<AppRemoveRequest>,
 ) -> Response {
+    use crate::app_install::{Removal, SavedState};
     let change = AppChange::Remove {
         publisher_did: app.publisher_did.clone(),
         app_name: app.app_name.clone(),
+        install_number: app.install_number,
         delete_saved_state: app.delete_saved_state,
     };
-    let Ok(owner) = change.owner(&state.data_dir, &headers) else {
+    let Ok(owner) = AppChange::owner(Some(&change), &state.data_dir, &headers) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let (name, delete_saved_state) = (app.app_name.clone(), app.delete_saved_state);
+    let name = app.app_name.clone();
+    let removal = Removal {
+        publisher_did: app.publisher_did,
+        app_name: app.app_name,
+        install_number: app.install_number,
+    };
     // The task finishes the removal even when the caller goes away.
     let removed = tokio::spawn(async move {
         gateway_home_runtime::remove_home_app(
             &state.data_dir,
             owner.principal_id(),
-            &app.publisher_did,
-            &app.app_name,
+            removal,
             app.delete_saved_state,
         )
         .await
@@ -1015,11 +1029,12 @@ async fn remove_home_app(
     .await
     .unwrap_or_else(|error| Err(error.into()));
     match removed {
-        Ok((record, deleted)) => {
-            let saved = match (delete_saved_state, deleted) {
-                (_, true) => "deleted",
-                (true, false) => "none",
-                (false, false) => "kept",
+        Ok((record, saved)) => {
+            let saved = match saved {
+                SavedState::Kept => "kept",
+                SavedState::Deleted => "deleted",
+                SavedState::None => "none",
+                SavedState::Pending => "pending",
             };
             Json(serde_json::json!({"removed": record.active_cid, "saved_state": saved}))
                 .into_response()
@@ -1029,6 +1044,14 @@ async fn remove_home_app(
             Json(serde_json::json!({
                 "code": "saved_state_shared",
                 "error": "Home cannot delete this app's data alone. Remove the app and keep its data."
+            })),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == crate::app_install::APPS_CHANGED => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_changed",
+                "error": "This app was installed again since you asked. Look at it and ask again."
             })),
         )
             .into_response(),
@@ -2752,7 +2775,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
             "approved_asks":[], "previous_cid":null, "pending_update":null, "updated_at":1}))
     };
     for i in 0..128 {
-        crate::app_install::restore_installed_app(b, listed(format!("app-{i}"))?)?;
+        crate::app_install::list_app_for_test(b, listed(format!("app-{i}"))?)?;
     }
     let over = call(&buyer, "/install", published.clone(), 400).await?;
     assert_eq!(over["code"], "install_store_full");
@@ -2775,9 +2798,12 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     );
     let mut twin = apps[0].clone();
     twin.app_name = "twin".into();
-    crate::app_install::restore_installed_app(b, twin)?;
+    let twin = crate::app_install::list_app_for_test(b, twin)?;
     assert!(crate::app_install::unshared_services(b, &apps[0])?.is_empty());
-    crate::app_install::take_installed_app(b, did, "twin")?;
+    // A removal leaves the helper that another app still needs.
+    crate::app_install::begin_removal(b, &twin, None)?;
+    assert!(crate::app_install::left_helpers(b, &twin)?.is_empty());
+    crate::app_install::finish_removal(b, &twin)?;
     let mine = call(&buyer, "", Value::Null, 200).await?;
     assert_eq!(mine["capsules"][0]["install_state"], "installed");
     let app = json!({"publisher_did":did, "app_name":apps[0].app_name});
