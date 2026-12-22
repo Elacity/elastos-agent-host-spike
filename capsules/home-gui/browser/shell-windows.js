@@ -1921,6 +1921,8 @@ function launchFailureError(launched) {
     error.userMessage = "Home could not connect to the running Runtime. Open Home again.";
   } else if (detail === "managed local runtime could not start") {
     error.userMessage = "Home could not start Runtime. Open Home again.";
+  } else if (detail.includes("app_too_large:") || /component (file )?is larger than the \d+ byte limit/.test(detail)) {
+    error.userMessage = "This app is too large to open.";
   } else if (detail.includes("app_not_prepared:")) {
     error.userMessage = "This app could not be prepared. Open it again.";
   } else if (detail.startsWith("runtime launch failed (")) {

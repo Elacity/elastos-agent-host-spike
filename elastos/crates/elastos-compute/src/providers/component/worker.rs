@@ -563,6 +563,7 @@ pub fn compile_app(message: Vec<u8>, v2: bool) -> io::Result<Option<Vec<u8>>> {
         },
         size: programs.len(),
         parts: Vec::new(),
+        too_large: false,
     };
     for (name, size) in source.parts {
         let part = take(&mut rest, size)?;
@@ -581,9 +582,16 @@ pub fn compile_app(message: Vec<u8>, v2: bool) -> io::Result<Option<Vec<u8>>> {
         // The app may ask for its own source, and its worker checks the parts.
         programs.extend(again);
     }
-    pack(&program, &programs)
-        .map(Some)
-        .map_err(io::Error::other)
+    match pack(&program, &programs) {
+        Err(WireError::Oversize) => {
+            program.too_large = true;
+            program.parts.clear();
+            pack(&program, &[])
+        }
+        packed => packed,
+    }
+    .map(Some)
+    .map_err(io::Error::other)
 }
 
 /// Loads a compiled program, and only the one Home asked for: made from this

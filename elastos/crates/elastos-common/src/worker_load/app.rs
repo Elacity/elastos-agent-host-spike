@@ -59,6 +59,8 @@ pub struct Program {
     pub size: usize,
     /// Each part's name with the size of its program, or why it has none.
     pub parts: Vec<(String, Result<usize, String>)>,
+    /// The programs do not fit into [`MAX_MESSAGE`], so none follows.
+    pub too_large: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

@@ -746,6 +746,47 @@ async fn open(provider: &ComponentProvider, app: Vec<u8>) -> elastos_common::Res
     provider.stop(&app).await
 }
 
+/// A guest whose code makes a program many times its own size: each of its
+/// functions calls through a table, which needs several checks per call.
+fn wide_guest(functions: usize) -> Vec<u8> {
+    let calls = "i32.const 0 call_indirect (param i32) (result i32) ".repeat(400);
+    let one = format!("(func (param i32) (result i32) local.get 0 {calls})");
+    let wide = one.repeat(functions);
+    let wide = format!("(component (core module (table 1 funcref) {wide})");
+    let text = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+    wat::parse_str(text.replacen("(component", &wide, 1)).unwrap()
+}
+
+/// What counts is the size of an app's program, not of its file. One whose
+/// program is over the limit never opens, so the refusal says that it is too
+/// large, not that another try may help. Only the first press compiles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_too_large_to_open_says_so() {
+    let (_home, workers, provider) = workers().await;
+    let limit = elastos_common::worker_load::MAX_LOAD_BYTES as usize;
+    open(&provider, wide_guest(300)).await.unwrap();
+    let fits = workers.kept.lock().unwrap()[0].1.program.len();
+    assert!(limit / 3 < fits && fits < limit, "{fits}");
+
+    let large = wide_guest(1200);
+    let file = large.len();
+    assert!(file < elastos_compute::providers::COMPONENT_MAX_BYTES);
+    let refused = |error: elastos_common::ElastosError| {
+        let error = error.to_string();
+        let says = "app_too_large: this app is too large to open";
+        assert!(error.contains(says), "{error}");
+    };
+    refused(open(&provider, large.clone()).await.unwrap_err());
+    let known = workers.kept.lock().unwrap()[1].1.clone();
+    refused(open(&provider, large.clone()).await.unwrap_err());
+    let manifest = app_manifest("large");
+    let prepare = provider.prepare(Path::new("large"), &large, &[], manifest);
+    prepare.await.unwrap();
+    let kept = workers.kept.lock().unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(Arc::ptr_eq(&kept[1].1, &known), "it was compiled again");
+}
+
 /// A prepared program is used, and only as the program Home noted for the app
 /// it was made from. A changed one and another app's are refused before they
 /// are loaded, and the next press compiles the app again.

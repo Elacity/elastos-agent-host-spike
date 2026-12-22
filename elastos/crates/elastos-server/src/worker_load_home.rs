@@ -89,6 +89,8 @@ pub(super) struct Made {
     /// Noted when it arrived. The app's worker checks it before it loads.
     pub digest: [u8; 32],
     pub program: Vec<u8>,
+    /// It is kept like any other, so that each press is refused at once.
+    too_large: bool,
 }
 
 /// Prepared programs are held in memory only, up to these limits. What does
@@ -224,6 +226,11 @@ impl Workers {
             }
         };
         drop(app);
+        ensure!(
+            !made.too_large,
+            "app_too_large: this app is too large to open; its program is over {} MiB",
+            MAX_LOAD_BYTES / 1024 / 1024
+        );
         let digest = made.digest;
         resident.made = Some((made.app.clone(), digest));
         resident.start_by = Some(start_by);
@@ -307,13 +314,15 @@ async fn compile(
         Either::Right(outcome) => Ok(Either::Right(outcome)),
         Either::Left(_) => {
             let program = program.await?;
-            let (Program { made: app, .. }, _) = unpack(program.clone())?;
+            let (made, _): (Program, _) = unpack(program.clone())?;
+            let (app, too_large) = (made.made, made.too_large);
             ensure!(app.app == wanted, "a program was compiled from another app");
             Ok(Either::Left(Made {
                 app,
                 worker: worker.1.clone(),
                 digest: Sha256::digest(&program).into(),
                 program,
+                too_large,
             }))
         }
     }
