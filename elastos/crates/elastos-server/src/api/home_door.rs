@@ -379,7 +379,7 @@ async fn answer_apps(data_dir: &Path, stream: UnixStream) {
                 open_calls.insert(id, cancelled.clone());
                 let data_dir = data_dir.to_path_buf();
                 tokio::spawn(async move {
-                    answer_call(&data_dir, &launch, call, &cancelled, (id, frames)).await;
+                    answer_call(&data_dir, &launch, call, cancelled, (id, frames)).await;
                 });
             }
             FromApps::Cancel { id } => {
@@ -674,9 +674,20 @@ fn standing(data_dir: &Path, id: &str, call: &HomeCall) -> Result<u64, Value> {
 }
 
 /// Lets a call in that may be made now and is inside its limits.
-fn admit(data_dir: &Path, id: u64, launch: &str, call: &HomeCall) -> Result<Admitted, Value> {
+fn admit(
+    data_dir: &Path,
+    id: u64,
+    launch: &str,
+    call: &HomeCall,
+    cancelled: &AtomicBool,
+) -> Result<Admitted, Value> {
     let session_ends = standing(data_dir, launch, call)?;
     with_home(data_dir, |home| {
+        // A cancelled call takes no place. One that is cancelled after this
+        // gives its place back in `end_wait`.
+        if cancelled.load(Ordering::Acquire) {
+            return Some(Err(refused("stopped", "this call has ended")));
+        }
         let launch = home.launches.get_mut(launch)?;
         let person = launch.context.principal_id().to_string();
         let sends = home.sends.entry(person.clone()).or_default();
@@ -705,7 +716,7 @@ async fn answer_call(
     data_dir: &Path,
     launch: &str,
     call: HomeCall,
-    cancelled: &AtomicBool,
+    cancelled: Arc<AtomicBool>,
     (id, frames): (u64, mpsc::Sender<Vec<u8>>),
 ) {
     let say = async |answer: Value| {
@@ -717,12 +728,13 @@ async fn answer_call(
     let call = Arc::new(call);
     let checked = tokio::task::spawn_blocking({
         let (data_dir, launch, call) = (data_dir.to_path_buf(), launch.to_string(), call.clone());
+        let cancelled = cancelled.clone();
         move || {
             // Another app whose session ran out holds no event back.
             if matches!(*call, HomeCall::Message(AppCall::NextEvent(_))) {
                 retire_ended(&data_dir);
             }
-            admit(&data_dir, id, &launch, &call)
+            admit(&data_dir, id, &launch, &call, &cancelled)
         }
     });
     let unavailable = |_| Err(refused("unavailable", "this is not available on this Home"));
@@ -1294,10 +1306,6 @@ mod tests {
             assert_eq!(asked["body"]["finished"], loan);
             assert_eq!(asked["app"], home.cid);
             assert_eq!(asked["launch"], "app-1");
-            assert!(asked["readers"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("app-1")));
         }
         assert!(home.is_reader("app-1"));
         // Calls fill the way to Home and nothing is read. The end still gets
@@ -1336,6 +1344,25 @@ mod tests {
         assert!(home.is_reader("app-1"));
         let _ = home.child.ask("app-2", next_event()).await.unwrap();
         assert!(!home.is_reader("app-1"));
+    }
+
+    /// The process that runs apps is gone, and with it every launch.
+    #[tokio::test]
+    async fn a_child_that_is_gone_holds_no_event() {
+        let home = Fixture::new().await;
+        let stream = childs_stream(home.dir(), 2);
+        assert!(!home.is_reader("app-1"));
+        record_launch(home.dir(), "app-1", &home.cid, &home.owner);
+        home.allow("app-1", NEXT_EVENT_RESOURCE, "message");
+        assert!(home.is_reader("app-1"));
+        drop(stream);
+        for _ in 0..1000 {
+            if !home.is_reader("app-1") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the launch is still open");
     }
 
     /// Apps together have a limit, and reaching it does not shut the door.

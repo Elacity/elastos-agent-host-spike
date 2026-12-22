@@ -1046,9 +1046,9 @@ pub async fn home_launch_resident(
         let status = answer.status();
         let content_type = answer.headers().get("content-type").cloned();
         let bytes = answer.bytes().await?;
+        #[cfg(unix)]
         if status.is_success() {
             let launched: serde_json::Value = serde_json::from_slice(&bytes)?;
-            #[cfg(unix)]
             super::home_door::record_launch(
                 &state.data_dir,
                 launched["id"].as_str().unwrap_or_default(),

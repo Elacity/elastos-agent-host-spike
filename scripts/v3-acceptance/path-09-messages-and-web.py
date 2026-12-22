@@ -526,6 +526,11 @@ class Messenger:
         mark = f"#{self.count} "
         return self.home.settle(self.app, (mark,)).split(mark, 1)[1].removesuffix("Command").strip()
 
+    def answered(self):
+        """Whether the app has answered the last command."""
+        nodes = self.home.ok(f"/api/apps/home/frame?app={self.app}")["nodes"]
+        return any(f"#{self.count} " in span["text"] for node in nodes for span in node.get("spans", ()))
+
     def crash(self):
         """The app ends by a fault of its own, with whatever it holds."""
         self.start("crash")
@@ -533,6 +538,14 @@ class Messenger:
             frame = self.home.ok(f"/api/apps/home/frame?app={self.app}")
             return frame["revision"] == 0 and not frame["nodes"]  # how Home shows an app that is gone
         assert self.home.until(ended), "the app still runs after its fault"
+
+
+def reopened(messenger, cid):
+    """The person opens the app again after it failed. It has to ask again for what it may do."""
+    new = Messenger(messenger.home, cid)
+    assert new.app != messenger.app, "Home opened the failed app again instead of a new one"
+    assert new.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
+    return new
 
 
 def people_home(case, name):
@@ -695,7 +708,8 @@ def messages_to_people(case):
     assert not accepted or launched.status != 200, "an app that opens its own connection started"
     assert "wasi:sockets/tcp@0.2.0" in str(launched), f"refused, but not because of the connection: {launched}"
 
-    sender = Messenger(alice, install(alice, bundle))
+    chat = install(alice, bundle)
+    sender = Messenger(alice, chat)
     program = install(bob, bundle)
     reply = sender.type(f"send|{bob_did}|too early")
     assert reply.startswith("refused|no-capability|"), f"the app sent a message before the owner allowed it: {reply}"
@@ -730,16 +744,44 @@ def messages_to_people(case):
     got = receiver.finish()
     assert got == f"received|{reply[5:]}|{alice_did}|{body}", f"Bob's app did not get Alice's message under her name: {got}"
 
-    # Bob's app fails with this message in its hands. The message is not lost: the app gets it again when Bob opens it.
+    # Both apps fail, Bob's with this message in its hands. Alice's app hears what happened to it when she opens it
+    # again. Nobody says that it is read, because Bob's new app has not got it yet.
+    sent = reply[5:]
     receiver.crash()
-    failed, receiver = receiver, Messenger(bob, program)
-    assert receiver.app != failed.app, "Home opened the failed app again instead of a new one"
-    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
+    sender.crash()
+    receiver, sender = reopened(receiver, program), reopened(sender, chat)
+    assert sender.type("ask|send") == "granted", "the owner allowed sending again, but the app did not get it"
+    reply = sender.type("next")
+    assert reply == f"delivered|{sent}", f"Alice's reopened app was not told that its message arrived: {reply}"
+    reply = sender.type("next")
+    assert reply.startswith("refused|timeout|"), f"Alice's app heard more than there is to say: {reply}"
+    # The message is not lost: Bob's app gets it again.
     again = receiver.type("next")
     assert again == got, f"Bob's app did not get the message back that it held when it failed: {again}"
     receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{sent}", f"Alice's app was not told that Bob's app is finished: {reply}"
+
+    # Two of Bob's apps wait. One of them gets the message, and it stays there while the other one asks again. That an
+    # old call cannot take it away needs calls that overtake each other, which only the program's own tests can force.
+    second = Messenger(bob, install(bob, variant(bundle, "second-chat"), "second-chat"))
+    assert second.type("ask|next_event") == "granted", "the owner allowed reading, but the second app did not get it"
+    second.start("next")
+    one = "only one of you gets this " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{one}")
+    assert reply.startswith("sent|"), f"a message to Bob's two apps was not sent: {reply}"
+    assert bob.until(lambda: receiver.answered() or second.answered()), "neither of Bob's apps got the message"
+    winner, other = (receiver, second) if receiver.answered() else (second, receiver)
+    got = winner.finish()
+    assert got == f"received|{reply[5:]}|{alice_did}|{one}", f"Bob's app got something else: {got}"
+    for _ in range(2):
+        nothing = other.finish()
+        assert nothing.startswith("refused|timeout|"), f"both of Bob's apps got one message: {nothing}"
+        other.start("next")
+    winner.start("next")
     heard = [sender.type("next"), sender.type("next")]
     assert heard == [f"delivered|{reply[5:]}", f"read|{reply[5:]}"], f"Alice's app was not told what became of it: {heard}"
+    second.crash()
 
     # An attachment that the app may read arrives as a reference.
     assert sender.type(f"ask to read|{PHOTO}") == "granted", "the owner allowed the object, but the app did not get it"
@@ -786,7 +828,7 @@ def messages_to_people(case):
     assert reply.startswith("refused|rejected|"), f"a removed person could still send: {reply}"
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
-    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; an attachment the app may read arrives; every name that "
+    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; an attachment the app may read arrives; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
             "large, and an attachment the app may not read")
