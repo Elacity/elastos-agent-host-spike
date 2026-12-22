@@ -10,7 +10,9 @@
 
 use std::path::Path;
 
+use elastos_common::localhost::{canonicalize_resource_uri, PERSON_IDENTITY_URI};
 use elastos_runtime::auth::AuthSessionGrantV1;
+use elastos_runtime::capability::{Action, ResourceId};
 
 use crate::auth::{PrincipalKind, ResolvedPrincipalRoot};
 use crate::collaboration_profile_authority as profile;
@@ -87,71 +89,127 @@ pub(crate) fn or_skip_person<T>(
 /// Whether `resource` is the right to know who the person is, in the
 /// `localhost://` or the older `elastos://` spelling.
 pub(crate) fn is_the_question(resource: &str) -> bool {
-    use elastos_common::localhost::{canonicalize_resource_uri, PERSON_IDENTITY_URI};
     canonicalize_resource_uri(resource) == PERSON_IDENTITY_URI
 }
 
-/// The rights that are only about the person an app runs for. That person
-/// answers for them, and nobody else. A new right belongs to the
-/// administrators until somebody puts it here on purpose.
+/// The rights that are only about the person an app runs for, each with the one
+/// thing an app may ask to do with it. That person answers for them, and nobody
+/// else. A new right belongs to the administrators until somebody puts it here
+/// on purpose.
 /// BUS-2 adds its two, to send and to receive a person's messages.
-const ONLY_ABOUT_THE_PERSON: [&str; 1] = [elastos_common::localhost::PERSON_IDENTITY_URI];
+const ONLY_ABOUT_THE_PERSON: [(&str, Action); 1] = [(PERSON_IDENTITY_URI, Action::Read)];
 
-/// The right on that list that a grant for `asked` would answer. Every way to
-/// write it counts, with a star, a dot or a spare slash too, because a grant
-/// written like that answers it as well.
-pub(crate) fn only_about_the_person(asked: &str) -> Option<&'static str> {
-    use elastos_common::localhost::canonicalize_resource_uri as spelled;
-    use elastos_runtime::capability::ResourceId;
-    let asked = ResourceId::new(spelled(asked));
-    ONLY_ABOUT_THE_PERSON
-        .into_iter()
-        .find(|name| ResourceId::new(spelled(name)).matches(&asked))
+/// Whether a grant for `asked` would answer the right `name`. The same function
+/// that checks a grant decides it, for `asked` as the app wrote it and in its
+/// other scheme, against both schemes of the name. So a star, a dot or a spare
+/// slash hides nothing, wherever it stands.
+fn covers(asked: &str, name: &str) -> bool {
+    let schemes = |uri: &str| {
+        let rest = ["localhost://", "elastos://"]
+            .into_iter()
+            .find_map(|scheme| uri.strip_prefix(scheme))
+            .unwrap_or(uri);
+        [format!("localhost://{rest}"), format!("elastos://{rest}")].map(ResourceId::new)
+    };
+    let asked = schemes(asked);
+    schemes(name)
+        .iter()
+        .any(|name| asked.iter().any(|asked| name.matches(asked)))
 }
 
-/// Why an app cannot ask for this. A right on that list has one name, so that
-/// the person always reads it as what it is. The question is put to them, so
-/// there has to be somebody with an identity.
-pub(crate) fn why_it_cannot_ask(resource: &str, did: Option<&str>) -> Option<&'static str> {
-    use elastos_common::localhost::canonicalize_resource_uri as spelled;
-    let name = only_about_the_person(resource)?;
-    if spelled(resource) != spelled(name) {
-        return Some("a right that is only about the person is asked by its exact name");
+/// The right on that list that a grant for `asked` would answer.
+pub(crate) fn only_about_the_person(asked: &str) -> Option<(&'static str, Action)> {
+    ONLY_ABOUT_THE_PERSON
+        .into_iter()
+        .find(|(name, _)| covers(asked, name))
+}
+
+/// Why an app cannot ask for this. A right on that list has one name and one
+/// action, so that the person always reads it as what it is. The question is
+/// put to them, so there has to be somebody with an identity.
+pub(crate) fn why_it_cannot_ask(
+    resource: &str,
+    action: Action,
+    did: Option<&str>,
+) -> Option<&'static str> {
+    let (name, only) = only_about_the_person(resource)?;
+    if canonicalize_resource_uri(resource) != name || action != only {
+        return Some("a right that is only about the person is asked by its exact name and action");
     }
     did.is_none()
         .then_some("this app runs for nobody with a public identity")
 }
 
-/// The other ways to write "who are you?" that a grant would still answer.
+/// Every other way to write "who are you?" that a grant would still answer:
+/// spare slashes and dots at every place, and a star after every part. The
+/// function that checks a grant says which of them count.
 #[cfg(test)]
-pub(crate) const ODD_SPELLINGS: [&str; 7] = [
-    "localhost://people/self/identity/",
-    "localhost://people//self/identity",
-    "localhost://people/./self/identity",
-    "elastos://people/self/identity/",
-    "localhost://people/self/*",
-    "elastos://people/self/*",
-    "localhost://people/*",
-];
+pub(crate) fn odd_spellings() -> Vec<String> {
+    let parts = ["people", "self", "identity"];
+    let name = |scheme: &str| ResourceId::new(format!("{scheme}{}", parts.join("/")));
+    let mut found = std::collections::BTreeSet::new();
+    for scheme in ["localhost://", "elastos://"] {
+        for kept in 0..=parts.len() {
+            let mut written = parts[..kept].to_vec();
+            if kept < parts.len() {
+                written.push("*");
+            }
+            for spare in ["", ".", "./.", "/"] {
+                for at in 0..=written.len() {
+                    let mut odd = written.clone();
+                    odd.insert(at, spare);
+                    found.insert(format!("{scheme}{}", odd.join("/")));
+                }
+            }
+            found.insert(format!("{scheme}{}", written.join("/")));
+        }
+    }
+    found
+        .into_iter()
+        .filter(|odd| {
+            let asked = ResourceId::new(odd.clone());
+            (name("localhost://").matches(&asked) || name("elastos://").matches(&asked))
+                && name("localhost://").as_str() != odd
+                && name("elastos://").as_str() != odd
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
-    use super::why_it_cannot_ask;
+    use super::{odd_spellings, why_it_cannot_ask, Action};
 
     #[test]
-    fn the_question_has_one_name() {
+    fn the_question_has_one_name_and_one_action() {
         let person = Some("did:key:person");
         for exact in [
             "localhost://people/self/identity",
             "elastos://people/self/identity",
         ] {
-            assert_eq!(why_it_cannot_ask(exact, person), None);
-            assert!(why_it_cannot_ask(exact, None).unwrap().contains("nobody"));
+            assert_eq!(why_it_cannot_ask(exact, Action::Read, person), None);
+            let nobody = why_it_cannot_ask(exact, Action::Read, None).unwrap();
+            assert!(nobody.contains("nobody"), "{nobody}");
+            for other in [Action::Write, Action::Execute, Action::Admin] {
+                let refused = why_it_cannot_ask(exact, other, person).unwrap();
+                assert!(refused.contains("exact name and action"), "{other}");
+            }
         }
-        for other in super::ODD_SPELLINGS {
+        let odd = odd_spellings();
+        for named in [
+            "elastos://*",
+            "elastos:///*",
+            "elastos://./*",
+            "elastos:///people/self/identity",
+            "elastos://./people/*",
+            "localhost://people/self/identity/",
+        ] {
+            assert!(odd.iter().any(|it| it == named), "{named} is not covered");
+        }
+        for odd in odd {
             for did in [person, None] {
-                let refused = why_it_cannot_ask(other, did).unwrap();
-                assert!(refused.contains("exact name"), "{other}: {refused}");
+                let refused = why_it_cannot_ask(&odd, Action::Read, did)
+                    .unwrap_or_else(|| panic!("{odd} is let through"));
+                assert!(refused.contains("exact name"), "{odd}: {refused}");
             }
         }
         for unrelated in [
@@ -160,7 +218,8 @@ mod tests {
             "elastos://content/*",
             "localhost://Users/self/Documents/*",
         ] {
-            assert_eq!(why_it_cannot_ask(unrelated, None), None, "{unrelated}");
+            let free = why_it_cannot_ask(unrelated, Action::Read, None);
+            assert_eq!(free, None, "{unrelated}");
         }
     }
 }

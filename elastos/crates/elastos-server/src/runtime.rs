@@ -2637,7 +2637,8 @@ struct RunningIdentity {
     /// The public identity of whoever it runs for: a person's from their
     /// session, an agent's from its admission.
     principal_did: Option<String>,
-    /// Who signed it, when it was started by its CID.
+    /// The key that signed it. An app of Home's own release has none of its
+    /// own, and neither has an unsigned one in dev mode.
     publisher_did: Option<String>,
 }
 
@@ -5532,10 +5533,13 @@ impl Runtime {
                     .await?;
             }
         }
-        let identity = match principal_id {
+        let mut identity = match principal_id {
             Some(principal) => LaunchIdentity::from(principal),
             None => LaunchIdentity::from(None),
         };
+        if let Signer::Key { did } = &signer {
+            identity.running.publisher_did = Some(did.clone());
+        }
         self.start_loaded(
             provider,
             &mut handle,
@@ -9943,6 +9947,49 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(dir.join("app.component.wasm"), &component).unwrap();
         component
+    }
+
+    /// Two publishers may give their apps one name. Started from a folder,
+    /// each still says who signed it, as one started by its CID does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_signed_folders_with_one_name_ask_as_two_publishers() -> anyhow::Result<()> {
+        use crate::bundle_start_tests::{v2_manifest, v2_present_text_component};
+        let (runtime, home) = component_runtime().await;
+        let keys = [93, 94].map(crate::bundle_admission::tests::key);
+        let trusted = keys
+            .each_ref()
+            .map(|key| hex::encode(key.verifying_key().to_bytes()));
+        runtime
+            .configure_capsule_admission(home.path(), &trusted, false)
+            .await?;
+        let component = v2_present_text_component();
+        for (at, key) in keys.iter().enumerate() {
+            let folder = home.path().join(format!("folder-{at}"));
+            std::fs::create_dir_all(&folder)?;
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(&v2_manifest("notes", serde_json::json!([])))?;
+            elastos_runtime::signature::sign_capsule(
+                key,
+                &mut manifest,
+                &hash_content(&component),
+            )?;
+            std::fs::write(folder.join("capsule.json"), serde_json::to_vec(&manifest)?)?;
+            std::fs::write(folder.join(&manifest.entrypoint), &component)?;
+            crate::setup::write_install_cid(home.path(), &folder, &folder)?;
+            let person = crate::resource_bridge::BridgePrincipal::for_test("person:local:notes");
+            let (handle, _) = runtime
+                .start_local_with_signer(&folder, Vec::new(), Some(person), None, None)
+                .await?;
+            let asking = runtime.asking_app(&handle.id.0).await;
+            assert_eq!(asking.app, "notes");
+            assert_eq!(
+                asking.publisher_did,
+                crate::crypto::encode_signing_key_did(key)
+            );
+            runtime.stop_capsule_by_id(&handle.id.0).await?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

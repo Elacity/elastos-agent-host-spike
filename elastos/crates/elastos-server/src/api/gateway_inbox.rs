@@ -2179,8 +2179,8 @@ mod tests {
             assert!(body.starts_with(&who), "{body}");
         }
         // No other way to write it reaches an administrator.
-        for odd in crate::principal_did::ODD_SPELLINGS {
-            let mut wide = ask(odd, "read");
+        for odd in crate::principal_did::odd_spellings() {
+            let mut wide = ask(&odd, "read");
             wide.principal_did = Some("did:key:alice".into());
             assert!(!may_answer(&wide, Some("did:key:bob"), true), "{odd}");
         }
