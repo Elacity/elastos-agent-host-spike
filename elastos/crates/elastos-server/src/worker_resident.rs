@@ -1,7 +1,7 @@
 //! The owner of an admitted channel orders Stop, guest events and reap.
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::{
-    app::{is_app_frame, next_frame, Assembly, MAX_CALLS},
+    app::{is_app_frame, next_frame, unpack, Assembly, FromWorker, MAX_CALLS},
     body_length, Event, Loaded, MadeFor, Outcome, MAX_CHUNK_BYTES,
 };
 use elastos_common::CapsuleManifest;
@@ -170,11 +170,21 @@ impl Pump {
     }
 
     /// One frame from the worker. An error ends that process. Once the app is
-    /// ending, what it had already sent is read and starts nothing.
+    /// ending, what it had already sent is read and starts nothing, except the
+    /// app's own reason for its end. An Ask is never answered then.
     fn receive(&mut self, body: &[u8], ending: bool) -> Result<()> {
-        let Some(message) = self.inbox.push(body)?.filter(|_| !ending) else {
+        let Some(message) = self.inbox.push(body)? else {
             return Ok(());
         };
+        if ending {
+            if matches!(
+                unpack::<FromWorker<serde_json::Value>>(message.clone()),
+                Ok((FromWorker::EndedSaying { .. }, _))
+            ) {
+                self.bus.receive(message)?;
+            }
+            return Ok(());
+        }
         if let Some(job) = self.bus.receive(message)? {
             // Answers the worker has not read count as open calls, so it can
             // never pile them up here. Beside its own calls there may be one
@@ -368,7 +378,7 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
     while !eof || status.is_none() {
         let exited = status.is_some();
         let terminal = ended.is_some() || exited || eof;
-        let live = !terminal && !controlled;
+        let live = !terminal && !controlled && !lost_input;
         if live && stop_at.is_none() && reads >= 64 {
             reads = 0;
             stop_at = match request.stop.try_recv() {
@@ -448,9 +458,11 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
             Next::Pipe(Ok(Step::Flushed)) => pump.as_mut().expect("app calls").flushed(),
             Next::Pipe(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {
                 // The worker may have finished first. Drain its own outcome.
+                // The pump stays, so a later EndedSaying is kept and a cut-off
+                // frame is still refused by Ended.
                 let end = Instant::now() + 2 * SECOND;
                 deadline = Some(bound.unwrap_or(end).min(end));
-                if let Some(mut pump) = pump.take() {
+                if let Some(pump) = pump.as_mut() {
                     drop(pump.close());
                 }
                 ensure!(!lost_input, "worker pipe closed");

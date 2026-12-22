@@ -172,6 +172,12 @@ class CallersTest(unittest.TestCase):
         self.caught("dead-module: blocks")
         self.write(SERVER + "src/main.rs", plain.replace("static", "#[global_allocator]\nstatic") + main)
         self.assertEqual(self.check()[0], 0, self.check()[1])
+        held = plain.replace("static", "#[cfg_attr(unix, global_allocator)]\nstatic")
+        self.write(SERVER + "src/main.rs", held + main)
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        only_tests = plain.replace("static", "#[cfg_attr(test, global_allocator)]\nstatic")
+        self.write(SERVER + "src/main.rs", only_tests + main)
+        self.caught("dead-module: blocks")
 
     def test_a_crate_nobody_links_is_caught(self):
         self.write("elastos/crates/lib-b/Cargo.toml", '[package]\nname = "lib-b"\n')

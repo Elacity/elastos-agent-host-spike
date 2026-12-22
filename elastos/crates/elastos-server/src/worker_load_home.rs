@@ -405,15 +405,20 @@ pub(super) async fn spawn(
         rights: Vec::new(),
         engine_rights: Vec::new(),
     };
-    let confined =
-        ProviderBridge::spawn_path_allow(WORKER, &authority, executable, home, Default::default())
-            .await
-            .map_err(|why| match why {
-                // Missing or not the signed bytes. One that merely died says
-                // so itself, and another press may help.
-                BridgeError::Refused(why) => anyhow::anyhow!("app_worker_unavailable: {why}"),
-                why => why.into(),
-            })?;
+    let confined = ProviderBridge::spawn_path_allow(
+        "elastos-component-worker",
+        &authority,
+        executable,
+        home,
+        Default::default(),
+    )
+    .await
+    .map_err(|why| match why {
+        // Missing or not the signed bytes. One that merely died says
+        // so itself, and another press may help.
+        BridgeError::Refused(why) => anyhow::anyhow!("app_worker_unavailable: {why}"),
+        why => why.into(),
+    })?;
     let exit = confined.bridge().clone_exit_watch().await;
     let supervised = resident.is_some();
     if exit.is_none() {

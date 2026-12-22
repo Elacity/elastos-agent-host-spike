@@ -1,11 +1,15 @@
 //! Home's side of the pipe, against a worker that reads too little.
 use super::*;
 use elastos_common::worker_load::app::{pack, Ask, FromWorker};
-use elastos_common::worker_load::read_frame;
+use elastos_common::worker_load::{read_frame, Event, Loaded, MadeFor, Outcome};
 use elastos_compute::providers::bus2_ui::Block;
-use elastos_compute::providers::{ComponentProvider, WorkerStart};
-use elastos_compute::{CapsuleHandle, ComputeProvider};
+use elastos_compute::providers::{ComponentProvider, DriverCause, WorkerJob, WorkerStart};
+use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{duplex, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::sync::watch;
 
 /// An answer of many frames.
 const LARGE: usize = 1 << 20;
@@ -206,4 +210,302 @@ async fn unread_answers_count_as_open_calls() {
         pump.next().await.unwrap();
     }
     assert!(accepted >= MAX_CALLS, "{accepted}");
+}
+
+/// A Home whose app worker is this test's pipe.
+struct Driven {
+    provider: ComponentProvider,
+    app: CapsuleHandle,
+    peer: tokio::io::Join<DuplexStream, DuplexStream>,
+    exit: watch::Sender<Option<i32>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// Stdin that can turn into a broken pipe while stdout still reads.
+struct MaybeClosed<T> {
+    inner: T,
+    closed: Arc<AtomicBool>,
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for MaybeClosed<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn driven() -> Driven {
+    let (home_read, worker_write) = duplex(64 * 1024);
+    let (worker_read, home_write) = duplex(64 * 1024);
+    let closed = Arc::new(AtomicBool::new(false));
+    let io = tokio::io::join(
+        home_read,
+        MaybeClosed {
+            inner: home_write,
+            closed: closed.clone(),
+        },
+    );
+    let peer = tokio::io::join(worker_read, worker_write);
+    let (exit, exit_rx) = watch::channel(None);
+    let io = Arc::new(Mutex::new(Some(io)));
+    let exit_rx = Arc::new(Mutex::new(Some(exit_rx)));
+    let provider = ComponentProvider::in_workers(Arc::new({
+        let io = io.clone();
+        let exit_rx = exit_rx.clone();
+        move |_| {
+            let io = io.clone();
+            let exit_rx = exit_rx.clone();
+            Box::pin(async move {
+                let start: WorkerStart = Box::new(move |job: WorkerJob| {
+                    Box::pin(async move {
+                        let mut io = io.lock().unwrap().take().expect("one worker");
+                        let mut exit = exit_rx.lock().unwrap().take().expect("one exit");
+                        let digest: [u8; 32] = Sha256::digest(&job.bytes).into();
+                        let loaded = Loaded {
+                            activation: "driven".into(),
+                            generation: 1,
+                            total: job.bytes.len() as u64,
+                            digest,
+                        };
+                        let request = Resident {
+                            manifest: job.manifest,
+                            ready: job.ready,
+                            stop: job.stop,
+                            mode: TestStop::Cooperate,
+                            order: job.order,
+                            bus: Some(job.bus),
+                            made: Some((
+                                MadeFor {
+                                    app: hex::encode(digest),
+                                    engine: "test".into(),
+                                },
+                                digest,
+                            )),
+                            start_by: None,
+                            run_sent: None,
+                        };
+                        drive(&mut io, |_| {}, &mut exit, loaded, request)
+                            .await
+                            .map_err(|err| DriverCause::Failed(format!("{err:#}")))
+                    })
+                });
+                Ok(start)
+            })
+        }
+    }));
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("ending")).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let app = provider
+        .load_admitted(b"app".to_vec(), manifest)
+        .await
+        .unwrap();
+    provider
+        .set_bridge_principal(&app.id, Some("person".into()))
+        .await;
+    provider.set_activation_order(&app.id, Arc::default()).await;
+    Driven {
+        provider,
+        app,
+        peer,
+        exit,
+        closed,
+    }
+}
+
+async fn read_body(peer: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    let size = peer.read_u32().await.unwrap();
+    let mut body = vec![0; size as usize];
+    peer.read_exact(&mut body).await.unwrap();
+    body
+}
+
+/// Home's Run and Start, then GuestReady. The returned receipt writes Ended.
+async fn ready(peer: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Loaded {
+    let run: serde_json::Value = serde_json::from_slice(&read_body(peer).await).unwrap();
+    let loaded = Loaded {
+        activation: run["activation"].as_str().unwrap().into(),
+        generation: run["generation"].as_u64().unwrap(),
+        total: run["total"].as_u64().unwrap(),
+        digest: {
+            let mut digest = [0; 32];
+            hex::decode_to_slice(run["digest"].as_str().unwrap(), &mut digest).unwrap();
+            digest
+        },
+    };
+    let mut inbox = Assembly::default();
+    loop {
+        let body = read_body(peer).await;
+        if inbox.push(&body).unwrap().is_some() {
+            break;
+        }
+    }
+    let mut bytes = Vec::new();
+    loaded
+        .write_event(&mut bytes, 2, Event::GuestReady)
+        .unwrap();
+    peer.write_all(&bytes).await.unwrap();
+    loaded
+}
+
+async fn write_app(peer: &mut (impl AsyncWrite + Unpin), message: &[u8]) {
+    let mut frames = Vec::new();
+    append_frames(&mut frames, message);
+    peer.write_all(&frames).await.unwrap();
+}
+
+fn ending_reason() -> Vec<u8> {
+    pack(
+        &FromWorker::<Block>::EndedSaying {
+            why: "fuel ran out".into(),
+        },
+        &[],
+    )
+    .unwrap()
+}
+
+fn ask_line(id: u64) -> Vec<u8> {
+    pack(
+        &FromWorker::<Block>::Ask {
+            id,
+            ask: Ask::Request {
+                resource: String::new(),
+                actions: vec![],
+                reason: String::new(),
+            },
+        },
+        &[],
+    )
+    .unwrap()
+}
+
+/// The exit word arrives while the last lines are still in the pipe. The
+/// person still reads the app's own reason, and an Ask in that drain is not
+/// answered.
+#[tokio::test(start_paused = true)]
+async fn exit_before_the_reason_keeps_the_apps_own_words() {
+    let Driven {
+        provider,
+        app,
+        mut peer,
+        exit,
+        ..
+    } = driven().await;
+    let start = provider.start_resident(&app);
+    tokio::pin!(start);
+    let loaded = tokio::select! {
+        _ = &mut start => panic!("ready before GuestReady"),
+        loaded = ready(&mut peer) => loaded,
+    };
+    let mut resident = start.await.unwrap();
+    exit.send_replace(Some(0));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for id in 1..=MAX_CALLS as u64 + 3 {
+        write_app(&mut peer, &ask_line(id)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut probe = [0u8; 1];
+    let answered = tokio::time::timeout(Duration::from_millis(20), peer.read(&mut probe)).await;
+    assert!(
+        answered.is_err(),
+        "an Ask was answered while the app was ending"
+    );
+    write_app(&mut peer, &ending_reason()).await;
+    let mut bytes = Vec::new();
+    loaded
+        .write_event(&mut bytes, 3, Event::Ended(Outcome::Trapped))
+        .unwrap();
+    peer.write_all(&bytes).await.unwrap();
+    peer.shutdown().await.unwrap();
+    let ending = resident.ended().await.to_string();
+    assert!(ending.contains("the app ended: fuel ran out"), "{ending}");
+}
+
+/// A write that finds the worker already gone still reads the reason that
+/// follows, and a cut-off message is still refused by Ended.
+#[tokio::test(start_paused = true)]
+async fn a_broken_pipe_keeps_the_reason_and_the_partial_frame_check() {
+    let Driven {
+        provider,
+        app,
+        mut peer,
+        exit,
+        closed,
+    } = driven().await;
+    let start = provider.start_resident(&app);
+    tokio::pin!(start);
+    let loaded = tokio::select! {
+        _ = &mut start => panic!("ready before GuestReady"),
+        loaded = ready(&mut peer) => loaded,
+    };
+    let mut resident = start.await.unwrap();
+    closed.store(true, Ordering::SeqCst);
+    write_app(&mut peer, &ask_line(1)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    write_app(&mut peer, &ending_reason()).await;
+    let mut bytes = Vec::new();
+    loaded
+        .write_event(&mut bytes, 3, Event::Ended(Outcome::Trapped))
+        .unwrap();
+    peer.write_all(&bytes).await.unwrap();
+    peer.shutdown().await.unwrap();
+    exit.send_replace(Some(0));
+    let ending = resident.ended().await.to_string();
+    assert!(ending.contains("the app ended: fuel ran out"), "{ending}");
+
+    let Driven {
+        provider,
+        app,
+        mut peer,
+        exit,
+        closed,
+    } = driven().await;
+    let start = provider.start_resident(&app);
+    tokio::pin!(start);
+    let loaded = tokio::select! {
+        _ = &mut start => panic!("ready before GuestReady"),
+        loaded = ready(&mut peer) => loaded,
+    };
+    let mut resident = start.await.unwrap();
+    closed.store(true, Ordering::SeqCst);
+    write_app(&mut peer, &ask_line(1)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut cut = Vec::new();
+    let partial = [0u8, b'{', b'"'];
+    cut.extend((partial.len() as u32).to_be_bytes());
+    cut.extend(partial);
+    peer.write_all(&cut).await.unwrap();
+    let mut bytes = Vec::new();
+    loaded
+        .write_event(&mut bytes, 3, Event::Ended(Outcome::Trapped))
+        .unwrap();
+    peer.write_all(&bytes).await.unwrap();
+    peer.shutdown().await.unwrap();
+    exit.send_replace(Some(0));
+    let ending = resident.ended().await.to_string();
+    assert!(ending.contains("app message cut off by Ended"), "{ending}");
 }

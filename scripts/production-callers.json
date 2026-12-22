@@ -40,7 +40,10 @@
   {
    "check": "CORE-3",
    "binary": "elastos-component-worker",
-   "started_by": null
+   "started_by": {
+    "file": "elastos/crates/elastos-server/src/worker_load_home.rs",
+    "fn": "spawn"
+   }
   },
   {
    "check": "CORE-1",
