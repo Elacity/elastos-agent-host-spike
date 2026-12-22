@@ -843,6 +843,81 @@ fn assert_floor_refusal(home: &Home) {
     }
 }
 
+/// A list of agents that was taken away does not count as no agents: neither
+/// when a Recovery Kit is made nor when the owner's root key or id changes, in
+/// a build with agents and in one without.
+#[test]
+fn a_missing_agent_file_is_not_no_agents_for_a_root_key() {
+    let changes = |home: &Home| {
+        // Each lets go of the list before the next one asks.
+        let hold = |next: &str, key: bool| {
+            hold_agent_writer_for_root_change(home.path(), OWNER_ID, next, || Ok(key)).map(drop)
+        };
+        [
+            ("a new root key", hold(OWNER_ID, true)),
+            ("another owner", hold("person:local:somebody-else", false)),
+            (
+                "a Recovery Kit",
+                hold_unarchived(home.path(), OWNER_ID).map(drop),
+            ),
+            (
+                "a build without agents",
+                plain_owner_names(home.path()).map(|names| assert_eq!(names, None)),
+            ),
+        ]
+    };
+    // A Home that never had one has no agents.
+    let home = Home::new();
+    for (what, allowed) in changes(&home) {
+        assert!(allowed.is_ok(), "{what}: {allowed:?}");
+    }
+    turn_on(&home);
+    create_one(&home, "request-missing");
+    let kept = home.agent_bytes();
+    std::fs::remove_file(home.agent_file()).unwrap();
+    for (what, refused) in changes(&home) {
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            format!("agents are unavailable: {AGENT_FILE_FLOOR_MISMATCH}"),
+            "{what}"
+        );
+        assert!(!home.agent_file().exists(), "{what} wrote a list");
+    }
+    // With the right list back, the agent itself is what refuses.
+    std::fs::write(home.agent_file(), &kept).unwrap();
+    set_mode(&home.agent_file(), 0o600);
+    let refused = hold_unarchived(home.path(), OWNER_ID)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(refused.to_string(), agents_use_a_key_not_in_a_kit(1));
+}
+
+/// A first Recovery Kit does not ask for the list of agents, because a person
+/// without storage protection has none: an agent is refused without it
+/// (`OWNER_UNPROTECTED`), and the sign-in file only ever replaces it.
+#[test]
+fn storage_protection_is_replaced_and_never_taken_away() {
+    let auth = include_str!("../auth.rs");
+    let end = auth
+        .find("fn clear_test_principal_root_protections")
+        .expect("the tests' own way to take it away");
+    let product = &auth[..end];
+    let list = "state.principal_root_protections";
+    let count = |change: &str| product.matches(&format!("{list}{change}")).count();
+    assert_eq!(count(".retain("), 2, "each makes room for the new one");
+    assert_eq!(count(".push("), 2);
+    for taken in [
+        ".clear(",
+        ".remove(",
+        ".drain(",
+        ".pop(",
+        ".truncate(",
+        " = ",
+    ] {
+        assert_eq!(count(taken), 0, "{taken}");
+    }
+}
+
 #[test]
 fn wire_u14_refuses_unsigned_advances_and_altered_pending_writes() {
     let home = Home::new();

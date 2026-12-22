@@ -2335,6 +2335,9 @@ fn full_recovery_bundle_establish_kit(
         "label": input.label,
         "download_password": input.download_password,
     });
+    // A person without storage protection has no agent to ask about: an agent is
+    // made only under its owner's protection, which is replaced and never taken
+    // away.
     let _agent_writer = if crate::auth::load_principal_root_protection(
         &state.data_dir,
         &principal.principal_id,

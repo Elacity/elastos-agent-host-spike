@@ -23,6 +23,7 @@ from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, one_line, 
 
 AGENTS, SUBMIT = "/api/apps/system/agents", "elastos://inspect/submit_agent_plan"
 PERSON = "localhost://people/self/identity"
+NOT_OFFERED = "not-offered"
 SHARED = "everyones-app"  # the app that is in this Home's release, so that every person here can open it
 RECORDS = "ElastOS/System/Auth/agent-records.json"
 OFF = "agents are not turned on for this Home"
@@ -37,7 +38,7 @@ fn who() -> String {
     let me = elastos::bus::identity::context();
     let none = || "none".to_string();
     format!("principal={} identity={} device={} end", me.principal.unwrap_or_else(none),
-        me.principal_did.unwrap_or_else(none), me.device.unwrap_or_else(none))
+        IDENTITY, me.device.unwrap_or_else(none))
 }
 async fn show(when: &str) -> Result<(), BusError> {
     elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(format!("{when} {}", who()))])]).await
@@ -141,7 +142,10 @@ def build(home, name, agent):
     """The program above, built with the installed `elastos`: its bundle folder."""
     home.run("capsule", "init", name)
     project = home.folder / name
-    code = PROGRAM.replace("SUBMIT", SUBMIT).replace("PERSON", PERSON).replace("AGENT", str(agent).lower())
+    # KIT-1 brings the interface's field for the identity. Without it the program can only say that it is not there.
+    offered = "principal-did" in (project / "wit/elastos-bus-v2.wit").read_text()
+    code = PROGRAM.replace("IDENTITY", "me.principal_did.unwrap_or_else(none)" if offered else f'"{NOT_OFFERED}"')
+    code = code.replace("SUBMIT", SUBMIT).replace("PERSON", PERSON).replace("AGENT", str(agent).lower())
     (project / "src/lib.rs").write_text(code)
     if agent:
         edit_manifest(project, agent={"kind": "agent"}, asks=[
@@ -430,6 +434,10 @@ def agent_half(home, computer, person, none_yet, look):
     look("an agent's program learns the agent's identity", told["identity"], did)
     look("an agent's program learns this computer's identity", told["device"], computer)
 
+    def written():
+        return home.app(f"{AGENTS}/document", {"agent_id": agent, "path": "Documents/who.txt"})
+    assert written().status == 409, f"the agent's file is there before the owner's yes: {written()}"
+
     # Someone with the disk changes the signature. The owner cannot approve the plan until the right one is back.
     def approve():
         inbox = home.open_app("inbox")
@@ -451,6 +459,8 @@ def agent_half(home, computer, person, none_yet, look):
     assert answer.status == 200, f"the owner cannot approve the plan that the agent signed: {answer}"
     ended = json.loads(kept.read_text())
     look("the plan that the agent signed runs once the owner approves it", ended["status"], "completed")
+    answer = written()
+    look("the agent's file is there, with what the plan said", answer.status == 200 and answer.json["content"] == said, True)
 
     # Someone puts an older list of agents back, or takes it away: Home refuses until the right one returns.
     newest = records.read_bytes()
@@ -469,19 +479,22 @@ def agent_half(home, computer, person, none_yet, look):
 
     answer = home.app(f"{AGENTS}/retire", {"agent_id": agent})
     assert answer.status == 200, f"the owner cannot retire the agent: {answer}"
-    begun = home.send("/api/auth/passkey-step-up/begin", {
-        "schema": "elastos.auth.passkey-step-up.begin.request/v1", "app_token": home.open_app("system"),
-        "operation": "agent.start", "request": {"agent_id": agent}})
-    answer = begun if begun.status != 200 else start_agent(home, agent)
-    assert answer.status != 200, "a retired agent starts"
+    answer = start_agent(home, agent)
+    assert answer.status == 409 and answer.text == "the caller owns no agent with that id", \
+        f"a retired agent's start: {answer}"
 
 
 with Case("ID-1") as case:
     with case.check("ID-1") as proven:
-        wrong, home = [], case.home()
+        wrong, later, home = [], [], case.home()
 
         def look(what, seen, want):
-            """Note every link before judging, so that one run shows all that is missing."""
+            """Note every link before judging, so that one run shows all that is missing. Only an identity that the
+            interface cannot give yet is put off; everything else is compared now."""
+            if all(field == NOT_OFFERED for field in (seen if isinstance(seen, tuple) else (seen,))):
+                print(f"LOOK LATER {what}: the app interface has no field for it", file=sys.stderr, flush=True)
+                later.append(what)
+                return
             print(f"LOOK {'ok  ' if seen == want else 'NOT '} {what}: {seen} (expected {want})",
                   file=sys.stderr, flush=True)
             if seen != want:
@@ -491,10 +504,9 @@ with Case("ID-1") as case:
         computer, person, none_yet = person_half(case, home, done, build(home, "person-probe", False), look)
         assert not wrong, f"a person's identity: {'; '.join(what for what, _ in wrong)}"
         agent_half(home, computer, person, none_yet, look)
-        swapped = [what for what, seen in wrong if re.fullmatch(DID, str(seen))]
-        assert not swapped, f"Home gives another identity in its place: {'; '.join(swapped)}"
-        if wrong:
-            raise NotConnected("; ".join(what for what, _ in wrong) + ": not yet")
+        assert not wrong, f"an agent's identity: {'; '.join(what for what, _ in wrong)}"
+        if later:
+            raise NotConnected("; ".join(later) + ": not yet")
         proven("a person and an agent each have an identity of their own, apart from the computer's: an app learns the "
                "person's only while they allow it, it is the same on another Home, the agent signs its plan with its "
                "own, a plan with another signature is not approved, and an older or missing agent record and a "

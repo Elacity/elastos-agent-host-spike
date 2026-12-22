@@ -3000,7 +3000,7 @@ async fn checks_before_plan_admit(
         ));
     }
 
-    let token = match CapabilityToken::from_base64(token_b64) {
+    let token = match crate::app_grant_id::grant_behind(token_b64) {
         Ok(token) => token,
         Err(_) => {
             return Err(finish_component_invoke(
@@ -4908,7 +4908,7 @@ async fn handle_request_with_launch(
 fn encode_bridge_capability_token(
     token: &elastos_runtime::capability::token::CapabilityToken,
 ) -> String {
-    token.to_base64().unwrap_or_default()
+    crate::app_grant_id::id_for_app(token).unwrap_or_default()
 }
 
 /// The guest's grant line. A once grant carries `max_uses`. An expiring
@@ -4923,7 +4923,7 @@ fn capability_token_response(token_b64: &str) -> serde_json::Value {
         "token".into(),
         serde_json::Value::String(token_b64.to_string()),
     );
-    if let Ok(token) = elastos_runtime::capability::token::CapabilityToken::from_base64(token_b64) {
+    if let Ok(token) = crate::app_grant_id::grant_behind(token_b64) {
         if let Some(uses) = token.constraints().max_uses() {
             response.insert("max_uses".into(), serde_json::json!(uses));
         }
@@ -8325,6 +8325,109 @@ pub(crate) mod tests {
         encode_bridge_capability_token(&token)
     }
 
+    const SOMEBODY: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    /// What an app can find in an answer: every text in it, as it stands and
+    /// decoded, as often as it still decodes.
+    fn assert_nobody_is_named(answer: &serde_json::Value) {
+        use base64::engine::general_purpose::{
+            STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+        };
+        use base64::Engine as _;
+        let mut found = vec![answer.to_string().into_bytes()];
+        let mut texts = vec![answer];
+        while let Some(value) = texts.pop() {
+            match value {
+                serde_json::Value::String(text) => found.push(text.clone().into_bytes()),
+                serde_json::Value::Array(all) => {
+                    let bytes = all
+                        .iter()
+                        .map(|it| it.as_u64().and_then(|it| it.try_into().ok()));
+                    found.extend(bytes.collect::<Option<Vec<u8>>>());
+                    texts.extend(all);
+                }
+                serde_json::Value::Object(all) => texts.extend(all.values()),
+                _ => {}
+            }
+        }
+        while let Some(bytes) = found.pop() {
+            for part in [SOMEBODY, &SOMEBODY["did:key:".len()..]] {
+                assert!(
+                    !bytes.windows(part.len()).any(|at| at == part.as_bytes()),
+                    "the app reads who the person is: {answer}"
+                );
+            }
+            if bytes.len() > 8 {
+                for way in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+                    found.extend(way.decode(&bytes).ok());
+                }
+                found.extend(hex::decode(&bytes).ok());
+            }
+        }
+    }
+
+    /// The person allows a document, and nothing else. The app gets an id for
+    /// that, reads with it, and finds the person's identity in nothing it got.
+    #[tokio::test]
+    async fn an_app_with_another_right_does_not_learn_who_the_person_is() {
+        let provider = Arc::new(CapturingProvider::default());
+        let mut ctx = bridge_context();
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
+        ctx.manifest_capabilities = any_action(vec![uri.to_string()]);
+        ctx.principal_did = Some(SOMEBODY.into());
+        let (store, manager) = (ctx.pending_store.clone(), ctx.capability_manager.clone());
+        let ask = serde_json::json!({
+            "id": 1,
+            "request": {"type": "request_capability", "resource": uri, "action": "read"},
+        });
+        let asking = {
+            let ctx = Some(ctx.clone());
+            tokio::spawn(async move { handle_request(&ask.to_string(), &ctx).await })
+        };
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(request) = store.list_pending().await.into_iter().next() {
+                    break request;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the app asks");
+        // The Runtime's own record stays bound to the person.
+        assert_eq!(request.principal_did.as_deref(), Some(SOMEBODY));
+        let grant = manager.grant_for_principal_did(
+            request.session_id.as_str(),
+            request.principal_did.clone(),
+            request.resource.clone(),
+            request.action,
+            TokenConstraints::default(),
+            None,
+        );
+        let session = elastos_runtime::capability::GrantDuration::Session;
+        store
+            .grant_request(request.id.as_str(), grant.clone(), session)
+            .await
+            .unwrap();
+        let answer = asking.await.unwrap().unwrap();
+        assert_eq!(answer["response"]["type"], "capability_token", "{answer}");
+        assert_nobody_is_named(&answer);
+        let id = answer["response"]["token"].as_str().unwrap();
+        assert_eq!(id, encode_bridge_capability_token(&grant));
+        let read = serde_json::json!({
+            "id": 2,
+            "request": {"type": "resource_invoke", "uri": uri, "operation": "read",
+                "body": {"path": uri}, "token": id},
+        });
+        let read = handle_request(&read.to_string(), &Some(ctx)).await.unwrap();
+        assert_eq!(read["response"]["result"]["status"], "ok", "{read}");
+        assert_nobody_is_named(&read);
+        assert_eq!(provider.requests().await.len(), 1);
+    }
+
     /// A one-time grant made for Alice's app. The same app cannot use it for
     /// Bob, an agent, or nobody, and trying does not use it up.
     #[tokio::test]
@@ -9256,8 +9359,7 @@ pub(crate) mod tests {
         let encoded = encode_bridge_capability_token(&token);
         assert!(!encoded.starts_with('{'));
 
-        let decoded =
-            CapabilityToken::from_base64(&encoded).expect("bridge token should decode as base64");
+        let decoded = crate::app_grant_id::grant_behind(&encoded).expect("the app's id opens here");
         assert_eq!(token.id(), decoded.id());
         assert_eq!(token.capsule(), decoded.capsule());
         assert_eq!(token.action(), decoded.action());
@@ -10416,6 +10518,7 @@ pub(crate) mod tests {
         let mut ctx = Some(bridge_context());
         let bridge = ctx.as_mut().unwrap();
         bridge.principal_id = Some(principal.into());
+        bridge.principal_did = Some(SOMEBODY.into());
         bridge.data_dir = Some(child.path().into());
         bridge.manifest_capabilities = any_action(vec![alias.into()]);
 
@@ -10442,11 +10545,13 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(grant["response"]["type"], "capability_token", "{grant}");
+            assert_nobody_is_named(&grant);
             let token = grant["response"]["token"].as_str().unwrap().to_string();
             let read = handle_request(&journal_checked_read_line(2, resource, token), &ctx)
                 .await
                 .unwrap();
             assert_eq!(read["response"]["result"]["status"], "ok", "{read}");
+            assert_nobody_is_named(&read);
             assert_eq!(
                 read["response"]["result"]["data"]["content"],
                 read_content_value(plaintext, true)
@@ -12985,7 +13090,7 @@ pub(crate) mod tests {
             ));
             ctx.capability_manager
                 .validate(
-                    &CapabilityToken::from_base64(&token).unwrap(),
+                    &crate::app_grant_id::grant_behind(&token).unwrap(),
                     &ctx.capsule_id,
                     action,
                     &ResourceId::new(root),

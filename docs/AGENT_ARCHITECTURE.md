@@ -378,7 +378,9 @@ These limits are part of the property:
 - Storing a replaced protection does not re-wrap. A replaced owner data key
   makes existing agent data unopenable on this Home. The row covers an active
   agent and a retired agent.
-- A replaced, rolled-back or deleted agent file is not detected on load yet.
+- A replaced, rolled-back or deleted agent file is refused on load, and before
+  a Recovery Kit is made or the owner's root key changes. If the sign-in file
+  is put back from the same older moment too, Home does not notice.
 - An agent-file write raises the sequence by one. The audit hash is that
   write, with the confirmation mark clear. The same sequence is written
   again once the row has landed, with the mark set. The sequence does not
@@ -454,11 +456,10 @@ test capsule on a disposable Home, and it is not the installed architecture.
 Crash containment is not security isolation. The confined worker is the target.
 
 For this prototype, an agent runs inside Home's main program. The guest runs in
-the Wasm sandbox the Runtime already uses for a component capsule. A default
-build leaves this off: Home does not open the agent listener, does not create
-an attach secret, and does not write the agent coordinates file. A build with
-the prototype feature still leaves the listener down until the owner allows
-agents on this Home. Allow starts that listener on loopback, on the Home data
+the Wasm sandbox the Runtime already uses for a component capsule. Agents are in
+the default build and off in every Home: until its owner allows them there, with
+the passkey, Home does not open the agent listener, does not create an attach
+secret, and does not write the agent coordinates file. Allow starts that listener on loopback, on the Home data
 folder, without a second Home start. Off stops it. It serves only a stored agent.
 
 A15-R needs the owner to approve the exact plan an agent proposes, and the Runtime — not the agent — to decide which plan it is. The first clause rests on the plan card: the owner approves or denies that card, and the approval is bound to the agent, the running instance, and the exact step. The second clause rests on the Runtime choosing the stored plan by its request id and refusing a plan the agent names for itself.
