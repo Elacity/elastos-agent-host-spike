@@ -33,9 +33,23 @@ use tower::ServiceExt;
 
 fn publish(dir: &Path, version: &str, wide: bool) -> Result<CatalogAppEntry> {
     let folder = dir.join(version);
-    fs::create_dir_all(&folder)?;
+    write_component(&folder, "notes-app", version, wide, None)?;
+    Ok(publish_catalog_app(dir, &folder)?.entries.pop().unwrap())
+}
+
+fn write_component(
+    folder: &Path,
+    name: &str,
+    version: &str,
+    wide: bool,
+    pin: Option<(&str, &str)>,
+) -> Result<()> {
+    fs::create_dir_all(folder)?;
     let mut manifest: Value =
-        serde_json::from_str(&crate::runtime::tests::component_manifest_json("notes-app"))?;
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json(name))?;
+    if let Some((child, cid)) = pin {
+        manifest["requires"] = json!([{"name":child, "kind":"capsule", "cid":cid}]);
+    }
     manifest["version"] = version.into();
     manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
     manifest["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
@@ -49,7 +63,7 @@ fn publish(dir: &Path, version: &str, wide: bool) -> Result<CatalogAppEntry> {
     ))?;
     fs::write(folder.join("capsule.json"), manifest.to_string())?;
     fs::write(folder.join("app.component.wasm"), wasm)?;
-    Ok(publish_catalog_app(dir, &folder)?.entries.pop().unwrap())
+    Ok(())
 }
 
 async fn runtime(data: &Path) -> Result<Arc<Runtime>> {
@@ -883,6 +897,233 @@ async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
     end_removal(data, &removal)?;
     let staged = stage_bundle(&rt, data, &files, &sig).await?;
     assert_eq!(staged.signer_did, signed.signer_did);
+    Ok(())
+}
+
+/// The app publisher signs the root and its direct pin. A different
+/// publisher signs the helper below that pin.
+#[tokio::test]
+async fn installed_pins_keep_their_own_publishers_during_staging_and_install() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, helper_key, _) = homes(remote, data).await?;
+    fs::write(
+        data.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )?;
+    let changed = BundleRefusal::PublisherChanged(helper_key.fingerprint().into());
+    let stage = async |name: &str, signer: &Path, pin: Option<(&str, &str)>| -> Result<String> {
+        let folder = remote.join(name);
+        write_component(&folder, name, "0.1.0", false, pin)?;
+        let signed = crate::publisher_key::sign_bundle(signer, &folder, None)?;
+        Ok(stage_bundle(&rt, data, &folder, &signed.signature_file)
+            .await?
+            .cid)
+    };
+    let leaf = stage("helper", data, None).await?;
+    let part = stage("part", remote, Some(("helper", &leaf))).await?;
+    let root = stage("notes-app", remote, Some(("part", &part))).await?;
+    let files = remote.join("helper");
+    let original = remote.join("helper.sig.json");
+    let other = data.join("other.sig.json");
+    crate::publisher_key::sign_bundle(remote, &files, Some(&other))?;
+    let stored = crate::bundle_admission::bundle_signature_path(data, &leaf.parse()?);
+    let first = fs::read(&stored)?;
+    let owner = crate::app_install::Request::Owner(None);
+
+    // Staging wins after admission. The stale install cannot commit.
+    let checked = rt.admit_app_install(data, &root).await?;
+    stage_bundle(&rt, data, &files, &other).await?;
+    let err = install_admitted(data, &root, checked, owner)
+        .await
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&changed));
+    assert!(list_installed_apps(data)?.is_empty());
+    stage_bundle(&rt, data, &files, &original).await?;
+
+    // Either operation can take the signature lock first.
+    let checked = rt.admit_app_install(data, &root).await?;
+    let (installed, staged) = tokio::join!(
+        install_admitted(data, &root, checked, owner),
+        stage_bundle(&rt, data, &files, &other),
+    );
+    if let Err(err) = installed {
+        assert_eq!(err.downcast_ref(), Some(&changed));
+        assert_eq!(staged?.signer_did, key.did());
+        assert!(list_installed_apps(data)?.is_empty());
+        stage_bundle(&rt, data, &files, &original).await?;
+        install_or_update_staged_app(&rt, data, &root).await?;
+    } else {
+        assert_eq!(
+            staged.unwrap_err(),
+            BundleRefusal::InstalledFromAnotherPublisher
+        );
+    }
+    let refused = async || {
+        let err = stage_bundle(&rt, data, &files, &other).await.unwrap_err();
+        assert_eq!(err, BundleRefusal::InstalledFromAnotherPublisher);
+    };
+    refused().await;
+    assert_eq!(fs::read(&stored)?, first);
+    stage_bundle(&rt, data, &files, &original).await?;
+    let direct = remote.join("part");
+    let second = data.join("other-part.sig.json");
+    crate::publisher_key::sign_bundle(data, &direct, Some(&second))?;
+    assert_eq!(
+        stage_bundle(&rt, data, &direct, &second).await.unwrap_err(),
+        BundleRefusal::InstalledFromAnotherPublisher
+    );
+    // Commit also checks the helper's owner if the file changed before admission.
+    fs::write(&stored, fs::read(&other)?)?;
+    let err = install_or_update_staged_app(&rt, data, &root)
+        .await
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&changed));
+    // The list still owns the pin when its signature needs repair.
+    fs::remove_file(&stored)?;
+    refused().await;
+    assert!(!stored.exists());
+    stage_bundle(&rt, data, &files, &original).await?;
+    let who = || Some(BridgePrincipal::for_test("person:local:notes"));
+    let (copy, _) = rt.start_resident_by_bundle(data, &root, who()).await?;
+    rt.stop_capsule_by_id(copy.id.as_str()).await?;
+
+    // The first publisher's withdrawal still decides, even on an older list.
+    record_revocations(data, &[withdrawal(helper_key.signing_key(), &leaf)])?;
+    refused().await;
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    let current = fs::read(&list)?;
+    let mut legacy: Value = serde_json::from_slice(&current)?;
+    legacy.as_object_mut().unwrap().remove("pins").unwrap();
+    fs::write(&list, legacy.to_string())?;
+    refused().await;
+    assert_eq!(fs::read(&stored)?, first);
+    // A broken old slot cannot authorize a replacement signature.
+    let mut oversized = first.clone();
+    oversized.resize(
+        crate::bundle_admission::MAX_SIGNATURE_FILE_BYTES as usize + 1,
+        b' ',
+    );
+    fs::write(&stored, oversized)?;
+    let bad = async |code: &str| {
+        let err = stage_bundle(&rt, data, &files, &other).await.unwrap_err();
+        assert_eq!(err.code(), code, "{err}");
+    };
+    bad("bundle_signature_unparsed").await;
+    fs::write(&stored, fs::read(&second)?)?;
+    bad("bundle_signature_names_another_cid").await;
+    fs::remove_file(&stored)?;
+    std::os::unix::fs::symlink(&original, &stored)?;
+    bad("bundle_signature_unparsed").await;
+    fs::remove_file(&stored)?;
+    fs::write(&stored, &first)?;
+    let slot = crate::bundle_admission::bundle_slot(data, &root.parse()?);
+    fs::write(slot.join("added"), b"changed")?;
+    bad("bundle_cid_mismatch").await;
+    fs::remove_file(slot.join("added"))?;
+    fs::write(&list, current)?;
+    let err = rt
+        .start_resident_by_bundle(data, &root, who())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "bundle_revoked");
+    let app = list_installed_apps(data)?.remove(0);
+    let removal = Removal {
+        publisher_did: app.publisher_did,
+        app_name: app.app_name,
+        install_number: app.install_number,
+    };
+    begin_removal(data, &removal)?;
+    end_removal(data, &removal)?;
+    let removed: Value = serde_json::from_slice(&fs::read(&list)?)?;
+    assert!(removed["pins"].as_object().unwrap().is_empty());
+    assert_eq!(
+        stage_bundle(&rt, data, &files, &other).await?.signer_did,
+        key.did()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pins_follow_pending_declined_and_previous_versions() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _, _) = homes(remote, data).await?;
+    let helper = remote.join("helper");
+    write_component(&helper, "helper", "0.1.0", false, None)?;
+    let signed = crate::publisher_key::sign_bundle(remote, &helper, None)?;
+    let pin = stage_bundle(&rt, data, &helper, &signed.signature_file)
+        .await?
+        .cid;
+    let other = data.join("other.sig.json");
+    crate::publisher_key::sign_bundle(data, &helper, Some(&other))?;
+    let update = async |version: &str, wide: bool| -> Result<String> {
+        let folder = remote.join(version);
+        write_component(
+            &folder,
+            "notes-app",
+            version,
+            wide,
+            wide.then_some(("helper", pin.as_str())),
+        )?;
+        let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
+        let root = stage_bundle(&rt, data, &folder, &signed.signature_file)
+            .await?
+            .cid;
+        install_or_update_staged_app(&rt, data, &root).await?;
+        Ok(root)
+    };
+    let protected = async || {
+        let err = stage_bundle(&rt, data, &helper, &other).await.unwrap_err();
+        assert_eq!(err, BundleRefusal::InstalledFromAnotherPublisher);
+    };
+    update("0.1.0", false).await?;
+    let wide = update("0.2.0", true).await?;
+    protected().await;
+    clear_pending_app_update(data, &wide)?;
+    protected().await;
+    install_or_update_staged_app(&rt, data, &wide).await?;
+    approve_pending_app_update(&rt, data, &wide).await?;
+    update("0.3.0", false).await?;
+    protected().await;
+
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    let good = fs::read(&list)?;
+    let mut ledger: Value = serde_json::from_slice(&good)?;
+    let count = crate::bundle_admission::CLOSURE_MAX_MEMBERS;
+    for (root, pins, code) in [
+        ("..", json!([]), "bundle_cid_form_invalid"),
+        (
+            wide.as_str(),
+            json!([["?", key.did()]]),
+            "bundle_cid_form_invalid",
+        ),
+        (
+            wide.as_str(),
+            json!([[pin, ""]]),
+            "bundle_signature_unparsed",
+        ),
+        (
+            wide.as_str(),
+            json!(vec![(pin.as_str(), key.did()); count]),
+            "bundle_closure_too_many",
+        ),
+    ] {
+        ledger["pins"] = json!({(root): pins});
+        fs::write(&list, ledger.to_string())?;
+        let err = stage_bundle(&rt, data, &helper, &other).await.unwrap_err();
+        assert_eq!(err.code(), code);
+        assert_eq!(fs::read_to_string(&list)?, ledger.to_string());
+    }
+    fs::write(&list, good)?;
+    update("0.4.0", false).await?;
+    let ledger: Value = serde_json::from_slice(&fs::read(&list)?)?;
+    assert!(ledger["pins"].get(&wide).is_none());
+    stage_bundle(&rt, data, &helper, &other).await?;
     Ok(())
 }
 

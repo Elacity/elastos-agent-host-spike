@@ -5,7 +5,12 @@ use anyhow::{ensure, Result};
 use elastos_bundle_identity::LabCid;
 use elastos_common::{CapsuleManifest, ManifestAsk};
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, collections::BTreeSet, fs, io, path::Path};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 
 const SCHEMA: &str = "elastos.apps.installed-ledger/v1";
 const MAX_INSTALLED_APPS: usize = 128;
@@ -19,6 +24,10 @@ const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
 struct Ledger {
     schema: String,
     apps: Vec<InstalledAppRecord>,
+    /// Each listed version owns the CID and signer of every pin admitted
+    /// with it. An empty entry means that version has no pins.
+    #[serde(default)]
+    pins: BTreeMap<String, crate::bundle_admission::SignedMembers>,
     /// Counts every change to this list. An approval names the count it
     /// was given for, so it works once and only for what the owner saw.
     #[serde(default)]
@@ -62,6 +71,17 @@ pub struct PendingAppUpdate {
 }
 
 impl InstalledAppRecord {
+    fn versions(&self) -> impl Iterator<Item = &String> {
+        [
+            Some(&self.active_cid),
+            self.previous_cid.as_ref(),
+            self.declined_cid.as_ref(),
+            self.pending_update.as_ref().map(|update| &update.cid),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn widens(&self, asks: &[ManifestAsk]) -> bool {
         asks.iter().any(|ask| {
             !self.approved_asks.iter().any(|old| {
@@ -85,7 +105,36 @@ impl InstalledAppRecord {
 }
 
 impl Ledger {
+    fn used_by_another(&self, cid: &str, signer: &str) -> Option<String> {
+        for app in &self.apps {
+            for root in app.versions() {
+                if root == cid && app.publisher_did != signer {
+                    return Some(app.publisher_did.clone());
+                }
+                let pins = self.pins.get(root).into_iter().flatten();
+                for (id, publisher) in pins {
+                    if id == cid && publisher != signer {
+                        return Some(publisher.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn forget_unused_pins(&mut self) {
+        let versions: BTreeSet<_> = self
+            .apps
+            .iter()
+            .flat_map(InstalledAppRecord::versions)
+            .map(String::as_str)
+            .collect();
+        self.pins.retain(|root, _| versions.contains(root.as_str()));
+    }
+
     fn validate(&self) -> Result<()> {
+        use crate::bundle_admission::{BundleRefusal, CLOSURE_MAX_MEMBERS};
         ensure!(self.schema == SCHEMA, "Unknown installed app ledger format");
         ensure!(
             self.apps.len() <= MAX_INSTALLED_APPS,
@@ -95,6 +144,26 @@ impl Ledger {
             self.open_removals.len() <= MAX_OPEN_REMOVALS,
             "Too many apps are being removed"
         );
+        let parse_cid = |text: &str| {
+            text.parse::<LabCid>()
+                .map_err(|_| BundleRefusal::CidFormInvalid(text.into()))
+        };
+        for (root, pins) in &self.pins {
+            parse_cid(root)?;
+            ensure!(
+                pins.len() < CLOSURE_MAX_MEMBERS,
+                BundleRefusal::ClosureTooMany
+            );
+            for (cid, signer) in pins {
+                parse_cid(cid)?;
+                crate::crypto::decode_did_key(signer).map_err(|_| {
+                    BundleRefusal::SignatureUnparsed(
+                        "The installed app list has an invalid publisher key for a dependency."
+                            .into(),
+                    )
+                })?;
+            }
+        }
         let mut keys = BTreeSet::new();
         for app in &self.apps {
             ensure!(
@@ -168,6 +237,7 @@ fn read_ledger(dir: &Path) -> Result<Ledger> {
             return Ok(Ledger {
                 schema: SCHEMA.into(),
                 apps: Vec::new(),
+                pins: BTreeMap::new(),
                 number: 0,
                 open_removals: Vec::new(),
                 _kept_data: Default::default(),
@@ -189,6 +259,32 @@ pub fn list_installed_apps(data_dir: &Path) -> Result<Vec<InstalledAppRecord>> {
     Ok(read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?.apps)
 }
 
+/// The signature lock keeps the slots stable while an older list is read.
+/// The next install saves the recovered pins with the list.
+#[cfg(unix)]
+fn read_for_store(dir: &Path) -> Result<Ledger> {
+    let mut ledger = read_ledger(dir)?;
+    for root in ledger.apps.iter().flat_map(InstalledAppRecord::versions) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = ledger.pins.entry(root.clone()) {
+            entry.insert(crate::bundle_admission::legacy_installed_pins(dir, root)?);
+        }
+    }
+    Ok(ledger)
+}
+
+pub(crate) fn check_staging_publisher(data_dir: &Path, cid: &str, signer: &str) -> Result<()> {
+    let dir = shared_home_bundle_and_trust_dir(data_dir);
+    #[cfg(unix)]
+    let ledger = read_for_store(&dir)?;
+    #[cfg(not(unix))]
+    let ledger = read_ledger(&dir)?;
+    ensure!(
+        ledger.used_by_another(cid, signer).is_none(),
+        crate::bundle_admission::BundleRefusal::InstalledFromAnotherPublisher
+    );
+    Ok(())
+}
+
 /// The other publisher whose installed app uses these files, if there is one.
 /// A stored bundle has one signature, so a second publisher of the same files
 /// would take that app over.
@@ -197,25 +293,9 @@ pub(crate) fn installed_from_another(
     cid: &str,
     publisher_did: &str,
 ) -> Result<Option<String>> {
-    let apps = list_installed_apps(data_dir)?;
-    Ok(used_by_another(&apps, cid, publisher_did))
-}
-
-fn used_by_another(apps: &[InstalledAppRecord], cid: &str, publisher_did: &str) -> Option<String> {
-    let uses = |app: &InstalledAppRecord| {
-        let waits = app.pending_update.as_ref().map(|update| &update.cid);
-        let bundles = [
-            Some(&app.active_cid),
-            app.previous_cid.as_ref(),
-            app.declined_cid.as_ref(),
-            waits,
-        ];
-        bundles.into_iter().flatten().any(|used| used == cid)
-    };
-    let mut others = apps.iter().filter(|app| app.publisher_did != publisher_did);
-    others
-        .find(|app| uses(app))
-        .map(|app| app.publisher_did.clone())
+    let dir = shared_home_bundle_and_trust_dir(data_dir);
+    let ledger = read_ledger(&dir)?;
+    Ok(ledger.used_by_another(cid, publisher_did))
 }
 
 /// The bundle Home opens for this publisher's app, and the number of that
@@ -408,10 +488,13 @@ fn commit(
         custody::open_regular_lock_file(&path.with_extension("json.lock"), "installed apps")?;
     let _lock = FileLock::exclusive(lock)?;
     crate::runtime::check_members(members, &crate::bundle_revocation::load_revocations(dir)?)?;
-    let mut ledger = read_ledger(dir)?;
+    let mut ledger = read_for_store(dir)?;
     // Their files are installed, so the stored signature changed since. Only the
     // first publisher's own signature brings that app back.
-    if let Some(first) = used_by_another(&ledger.apps, &app.active_cid, &app.publisher_did) {
+    if let Some(first) = members
+        .iter()
+        .find_map(|(id, signer)| ledger.used_by_another(id, signer))
+    {
         let key = crate::bundle_admission::short_key(&first);
         return Err(crate::bundle_admission::BundleRefusal::PublisherChanged(key).into());
     }
@@ -476,6 +559,9 @@ fn commit(
         app.install_number = next;
         ledger.apps.push(app.clone());
     }
+    let (root, _) = &members[0];
+    ledger.pins.insert(root.clone(), members[1..].to_vec());
+    ledger.forget_unused_pins();
     ledger.number = next;
     ledger.validate()?;
     ensure!(
@@ -500,6 +586,7 @@ fn edit_ledger<T>(dir: &Path, change: impl FnOnce(&mut Ledger) -> Result<T>) -> 
     let _lock = FileLock::exclusive(lock)?;
     let mut ledger = read_ledger(dir)?;
     let done = change(&mut ledger)?;
+    ledger.forget_unused_pins();
     ledger.validate()?;
     ensure!(
         serde_json::to_vec_pretty(&ledger)?.len() <= MAX_LEDGER_BYTES,

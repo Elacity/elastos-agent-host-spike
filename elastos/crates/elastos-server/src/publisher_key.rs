@@ -543,6 +543,8 @@ pub struct SignedBundle {
 pub enum SignBundleError {
     /// `--out` is inside the bundle, so the file would change the CID.
     SignatureInsideBundle,
+    /// Staging owns the signatures of bundles in Home's store.
+    SignatureInsideStore,
     /// The walk of the bundle folder refused it.
     Walk(BundleRefusal),
     /// The publisher key could not be opened.
@@ -560,6 +562,9 @@ impl std::fmt::Display for SignBundleError {
                     "the signature file would sit inside the bundle and change its name"
                 )
             }
+            Self::SignatureInsideStore => formatter.write_str(
+                "Home keeps its bundles and signatures in capsules/by-cid. Use --out to save the signature outside that folder, for example in Documents.",
+            ),
             Self::Walk(error) => write!(formatter, "{error}"),
             Self::Key(error) => write!(formatter, "{error}"),
             Self::Io(error) => write!(formatter, "{error}"),
@@ -573,7 +578,7 @@ impl std::error::Error for SignBundleError {
             Self::Walk(error) => Some(error),
             Self::Key(error) => Some(error.as_ref()),
             Self::Io(error) => Some(error),
-            Self::SignatureInsideBundle => None,
+            Self::SignatureInsideBundle | Self::SignatureInsideStore => None,
         }
     }
 }
@@ -609,6 +614,23 @@ pub fn sign_bundle(
         Some(path) => path.to_path_buf(),
         None => default_signature_path(folder)?,
     };
+    // A managed runtime shares the gateway's store. Protect both destinations.
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    let mut stores = vec![crate::bundle_admission::by_cid(data_dir)];
+    if home != data_dir {
+        stores.push(crate::bundle_admission::by_cid(&home));
+    }
+    #[cfg(unix)]
+    for store in &stores {
+        if signature_inside_bundle(store, &signature_file)
+            || (!store.try_exists().map_err(SignBundleError::Io)?
+                && resolved_write_path(&signature_file)
+                    .map_err(SignBundleError::Io)?
+                    .starts_with(resolved_write_path(store).map_err(SignBundleError::Io)?))
+        {
+            return Err(SignBundleError::SignatureInsideStore);
+        }
+    }
     if signature_inside_bundle(folder, &signature_file) {
         return Err(SignBundleError::SignatureInsideBundle);
     }
@@ -630,7 +652,7 @@ pub fn sign_bundle(
             std::fs::create_dir_all(parent).map_err(SignBundleError::Io)?;
         }
     }
-    write_signature_file(folder, &signature_file, &bytes)?;
+    write_signature_file(folder, &stores, &signature_file, &bytes)?;
     Ok(SignedBundle {
         cid,
         signer_did,
@@ -681,6 +703,7 @@ fn signature_inside_bundle(folder: &Path, signature: &Path) -> bool {
 
 fn write_signature_file(
     folder: &Path,
+    stores: &[PathBuf],
     signature: &Path,
     bytes: &[u8],
 ) -> Result<(), SignBundleError> {
@@ -698,16 +721,22 @@ fn write_signature_file(
             return Err(SignBundleError::SignatureInsideBundle);
         }
         run_before_signature_parent_swap();
+        if stores
+            .iter()
+            .any(|store| opened_parent_is_inside(store, &directory))
+        {
+            return Err(SignBundleError::SignatureInsideStore);
+        }
         if opened_parent_is_inside(folder, &directory)
             || !signature_parent_is_still(&parent, &directory)
         {
             return Err(SignBundleError::SignatureInsideBundle);
         }
-        write_signature_file_unix(folder, &directory, &file_name, bytes)
+        write_signature_file_unix(folder, stores, &directory, &file_name, bytes)
     }
     #[cfg(not(unix))]
     {
-        let _ = (signature, bytes);
+        let _ = (stores, signature, bytes);
         Err(SignBundleError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "publisher key custody is unsupported on this operating system",
@@ -769,6 +798,7 @@ fn signature_parent_is_still(parent: &Path, directory: &std::fs::File) -> bool {
 #[cfg(unix)]
 fn write_signature_file_unix(
     folder: &Path,
+    stores: &[PathBuf],
     directory: &std::fs::File,
     file_name: &std::ffi::OsStr,
     bytes: &[u8],
@@ -794,6 +824,12 @@ fn write_signature_file_unix(
             )));
         }
         run_before_signature_rename();
+        if stores
+            .iter()
+            .any(|store| opened_parent_is_inside(store, directory))
+        {
+            return Err(SignBundleError::SignatureInsideStore);
+        }
         if opened_parent_is_inside(folder, directory) {
             return Err(SignBundleError::SignatureInsideBundle);
         }
@@ -1413,6 +1449,95 @@ mod tests {
             &trust_publisher(data.path()),
         )
         .expect("the signature beside the folder passes the existing check");
+    }
+
+    #[test]
+    fn sign_bundle_keeps_outputs_out_of_the_home_store() -> anyhow::Result<()> {
+        use std::{fs, os::unix::fs::symlink};
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let store = data.join("capsules/by-cid");
+        let bundle = store.join(bundle_cid(&web_app())?);
+        let refused = |folder: &Path, out: Option<&Path>| {
+            let error = sign_bundle(data, folder, out).unwrap_err();
+            assert!(matches!(error, SignBundleError::SignatureInsideStore));
+            assert_eq!(
+                error.to_string(),
+                "Home keeps its bundles and signatures in capsules/by-cid. Use --out to save the signature outside that folder, for example in Documents."
+            );
+        };
+        refused(&web_app(), Some(&store.join("new/sig")));
+        let home_link = data.join("home-link");
+        symlink(data, &home_link)?;
+        refused(&web_app(), Some(&home_link.join("capsules/by-cid/new/sig")));
+        assert!(!store.exists());
+        copy_tree(&web_app(), &bundle);
+        let stored = bundle.with_extension("sig.json");
+        fs::write(&stored, b"original")?;
+        let alias = data.join("alias");
+        symlink(&store, &alias)?;
+        let link = data.join("linked.sig");
+        symlink(&stored, &link)?;
+        refused(&bundle, None);
+        {
+            let gateway = tempfile::tempdir()?;
+            let _shared = crate::api::gateway::set_test_home_launch_auth_data_dir(gateway.path());
+            refused(
+                &web_app(),
+                Some(&gateway.path().join("capsules/by-cid/sig")),
+            );
+            refused(&bundle, None);
+        }
+        for path in [
+            stored.clone(),
+            store.join("./sub//Signatures?#/file"),
+            alias.join("new/sig"),
+            bundle.join("../other.sig"),
+            link,
+        ] {
+            refused(&web_app(), Some(&path));
+        }
+        for name in ["CAPSULES/BY-CID", "Capsules/By-Cid"] {
+            let folded = data.join(name);
+            if folded.exists() {
+                refused(&web_app(), Some(&folded.join("sig")));
+            }
+        }
+        assert!(!publisher_key_path(data).exists());
+        assert!(!store.join("sub").exists());
+        assert!(!store.join("new").exists());
+        assert_eq!(fs::read(&stored)?, b"original");
+        let outside = data.join("capsules/by-cid-copies/My signatures: 📝.json");
+        let signed = sign_bundle(data, &bundle, Some(&outside))?;
+        assert_eq!(signed.signature_file, outside);
+        assert!(outside.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn sign_bundle_rechecks_the_store_before_write_and_rename() -> anyhow::Result<()> {
+        for before_rename in [false, true] {
+            let home = tempfile::tempdir()?;
+            let data = home.path();
+            let out = data.join("out");
+            let store = data.join("capsules/by-cid");
+            std::fs::create_dir_all(&store)?;
+            std::fs::create_dir(&out)?;
+            let moved = store.join("moved");
+            let swap = {
+                let (from, to) = (out.clone(), moved.clone());
+                Box::new(move || std::fs::rename(from, to).unwrap())
+            };
+            if before_rename {
+                set_before_signature_rename(Some(swap));
+            } else {
+                set_before_signature_parent_swap(Some(swap));
+            }
+            let error = sign_bundle(data, &web_app(), Some(&out.join("sig"))).unwrap_err();
+            assert!(matches!(error, SignBundleError::SignatureInsideStore));
+            assert!(direct_entries(&moved).is_empty());
+        }
+        Ok(())
     }
 
     #[test]

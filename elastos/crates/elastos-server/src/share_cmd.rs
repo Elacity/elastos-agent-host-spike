@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use elastos_bundle_identity::LabCid;
 use elastos_runtime::provider::ProviderRegistry;
-use elastos_server::bundle_admission::bundle_signature_path;
 use elastos_server::publisher_key::{open_publisher_key, publisher_key_data_dir, sign_bundle};
 
 use elastos_server::content::{
@@ -74,12 +73,21 @@ async fn publish_share(
 
     let data_dir = publisher_key_data_dir()?;
     let preview_cid: LabCid = elastos_server::stage_cmd::bundle_cid(bundle.path())?.parse()?;
-    let signature = bundle_signature_path(&data_dir, &preview_cid);
+    let scratch = tempfile::tempdir()?;
+    let signature = scratch.path().join("preview.sig.json");
     let signed = sign_bundle(&data_dir, bundle.path(), Some(&signature))?;
     anyhow::ensure!(
         signed.cid == preview_cid.to_string(),
         "Share changed during signing"
     );
+    // Only this preview's staging runtime trusts the local publisher.
+    let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
+    let key = elastos_server::crypto::decode_did_key(&signed.signer_did)?;
+    let public_key = hex::encode(key.as_bytes());
+    runtime
+        .configure_capsule_admission(&data_dir, &[public_key], false)
+        .await?;
+    elastos_server::stage_cmd::stage_bundle(&runtime, &data_dir, bundle.path(), &signature).await?;
     println!("Sharing '{}'...", path.display());
     let cid = elastos_server::content::publish_directory_via_provider_with_kind(
         content_registry,
@@ -526,6 +534,7 @@ mod tests {
                     .await
                     .unwrap();
             let preview_cid = preview_cid.expect("share records its signed bundle");
+            assert!(elastos_server::bundle_admission::bundle_slot(&data, &preview_cid).is_dir());
             assert_ne!(preview_cid.to_string(), cid);
             assert_eq!(
                 share_preview_identity(&cid, Some(&preview_cid)).unwrap(),

@@ -222,9 +222,7 @@ async fn stage_bundle_observed(
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
     let (id, signer) = (cid.to_string(), &accepted.signer_did);
-    if crate::app_install::installed_from_another(data_dir, &id, signer)?.is_some() {
-        return Err(BundleRefusal::InstalledFromAnotherPublisher.into());
-    }
+    crate::app_install::check_staging_publisher(data_dir, &id, signer)?;
     let slot = bundle_slot(data_dir, &cid);
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does

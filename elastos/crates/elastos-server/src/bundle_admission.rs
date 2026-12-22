@@ -423,7 +423,7 @@ pub fn bundle_signature_path(data_dir: &Path, cid: &LabCid) -> PathBuf {
     by_cid(data_dir).join(format!("{cid}.sig.json"))
 }
 
-fn by_cid(data_dir: &Path) -> PathBuf {
+pub(crate) fn by_cid(data_dir: &Path) -> PathBuf {
     data_dir.join("capsules").join(crate::setup::BUNDLE_STORE)
 }
 
@@ -443,10 +443,16 @@ fn read_signature_file(path: &Path) -> Result<Vec<u8>, BundleRefusal> {
         }
         Err(error) => return Err(unread(error)),
     };
+    signature_bytes(file)
+}
+
+fn signature_bytes(file: std::fs::File) -> Result<Vec<u8>, BundleRefusal> {
     let mut bytes = Vec::new();
     file.take(MAX_SIGNATURE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(unread)?;
+        .map_err(|error| {
+            BundleRefusal::SignatureUnparsed(format!("could not read the signature file: {error}"))
+        })?;
     if bytes.len() as u64 > MAX_SIGNATURE_FILE_BYTES {
         return Err(BundleRefusal::SignatureUnparsed(format!(
             "the signature file is over {MAX_SIGNATURE_FILE_BYTES} bytes"
@@ -473,6 +479,66 @@ pub struct AcceptedSignature {
     pub file: Vec<u8>,
 }
 
+#[cfg(unix)]
+fn stored_signature(data_dir: &Path, id: &LabCid) -> Result<Vec<u8>, BundleRefusal> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(bundle_signature_path(data_dir, id))
+        .map_err(|error| BundleRefusal::SignatureUnparsed(error.to_string()))?;
+    signature_bytes(file)
+}
+
+/// Earlier lists knew only the roots. Recover their pins from CID-checked
+/// slots, even after withdrawal. This identifies files to protect and grants
+/// no authority to run them.
+#[cfg(unix)]
+pub(crate) fn legacy_installed_pins(
+    dir: &Path,
+    root: &str,
+) -> Result<SignedMembers, BundleRefusal> {
+    let mut left = BUNDLE_WALK_BUDGET;
+    let mut open = |id: &LabCid| {
+        let walked = walk_folder(&locate_bundle_slot(dir, id)?, left)?;
+        left = budget_after(left, &walked.report);
+        if walked.bundle.cid() != *id {
+            return Err(BundleRefusal::CidMismatch {
+                asked: id.to_string(),
+                computed: walked.bundle.cid().to_string(),
+            });
+        }
+        let admitted = admit_bundle_manifest(&walked.bundle)?;
+        let pins = admitted
+            .pins
+            .into_iter()
+            .map(|(name, cid)| (name, cid, ()))
+            .collect();
+        Ok((admitted.manifest.name, pins))
+    };
+    let parse = |cid: &str| {
+        cid.parse::<LabCid>()
+            .map_err(|_| BundleRefusal::CidFormInvalid(cid.into()))
+    };
+    let (name, pins) = open(&parse(root)?)?;
+    let mut members = Vec::new();
+    judge_closure(root, &name, pins, (), |_, _, cid, ()| {
+        let id = parse(cid)?;
+        let signature: BundleSignatureFile =
+            serde_json::from_slice(&stored_signature(dir, &id)?)
+                .map_err(|error| BundleRefusal::SignatureUnparsed(error.to_string()))?;
+        if signature.cid != cid {
+            return Err(BundleRefusal::SignatureNamesAnotherCid {
+                file: signature.cid,
+                computed: cid.into(),
+            });
+        }
+        members.push((cid.to_owned(), signature.signer_did));
+        Ok(open(&id)?.1)
+    })?;
+    Ok(members)
+}
+
 /// Whether each stored bundle still carries the very signature it was admitted
 /// with. The caller holds the lock under which signatures are stored.
 #[cfg(unix)]
@@ -484,13 +550,7 @@ pub(crate) fn check_stored_signatures(
         let id = cid
             .parse()
             .map_err(|_| BundleRefusal::CidFormInvalid(cid.clone()))?;
-        let mut stored = Vec::new();
-        std::fs::File::open(bundle_signature_path(data_dir, &id))
-            .and_then(|file| {
-                file.take(MAX_SIGNATURE_FILE_BYTES + 1)
-                    .read_to_end(&mut stored)
-            })
-            .map_err(|error| BundleRefusal::SignatureUnparsed(error.to_string()))?;
+        let stored = stored_signature(data_dir, &id)?;
         if stored == signature.file {
             continue;
         }
