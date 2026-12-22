@@ -1045,21 +1045,42 @@ for line in sys.stdin:
             "sha256:{}",
             hex::encode(elastos_runtime::signature::hash_content(&bytes))
         );
+        // A real signed release names kubo beside ipfs-provider. The start
+        // pins that program; this fixture does not run a daemon.
+        let kubo_path = bin.join("kubo");
+        crate::test_support::write_from_child(&kubo_path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let kubo_bytes = std::fs::read(&kubo_path).unwrap();
+        let kubo_checksum = format!(
+            "sha256:{}",
+            hex::encode(elastos_runtime::signature::hash_content(&kubo_bytes))
+        );
         let platform = setup::detect_platform();
         // A real signed release names this provider's bytes: release path,
         // size and CID, then a signed capsule record over that row.
-        let manifest = serde_json::json!({"external":{"ipfs-provider":{
-            "install_path":"bin/ipfs-provider",
-            "provider_runtime":{"role":"provider", "substrate":"native", "execution":"native-provider",
-                "runtime_abi":"elastos.provider-stdio/v1", "provides":"elastos://ipfs/*"},
-            "platforms":{platform:{
+        let manifest = serde_json::json!({"external":{
+            "ipfs-provider":{
                 "install_path":"bin/ipfs-provider",
-                "checksum":checksum,
-                "release_path":"ipfs-provider",
-                "size":bytes.len(),
-                "cid":crate::installed_release::tests::raw_cid(&bytes)
-            }}
-        }}, "profiles":{}, "capsules":{}});
+                "provider_runtime":{"role":"provider", "substrate":"native", "execution":"native-provider",
+                    "runtime_abi":"elastos.provider-stdio/v1", "provides":"elastos://ipfs/*"},
+                "platforms":{platform.clone():{
+                    "install_path":"bin/ipfs-provider",
+                    "checksum":checksum,
+                    "release_path":"ipfs-provider",
+                    "size":bytes.len(),
+                    "cid":crate::installed_release::tests::raw_cid(&bytes)
+                }}
+            },
+            "kubo":{
+                "install_path":"bin/kubo",
+                "platforms":{platform:{
+                    "install_path":"bin/kubo",
+                    "checksum":kubo_checksum,
+                    "release_path":"kubo",
+                    "size":kubo_bytes.len(),
+                    "cid":crate::installed_release::tests::raw_cid(&kubo_bytes)
+                }}
+            }
+        }, "profiles":{}, "capsules":{}});
         std::fs::write(
             root.path().join("components.json"),
             serde_json::to_vec(&manifest).unwrap(),

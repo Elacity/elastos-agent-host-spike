@@ -3361,6 +3361,68 @@ pub(crate) mod tests {
             (dir, cid)
         }
 
+        /// Places this probe's host where a signed release names an Agent
+        /// Host: this Home's capsules folder. Later launches read that folder.
+        pub(in crate::api) fn place_host_in_home_capsules(&mut self) {
+            let dest = self.data_dir.join("capsules").join(PROBE_HOST);
+            if dest == self.capsule_dir {
+                return;
+            }
+            std::fs::create_dir_all(&dest).unwrap();
+            for file in [
+                "capsule.json",
+                "a5-launch-probe.component.wasm",
+                ".elastos-cid",
+            ] {
+                std::fs::copy(self.capsule_dir.join(file), dest.join(file)).unwrap();
+            }
+            crate::setup::record_install_cid(&self.data_dir, &dest, &dest);
+            self.capsule_dir = dest;
+        }
+
+        /// Records stored agents for this probe after the host folder is the
+        /// one the signed release names. The stored CID is the walk of those
+        /// installed bytes, including the release receipts.
+        pub(in crate::api) fn store_named_agents(&mut self, names: &[&str]) {
+            use crate::agents;
+            let proof_binding_id = self
+                .context
+                .proof_binding_id()
+                .expect("the probe owner has a proof binding");
+            let caller = agents::Caller {
+                principal_id: &self.owner,
+                proof_binding_id,
+                session_id: self.context.session_id(),
+            };
+            let probe_cid = crate::stage_cmd::bundle_cid(&self.capsule_dir)
+                .expect("the probe host bundle is walkable");
+            for name in names {
+                let agent_id = agents::create(
+                    &self.data_dir,
+                    &caller,
+                    &agents::CreateRequest {
+                        display_name: name.to_string(),
+                        agent_host: PROBE_HOST.to_string(),
+                        request_id: format!("request-{name}"),
+                    },
+                    |host| {
+                        Ok(
+                            crate::agent_admission::VerifiedAgentHost::unchecked_for_test(
+                                host,
+                                PROBE_REGISTRY_CID,
+                                &probe_cid,
+                            ),
+                        )
+                    },
+                    1,
+                )
+                .unwrap()
+                .agent_id;
+                agents::set_active(&self.data_dir, &caller, &agent_id, true, 1).unwrap();
+                self.agents.push(agent_id);
+            }
+        }
+
         /// Creates one more agent of this Home's owner, bound to `host_dir`
         /// and to `host_cid` as its stored Agent Host.
         #[cfg(unix)]

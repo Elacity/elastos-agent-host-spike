@@ -4999,7 +4999,9 @@ pub(crate) async fn signed_gba_home(
         "entrypoint": "nonogram.gba",
         "viewer": "gba-emulator"
     });
-    if let Some(cid) = viewer_pin(bundle_cid_of(&viewer_archive)) {
+    // A real signed release pins the viewer's recorded bundle, not the
+    // unpacked folder walk. The matching launch uses that recorded CID.
+    if let Some(cid) = viewer_pin(recorded_member_cid("gba-emulator", &viewer_archive)) {
         content["requires"] = serde_json::json!([{
             "name": "gba-emulator", "kind": "capsule", "cid": cid
         }]);
