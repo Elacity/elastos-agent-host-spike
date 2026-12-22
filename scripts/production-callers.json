@@ -1,0 +1,200 @@
+{
+ "about": "What scripts/check-production-callers.py checks. shipped: packages whose main() starts the call graph. entry_points: the v3 functions and programs that must be reachable. v3_files: files where every single function must be reachable, not only one.",
+ "shipped": [
+  "elastos/crates/elastos-server",
+  "elastos/crates/elastos-component-worker",
+  "elastos/capsules/shell",
+  "elastos/capsules/localhost-provider",
+  "capsules/did-provider",
+  "capsules/chain-provider",
+  "capsules/net-provider",
+  "capsules/exit-provider",
+  "capsules/browser-engine-adapter",
+  "capsules/wallet-provider",
+  "capsules/object-provider",
+  "capsules/content-block-graph-provider",
+  "capsules/custody-provider",
+  "capsules/protected-content-protect-provider",
+  "capsules/media-provider",
+  "capsules/protected-content-decrypt-provider",
+  "capsules/webspace-provider",
+  "capsules/model-provider",
+  "capsules/ipfs-provider",
+  "capsules/home-cli",
+  "capsules/tunnel-provider",
+  "capsules/site-provider",
+  "capsules/availability-provider",
+  "capsules/operator-drive-adapter"
+ ],
+ "not_shipped_crates": {
+  "elastos/crates/elastos-vz": "browser-vz-engine-supervisor is its own macOS program; setup-source-home.sh installs it",
+  "elastos/crates/elastos-bundle-identity-windows-handle": "Windows only; Windows is parked",
+  "elastos/crates/elastos-capsule-os": "linked by apps inside Wasm, not by the Runtime",
+  "elastos/crates/elastos-guest": "linked by apps inside Wasm, not by the Runtime"
+ },
+ "entry_points": [
+  {
+   "check": "CORE-2",
+   "file": "elastos/crates/elastos-server/src/server_infra/managed.rs",
+   "fn": "ManagedStartup::admit"
+  },
+  {
+   "check": "CORE-2",
+   "file": "elastos/crates/elastos-server/src/localhost_file_migration.rs",
+   "fn": "prepare_managed_localhost_files"
+  },
+  {
+   "check": "CORE-3",
+   "binary": "elastos-component-worker"
+  },
+  {
+   "check": "CORE-1",
+   "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+   "fn": "admit_bundle_manifest"
+  },
+  {
+   "check": "NS-1",
+   "file": "elastos/crates/elastos-common/src/localhost.rs",
+   "fn": "canonicalize_resource_uri"
+  },
+  {
+   "check": "NS-1",
+   "file": "elastos/crates/elastos-common/src/localhost.rs",
+   "fn": "parse_local_service_uri"
+  },
+  {
+   "check": "NS-1",
+   "file": "elastos/crates/elastos-common/src/localhost.rs",
+   "fn": "canonical_provider_resource_prefix"
+  },
+  {
+   "check": "BUS-1",
+   "file": "elastos/crates/elastos-common/src/wit_pins.rs",
+   "fn": "pinned_wit_package"
+  },
+  {
+   "check": "KIT-2",
+   "file": "elastos/crates/elastos-module-record/src/lib.rs",
+   "fn": "verify_module_record"
+  },
+  {
+   "check": "CC-4",
+   "file": "elastos/crates/elastos-server/src/bundle_revocation.rs",
+   "fn": "record_revocations"
+  },
+  {
+   "check": "PAID-1",
+   "file": "elastos/crates/elastos-server/src/runtime.rs",
+   "fn": "Runtime::check_capsule_access"
+  },
+  {
+   "check": "ID-1",
+   "file": "elastos/crates/elastos-server/src/agents.rs",
+   "fn": "create",
+   "feature": "prototype-agents"
+  },
+  {
+   "check": "ID-1",
+   "file": "elastos/crates/elastos-server/src/agent_signing_key.rs",
+   "fn": "sign_agent_envelope"
+  },
+  {
+   "check": "SEC-ENC",
+   "file": "elastos/crates/elastos-server/src/enclave/manager.rs",
+   "fn": "EnclaveManager::create_enclave"
+  },
+  {
+   "check": "SEC-ENC",
+   "file": "elastos/crates/elastos-server/src/enclave/manager.rs",
+   "fn": "EnclaveManager::shutdown_enclave"
+  },
+  {
+   "check": "SEC-NSU",
+   "file": "elastos/crates/elastos-server/src/auth/setup_lifecycle.rs",
+   "fn": "close_setup_key"
+  },
+  {
+   "check": "SEC-NSU",
+   "file": "elastos/crates/elastos-server/src/home_key_custody.rs",
+   "fn": "lock_and_record"
+  },
+  {
+   "check": "BUS-2",
+   "file": "elastos/crates/elastos-server/src/did_route_resolver.rs",
+   "fn": "RuntimeDidRouteResolver::resolve"
+  },
+  {
+   "check": "WEB-1",
+   "file": "elastos/crates/elastos-server/src/carrier_www.rs",
+   "fn": "set_policy_if"
+  },
+  {
+   "check": "WEB-1",
+   "file": "elastos/crates/elastos-server/src/carrier_web_gateway_policy.rs",
+   "fn": "build_pinned_gateway_client"
+  },
+  {
+   "check": "UPG-1",
+   "file": "elastos/crates/elastos-server/src/update_controller.rs",
+   "fn": "restart_recovery_handoff"
+  },
+  {
+   "check": "CC-1",
+   "file": "elastos/crates/elastos-server/src/build_cmd.rs",
+   "fn": "build_component"
+  },
+  {
+   "check": "CC-2",
+   "file": "elastos/crates/elastos-server/src/dev_loader.rs",
+   "fn": "dev_loader_router"
+  },
+  {
+   "check": "KIT-1",
+   "file": "elastos/crates/elastos-server/src/init.rs",
+   "fn": "init_bus2_capsule_in"
+  },
+  {
+   "check": "SEC-AUD",
+   "file": "elastos/crates/elastos-server/src/audit_record.rs",
+   "fn": "verify_signed_audit_record"
+  }
+ ],
+ "v3_files": [
+  "elastos/crates/elastos-server/src/access_gate.rs",
+  "elastos/crates/elastos-server/src/agent_admission.rs",
+  "elastos/crates/elastos-server/src/agent_signing_key.rs",
+  "elastos/crates/elastos-server/src/audit_record.rs",
+  "elastos/crates/elastos-server/src/auth/setup_lifecycle.rs",
+  "elastos/crates/elastos-server/src/build_cmd.rs",
+  "elastos/crates/elastos-server/src/bundle_admission.rs",
+  "elastos/crates/elastos-server/src/bundle_revocation.rs",
+  "elastos/crates/elastos-server/src/carrier_web_gateway_policy.rs",
+  "elastos/crates/elastos-server/src/carrier_www.rs",
+  "elastos/crates/elastos-server/src/component.rs",
+  "elastos/crates/elastos-server/src/dev_loader.rs",
+  "elastos/crates/elastos-server/src/did_route_resolver.rs",
+  "elastos/crates/elastos-server/src/elacity_access_gate.rs",
+  "elastos/crates/elastos-server/src/enclave/key.rs",
+  "elastos/crates/elastos-server/src/enclave/manager.rs",
+  "elastos/crates/elastos-server/src/enclave/recovery.rs",
+  "elastos/crates/elastos-server/src/enclave/store.rs",
+  "elastos/crates/elastos-server/src/enclave/wipe.rs",
+  "elastos/crates/elastos-server/src/home_key_custody.rs",
+  "elastos/crates/elastos-server/src/host_trust.rs",
+  "elastos/crates/elastos-server/src/init_cmd.rs",
+  "elastos/crates/elastos-server/src/localhost_file_migration.rs",
+  "elastos/crates/elastos-server/src/managed.rs",
+  "elastos/crates/elastos-server/src/object_authority.rs",
+  "elastos/crates/elastos-server/src/object_store.rs",
+  "elastos/crates/elastos-server/src/publisher_key.rs",
+  "elastos/crates/elastos-server/src/server_infra/managed.rs",
+  "elastos/crates/elastos-server/src/stage_cmd.rs",
+  "elastos/crates/elastos-server/src/trust_cmd.rs",
+  "elastos/crates/elastos-server/src/api/home_lock_gateway.rs",
+  "elastos/crates/elastos-common/src/access_proof.rs",
+  "elastos/crates/elastos-common/src/localhost.rs",
+  "elastos/crates/elastos-common/src/wit_pins.rs",
+  "elastos/crates/elastos-common/src/worker_load.rs",
+  "elastos/crates/elastos-compute/src/providers/component/worker.rs"
+ ]
+}

@@ -1,0 +1,56 @@
+name: v3 checks in the installed program
+
+# Installs a release build of `elastos` in clean Homes and tries the 12 paths of
+# the v3 wiring map (scripts/v3-installed-binary-acceptance.sh). The table is the
+# answer to "which v3 checks really work"; unit tests cannot say that.
+#
+# It reports and blocks nothing: it is not a required check and no pull request
+# waits for it. When every path is connected, add --require-all below and move
+# the job into ci.yml's required list.
+on:
+  push:
+    branches: [spike/agent-host]
+  schedule:
+    # 04:23 Bangkok, after the example gates.
+    - cron: "23 21 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/v3-installed-paths.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v3-installed-paths-${{ github.event_name == 'pull_request' && github.ref || github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  v3-installed-paths:
+    name: v3-installed-paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Only the link time differs from a release: no features, no test hooks.
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: install the program and try the 12 paths
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
+          scripts/v3-installed-binary-acceptance.sh --out "$RUNNER_TEMP/v3-acceptance"
+      - name: upload the table
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: v3-installed-paths
+          path: ${{ runner.temp }}/v3-acceptance
+          retention-days: 14
+          if-no-files-found: error
