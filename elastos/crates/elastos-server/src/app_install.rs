@@ -189,6 +189,25 @@ pub fn list_installed_apps(data_dir: &Path) -> Result<Vec<InstalledAppRecord>> {
     Ok(read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?.apps)
 }
 
+/// Whether these files belong to an installed app of another publisher. A
+/// stored bundle has one signature, so a second publisher of the same files
+/// would take that app over.
+pub(crate) fn belongs_to_another_publisher(
+    data_dir: &Path,
+    cid: &str,
+    publisher_did: &str,
+) -> Result<bool> {
+    let uses = |app: &InstalledAppRecord| {
+        let waits = app.pending_update.as_ref().map(|update| &update.cid);
+        let bundles = [Some(&app.active_cid), app.previous_cid.as_ref(), waits];
+        bundles.into_iter().flatten().any(|used| used == cid)
+    };
+    let apps = list_installed_apps(data_dir)?;
+    Ok(apps
+        .iter()
+        .any(|app| app.publisher_did != publisher_did && uses(app)))
+}
+
 /// The bundle Home opens for this publisher's app, and the number of that
 /// installation, if it is installed.
 pub(crate) fn active_app(

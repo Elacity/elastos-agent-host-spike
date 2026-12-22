@@ -140,6 +140,8 @@ pub enum BundleRefusal {
     /// The bundle staged under a pin is called something else than the
     /// requirement that pins it. The text is the name the bundle carries.
     RequirementMismatch(String),
+    /// The very same files are installed as another publisher's app.
+    InstalledFromAnotherPublisher,
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
     /// An app asks for the saved data of another app. The text is the ask.
@@ -207,6 +209,9 @@ impl BundleRefusal {
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
             BundleRefusal::AskTooWide(_) => "bundle_ask_too_wide",
             BundleRefusal::AsksForAnotherAppsData(_) => "bundle_asks_for_another_apps_data",
+            BundleRefusal::InstalledFromAnotherPublisher => {
+                "bundle_installed_from_another_publisher"
+            }
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
@@ -275,6 +280,12 @@ impl fmt::Display for BundleRefusal {
                 write!(
                     f,
                     "{code}: the bundle staged under the pin is called {found:?}"
+                )
+            }
+            BundleRefusal::InstalledFromAnotherPublisher => {
+                write!(
+                    f,
+                    "{code}: These files are installed from another publisher. Remove that app first. Its saved data stays."
                 )
             }
             BundleRefusal::AsksForAnotherAppsData(resource) => {
