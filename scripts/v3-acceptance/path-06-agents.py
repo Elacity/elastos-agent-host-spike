@@ -600,6 +600,15 @@ def person_half(case, home, done, bundle, look):
     return computer, person, none_yet, guest, dict(kit, bundle=saved.json.get("bundle") or saved.json)
 
 
+def bound(plan):
+    """What the owner's card is bound to in this plan: whose it is, which agent's, from which run, and its step."""
+    said = json.dumps({"owner": plan["principal_id"], "requester": plan["requester_id"], "session": plan["session_id"],
+                       "step": plan["request"]}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    short = len(said) <= 1024
+    return dict(plan["request_binding"], sha256=hashlib.sha256(said).hexdigest(), bytes=len(said), truncated=not short,
+                preview=json.loads(said) if short else None)
+
+
 def second_owner(home, guest, kit):
     """The guest becomes an owner too and makes an agent. Then the first owner brings their own Recovery Kit back."""
     system = home.open_app("system")
@@ -684,10 +693,13 @@ def agent_half(home, computer, person, none_yet, guest, kit, look):
     answer = approve()
     assert answer.status == 403 and "not signed by its agent" in answer.text, f"a forged plan is approved: {answer}"
     assert json.loads(kept.read_text())["status"] == "pending", "a forged plan is no longer pending"
-    # The same plan in the name of an agent that Home does not know, signed well with a key of its own.
+    # The same plan in the name of an agent that Home does not know. All of it fits together, and it is signed well
+    # with a key of its own.
     unknown, stranger = json.loads(plan), "agent:v2:" + "0" * 32
+    assert bound(unknown) == unknown["request_binding"], "this test does not know what the owner's card is bound to"
     unknown.update(requester_id=stranger, agent_envelope=signed_anew(
         unknown["agent_envelope"], dict(signed, requester_id=stranger), "elastos.agent.plan.v1"))
+    unknown["request_binding"] = bound(unknown)
     kept.write_text(json.dumps(unknown))
     answer = approve()
     look("a plan of an agent that Home does not know is not approved",
