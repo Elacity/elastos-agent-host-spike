@@ -4,7 +4,7 @@
 # start when Runtime cannot take custody of the installed key.
 set -eu
 exec python3 -IB - "$0" "$@" <<'PY'
-import contextlib, fcntl, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import collections, contextlib, fcntl, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 
 if len(sys.argv) != 6:
@@ -336,7 +336,7 @@ def ask_pages(witness, data, pid, managed):
     """Ask as Home's own page does. Every page has one expected answer."""
     answers, reached = {}, set()
     for method, path, ordinary, separate in PAGES:
-        before = len(witness.opens()[pid])
+        before = collections.Counter(witness.opens()[pid])
         request = urllib.request.Request(
             f"http://localhost:{PORT}{path}", method=method,
             data=json.dumps(BODIES.get(path, {})).encode() if method == "POST" else None,
@@ -350,7 +350,7 @@ def ask_pages(witness, data, pid, managed):
         assert status == (separate if managed else ordinary), (path, status, body)
         assert not managed or ordinary == separate or body == REFUSED, (path, body)
         answers[path] = body
-        if any(p.endswith("/device.key") for p in keys(witness.opens()[pid][before:], data)):
+        if any(p.endswith("/device.key") for p in keys(collections.Counter(witness.opens()[pid]) - before, data)):
             reached.add(path)
     assert answers["/healthz"] == b"OK" and b"<html" in answers["/home/"].lower(), answers
     assert json.loads(answers["/api/auth/passkey/status"])["registered"] is False, answers
