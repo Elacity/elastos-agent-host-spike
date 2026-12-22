@@ -37,6 +37,12 @@ pub enum Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control(pub String, pub Vec<Span>, pub Option<String>);
 
+impl Control {
+    pub fn new(action: &str, label: &str) -> Self {
+        Self(action.into(), vec![Span::Plain(label.into())], None)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab(
     pub Vec<Span>,
@@ -310,6 +316,26 @@ impl Document {
         admit(&node, 1, &mut counts)?;
         self.blocks.push(node);
         Ok(())
+    }
+
+    pub fn heading(&mut self, level: u8, text: &str) -> Result<(), String> {
+        let spans = vec![Span::Plain(text.into())];
+        self.push(Block::Heading { level, spans })
+    }
+
+    pub fn paragraph(&mut self, text: &str) -> Result<(), String> {
+        let spans = vec![Span::Plain(text.into())];
+        self.push(Block::Paragraph { spans })
+    }
+
+    /// A button. Pressing it sends [`Event::Pressed`](crate::Event) with `action`.
+    pub fn button(&mut self, action: &str, label: &str) -> Result<(), String> {
+        self.push(Block::Button(Control::new(action, label)))
+    }
+
+    /// A text field. Sending it gives [`Event::TextSubmitted`](crate::Event).
+    pub fn text_field(&mut self, action: &str, label: &str) -> Result<(), String> {
+        self.push(Block::Composer(Control::new(action, label)))
     }
 
     pub fn blocks(&self) -> &[Block] {

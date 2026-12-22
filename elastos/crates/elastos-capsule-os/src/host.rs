@@ -27,10 +27,73 @@ pub struct IdentityContext {
     pub device: Option<String>,
 }
 
+/// Why Home did not do what the app asked. The text is for a person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
-    Invalid(String),
     Denied(String),
+    NotFound(String),
+    Invalid(String),
+    Unavailable(String),
+    Timeout(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Denied(why)
+        | Self::NotFound(why)
+        | Self::Invalid(why)
+        | Self::Unavailable(why)
+        | Self::Timeout(why)
+        | Self::Conflict(why)
+        | Self::Internal(why)) = self;
+        formatter.write_str(why)
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// A document that [`Document`] refused is the app's mistake.
+impl From<String> for HostError {
+    fn from(why: String) -> Self {
+        Self::Invalid(why)
+    }
+}
+
+/// The bytes of one read. They are handed out only when the whole read came,
+/// within its limit, and Home confirmed it at the end.
+#[derive(Debug)]
+pub struct WholeRead {
+    bytes: Vec<u8>,
+    max: usize,
+}
+
+impl WholeRead {
+    pub fn new(max: usize) -> Result<Self, HostError> {
+        if max == 0 {
+            return Err(HostError::Invalid(
+                "a read names a positive byte cap".to_string(),
+            ));
+        }
+        let bytes = Vec::new();
+        Ok(Self { bytes, max })
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), HostError> {
+        if chunk.len() > self.max - self.bytes.len() {
+            let max = self.max;
+            return Err(HostError::Invalid(format!(
+                "Home sent more than the {max} bytes asked for; none are used"
+            )));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    pub fn finish(self, ending: Result<(), HostError>) -> Result<Vec<u8>, HostError> {
+        ending.map(|()| self.bytes)
+    }
 }
 
 /// `localhost://` or `elastos://`, one root, and segments under that root.
@@ -96,6 +159,14 @@ pub trait Bus {
         &'a mut self,
         document: &'a Document,
     ) -> impl Future<Output = Result<(), HostError>> + 'a;
+
+    /// Run one of the app's own parts on `input`. Home checks the part's bytes
+    /// against the app's signed record before it runs them.
+    fn run_part<'a>(
+        &'a mut self,
+        name: &'a str,
+        input: &'a [u8],
+    ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a;
 
     fn now_ms(&self) -> u64;
     fn random_fill(&mut self, len: u32) -> Vec<u8>;

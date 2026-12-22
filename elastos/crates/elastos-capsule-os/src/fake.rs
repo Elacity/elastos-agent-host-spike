@@ -1,5 +1,6 @@
 //! A host double for native tests of UI state and refusals.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use elastos_frame_rules::action_refusal;
@@ -18,6 +19,8 @@ pub struct FakeHost {
     pub bytes: Vec<u8>,
     pub deny_grants: bool,
     pub deny_present: bool,
+    /// What each part of the app answers.
+    pub parts: BTreeMap<String, Vec<u8>>,
     grants: Vec<Grant>,
     presented: Vec<Document>,
 }
@@ -59,6 +62,16 @@ impl Bus for FakeHost {
         document: &'a Document,
     ) -> impl Future<Output = Result<(), HostError>> + 'a {
         std::future::ready(self.show(document))
+    }
+
+    fn run_part<'a>(
+        &'a mut self,
+        name: &'a str,
+        _input: &'a [u8],
+    ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a {
+        let answer = self.parts.get(name).cloned();
+        let missing = || HostError::NotFound(format!("the app has no part named {name}"));
+        std::future::ready(answer.ok_or_else(missing))
     }
 
     fn now_ms(&self) -> u64 {
@@ -141,13 +154,13 @@ impl FakeHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::host::{check_rooted_uri, check_utf8_text};
     use crate::ui::Block;
     use std::task::{Context, Poll};
 
-    fn drive<T>(future: impl Future<Output = T>) -> T {
+    pub(crate) fn drive<T>(future: impl Future<Output = T>) -> T {
         let mut future = std::pin::pin!(future);
         let waker = std::task::Waker::noop();
         let mut context = Context::from_waker(waker);
