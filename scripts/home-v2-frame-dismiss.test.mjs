@@ -187,7 +187,7 @@ async function openings() {
   close.focus = () => { if (!panel.hidden) doc.activeElement = close; };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 2));
   const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
-  const page = { panel, doc, close, launches: [], asked: [], pressed: [], deadlines: [], person: "ann" };
+  const page = { panel, doc, close, launches: [], asked: [], pressed: [], status: { textContent: "" }, deadlines: [], person: "ann" };
   Object.assign(context, {
     launchedAppContexts: new Map(),
     HOME_GUI_SHELL_ID: "home-gui",
@@ -205,7 +205,7 @@ async function openings() {
     homeAuthorityToken: "token",
     fetch: async (url, init) => {
       page.pressed.push({ url, body: JSON.parse(init.body) });
-      return { ok: true, status: 204 };
+      return page.pressAnswer || { ok: true, status: 204 };
     },
     // Documents may not be in the list yet; Library opens a window.
     shellState: { currentSummary: { targets: [{ target: "library", attach_kind: "iframe" }] } },
@@ -243,6 +243,7 @@ async function openings() {
   };
   startHomeFrame(panel, context.readHomeV2Frame, 2000, {
     press: context.pressHomeV2Frame,
+    status: page.status,
     checkAuthority: context.createHomeAuthorityCheck,
     setInterval: (tick) => { page.poll = tick; return 0; },
     setTimeout: () => 0,
@@ -435,6 +436,24 @@ opening("what a person presses goes to the document on screen, by its own id", a
   buttons(page.panel).find((item) => item.dataset?.action === "view.outline").click();
   await new Promise((resolve) => setTimeout(resolve, 2));
   assert.deepEqual(page.pressed.map(({ body }) => body), [{ app: "two", revision: 1, action: "view.outline" }]);
+});
+
+opening("a late refusal of a press is not shown under the next document", async (page) => {
+  await page.open("two");
+  page.asked[1].resolve({ revision: 1, nodes: [
+    { kind: "button", action: "view.outline", spans: [{ style: "plain", text: "Outline" }], disabled: false },
+  ] });
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  let answer;
+  page.pressAnswer = new Promise((resolve) => { answer = resolve; });
+  const buttons = (item) => [item, ...(item.children || []).flatMap(buttons)];
+  buttons(page.panel).find((item) => item.dataset?.action === "view.outline").click();
+  await page.open("three");
+  await page.answer(2, "third document");
+  answer({ ok: false, status: 409, text: async () => "the app is not running" });
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.equal(page.status.textContent, "");
+  assert.match(page.shows(), /third document/);
 });
 
 opening("a field in the request takes no document out of the order", async (page) => {
