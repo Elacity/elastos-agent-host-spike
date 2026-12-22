@@ -1028,6 +1028,7 @@ test("a lost launch reply, Home deadline or missing shell reply leaves the outco
 
 test("an immediate launch refusal explains the cause and cancels the opening notice", async () => {
   for (const [detail, copy] of [
+    ["runtime_launch_deadline", "Home ran out of time before it could send the request. Try again."],
     ["runtime_unavailable", "Home could not reach Runtime. Open Home again."],
     ["runtime_attach_failed", "Home could not connect to the running Runtime. Open Home again."],
     ["managed local runtime could not start", "Home could not start Runtime. Open Home again."],
