@@ -4,7 +4,7 @@
 #   test-source-gate.sh           runs every section
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,
-#                                 redteam, audit, trusted, bus-wit
+#                                 redteam, audit, trusted, callers, bus-wit
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -99,6 +99,24 @@ trusted() {
   fi
 }
 
+callers() {
+  # Every v3 module and entry point needs a caller the shipped program reaches.
+  # CALLERS_BASE names the base commit, so the list of known cases cannot grow.
+  # It reads Cargo.toml with tomllib, which Python has from 3.11 on; macOS ships 3.9.
+  local python
+  for python in python3.12 python3.11 python3 ""; do
+    [[ -z "$python" ]] || ! "$python" -I -c 'import tomllib' 2>/dev/null || break
+  done
+  if [[ -z "$python" ]]; then
+    echo "production callers: NOTHING WAS CHECKED. This needs Python 3.11 or later, and there is none here" >&2
+    return 1
+  fi
+  "$python" -I scripts/check-production-callers-test.py
+  "$python" -I scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}
+  # The installed-program table must never turn a missing or broken test into a pass.
+  python3 -I scripts/v3-installed-binary-acceptance-test.py
+}
+
 bus_wit() {
   node scripts/check-elastos-bus-wit.mjs
   node scripts/run-node-tests.mjs scripts/check-elastos-bus-wit.test.mjs
@@ -142,7 +160,8 @@ case "${1:-all}" in
   redteam) redteam ;;
   audit) audit ;;
   trusted) trusted ;;
+  callers) callers ;;
   bus-wit) bus_wit ;;
-  all) product_data; prepush; product_ui; release; redteam; audit; trusted; bus_wit ;;
-  *) echo "usage: $0 [product-data|prepush|product-ui|release|redteam|audit|trusted|bus-wit]" >&2; exit 2 ;;
+  all) product_data; prepush; product_ui; release; redteam; audit; trusted; callers; bus_wit ;;
+  *) echo "usage: $0 [product-data|prepush|product-ui|release|redteam|audit|trusted|callers|bus-wit]" >&2; exit 2 ;;
 esac
