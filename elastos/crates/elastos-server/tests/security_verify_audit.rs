@@ -33,7 +33,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (home, repo) = (dir.path().join("home"), dir.path().join("repo: copy 1"));
+        let (home, repo) = (dir.path().join("home"), dir.path().join("repo copy 1"));
         let envelope = dir.path().join("audit.envelope.json");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(repo.join(REPORTS)).unwrap();
@@ -151,6 +151,15 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         std::os::unix::fs::symlink(&fx.envelope, &link).unwrap();
         ok(&fx.run(&link, Some(&fx.repo), &pin, None), "symlink");
     }
+    // Ordinary closed SECURITY.md markers and resolved/top-level sections pass.
+    for closed_md in [
+        "## Open Findings\n\nNone.\n\n## Resolved Findings\n- Fixed item\n",
+        "## Open Findings\n\nNo open findings.\n\n# Architecture\n- Note\n",
+    ] {
+        fs::write(fx.repo.join("SECURITY.md"), closed_md).unwrap();
+        ok(&fx.verify(), "closed SECURITY.md");
+    }
+    fs::write(fx.repo.join("SECURITY.md"), "## Open Findings\n").unwrap();
     // At-limit envelope size (exact MAX_ENVELOPE_BYTES) passes.
     let mut padded = fs::read(&fx.envelope).unwrap();
     padded.resize(MAX_ENVELOPE_BYTES, b' ');
@@ -180,7 +189,19 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
         &fx.run(&missing, r, &pin, None),
         "Cannot open audit envelope",
     );
+    #[cfg(unix)]
     fail(&fx.run(&fx.repo, r, &pin, None), "must be a regular file");
+    #[cfg(not(unix))]
+    {
+        let out = fx.run(&fx.repo, r, &pin, None);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "directory as envelope must fail");
+        assert!(out.stdout.is_empty(), "failure wrote stdout");
+        assert!(
+            err.contains("must be a regular file") || err.contains("Cannot open audit envelope"),
+            "unexpected error for directory as envelope: {err}"
+        );
+    }
     let no_repo = fx._dir.path().join("no-such-repo");
     fail(
         &fx.run(&fx.envelope, Some(&no_repo), &pin, None),
@@ -265,11 +286,23 @@ fn verify_audit_rejects_missing_surface_and_open_findings() {
     open_finding["findings"][0]["status"] = json!("Open");
     fx.write_signed(&fx.key, &open_finding, DOMAIN);
     fail(&fx.verify(), "Finding requires a fix");
-    // Open finding and missing Open Findings heading in SECURITY.md.
+    // Open findings (any bullet, heading, or prose) and missing heading in SECURITY.md.
     fx.write_signed(&fx.key, &fx.record, DOMAIN);
-    let open_md = "## Open Findings\n### Capability state and key rotation are not restart safe\n";
-    fs::write(fx.repo.join("SECURITY.md"), open_md).unwrap();
-    fail(&fx.verify(), "A required fix is still open");
+    for open_md in [
+        "## Open Findings\n- Open bug\n",
+        "## Open Findings\n* Open bug\n",
+        "## Open Findings\n+ Open bug\n",
+        "## Open Findings\n1. Open bug\n",
+        "## Open Findings\n### Other finding\n",
+        "## Open Findings\n### Capability state and key rotation are not restart safe\n",
+        "## Open Findings\nNone. Except one open bug.\n",
+        "## Open Findings\n- None\n",
+        "## OPEN FINDINGS ##\n- Open bug\n",
+        "## Open Findings\n\n## Resolved Findings\n\n## Open Findings\n- Open bug\n",
+    ] {
+        fs::write(fx.repo.join("SECURITY.md"), open_md).unwrap();
+        fail(&fx.verify(), "A required fix is still open");
+    }
     fs::write(fx.repo.join("SECURITY.md"), "# Security\n").unwrap();
     fail(&fx.verify(), "Missing Open Findings section");
 }

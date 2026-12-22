@@ -439,7 +439,7 @@ enum Commands {
     #[command(subcommand, hide = true)]
     Emergency(EmergencyCommand),
 
-    /// Lock, unlock, and wrap this Home's key vault
+    /// Lock, unlock, and wrap this Home's key vault, or verify a signed audit record
     #[command(subcommand)]
     Security(SecurityCommand),
 

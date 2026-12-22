@@ -49,7 +49,8 @@ pub enum SecurityCommand {
     Lock,
     /// Wrap the recovery key and retain the object provider's copy
     WrapKeys,
-    /// Verify a signed security review record against a repository checkout
+    /// Verify a custodian-signed security review record against a repository checkout
+    /// (`elastos security verify-audit <file> --custodian <did> [--repo <dir>]`)
     VerifyAudit {
         /// Signed audit record envelope file
         file: PathBuf,
