@@ -616,7 +616,7 @@ def stage(arguments, home, data):
              "adapter": {"kind": "local_llama_cpp_text",
                          "engine": {"path": os.path.realpath(engine), "sha256": "sha256:" + sha256(engine)},
                          "model": {"path": os.path.realpath(weight), "sha256": "sha256:" + sha256(weight)},
-                         "settings": {"context_size": 2048, "parallel": 1, "threads": 4, "batch_threads": 4,
+                         "settings": {"context_size": 4096, "parallel": 1, "threads": 4, "batch_threads": 4,
                                       "gpu_layers": 99 if not LINUX else 0, "health_timeout_ms": 120000,
                                       "shutdown_timeout_ms": 15000, "enable_thinking": False}}}
     root = data / "providers/model-provider"
