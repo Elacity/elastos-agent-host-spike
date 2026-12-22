@@ -9851,6 +9851,50 @@ pub(crate) mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn a_visitor_cannot_open_an_installed_app() -> anyhow::Result<()> {
+        use axum::{http::StatusCode, Extension, Json};
+        let dir = tempfile::tempdir()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (runtime, _) = rt.block_on(retention_runtime(&dir));
+        let runtime = Arc::new(runtime);
+        crate::enclave::bridge::tests::with_guest(|home| {
+            let now = crate::auth::now_ts();
+            let visit = crate::auth::load_active_session_grant(home, "auth:visitor", now)?;
+            let open = || {
+                let grant = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+                    home,
+                    "bundle:some-app",
+                    &visit,
+                )?;
+                let ask = serde_json::json!({"bundle_cid":"some-app","launch_grant":grant});
+                let answer = rt.block_on(crate::api::routes::launch_capsule(
+                    Extension(runtime.clone()),
+                    Extension(Arc::new(elastos_runtime::primitives::audit::AuditLog::new())),
+                    Extension(Some(home.to_path_buf())),
+                    None,
+                    Json(serde_json::from_value(ask)?),
+                ));
+                anyhow::Ok(answer.err().expect("nothing is installed"))
+            };
+            let words = "Guests cannot open installed apps.";
+            assert_eq!(open()?, (StatusCode::FORBIDDEN, words.into()));
+            // On a Home that its owner runs for themselves a guest is let in as usual.
+            crate::host_trust::seed_for_test(home, false);
+            let words = "Select an active app in Home.";
+            assert_eq!(open()?, (StatusCode::FORBIDDEN, words.into()));
+            Ok(())
+        })
+    }
+
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn guest_stop_reports_failed_wipe() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let rt = tokio::runtime::Builder::new_current_thread()

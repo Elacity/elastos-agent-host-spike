@@ -694,6 +694,16 @@ pub async fn launch_capsule(
             .ok_or((StatusCode::FORBIDDEN, "Home is unavailable.".to_owned()))?;
         let (principal, _) =
             principal_from_capsule_name(Some(dir), &format!("bundle:{cid}"), req.launch_grant)?;
+        // A visitor's files end with the visit. This start has no such storage.
+        if principal
+            .as_ref()
+            .is_some_and(|person| person.visitor(dir).unwrap_or(true))
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Guests cannot open installed apps.".into(),
+            ));
+        }
         if principal.is_none()
             || !crate::app_install::list_installed_apps(dir)
                 .is_ok_and(|apps| apps.iter().any(|app| app.active_cid == cid))
@@ -701,16 +711,6 @@ pub async fn launch_capsule(
             return Err((
                 StatusCode::FORBIDDEN,
                 "Select an active app in Home.".into(),
-            ));
-        }
-        // A visitor's files end with the visit. This start has no such storage.
-        if !principal
-            .as_ref()
-            .is_some_and(|person| person.visitor(dir).is_ok_and(|visitor| !visitor))
-        {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Guests cannot open installed apps.".into(),
             ));
         }
         let (handle, signer) = runtime
@@ -1326,9 +1326,8 @@ pub async fn stop_capsule(
                 info.name,
                 info.status,
                 info.session_id,
-                info.cause,
+                (info.cause, info.wipe_failed),
                 info.bundle_cid,
-                info.wipe_failed,
                 runtime.plan_stop_decision(&id, info.ended_at.is_some()),
             )
         }
@@ -1350,9 +1349,8 @@ pub async fn stop_capsule(
                         "stopped".to_string()
                     },
                     id,
+                    (None, false),
                     None,
-                    None,
-                    false,
                     decision,
                 )
             }
@@ -1416,9 +1414,9 @@ fn capsule_stop_response(
     name: String,
     status_text: String,
     session_id: String,
-    cause: Option<String>,
+    // Why it ended, and whether a guest's files are still there.
+    (cause, wipe_failed): (Option<String>, bool),
     bundle_cid: Option<String>,
-    wipe_failed: bool,
     decision: crate::runtime::PlanStopDecision,
 ) -> axum::response::Response {
     let status = if decision.stopping {
@@ -12841,9 +12839,8 @@ pub(crate) mod tests {
             "guest".to_string(),
             "failed".to_string(),
             "session".to_string(),
-            Some("failed: boom".to_string()),
+            (Some("failed: boom".to_string()), false),
             None,
-            false,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -12860,9 +12857,8 @@ pub(crate) mod tests {
             "guest".to_string(),
             "running".to_string(),
             "session".to_string(),
+            (None, false),
             None,
-            None,
-            false,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -12877,9 +12873,8 @@ pub(crate) mod tests {
             "guest".to_string(),
             "failed".to_string(),
             "session".to_string(),
-            Some("failed: boom".to_string()),
+            (Some("failed: boom".to_string()), false),
             None,
-            false,
             crate::runtime::PlanStopDecision {
                 stopping: true,
                 unknown_steps: vec!["step-9".to_string()],
