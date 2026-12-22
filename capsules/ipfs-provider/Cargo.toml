@@ -5,6 +5,9 @@ edition = "2021"
 description = "ElastOS ipfs-provider - IPFS operations via managed Kubo daemon"
 license = "MIT"
 
+[features]
+kubo-integration = []
+
 [dependencies]
 elastos-common = { path = "../../elastos/crates/elastos-common" }
 serde = { version = "1.0", features = ["derive"] }

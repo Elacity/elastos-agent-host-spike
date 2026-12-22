@@ -580,7 +580,7 @@ enum FolderIdentity {
     // Keep the bounded walk until the signer is known. Its sidecar and
     // entrypoint must come from the same snapshot, even on a receipt hit.
     Walk(LabCid, CheckedBundle),
-    /// The signed CID and the app's part files.
+    /// The signed CID, the app's part files and its `record.json`.
     #[cfg(unix)]
     Archive(String, Vec<(String, Vec<u8>)>),
 }
@@ -704,6 +704,7 @@ struct AgentModelCeiling {
 struct AdmittedComponentStart {
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
+    files: bundle_admission::AppFiles,
     manifest_bytes: Vec<u8>,
     model_admission: AgentModelCeiling,
     live_run: Option<AgentLiveRun>,
@@ -4884,7 +4885,7 @@ impl Runtime {
                 })?;
         }
         let cid = admission.bundle_cid().to_string();
-        let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
+        let (manifest, entrypoint, files, manifest_bytes) = admission.into_parts();
         self.run_signer(
             path,
             args,
@@ -4892,6 +4893,7 @@ impl Runtime {
             Some(AdmittedComponentStart {
                 manifest,
                 entrypoint,
+                files,
                 manifest_bytes,
                 model_admission,
                 live_run,
@@ -4949,23 +4951,29 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
+        // The app's part files, for a start that keeps no walk of the folder.
+        let mut loose_files = Vec::new();
         let (manifest, walked, mut manifest_bytes, admitted_model, live_run, admitted_cid) =
             match admitted {
                 Some(AdmittedComponentStart {
                     manifest,
                     entrypoint,
+                    files,
                     manifest_bytes,
                     model_admission,
                     live_run,
                     cid,
-                }) => (
-                    Some(manifest),
-                    Some(entrypoint),
-                    manifest_bytes,
-                    Some(model_admission),
-                    live_run,
-                    Some(cid),
-                ),
+                }) => {
+                    loose_files = files;
+                    (
+                        Some(manifest),
+                        Some(entrypoint),
+                        manifest_bytes,
+                        Some(model_admission),
+                        live_run,
+                        Some(cid),
+                    )
+                }
                 None => (None, None, Vec::new(), None, None, None),
             };
         let mut manifest: CapsuleManifest = match manifest {
@@ -5296,6 +5304,9 @@ impl Runtime {
         // the bytes.
         // The app's parts come from the same walk and the same publisher.
         let refused = |refusal: BundleRefusal| ElastosError::InvalidManifest(refusal.to_string());
+        if dev_unsigned {
+            loose_files = bundle_admission::development_app_files(path).map_err(refused)?;
+        }
         let parts = match folder_cid {
             Some(FolderIdentity::Walk(cid, bundle)) => {
                 let mut parts = None;
@@ -5304,7 +5315,8 @@ impl Runtime {
                     parts = bundle_admission::admit_module_record(&bundle, did).map_err(refused)?;
                 } else {
                     changed = bundle_admission::changed_part(&bundle);
-                    unsigned = bundle_admission::refuse_unsigned_parts(&bundle);
+                    let paths = bundle.entries().iter().map(|entry| entry.path.as_str());
+                    unsigned = bundle_admission::refuse_unsigned_parts(paths);
                 }
                 // Release the folder bytes before walking a stored slot.
                 drop(bundle);
@@ -5334,23 +5346,35 @@ impl Runtime {
                 ));
             }
             other => {
-                let files = match &other {
+                let files: &[(String, Vec<u8>)] = match &other {
                     #[cfg(unix)]
                     Some(FolderIdentity::Archive(_, files)) => files.as_slice(),
-                    _ => &[],
+                    _ => &loose_files,
                 };
                 match (&admitted_bytes, publisher) {
                     (Some(bytes), Some(did)) => {
-                        let files = files.iter();
-                        bundle_admission::app_parts(
-                            files.map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
-                        )
-                        .and_then(|parts| {
-                            bundle_admission::admit_entrypoint_records(bytes, None, parts, did)
-                        })
-                        .map_err(refused)?
+                        let files = || {
+                            let files = files.iter();
+                            files.map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                        };
+                        let record = files()
+                            .find(|(path, _)| *path == bundle_admission::MODULE_RECORD_FILE)
+                            .map(|(_, bytes)| bytes);
+                        bundle_admission::app_parts(files())
+                            .and_then(|parts| {
+                                bundle_admission::admit_entrypoint_records(
+                                    bytes, record, parts, did,
+                                )
+                            })
+                            .map_err(refused)?
                     }
-                    _ => None,
+                    _ => {
+                        let paths = files.iter().map(|(path, _)| path.as_str());
+                        if let Some(refusal) = bundle_admission::refuse_unsigned_parts(paths) {
+                            return Err(refused(refusal));
+                        }
+                        None
+                    }
                 }
             }
         };
@@ -12499,7 +12523,7 @@ pub(crate) mod tests {
     /// same sysroot, in its own directories, so the host test compile is left
     /// alone.
     #[cfg(unix)]
-    fn build_documents_component(source: &Path, out_dir: &Path) {
+    pub(crate) fn build_guest_component(source: &Path, out_dir: &Path) {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
@@ -12538,10 +12562,10 @@ pub(crate) mod tests {
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("RUSTC")
             .output()
-            .expect("start the Documents component build");
+            .expect("start the component build");
         assert!(
             output.status.success(),
-            "Documents component build failed\nstdout:\n{}\nstderr:\n{}",
+            "component build failed\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -12559,7 +12583,7 @@ pub(crate) mod tests {
             serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
         let bytes = WASM.get_or_init(|| {
             let built = tempfile::tempdir().unwrap();
-            build_documents_component(&source, built.path());
+            build_guest_component(&source, built.path());
             std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
         });
         assert_eq!(

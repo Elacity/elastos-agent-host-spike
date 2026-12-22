@@ -126,21 +126,48 @@ pub(super) async fn append_inbox_requests(
     {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if require_admin_principal(&home_launch_auth_data_dir(&state.data_dir), context).is_ok() {
-            for (host, reason, created_at) in crate::carrier_www::recent_refusals(&state.data_dir) {
+            if let Some(card) = super::gateway_web_access::notice(&state.data_dir) {
+                notifications.unread_count += 1;
+                notifications.attention_count += 1;
+                notifications.entries.push(card);
+            }
+            let mut refusals = crate::carrier_www::recent_refusals(&state.data_dir);
+            use crate::carrier::web_gateway_policy::gateways_on;
+            let home = &state.data_dir;
+            // What an owner has allowed since is not waiting for anybody.
+            // An incomplete publisher stays: no owner's yes repairs that, not
+            // even one that an app asks for at the same host.
+            let incomplete = |host: &str| gateways_on(home, host).incomplete;
+            refusals.retain(|(host, ..)| {
+                !crate::carrier_www::allows_host(home, host) || incomplete(host)
+            });
+            if !refusals.is_empty() {
+                let asked = super::gateway_web_access::asked_in_apps(state).await;
+                refusals.retain(|(host, ..)| !asked.contains(host) || incomplete(host));
+            }
+            for (host, reason, created_at) in refusals {
                 use crate::carrier_www::WwwRefusal::*;
                 let why = match reason {
                     WwwOff => format!("www is off. Home blocked {host}."),
                     HostNotAllowed => format!("The host {host} is not allowed."),
+                    PolicyUnavailable if !crate::carrier_www::was_saved(&state.data_dir) => {
+                        format!("Home needs an owner's permission to use {host}.")
+                    }
                     PolicyUnavailable => {
                         format!("The www policy is unavailable. Home blocked {host}.")
                     }
+                };
+                let body = if incomplete(&host) {
+                    format!("Home cannot get apps from {host}, because its entry for this publisher is incomplete. Add the publisher again on the computer that runs Home.")
+                } else {
+                    format!("{why} Open System > Models > Web access.")
                 };
                 notifications.entries.push(HomeNotificationEntrySummary {
                     id: format!("www:{reason:?}:{host}:{created_at}"),
                     source_app: "system".into(),
                     kind: "carrier_www_refusal".into(),
                     title: "Web access refused".into(),
-                    body: format!("{why} Open System > Models > Web access."),
+                    body,
                     severity: "info".into(),
                     read: true,
                     created_at,
@@ -905,6 +932,10 @@ async fn dispatch_inbox_action(
             action.step_up_token.as_deref(),
         )
         .await;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if action_id.strip_prefix("notification-dismiss:") == Some(gateway_web_access::NOTICE_ID) {
+        return gateway_web_access::put_notice_away(&state.data_dir, context);
     }
     if action_id.starts_with("notification-read:home-update:")
         || action_id.starts_with("notification-dismiss:home-update:")

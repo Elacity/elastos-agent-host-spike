@@ -1,0 +1,262 @@
+//! The owner's check of the signed audit record this Home saved.
+//!
+//! It saves nothing, so it can run beside a running Home. It waits for Home's own
+//! lock only when the end mark is missing, because Home may be writing its first one.
+//! The verdict on the record is the one Home itself uses at start. The end mark is
+//! judged more strictly here: when only the mark is missing, a start takes that for
+//! a first save that was interrupted and writes a new mark, and this check refuses.
+
+use std::path::Path;
+
+use super::super::*;
+
+#[cfg(unix)]
+const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Far above a sign-in file with all its kept records.
+#[cfg(unix)]
+const PART_LIMIT: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
+const NOT_READABLE: &str = "The audit record cannot be read. Check the owner of its files, and that no link or other kind of file is in their place.";
+const MARK_CHANGED: &str =
+    "The signed end mark of the audit record was changed, or another key signed it.";
+
+/// The kept part of the record, after every check passed.
+pub struct HomeAuditRecord {
+    pub first: u64,
+    pub last: u64,
+    pub last_type: String,
+    pub last_at: String,
+    /// The signed hash of the last record. It covers every record before it.
+    pub check_value: String,
+    pub signer: String,
+}
+
+/// Check the record saved in `data_dir`.
+pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
+    saved_record(data_dir)?.ok_or_else(|| {
+        anyhow!("This Home has no audit record yet. Home writes the first record when its owner is set up.")
+    })
+}
+
+/// The checked record, or nothing when it is in order and has no entry yet.
+pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRecord>> {
+    let (mark, state) = read_saved(data_dir)?;
+    let Some(state) = state else {
+        anyhow::ensure!(
+            mark.is_none(),
+            "The audit record is gone, but its signed end mark is still there."
+        );
+        return Ok(None);
+    };
+    if !matches!(
+        observe_runtime_device_key_file_identity(data_dir),
+        Ok(Some(_))
+    ) {
+        anyhow::bail!(
+            "This Home's device key cannot be read, so its audit record cannot be checked."
+        );
+    }
+    if verify_audit_chain(data_dir, &state).is_err() {
+        anyhow::bail!(what_is_wrong(&state));
+    }
+    let (Some(chain), Some(checkpoint)) = (
+        state.audit_chain_state.as_ref(),
+        audit_chain_checkpoint(&state)?,
+    ) else {
+        anyhow::bail!("The audit record was removed from this Home's sign-in file.");
+    };
+    let Some(mark) = mark else {
+        anyhow::bail!("The signed end mark of the audit record is missing. Without it, a removed newest record cannot be noticed.");
+    };
+    anyhow::ensure!(mark_holds(&mark, &chain.signer_did), MARK_CHANGED);
+    if checkpoint.head_sequence < mark.checkpoint.head_sequence {
+        anyhow::bail!(
+            "The newest records are missing. The record ends at {}, and its signed end mark says {}. An older copy was put back.",
+            checkpoint.head_sequence,
+            mark.checkpoint.head_sequence
+        );
+    }
+    // Home saves a record before its end mark, so the record may be ahead of the mark.
+    let marked = state
+        .audit_chain
+        .iter()
+        .find(|link| link.sequence == mark.checkpoint.head_sequence);
+    if chain.activated_at != mark.activated_at
+        || validate_checkpoint_progress(&mark.checkpoint, &checkpoint).is_err()
+        || marked.is_some_and(|link| link.chain_hash != mark.checkpoint.head_hash)
+    {
+        anyhow::bail!("The audit record and its signed end mark do not belong together. One of them was replaced.");
+    }
+    let (Some(first), Some(last), Some(event)) = (
+        state.audit_chain.first(),
+        state.audit_chain.last(),
+        state.audit.last(),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(HomeAuditRecord {
+        first: first.sequence,
+        last: last.sequence,
+        last_type: event.event_type.clone(),
+        last_at: crate::rfc3339_utc(event.occurred_at),
+        check_value: last.chain_hash.clone(),
+        signer: last.signer_did.clone(),
+    }))
+}
+
+/// Whether any part of the audit record is there. An end mark without its record
+/// counts, so that a caller meets the refusal and does not take it for a new Home.
+pub(crate) fn has_saved_state(data_dir: &Path) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        let Some(folder) = open_folder(data_dir)? else {
+            return Ok(false);
+        };
+        let there = |name| open_part(&folder, name).map(|part| part.is_some());
+        let found =
+            there(AUTH_STATE_FILE).and_then(|yes| Ok(yes || there(AUDIT_CHAIN_REQUIRED_FILE)?));
+        found.map_err(|_| anyhow!(NOT_READABLE))
+    }
+    #[cfg(not(unix))]
+    Ok(auth_state_path(data_dir)?.try_exists()?)
+}
+
+/// The end mark, not yet checked, and the sign-in file with the record.
+type Saved = (Option<AuditChainActivationV2>, Option<AuthState>);
+
+#[cfg(not(unix))]
+fn read_saved(_data_dir: &Path) -> anyhow::Result<Saved> {
+    anyhow::bail!("This computer's system cannot check the audit record.")
+}
+
+/// Both files are read from one opened folder, so nothing put in their place can
+/// lead the check to another record. The end mark is read first. A record read
+/// after it is never behind it, also when Home saves a new one in between.
+#[cfg(unix)]
+fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
+    let Some(folder) = open_folder(data_dir)? else {
+        return Ok((None, None));
+    };
+    let read = || -> anyhow::Result<_> {
+        let mark = read_part(&folder, AUDIT_CHAIN_REQUIRED_FILE)?;
+        Ok((mark, read_part(&folder, AUTH_STATE_FILE)?))
+    };
+    let (mut mark, mut state) = read()?;
+    if mark.is_none() && state.is_some() {
+        wait_for_home(&folder)?;
+        (mark, state) = read()?;
+    }
+    let mark = mark.map(|bytes| serde_json::from_slice(&bytes));
+    let mark = mark.transpose().map_err(|_| anyhow!(MARK_CHANGED))?;
+    let state = state.map(|bytes| parse_auth_state(data_dir, &bytes));
+    let state = state.transpose().map_err(|_| {
+        anyhow!("The audit record cannot be read. Its file was changed or damaged.")
+    })?;
+    Ok((mark, state))
+}
+
+/// The sign-in folder, or nothing when Home has none yet. No part of its path
+/// inside the data folder may be a link.
+#[cfg(unix)]
+fn open_folder(data_dir: &Path) -> anyhow::Result<Option<File>> {
+    match crate::audit_record::open(data_dir, AUTH_STATE_ROOT) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        folder => folder.map(Some).map_err(|_| anyhow!(NOT_READABLE)),
+    }
+}
+
+/// One ordinary file of the opened folder, or nothing when it is not there.
+#[cfg(unix)]
+fn open_part(folder: &File, name: &str) -> std::io::Result<Option<File>> {
+    use nix::fcntl::{openat, OFlag};
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file: File = match openat(folder, name, flags, nix::sys::stat::Mode::empty()) {
+        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        file => file?.into(),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+fn read_part(folder: &File, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let read = || -> std::io::Result<Option<Vec<u8>>> {
+        let Some(file) = open_part(folder, name)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(PART_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > PART_LIMIT {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        Ok(Some(bytes))
+    };
+    read().map_err(|_| anyhow!(NOT_READABLE))
+}
+
+/// Home holds this lock while it saves a record and then its end mark. A Home that
+/// never saved an end mark has no lock file, and there is nothing to wait for.
+#[cfg(unix)]
+fn wait_for_home(folder: &File) -> anyhow::Result<()> {
+    let name = format!("{AUDIT_CHAIN_REQUIRED_FILE}.lock");
+    let Some(file) = open_part(folder, &name).map_err(|_| anyhow!(NOT_READABLE))? else {
+        return Ok(());
+    };
+    match FileLock::exclusive_within(file, SAVE_WAIT) {
+        Ok(lock) => Ok(lock.release()?),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+            anyhow::bail!("Home is saving new records right now. Run this check again.")
+        }
+        Err(_) => anyhow::bail!(NOT_READABLE),
+    }
+}
+
+/// The end mark is signed by the key that signed the record, which the record's
+/// own check has already compared with this Home's device key.
+fn mark_holds(mark: &AuditChainActivationV2, signer: &str) -> bool {
+    mark.schema == AUDIT_CHAIN_ACTIVATION_SCHEMA
+        && mark.signer_did == signer
+        && audit_chain_activation_payload(mark.activated_at, &mark.checkpoint).is_ok_and(|bytes| {
+            crate::crypto::verify_domain_separated_signature(
+                signer,
+                AUDIT_CHAIN_ACTIVATION_DOMAIN,
+                &bytes,
+                &mark.signature,
+            )
+            .is_ok()
+        })
+}
+
+/// Why the record was refused. The refusal does not depend on this text.
+fn what_is_wrong(state: &AuthState) -> String {
+    let (events, links) = (&state.audit, &state.audit_chain);
+    let start = state.audit_chain_anchor.as_ref().map_or(0, |a| a.sequence);
+    let mut expected = start.saturating_add(1);
+    for (index, link) in links.iter().enumerate() {
+        if link.sequence != expected {
+            return format!("Record {expected} is missing or out of order.");
+        }
+        let Some(event) = events.get(index) else {
+            return format!("Record {expected} is missing.");
+        };
+        if event.event_id != link.event_id {
+            return format!("Record {expected} is missing or out of order.");
+        }
+        let hash = serde_json::to_vec(event).map(|bytes| hex::encode(Sha256::digest(bytes)));
+        if !hash.is_ok_and(|hash| link.event_hash == format!("sha256:{hash}")) {
+            return format!("Record {expected} was changed.");
+        }
+        expected = expected.saturating_add(1);
+    }
+    let last = expected - 1;
+    match state.audit_chain_state.as_ref() {
+        _ if events.len() > links.len() => "It holds a record that Home did not sign.".into(),
+        Some(head) if head.head_sequence > last => format!(
+            "The newest records are missing. The record ends at {last}, and its signature covers {}.",
+            head.head_sequence
+        ),
+        _ => "It was changed, or another key signed it.".into(),
+    }
+}

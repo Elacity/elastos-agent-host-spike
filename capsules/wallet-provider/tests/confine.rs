@@ -950,14 +950,21 @@ fn model_standin_operations(provider: &mut ConfinedProvider, label: &str) -> Vec
 /// The complete model cases driven on each exact B3 profile. The separate
 /// model crate also has fixture-profile tests that add metadata rules; those
 /// modified profiles are not the committed oracle used by this journey.
-const MODEL_B3_SUITE_CASES: [(&str, SuiteClass); 17] = [
+const MODEL_B3_SUITE_CASES: [(&str, SuiteClass); 18] = [
     ("init at the model root", SuiteClass::Permitted),
     ("status", SuiteClass::Permitted),
     (
         "redirected journal outside STORAGE_ROOT",
         SuiteClass::Denied,
     ),
-    ("local offer outside STORAGE_ROOT", SuiteClass::Denied),
+    (
+        "init with a local offer outside STORAGE_ROOT",
+        SuiteClass::Permitted,
+    ),
+    (
+        "run of the local offer outside STORAGE_ROOT",
+        SuiteClass::Denied,
+    ),
     ("init after the denied cases", SuiteClass::Permitted),
     ("runs_create for outside read", SuiteClass::Permitted),
     ("run record outside STORAGE_ROOT", SuiteClass::Denied),
@@ -1089,13 +1096,28 @@ fn model_standin_suite(
         &denied,
     ));
 
-    // These files are valid local-offer inputs under the base, outside the
-    // model storage root. The profile refuses the base-path read first.
+    // Both files are under the base, outside the model storage root. The
+    // provider opens neither: Home's engine owner checks and starts an engine,
+    // and the provider only gets that engine's socket. This Home names none, so
+    // a run must fail and the engine file must not start. The outside record
+    // case below proves that this profile refuses a read outside the root.
+    let local_fixture = tempfile::tempdir().expect("temporary local offer base");
+    let local_base = resolved(local_fixture.path());
+    let base_of_service = base;
+    let base = local_base.as_path();
+    // The engine file leaves the provider's mark, or this test's own one when
+    // the test starts it.
+    let started = base.join("engine-started-by-provider");
+    let control = base.join("engine-started-by-test");
     let engine = base.join("bin").join("fake-llama-server");
     let model = base.join("models").join("fake.gguf");
     fs::create_dir_all(engine.parent().expect("engine parent")).expect("engine directory");
     fs::create_dir_all(model.parent().expect("model parent")).expect("model directory");
-    let engine_bytes = b"#!/bin/sh\nexit 0\n";
+    let engine_script = format!(
+        "#!/bin/sh\n: > \"${{CONFINE_CONTROL_MARK:-{}}}\"\n",
+        started.display()
+    );
+    let engine_bytes = engine_script.as_bytes();
     let model_bytes = b"model fixture\n";
     fs::write(&engine, engine_bytes).expect("engine fixture");
     fs::write(&model, model_bytes).expect("model fixture");
@@ -1135,48 +1157,110 @@ fn model_standin_suite(
         },
         "enabled": true
     }]);
+    let mut create = model_run_create_request();
+    create["offer_id"] = json!("confine-local-text");
+    create["runtime_binding"]["offer_id"] = json!("confine-local-text");
+    let request_id = create["runtime_binding"]["request_id"]
+        .as_str()
+        .expect("model request id")
+        .to_string();
+    let mut run_refused = |local: &mut ConfinedProvider, step: &str| {
+        let label = format!("{label} ({step})");
+        let accepted = local.send(&json!({ "op": "init", "config": config.clone() }));
+        assert_eq!(
+            accepted["status"], "ok",
+            "{label}: init must answer: {accepted}"
+        );
+        assert_serving(&accepted["data"]);
+        create["runtime_binding"]["request_id"] = json!(format!("{request_id}-{step}"));
+        let settled = model_settled_run(local, &create, &label);
+        assert_eq!(
+            settled["status"], "failed",
+            "{label}: a local offer without Home's engine must fail: {settled}"
+        );
+        assert_eq!(
+            settled["terminal"]["error"],
+            json!({
+                "class": "backend_failed",
+                "code": "backend_failed",
+                "message": "The local model engine could not start. Check its installation and try again.",
+            }),
+            "{label}: the run must end for want of Home's engine: {settled}"
+        );
+        (accepted, settled)
+    };
+    // Watched for a second after the provider has ended: an engine that it
+    // started last can outlive it and leave the mark later.
+    let engine_never_started = |step: &str| {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            // Asked before the look, so the last look comes after the deadline.
+            let last = Instant::now() >= deadline;
+            assert!(
+                !started.exists(),
+                "{label} ({step}): the provider must not start the engine file itself"
+            );
+            if last {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // Without a profile first: the refusal is the provider's own.
     let mut unconfined = ConfinedProvider::spawn(Command::new(binary));
-    let accepted = unconfined.send(&json!({ "op": "init", "config": config.clone() }));
-    assert_eq!(
-        accepted["status"], "ok",
-        "{label}: the valid local offer must pass without confinement: {accepted}"
-    );
-    assert_serving(&accepted["data"]);
+    run_refused(&mut unconfined, "unconfined");
     unconfined.shutdown();
+    engine_never_started("unconfined");
 
     let mut local_provider = model_suite_start(profile, binary, base);
-    let denied = local_provider.send(&json!({ "op": "init", "config": config }));
-    assert_eq!(
-        denied["code"], "internal_error",
-        "{label}: the local offer outside the storage root must fail closed: {denied}"
-    );
+    let (accepted, settled) = run_refused(&mut local_provider, "confined");
     record.push(suite_entry(
-        "local offer outside STORAGE_ROOT",
-        SuiteClass::Denied,
-        &denied,
+        "init with a local offer outside STORAGE_ROOT",
+        SuiteClass::Permitted,
+        &accepted,
     ));
+    record.push(suite_entry(
+        "run of the local offer outside STORAGE_ROOT",
+        SuiteClass::Denied,
+        &json!({
+            "status": "error",
+            "code": settled["terminal"]["error"]["code"],
+            "message": settled["terminal"]["error"]["message"],
+        }),
+    ));
+    // The files are as they were, so the engine file could have started.
+    let status = Command::new(&engine)
+        .env("CONFINE_CONTROL_MARK", &control)
+        .status()
+        .expect("start the engine fixture");
+    assert!(
+        status.success() && control.exists(),
+        "{label}: the engine fixture must leave its mark when it does start"
+    );
 
-    let recovered = local_provider.send(&json!({
+    // A running provider refuses other offers, and serves its own ones again.
+    let changed = local_provider.send(&json!({
         "op": "init", "config": provider_init_config(MODEL_PROVIDER, base)
     }));
+    assert_eq!(
+        changed["message"], "existing model offers changed",
+        "{label}: a running model must keep its offers: {changed}"
+    );
+    let recovered = local_provider.send(&json!({ "op": "init", "config": config }));
     assert_eq!(
         recovered["status"], "ok",
         "{label}: model init must recover: {recovered}"
     );
+    assert_serving(&recovered["data"]);
     record.push(suite_entry(
         "init after the denied cases",
         SuiteClass::Permitted,
         &recovered,
     ));
     local_provider.shutdown();
-    assert!(
-        local_provider
-            .stderr()
-            .contains("invalid model provider init config: base_path is unavailable"),
-        "{label}: the confined local offer must stop where Seatbelt refuses base_path: {}",
-        local_provider.stderr()
-    );
+    engine_never_started("confined");
 
+    let base = base_of_service;
     record.extend(model_outside_run_read_entries(provider, base, label));
     record.extend(model_standin_operations(provider, label));
     record.push(model_hosted_connect_denial(profile, binary, base, label));
@@ -1256,6 +1340,37 @@ fn model_outside_run_read_entries(
     [create_entry, denied_entry, restored_entry]
 }
 
+/// Create this run and read it until it has ended.
+fn model_settled_run(provider: &mut ConfinedProvider, create: &Value, label: &str) -> Value {
+    let created = provider.send(create);
+    assert_eq!(
+        created["status"], "ok",
+        "{label}: the run must be stored: {created}"
+    );
+    let run_id = created["data"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{label}: the run must have an id: {created}"));
+    let get = json!({
+        "op": "runs_get",
+        "run_id": run_id,
+        "runtime_binding": model_access_binding(create, run_id),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let answer = provider.send(&get);
+        assert_eq!(answer["status"], "ok", "{label}: read: {answer}");
+        let run = &answer["data"];
+        if run["terminal"].is_object() {
+            return run.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: the refused run must settle: {run}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// With a Runtime socket named in the real init config, Seatbelt must refuse
 /// the hosted connect. This is the exact-profile case in the model crate's
 /// `generated_profile_denies_the_hosted_connect`: the run settles with its
@@ -1288,33 +1403,7 @@ fn model_hosted_connect_denial(
         .expect("model request id")
         .to_string();
     create["runtime_binding"]["request_id"] = json!(format!("{request_id}-hosted-connect"));
-    let created = provider.send(&create);
-    assert_eq!(
-        created["status"], "ok",
-        "{label}: the hosted run must be stored: {created}"
-    );
-    let run_id = created["data"]["run_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{label}: the hosted run must have an id: {created}"));
-    let get = json!({
-        "op": "runs_get",
-        "run_id": run_id,
-        "runtime_binding": model_access_binding(&create, run_id),
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let settled = loop {
-        let answer = provider.send(&get);
-        assert_eq!(answer["status"], "ok", "{label}: hosted read: {answer}");
-        let run = &answer["data"];
-        if run["terminal"].is_object() {
-            break run.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{label}: the refused hosted run must settle: {run}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let settled = model_settled_run(&mut provider, &create, label);
     assert_eq!(
         settled["status"], "failed",
         "{label}: the hosted connect must fail: {settled}"

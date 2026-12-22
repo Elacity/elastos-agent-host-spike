@@ -54,6 +54,7 @@ pub(crate) fn approve_hosted_text_for_test(
     request_id: &str,
     owner_proof: &str,
 ) -> anyhow::Result<String> {
+    crate::carrier_www::set_policy(data_dir, true, Some(vec!["127.0.0.1".into()]))?;
     let request = hosted_text_effect(data_dir, offer_id, run_id, request_id)?;
     let destination = resolve_effect(data_dir, &request)?;
     let scope = egress_scope(offer_id, "text", "POST", &destination)?;

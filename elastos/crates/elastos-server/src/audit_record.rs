@@ -17,12 +17,30 @@ const SURFACES: [&str; 5] = [
 ];
 const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
 const REPORTS: &str = "docs/security-audit/reports/";
+const SCOPE: &str = "docs/security-audit/SCOPE.json";
+const TRUSTED: &str = "elastos/trusted-code.json";
+/// Decision files that trusted-code.json cannot list, because they use `include!`.
+const DECISIONS: [&str; 2] = [
+    "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
+    "elastos/crates/elastos-server/src/api/gateway.rs",
+];
+/// Findings that must be closed, whatever severity they carry.
+const MUST_BE_CLOSED: [&str; 3] = [
+    "capability state and key rotation are not restart safe",
+    "i/o bridge line reads are not bounded while reading",
+    "whole-object carrier fetch replies are held in memory",
+];
+/// The one security finding of medium severity that may stay open. It describes how
+/// Runtime and the programs it starts divide their work, and the signer accepts it by name.
+const HOST_PLANE_NOTE: &str = "Runtime owns Carrier admission";
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityAuditRecordV1 {
     pub schema: String,
+    /// The commit all four families reviewed, in lowercase hex.
+    pub commit: String,
     pub surfaces: [AuditedSurfaceV1; 5],
     pub reviewers: [ReviewerAttestationV1; 4],
     pub findings: Vec<AuditFindingV1>,
@@ -84,6 +102,27 @@ impl fmt::Display for AuditRecordError {
 }
 impl std::error::Error for AuditRecordError {}
 
+impl SecurityAuditRecordV1 {
+    /// What a person reads before signing cannot move the cursor or hide text.
+    fn is_printable(&self) -> bool {
+        let clean = |text: &str| !text.chars().any(|c| c.is_control() || is_direction_mark(c));
+        let mut reports = self.reviewers.iter();
+        reports.all(|r| clean(&r.model) && clean(&r.report_path))
+            && self.findings.iter().all(|f| {
+                [&f.regression_test, &f.tracking_issue]
+                    .into_iter()
+                    .flatten()
+                    .chain([&f.id])
+                    .all(|text| clean(text))
+            })
+    }
+}
+
+/// Marks that reorder the text around them on a screen.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub fn sign_audit_record(
     key: &SigningKey,
     record: &SecurityAuditRecordV1,
@@ -102,7 +141,7 @@ fn require(ok: bool, message: &'static str) -> Result<(), AuditRecordError> {
 
 // Open one component at a time so a directory swap cannot redirect the read.
 #[cfg(unix)]
-fn open(root: &Path, name: &str) -> std::io::Result<File> {
+pub(crate) fn open(root: &Path, name: &str) -> std::io::Result<File> {
     use nix::fcntl::{openat, OFlag};
     let mut file = File::open(root)?;
     let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
@@ -209,28 +248,389 @@ fn read(root: &Path, name: &str) -> Result<Evidence, AuditRecordError> {
     })
 }
 
-fn closed(root: &Path) -> Result<(), AuditRecordError> {
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn leading_word(value: &str) -> &str {
+    value
+        .trim_start()
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+}
+
+/// Whether a line gives a severity other than Low or Medium, in any of the forms
+/// people use: a field, a heading, a list item or a table cell.
+fn is_urgent(line: &str) -> bool {
+    let clean = line.replace(['*', '_', '`'], "");
+    let label = clean.trim_start_matches(['#', '-', '+', '>', ' ']);
+    let serious = |s: &str| matches!(s.trim(), "critical" | "high");
+    // Notes can follow the severity. Check each field, even after a Low one.
+    let unsafe_field = label.match_indices("severity").any(|(i, key)| {
+        if label[..i].ends_with(char::is_alphanumeric) {
+            return false;
+        }
+        let tail = label[i + key.len()..].trim_start();
+        let value = match tail.strip_prefix([':', '=']) {
+            Some(value) => value,
+            None if i == 0 && !tail.starts_with('|') => tail,
+            None => return false,
+        };
+        !matches!(leading_word(value), "low" | "medium")
+    });
+    unsafe_field
+        || (clean.contains('|') && clean.split('|').any(|cell| serious(leading_word(cell))))
+        || clean.split(['[', ']', '(', ')']).any(|field| {
+            // Allow status notes after a label, but keep "High throughput" as prose.
+            let severity = field.split([',', ':', ';', '—', '–']).next().unwrap_or("");
+            serious(severity.split(" - ").next().unwrap_or(""))
+        })
+        || label
+            .split([':', ']', ')', '—', '–', '-'])
+            .next()
+            .is_some_and(|s| serious(s.trim_start_matches(['[', '('])))
+}
+
+/// Every entry under `## Open Findings` has a heading and one severity, is neither Critical
+/// nor High, and is accepted by name in the signed record. A Critical or High in any other
+/// form refuses too.
+fn closed(root: &Path, findings: &[AuditFindingV1]) -> Result<(), AuditRecordError> {
     let bytes = read(root, "SECURITY.md")?.bytes;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| AuditRecordError("Invalid SECURITY.md text"))?;
-    let (mut found, mut active) = (false, false);
-    for line in text.lines() {
-        let words = line.split_whitespace().collect::<Vec<_>>();
-        let line = words.join(" ").to_ascii_lowercase();
-        if let Some(title) = line.strip_prefix("## ") {
-            active = title.trim_end_matches(['#', ' ']) == "open findings";
-            found |= active;
+    let (mut found, mut active, mut urgent) = (false, false, false);
+    let mut fence: Option<(char, usize)> = None;
+    let mut open: Vec<(String, Vec<String>)> = Vec::new();
+    for raw in text.lines() {
+        let line = squeezed(raw);
+        // Four columns make a line code, and so does a fence: neither can end the section.
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        let indented = indent > 3 || raw[indent..].starts_with('\t');
+        let code = indented || fence.is_some();
+        let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = mark.map_or(0, |mark| line.chars().take_while(|c| *c == mark).count());
+        // A backtick after the opening run makes the line text, not a fence.
+        let opens = !indented && run > 2 && (mark != Some('`') || !line[run..].contains('`'));
+        match (fence, mark) {
+            (None, Some(mark)) if opens => fence = Some((mark, run)),
+            (Some((begun, length)), Some(mark))
+                if !indented && mark == begun && run >= length && run == line.chars().count() =>
+            {
+                fence = None
+            }
+            _ => (),
         }
-        let titles = [
-            "capability state and key rotation are not restart safe",
-            "i/o bridge line reads are not bounded while reading",
-            "whole-object carrier fetch replies are held in memory",
-        ];
-        if active && titles.iter().any(|title| line.contains(title)) {
-            return Err(AuditRecordError("A required fix is still open"));
+        require(
+            !active || !line.contains("<!--"),
+            "Open Findings hides text in a comment",
+        )?;
+        let lower = line.to_ascii_lowercase();
+        if !code && (lower.starts_with("# ") || lower.starts_with("## ")) {
+            active = lower.trim_matches(['#', ' ']) == "open findings";
+            found |= active;
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        urgent |= fence.is_none() && is_urgent(&lower);
+        let required = MUST_BE_CLOSED.iter().any(|title| lower.contains(title));
+        require(!required, "A required fix is still open")?;
+        if let Some(title) = line.strip_prefix("### ") {
+            open.push((title.trim_end_matches(['#', ' ']).to_string(), Vec::new()));
+        } else if let Some(severity) = lower.strip_prefix("**severity:**") {
+            let word = severity.split_whitespace().next().unwrap_or("");
+            let entry = open.last_mut();
+            entry
+                .ok_or(AuditRecordError("An open finding has no heading"))?
+                .1
+                .push(word.to_string());
+        } else {
+            let numbered = lower.trim_start_matches(|c: char| c.is_ascii_digit());
+            let item = lower.starts_with(['-', '*', '+'])
+                || (numbered.len() < lower.len() && numbered.starts_with(['.', ')']));
+            require(!item || !open.is_empty(), "An open finding has no heading")?;
         }
     }
-    require(found, "Missing Open Findings section")
+    require(fence.is_none(), "Unclosed code block in SECURITY.md")?;
+    require(found, "Missing Open Findings section")?;
+    for (title, severity) in open {
+        let [severity] = severity.as_slice() else {
+            return Err(AuditRecordError("An open finding has no clear severity"));
+        };
+        match severity.as_str() {
+            "critical" | "high" => {
+                return Err(AuditRecordError("A Critical or High finding is open"))
+            }
+            "low" => (),
+            // This section lists findings that affect security, so no other Medium may stay.
+            "medium" if title == HOST_PLANE_NOTE => (),
+            "medium" => return Err(AuditRecordError("A Medium finding is open")),
+            _ => return Err(AuditRecordError("An open finding has no clear severity")),
+        }
+        let accepted = findings.iter().any(|f| {
+            f.id == title
+                && f.status == "AcceptedFollowUp"
+                && f.severity.eq_ignore_ascii_case(severity)
+        });
+        require(
+            accepted,
+            "An open finding is not accepted in the signed record",
+        )?;
+    }
+    require(!urgent, "A required fix is still open")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Scope {
+    admission: Vec<String>,
+    confinement: Vec<String>,
+    embedded_loader: Vec<String>,
+    enclave_wipe: Vec<String>,
+    paid_proof: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Trusted {
+    schema: String,
+    files: Vec<String>,
+}
+
+// Scan the bounded, digest-checked bytes once. Skip comments and literals so
+// examples in the audited code cannot supply a test declaration.
+fn token<'a>(input: &mut &'a str) -> Option<&'a str> {
+    loop {
+        let s = input.trim_start();
+        let ch = s.chars().next()?;
+        if s.starts_with("//") {
+            *input = s.split_once('\n')?.1;
+        } else if let Some(mut rest) = s.strip_prefix("/*") {
+            let mut depth = 1;
+            while depth != 0 {
+                rest = &rest[rest.find(['/', '*'])?..];
+                if rest.starts_with("/*") {
+                    depth += 1;
+                    rest = &rest[2..];
+                } else if rest.starts_with("*/") {
+                    depth -= 1;
+                    rest = &rest[2..];
+                } else {
+                    rest = &rest[1..];
+                }
+            }
+            *input = rest;
+        } else if ch == '"' {
+            let mut chars = s[1..].chars();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => {
+                        chars.next()?;
+                    }
+                    _ => {}
+                }
+            }
+            *input = chars.as_str();
+            return Some("literal");
+        } else {
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            let end = if ident(ch) {
+                s.find(|c| !ident(c)).unwrap_or(s.len())
+            } else {
+                ch.len_utf8()
+            };
+            let (word, tail) = s.split_at(end);
+            let raw = if matches!(word, "r" | "br" | "cr") {
+                tail.trim_start_matches('#')
+            } else {
+                ""
+            };
+            if let Some(body) = raw.strip_prefix('"') {
+                let hashes = &tail[..tail.len() - raw.len()];
+                *input = body.split_once(&format!("\"{hashes}"))?.1;
+                return Some("literal");
+            }
+            if word == "'" {
+                // Consume one scalar or one complete escape. A lifetime such
+                // as 'a has no closing quote and stays in the token stream.
+                let mut chars = tail.chars();
+                let first = chars.next()?;
+                let after = if first == '\\' {
+                    match chars.next()? {
+                        'x' => chars.as_str().get(2..)?,
+                        'u' => chars.as_str().strip_prefix('{')?.split_once('}')?.1,
+                        _ => chars.as_str(),
+                    }
+                } else {
+                    chars.as_str()
+                };
+                if let Some(rest) = after.strip_prefix('\'') {
+                    *input = rest;
+                    return Some("literal");
+                }
+                if first == '\\' {
+                    return None;
+                }
+            }
+            *input = tail;
+            return Some(word);
+        }
+    }
+}
+
+fn find_tests(path: &str, mut text: &str, missing: &mut HashSet<&str>) {
+    let stem = path.trim_end_matches(".rs").trim_end_matches("/mod");
+    let mut modules = stem.split('/').collect::<Vec<_>>();
+    let mut depth = 0usize;
+    let (mut test, mut ignored) = (false, false);
+    while let Some(word) = token(&mut text) {
+        if depth == 0 && word == "#" {
+            let mut rest = text;
+            if token(&mut rest) == Some("[") {
+                let mut head = rest;
+                let mut name = token(&mut head);
+                if name == Some("r") && head.starts_with('#') {
+                    head = &head[1..];
+                    name = token(&mut head);
+                }
+                match name {
+                    Some("ignore") => ignored = true,
+                    Some("test") => test |= token(&mut head) == Some("]"),
+                    Some("tokio") => {
+                        test |= token(&mut head) == Some(":")
+                            && token(&mut head) == Some(":")
+                            && token(&mut head) == Some("test")
+                            && matches!(token(&mut head), Some("]" | "("));
+                    }
+                    _ => {}
+                }
+                // Skip the whole attribute, including nested brackets and
+                // quoted ']' characters. Every token advances within FILE_LIMIT.
+                let mut brackets = 1;
+                while brackets != 0 {
+                    match token(&mut rest) {
+                        Some("[") => brackets += 1,
+                        Some("]") => brackets -= 1,
+                        None => return,
+                        _ => {}
+                    }
+                }
+                text = rest;
+                continue;
+            }
+        }
+        if word == "async" && depth == 0 {
+            continue;
+        }
+        let declared = test && !ignored;
+        (test, ignored) = (false, false);
+        match word {
+            "{" | "(" | "[" => depth += 1,
+            "}" if depth == 0 => {
+                modules.pop();
+            }
+            "}" | ")" | "]" => depth = depth.saturating_sub(1),
+            "mod" if depth == 0 => {
+                if let Some(name) = token(&mut text) {
+                    if token(&mut text) == Some("{") {
+                        modules.push(name);
+                    }
+                }
+            }
+            "fn" if depth == 0 && declared => {
+                let mut rest = text;
+                let Some(name) = token(&mut rest) else {
+                    continue;
+                };
+                if token(&mut rest) != Some("(")
+                    || token(&mut rest) != Some(")")
+                    || !matches!(token(&mut rest), Some("{" | "-"))
+                {
+                    continue;
+                }
+                missing.retain(|wanted| {
+                    let mut parts = wanted.rsplit("::");
+                    let mut parents = modules.iter().rev();
+                    parts.next() != Some(name)
+                        || parts.any(|m| m.is_empty() || parents.next() != Some(&m))
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The files each surface must cover, in the order of [`SURFACES`]. A trusted-code
+/// file that belongs to a surface but is not listed there is refused.
+fn coverage(
+    root: &Path,
+    manifest: &[u8],
+    inventory: &[u8],
+) -> Result<[Vec<String>; 5], AuditRecordError> {
+    let object = |bytes: &[u8]| bytes.trim_ascii_start().starts_with(b"{");
+    require(object(manifest), "Expected a scope object")?;
+    require(object(inventory), "Expected a trusted code object")?;
+    let scope: Scope = serde_json::from_slice(manifest)
+        .map_err(|_| AuditRecordError("Invalid audit scope fields"))?;
+    let trusted: Trusted = serde_json::from_slice(inventory)
+        .map_err(|_| AuditRecordError("Invalid trusted code fields"))?;
+    require(
+        trusted.schema == "elastos.trusted-code/v1",
+        "Unknown trusted code schema",
+    )?;
+    require(!trusted.files.is_empty(), "Empty trusted code list")?;
+    require(trusted.files.len() <= 1024, "Too many trusted files")?;
+    let mut groups = [
+        scope.admission,
+        scope.confinement,
+        scope.embedded_loader,
+        scope.enclave_wipe,
+        scope.paid_proof,
+    ];
+    // Crate prefixes omit elastos/crates/elastos-. Keep this policy independent of SCOPE.json.
+    let prefixes: [&str; 5] = [
+        "bundle-identity runtime/src/signature/ server/src/bundle_admission
+         server/src/release_closure server/src/installed_release server/src/provider_install
+         server/src/agent_admission server/src/runtime.rs server/src/loader_census",
+        "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
+         compute/src/providers/component/worker.rs server/src/server_infra
+         server/src/confine_helper",
+        "module-record/ elastos/tests/fixtures/module-record-guest/",
+        "server/src/enclave/ server/src/home_key_custody",
+        "protected-content- server/src/protected_content_ server/src/access_gate
+         server/src/runtime.rs",
+    ];
+    for (paths, rules) in groups.iter_mut().zip(prefixes) {
+        require(!paths.is_empty(), "Empty audit surface")?;
+        require(paths.len() <= 256, "Too many files on one surface")?;
+        paths.sort_unstable();
+        let unique = paths.windows(2).all(|pair| pair[0] != pair[1]);
+        require(unique, "Duplicate audit path")?;
+        for path in paths.iter() {
+            read(root, path)?;
+        }
+        for file in &trusted.files {
+            let relative = file.strip_prefix("elastos/crates/elastos-").unwrap_or(file);
+            if rules
+                .split_ascii_whitespace()
+                .any(|p| relative.starts_with(p))
+            {
+                require(
+                    paths.binary_search(file).is_ok(),
+                    "Trusted file missing from its surface",
+                )?;
+            }
+        }
+    }
+    for decision in DECISIONS {
+        require(
+            groups[0].iter().any(|p| p == decision),
+            "Missing admission decision file",
+        )?;
+    }
+    Ok(groups)
 }
 
 pub fn verify_signed_audit_record(
@@ -248,11 +648,26 @@ pub fn verify_signed_audit_record(
     let canonical = pins.iter().all(|d| decode_did_key_public(d).is_ok());
     require(!pins.is_empty() && canonical, "Invalid custodian list")?;
     require(pins.contains(&signer.as_str()), "Untrusted custodian")?;
+    check_audit_record(&payload, &signer, root)
+}
+
+/// Everything but the signature: the record that `signer` signs, or is about to
+/// sign, holds for the files under `root`.
+pub fn check_audit_record(
+    payload: &[u8],
+    signer: &str,
+    root: &Path,
+) -> Result<SecurityAuditRecordV1, AuditRecordError> {
     let record: SecurityAuditRecordV1 =
-        serde_json::from_slice(&payload).map_err(|_| AuditRecordError("Invalid audit fields"))?;
+        serde_json::from_slice(payload).map_err(|_| AuditRecordError("Invalid audit fields"))?;
     require(record.schema == SCHEMA, "Wrong audit schema")?;
+    let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    let commit = record.commit.len() == 40 && record.commit.chars().all(hex);
+    require(commit, "Invalid reviewed commit")?;
+    require(record.is_printable(), "Audit record has unprintable text")?;
     let signoff = &record.human_signoff;
     require(signer == signoff.custodian_did, "Signoff mismatch")?;
+    require(decode_did_key_public(signer).is_ok(), "Invalid signoff key")?;
     let reviewers = &record.reviewers;
     let mut reports = HashSet::new();
     let mut report_files = HashSet::new();
@@ -279,6 +694,8 @@ pub fn verify_signed_audit_record(
             "Reviewers share a report file",
         )?;
         require(report.digest() == r.report_sha256, "Report digest mismatch")?;
+        let named = String::from_utf8_lossy(&report.bytes).contains(&record.commit);
+        require(named, "A report does not name the reviewed commit")?;
         let known = r.surfaces.iter().all(|s| SURFACES.contains(&s.as_str()));
         require(known && !r.surfaces.is_empty(), "Invalid review scope")?;
     }
@@ -286,13 +703,31 @@ pub fn verify_signed_audit_record(
     let names = surfaces.each_ref().map(|s| s.name.as_str());
     let complete = SURFACES.iter().all(|s| names.contains(s));
     require(complete, "Incomplete audit scope")?;
+    let scope = coverage(root, &read(root, SCOPE)?.bytes, &read(root, TRUSTED)?.bytes)?;
+    let mut missing: HashSet<_> = record
+        .findings
+        .iter()
+        .filter(|f| matches!(f.severity.as_str(), "Critical" | "High"))
+        .filter_map(|f| f.regression_test.as_deref())
+        .collect();
     for s in surfaces {
         require(!s.files.is_empty(), "Missing audited files")?;
+        let mut signed: Vec<&str> = s.files.iter().map(|f| f.path.as_str()).collect();
+        signed.sort_unstable();
+        let expected = SURFACES
+            .iter()
+            .zip(&scope)
+            .find(|(name, _)| **name == s.name);
+        let same = expected.is_some_and(|(_, paths)| signed.iter().eq(paths.iter()));
+        require(same, "Audited files differ from the audit scope")?;
         for f in &s.files {
-            require(
-                read(root, &f.path)?.digest() == f.sha256,
-                "Source digest mismatch",
-            )?;
+            let source = read(root, &f.path)?;
+            require(source.digest() == f.sha256, "Source digest mismatch")?;
+            if !missing.is_empty() && f.path.ends_with(".rs") {
+                let text = std::str::from_utf8(&source.bytes)
+                    .map_err(|_| AuditRecordError("Invalid Rust source text"))?;
+                find_tests(&f.path, text, &mut missing);
+            }
         }
         let covers = |r: &ReviewerAttestationV1| r.surfaces.contains(&s.name);
         let count = reviewers.iter().filter(|r| covers(r)).count();
@@ -307,8 +742,8 @@ pub fn verify_signed_audit_record(
     for f in &record.findings {
         require(!f.id.trim().is_empty(), "Missing finding id")?;
         let present = |s: &Option<String>| s.as_ref().is_some_and(|v| !v.trim().is_empty());
-        let follow =
-            f.severity == "Low" || (f.severity == "Medium" && !f.security && !f.changed_code);
+        let medium = (!f.security && !f.changed_code) || f.id == HOST_PLANE_NOTE;
+        let follow = f.severity == "Low" || (f.severity == "Medium" && medium);
         match (f.status.as_str(), f.severity.as_str()) {
             ("Fixed", "Critical" | "High") => {
                 require(present(&f.regression_test), "Missing regression test")?
@@ -320,7 +755,11 @@ pub fn verify_signed_audit_record(
             _ => return Err(AuditRecordError("Finding requires a fix")),
         }
     }
-    closed(root)?;
+    require(
+        missing.is_empty(),
+        "Regression test not found in audited source",
+    )?;
+    closed(root, &record.findings)?;
     Ok(record)
 }
 
@@ -330,6 +769,10 @@ pub(crate) mod tests {
     use elastos_identity::encode_signing_key_did as did;
     use serde_json::{json, Value};
     use std::fs;
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    fn said(family: &str) -> String {
+        format!("{family} {COMMIT}")
+    }
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[61; 32])
     }
@@ -339,19 +782,48 @@ pub(crate) mod tests {
         fs::write(root.join("SECURITY.md"), "## Open Findings").unwrap();
         fs::create_dir_all(root.join(REPORTS)).unwrap();
         let path = "source 📄.rs";
-        fs::write(root.join(path), b"source").unwrap();
-        let files = json!([{"path":path, "sha256":hex::encode(Sha256::digest(b"source"))}]);
+        let paths = [&[path][..], &DECISIONS].concat();
+        for path in &paths {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), b"source").unwrap();
+        }
+        let source = r##"#[cfg(test)]
+mod tests {
+    fn helper() {}
+    // #[test] fn comment() {}
+    /* /* nested */ #[test] fn block() {} */
+    const CODE: &str = "quoted \" #[test] fn quoted() {}";
+    const SAMPLE: &str = r#"
+    #[test] fn example() {}
+    "#;
+    #[test] fn case() {}
+    #[tokio::test(start_paused = true)]
+    async fn async_case() {}
+}"##;
+        fs::write(root.join(path), source).unwrap();
+        let files = paths
+            .iter()
+            .map(|path| {
+                let bytes = fs::read(root.join(path)).unwrap();
+                json!({"path":path, "sha256":hex::encode(Sha256::digest(bytes))})
+            })
+            .collect::<Vec<_>>();
         let surfaces = SURFACES.map(|name| json!({"name":name,"files":files}));
+        let scope = SURFACES.map(|name| (name.to_string(), json!(paths)));
+        fs::write(root.join(SCOPE), Value::from_iter(scope).to_string()).unwrap();
+        let trusted = json!({"schema":"elastos.trusted-code/v1","files":[path]});
+        fs::write(root.join(TRUSTED), trusted.to_string()).unwrap();
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
-            fs::write(root.join(&report), family).unwrap();
+            let text = said(family);
+            fs::write(root.join(&report), &text).unwrap();
             json!({"family":family,"model":"Review: v1 📋","verdict":"PASS","surfaces":SURFACES,
                 "authored_exclusion_confirmed":true,"report_path":report,
-                "report_sha256":hex::encode(Sha256::digest(family))})
+                "report_sha256":hex::encode(Sha256::digest(text))})
         });
-        let v = json!({"schema":SCHEMA,"surfaces":surfaces,"reviewers":reviewers,
+        let v = json!({"schema":SCHEMA,"commit":COMMIT,"surfaces":surfaces,"reviewers":reviewers,
             "human_signoff":{"custodian_did":did(&key())},"findings":[{"id":"A: 1","severity":"High",
-            "status":"Fixed","regression_test":"tests::case","security":true,"changed_code":true}]});
+            "status":"Fixed","regression_test":"tests::case","tracking_issue":null,"security":true,"changed_code":true}]});
         (dir, v)
     }
 
@@ -359,6 +831,273 @@ pub(crate) mod tests {
         let payload = serde_json::to_vec(v).unwrap();
         let signed = sign_envelope(&key(), &payload, "elastos.security-audit.v1").unwrap();
         verify_signed_audit_record(&signed, &[&did(&key())], root)
+    }
+
+    #[test]
+    fn auditmed_open_severity_is_independent_of_title() {
+        let (dir, record) = setup();
+        let verify = |section: &str| {
+            let resolved = "## Resolved Findings\n### Old\n**Severity:** High";
+            let text = format!("##  oPeN Findings ##\n{section}\n{resolved}");
+            fs::write(dir.path().join("SECURITY.md"), text).unwrap();
+            check(dir.path(), &record).err().map(|e| e.0)
+        };
+        let serious = "A Critical or High finding is open";
+        let (unclear, untitled) = (
+            "An open finding has no clear severity",
+            "An open finding has no heading",
+        );
+        for (finding, refusal) in [
+            (
+                "### New name\n**Severity:** Critical\n**Status:** Open",
+                serious,
+            ),
+            ("### Other\n**Severity:** hIgH", serious),
+            ("- [HIGH] Another finding", untitled),
+            ("### Name (Critical)", unclear),
+            ("### Critical: new issue", unclear),
+            (
+                "~~~\n## Resolved Findings\n~~~\n### Still open\nSeverity: High",
+                unclear,
+            ),
+            ("### Another\nSeverity = HIGH", unclear),
+            ("### Another\nSeverity: unknown", unclear),
+            ("- Issue 5: Severity: High", untitled),
+            ("| New | Critical | Open |", "A required fix is still open"),
+            (
+                "### Low\nSeverity: Low\n### New\n**Severity**: **High**",
+                unclear,
+            ),
+        ] {
+            assert_eq!(verify(finding), Some(refusal), "{finding}");
+        }
+        assert_eq!(verify("```md\nSeverity: High\n```"), None);
+        assert_eq!(verify("~~~"), Some("Unclosed code block in SECURITY.md"));
+        // An accepted Low entry does not cover a High that its text names in another form.
+        let mut record = record;
+        let low = json!({"id":"High throughput","severity":"Low","status":"AcceptedFollowUp",
+            "regression_test":null,"tracking_issue":"#5","security":true,"changed_code":false});
+        record["findings"].as_array_mut().unwrap().push(low);
+        for (more, refusal) in [
+            ("", None),
+            (
+                "| New | Critical | Open |",
+                Some("A required fix is still open"),
+            ),
+            ("Severity: High", Some("A required fix is still open")),
+        ] {
+            let text = format!("## Open Findings\n### High throughput\n**Severity:** Low\n{more}");
+            fs::write(dir.path().join("SECURITY.md"), text).unwrap();
+            let refused = check(dir.path(), &record).err().map(|e| e.0);
+            assert_eq!(refused, refusal, "{more}");
+        }
+    }
+
+    #[test]
+    fn auditmed_inline_backticks_do_not_hide_open_findings() {
+        let (dir, record) = setup();
+        let verify = |section: &str| {
+            fs::write(
+                dir.path().join("SECURITY.md"),
+                format!("## Open Findings\n{section}"),
+            )
+            .unwrap();
+            check(dir.path(), &record).err().map(|e| e.0)
+        };
+        // Only the last three lines form a code block.
+        assert_eq!(
+            verify("```foo```\nSeverity: High\n```\n```bar```\n```"),
+            Some("A required fix is still open")
+        );
+        assert_eq!(verify("```Ada: review 📋```\nSeverity: Low"), None);
+        assert_eq!(verify("~~~example `a`\nSeverity: Critical\n~~~"), None);
+        assert_eq!(verify("````md\n```\nSeverity: High\n````"), None);
+    }
+
+    #[test]
+    fn auditmed_annotated_open_severity() {
+        let (dir, mut record) = setup();
+        let low = json!({"id":"Slow requests","severity":"Low","status":"AcceptedFollowUp",
+            "regression_test":null,"tracking_issue":"#5","security":true,"changed_code":false});
+        record["findings"].as_array_mut().unwrap().push(low);
+        for (finding, allowed) in [
+            ("### Issue (High, open)", false),
+            ("- Issue [**cRiTiCaL**: pending]", false),
+            ("### Issue (HIGH — open)", false),
+            ("### Issue (High; pending)", false),
+            ("### Issue (Critical - pending)", false),
+            ("### Issue (Highs, open)", true),
+            ("### Issue (highPriority, open)", true),
+            ("### Issue (High-speed read)", true),
+            ("### Issue (High throughput)", true),
+            ("### Issue [Highlighter: 📋]", true),
+            ("### Issue (Medium, formerly High)", true),
+            ("- Issue 5: Severity: High (open)", false),
+            ("- Issue 5: **Severity:** Critical, **Status:** Open", false),
+            ("- Issue 5: Severity = hIgH: pending", false),
+            ("Severity: Low; Severity: Critical (open)", false),
+            ("| #5 | High (open) |", false),
+            ("Critical, pending | #5", false),
+            ("| #5 | **CrItIcAl**: open |", false),
+            ("- Issue: severity=unknown", false),
+            ("Issue: severity: ", false),
+            ("**Severity:** Low (reduced from Medium)", true),
+            ("- Issue: severity = Medium, formerly High", true),
+            ("| #5 | Low (reduced from High) |", true),
+            ("### High throughput\nSeverity: Medium (open)", true),
+            ("| Highlighter | Low |", true),
+            ("Severity | Issue\n--- | ---\nMedium (open) | #5", true),
+            ("Issue: severity: MediumHigh", false),
+            ("Issue: severity: LowRisk", false),
+            ("Issue: prioritySeverity: High", true),
+        ] {
+            // The words stand under an accepted Low entry, so only they can refuse.
+            let words = finding.trim_start_matches("### ");
+            let severity = if words.starts_with("**Severity:**") {
+                ""
+            } else {
+                "**Severity:** Low\n"
+            };
+            let text = format!("## Open Findings\n### Slow requests\n{severity}{words}");
+            fs::write(dir.path().join("SECURITY.md"), text).unwrap();
+            assert_eq!(
+                check(dir.path(), &record).err().map(|e| e.0),
+                (!allowed).then_some("A required fix is still open"),
+                "{finding}"
+            );
+        }
+    }
+
+    fn check_source(source: &str, name: &str, allowed: bool) {
+        let (dir, mut record) = setup();
+        fs::write(dir.path().join("source 📄.rs"), source).unwrap();
+        for surface in record["surfaces"].as_array_mut().unwrap() {
+            surface["files"][0]["sha256"] = json!(hex::encode(Sha256::digest(source)));
+        }
+        record["findings"][0]["regression_test"] = json!(name);
+        assert_eq!(
+            check(dir.path(), &record).err().map(|e| e.0),
+            (!allowed).then_some("Regression test not found in audited source"),
+            "{name} in {source}"
+        );
+    }
+
+    #[test]
+    fn auditmed_char_literals_preserve_test_boundaries() {
+        let quote = r##"const QUOTE: char = '\"';
+            const EXAMPLE: &str = "#[test] fn example() {}";
+            #[test] fn real() {}"##;
+        check_source(quote, "example", false);
+        check_source(quote, "real", true);
+        for value in [
+            r#"'\"'"#,
+            r"'\n'",
+            r"'\''",
+            r"'\\'",
+            r"'\x22'",
+            r"'\u{1_f600}'",
+            "'📄'",
+        ] {
+            let source = format!(
+                r##"mod tests {{
+                const PAIR: [char; 2] = [{value},'"'];
+                const SAMPLE: &str = "#[test] fn example() {{}}";
+                fn borrow<'a>(s: &'a str) -> &'a str {{ s }}
+                #[test] fn real() {{}}
+            }}"##
+            );
+            check_source(&source, "tests::example", false);
+            check_source(&source, "tests::real", true);
+        }
+    }
+
+    #[test]
+    fn auditmed_stacked_test_attributes() {
+        let source = r##"mod tests {
+            #[test] #[cfg(unix)] fn native() {}
+            #[test] #[should_panic(expected = "]")] fn panic_case() { panic!("]") }
+            #[tokio::test(flavor = "current_thread")] #[cfg(any(unix, windows))]
+            async fn task() {}
+            #[test] fn previous() {}
+            fn helper() {}
+            #[doc = "#[test]"] fn example() {}
+        }"##;
+        for name in ["tests::native", "tests::panic_case", "tests::task"] {
+            check_source(source, name, true);
+        }
+        for name in ["tests::helper", "tests::example"] {
+            check_source(source, name, false);
+        }
+        check_source(
+            "#[test] #[doc = concat!(\"[\", \"]\")] fn valid() {}",
+            "valid",
+            true,
+        );
+        check_source(
+            "#[test] #[cfg(unix) fn incomplete() {}",
+            "incomplete",
+            false,
+        );
+        check_source("#[test] fn takes_arg(x: i32) {}", "takes_arg", false);
+        check_source(
+            r#"#[test] #[doc = concat!["ok"]] fn nested() {}"#,
+            "nested",
+            true,
+        );
+        check_source(
+            r#"#[test] #[doc = concat!["ok"] fn unclosed() {}"#,
+            "unclosed",
+            false,
+        );
+        // live_bytes exercises the refusal at FILE_LIMIT + 1.
+        let prefix = "#[test] #[doc = \"";
+        let suffix = "\"] fn at_limit() {}";
+        let padding = "]".repeat(FILE_LIMIT as usize - prefix.len() - suffix.len());
+        check_source(&format!("{prefix}{padding}{suffix}"), "at_limit", true);
+    }
+
+    #[test]
+    fn auditmed_ignored_tests_cannot_supply_evidence() {
+        for attrs in [
+            "#[ ignore ] #[test]",
+            "#[r#ignore] #[test]",
+            "#[test] #[ignore = \"pending\"]",
+            "#[ ignore ] #[cfg(unix)] #[tokio::test] async",
+        ] {
+            let source = format!("{attrs} fn skipped() {{}} #[test] fn active() {{}}");
+            check_source(&source, "skipped", false);
+            check_source(&source, "active", true);
+        }
+    }
+
+    #[test]
+    fn auditmed_requires_a_declared_regression_test() {
+        let (dir, mut v) = setup();
+        for severity in ["Critical", "High"] {
+            v["findings"][0]["severity"] = json!(severity);
+            let bad = "tests::missing tests::cas tests::helper tests::comment tests::block tests::quoted tests::example other::case \
+                tests::case# tests::case? tests::CASE tests::Case tests::cases tests::caseTest . .. ::1";
+            for name in bad.split_whitespace() {
+                v["findings"][0]["regression_test"] = json!(name);
+                assert_eq!(
+                    check(dir.path(), &v).err().map(|e| e.0),
+                    Some("Regression test not found in audited source"),
+                    "{name}"
+                );
+            }
+            for name in ["case", "tests::async_case"] {
+                v["findings"][0]["regression_test"] = json!(name);
+                check(dir.path(), &v).unwrap();
+            }
+        }
+        fs::write(dir.path().join("source 📄.rs"), [255]).unwrap();
+        for surface in v["surfaces"].as_array_mut().unwrap() {
+            surface["files"][0]["sha256"] = json!(hex::encode(Sha256::digest([255])));
+        }
+        assert_eq!(
+            check(dir.path(), &v).unwrap_err().0,
+            "Invalid Rust source text"
+        );
     }
 
     #[test]
@@ -397,6 +1136,21 @@ pub(crate) mod tests {
             }};
         }
         reject!("/schema", "v2" => "Wrong audit schema");
+        for commit in [
+            "",
+            "0123456789ABCDEF0123456789abcdef01234567",
+            "0123456789abcdef",
+        ] {
+            reject!("/commit", commit => "Invalid reviewed commit");
+        }
+        let other = "f".repeat(40);
+        reject!("/commit", other => "A report does not name the reviewed commit");
+        for text in ["a\u{1b}[2J", "a\nb", "a\u{202e}b"] {
+            reject!("/reviewers/1/model", text => "Audit record has unprintable text");
+            reject!("/findings/0/id", text => "Audit record has unprintable text");
+            reject!("/findings/0/regression_test", text => "Audit record has unprintable text");
+            reject!("/findings/0/tracking_issue", text => "Audit record has unprintable text");
+        }
         reject!("/human_signoff/custodian_did", "other" => "Signoff mismatch");
         reject!("/surfaces/0/name", "paid-proof" => "Incomplete audit scope");
         reject!("/surfaces/0/files", [] => "Missing audited files");
@@ -409,13 +1163,13 @@ pub(crate) mod tests {
         reject!("/reviewers/0/surfaces", ["admission"] => "Incomplete independent review");
         reject!("/reviewers/0/surfaces", [] => "Invalid review scope");
         reject!("/findings/0/status", "Open" => "Finding requires a fix");
-        reject!("/findings/0/id", " \t" => "Missing finding id");
+        reject!("/findings/0/id", "  " => "Missing finding id");
         reject!("/findings/0/regression_test", " " => "Missing regression test");
         reject!("/findings/0/severity", "Unknown" => "Finding requires a fix");
         let mut critical = v.clone();
         critical["findings"][0]["severity"] = json!("Critical");
         check(dir.path(), &critical).unwrap();
-        critical["findings"][0]["regression_test"] = json!(" \t");
+        critical["findings"][0]["regression_test"] = json!("  ");
         assert_eq!(
             check(dir.path(), &critical).unwrap_err().0,
             "Missing regression test"
@@ -440,11 +1194,11 @@ pub(crate) mod tests {
         let (dir, mut v) = setup();
         let root = dir.path();
         let path = format!("{REPORTS}GrökReviews 📋.md");
-        fs::write(root.join(&path), "deepseek").unwrap();
+        fs::write(root.join(&path), said("deepseek")).unwrap();
         v["reviewers"][3]["report_path"] = json!(path);
         assert_eq!(check(root, &v).unwrap().reviewers[3].report_path, path);
         let distinct = format!("{REPORTS}gro\u{308}k.md");
-        fs::write(root.join(&distinct), "grok").unwrap();
+        fs::write(root.join(&distinct), said("grok")).unwrap();
         v["reviewers"][2]["report_path"] = json!(distinct);
         let accepted = check(root, &v).unwrap();
         assert_eq!(accepted.reviewers[2].report_path, distinct);
@@ -460,8 +1214,8 @@ pub(crate) mod tests {
         ] {
             let report = format!("{REPORTS}{original}");
             let alias = format!("{REPORTS}{name}");
-            fs::write(root.join(&report), "grok").unwrap();
-            fs::write(root.join(&alias), "grok").unwrap();
+            fs::write(root.join(&report), said("grok")).unwrap();
+            fs::write(root.join(&alias), said("grok")).unwrap();
             v["reviewers"][2]["report_path"] = json!(report);
             v["reviewers"][3]["report_path"] = json!(alias);
             assert_eq!(
@@ -477,10 +1231,10 @@ pub(crate) mod tests {
         let (dir, mut v) = setup();
         let root = dir.path();
         let path = format!("{REPORTS}grök.md");
-        fs::write(root.join(&path), "grok").unwrap();
+        fs::write(root.join(&path), said("grok")).unwrap();
         v["reviewers"][2]["report_path"] = json!(path);
         v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
-        fs::write(root.join(REPORTS).join("deepseek.md"), "grok").unwrap();
+        fs::write(root.join(REPORTS).join("deepseek.md"), said("grok")).unwrap();
         check(root, &v).unwrap();
         for name in ["another.md", "gro\u{308}k.md"] {
             let alias = format!("{REPORTS}{name}");
@@ -538,6 +1292,12 @@ pub(crate) mod tests {
 
         let (dir, mut v) = setup();
         let mut report = v.clone();
+        let scope_file = dir.path().join(SCOPE);
+        let mut scope: Value = serde_json::from_slice(&fs::read(&scope_file).unwrap()).unwrap();
+        let mut scoped = |path: &str| {
+            scope["admission"][0] = json!(path);
+            fs::write(&scope_file, scope.to_string()).unwrap();
+        };
         for path in [
             "", "/a", "a//b", "./a", "a/../b", "a\\b", "C:/a", "x?", "a#", "[::1]", "grok.md.",
             "grok.md ", "dir./a", "dir /a",
@@ -546,17 +1306,46 @@ pub(crate) mod tests {
             let err = check(dir.path(), &report).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
             v["surfaces"][0]["files"][0]["path"] = json!(path);
+            scoped(path);
             let err = check(dir.path(), &v).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
         }
         symlink_dir(dir.path(), dir.path().join("link")).unwrap();
         v["surfaces"][0]["files"][0]["path"] = json!("link/source 📄.rs");
+        scoped("link/source 📄.rs");
         let err = check(dir.path(), &v).unwrap_err();
         assert_eq!(err.0, "Cannot read audit evidence");
         symlink_file("grok.md", dir.path().join(REPORTS).join("link.md")).unwrap();
         report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}link.md"));
         let err = check(dir.path(), &report).unwrap_err();
         assert_eq!(err.0, "Cannot read audit evidence");
+    }
+
+    #[test]
+    fn signed_files_match_the_scope() {
+        let (dir, v) = setup();
+        let root = dir.path();
+        let differ = "Audited files differ from the audit scope";
+        let mut row = v.clone();
+        row["surfaces"][1]["files"].as_array_mut().unwrap().pop();
+        assert_eq!(check(root, &row).unwrap_err().0, differ);
+        let mut row = v.clone();
+        let files = row["surfaces"][1]["files"].as_array_mut().unwrap();
+        files.push(files[0].clone());
+        assert_eq!(check(root, &row).unwrap_err().0, differ);
+        let trusted = root.join(TRUSTED);
+        let listed = fs::read(&trusted).unwrap();
+        let file = "elastos/crates/elastos-server/src/enclave/key.rs";
+        let more = json!({"schema":"elastos.trusted-code/v1","files":[file]});
+        fs::write(&trusted, more.to_string()).unwrap();
+        assert_eq!(
+            check(root, &v).unwrap_err().0,
+            "Trusted file missing from its surface"
+        );
+        fs::write(&trusted, listed).unwrap();
+        check(root, &v).unwrap();
+        fs::remove_file(root.join(SCOPE)).unwrap();
+        assert_eq!(check(root, &v).unwrap_err().0, "Cannot read audit evidence");
     }
 
     #[test]
@@ -596,5 +1385,166 @@ pub(crate) mod tests {
         v["findings"][0]["tracking_issue"] = json!(" ");
         let err = check(dir.path(), &v).unwrap_err();
         assert_eq!(err.0, "Missing tracking issue");
+        // One entry is named as an exception, by its exact heading and only up to Medium.
+        v["findings"][0]["tracking_issue"] = json!("#22");
+        for (id, severity, ok) in [
+            (HOST_PLANE_NOTE, "Medium", true),
+            (HOST_PLANE_NOTE, "High", false),
+            ("runtime owns carrier admission", "Medium", false),
+        ] {
+            let f = &mut v["findings"][0];
+            (f["id"], f["severity"]) = (json!(id), json!(severity));
+            (f["security"], f["changed_code"]) = (json!(true), json!(true));
+            assert_eq!(check(dir.path(), &v).is_ok(), ok, "{id} {severity}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn repo() -> &'static Path {
+        let server = Path::new(env!("CARGO_MANIFEST_DIR"));
+        server.ancestors().nth(3).unwrap()
+    }
+
+    fn coverage(root: &Path, manifest: &[u8], inventory: &[u8]) -> Result<(), AuditRecordError> {
+        let groups = super::coverage(root, manifest, inventory)?;
+        // Pin the sorted path lists in surface order, including files outside trusted-code.json.
+        const REVIEWED: &str = "d09689f0f2f447140cdda5fffd98b85febccc152886e955b714e5be28f196942";
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &groups).unwrap();
+        let actual = hex::encode(hash.finalize());
+        require(actual == REVIEWED, "Audit scope membership changed")
+    }
+
+    #[test]
+    fn verify_scope_coverage() {
+        let root = repo();
+        let trusted = read(root, TRUSTED).unwrap();
+        let scope = read(root, SCOPE);
+        assert!(scope.is_ok(), "Cannot read {SCOPE}");
+        assert_eq!(
+            coverage(root, &scope.unwrap().bytes, &trusted.bytes),
+            Ok(())
+        );
+    }
+
+    /// A record of every file in the scope still fits in one signed envelope.
+    #[test]
+    fn a_record_of_the_whole_scope_can_be_signed() {
+        let (_dir, mut record) = super::tests::setup();
+        let (scope, _) = lists();
+        for (surface, name) in SURFACES.iter().enumerate() {
+            let files = scope[name].as_array().unwrap().iter();
+            let files = files.map(|path| json!({"path":path, "sha256":"0".repeat(64)}));
+            record["surfaces"][surface]["files"] = files.collect();
+        }
+        let finding = record["findings"][0].clone();
+        record["findings"] = json!(vec![finding; 40]);
+        let record = serde_json::from_value(record).unwrap();
+        sign_audit_record(&SigningKey::from_bytes(&[61; 32]), &record).unwrap();
+    }
+
+    fn lists() -> (Value, Value) {
+        let load = |name| serde_json::from_slice(&read(repo(), name).unwrap().bytes).unwrap();
+        (load(SCOPE), load(TRUSTED))
+    }
+
+    fn reject(scope: &Value, trusted: &Value, reason: &str) {
+        let encode = |v| serde_json::to_vec(v).unwrap();
+        let err = coverage(repo(), &encode(scope), &encode(trusted)).unwrap_err();
+        assert_eq!(err.0, reason);
+    }
+
+    #[test]
+    fn scope_removals() {
+        let (scope, trusted) = lists();
+        let files = trusted["files"].as_array().unwrap();
+        for name in SURFACES {
+            let mut row = scope.clone();
+            row.as_object_mut().unwrap().remove(name);
+            reject(&row, &trusted, "Invalid audit scope fields");
+            row[name] = json!([]);
+            reject(&row, &trusted, "Empty audit surface");
+            for (index, path) in scope[name].as_array().unwrap().iter().enumerate() {
+                let reason = if files.contains(path) {
+                    "Trusted file missing from its surface"
+                } else if path.as_str().unwrap().ends_with("/preparation.rs")
+                    || path.as_str().unwrap().ends_with("/gateway.rs")
+                {
+                    "Missing admission decision file"
+                } else {
+                    "Audit scope membership changed"
+                };
+                let mut row = scope.clone();
+                row[name].as_array_mut().unwrap().remove(index);
+                reject(&row, &trusted, reason);
+            }
+        }
+    }
+
+    #[test]
+    fn scope_replacement() {
+        let (mut scope, trusted) = lists();
+        let paths = scope["confinement"].as_array_mut().unwrap();
+        let entry = "elastos/crates/elastos-runtime/src/provider/os_entry.rs";
+        let index = paths.iter().position(|p| p == entry).unwrap();
+        paths[index] = json!("README.md");
+        reject(&scope, &trusted, "Audit scope membership changed");
+    }
+
+    #[test]
+    fn scope_fields_and_limits() {
+        let (mut scope, mut trusted) = lists();
+        for key in "ADMISSION AdMission admissions paidProof ? # . .. [::1] ".split(' ') {
+            let mut row = scope.clone();
+            row[key] = row["admission"].clone();
+            reject(&row, &trusted, "Invalid audit scope fields");
+        }
+        reject(&json!([]), &trusted, "Expected a scope object");
+        reject(&scope, &json!([]), "Expected a trusted code object");
+        reject(&scope, &json!({}), "Invalid trusted code fields");
+        trusted["source"] = json!({"details":{"label":"File: 📄", "commit":"a".repeat(40), "sha256":"b".repeat(64)}});
+        scope["paid-proof"].as_array_mut().unwrap().reverse();
+        let encode = |v: &Value| serde_json::to_vec(v).unwrap();
+        assert_eq!(coverage(repo(), &encode(&scope), &encode(&trusted)), Ok(()));
+        for prefix in [
+            "elastos/crates/elastos-runtime/src/provider/",
+            "elastos/crates/elastos-provider-fence/src/",
+            "elastos/crates/elastos-protected-content-rights/src/",
+            "elastos/crates/elastos-server/src/server_infra/",
+            "elastos/tests/fixtures/module-record-guest/",
+        ] {
+            trusted["files"] = json!([format!("{prefix}newFile.rs")]);
+            reject(&scope, &trusted, "Trusted file missing from its surface");
+        }
+        trusted["files"] = json!(vec!["a"; 1025]);
+        reject(&scope, &trusted, "Too many trusted files");
+        trusted["files"] = json!([]);
+        reject(&scope, &trusted, "Empty trusted code list");
+        trusted["schema"] = json!("v2");
+        reject(&scope, &trusted, "Unknown trusted code schema");
+        let (_, trusted) = lists();
+        scope["admission"] = json!(vec!["a"; 257]);
+        reject(&scope, &trusted, "Too many files on one surface");
+    }
+
+    #[test]
+    fn scope_paths() {
+        let (mut scope, trusted) = lists();
+        let file = scope["admission"][0].clone();
+        scope["admission"].as_array_mut().unwrap().insert(0, file);
+        reject(&scope, &trusted, "Duplicate audit path");
+        for path in ["", "/a", "a//b", "./a", "a/../b", "a?", "a#", "[::1]"] {
+            scope["admission"][0] = json!(path);
+            reject(&scope, &trusted, "Invalid evidence path");
+        }
+        scope["admission"][0] = json!("missing source 📄.rs");
+        reject(&scope, &trusted, "Cannot read audit evidence");
+        scope["admission"][0] = json!("elastos");
+        reject(&scope, &trusted, "Expected a regular file");
     }
 }

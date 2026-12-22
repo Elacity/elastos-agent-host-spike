@@ -170,6 +170,8 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         if let Err(error) = super::gateway_agents::confirm_stopping_rows(&data_dir).await {
             eprintln!("[gateway] stopping confirm skipped: {error:#}");
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        super::gateway_web_access::prepare(&data_dir);
     }
     let home_url = format!("{gateway_api_url}/home/");
     #[cfg(unix)]

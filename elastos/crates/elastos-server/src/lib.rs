@@ -27,6 +27,8 @@ pub mod carrier_service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod carrier_www;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod chain_web_access;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use carrier_www::set_policy as set_carrier_www_policy;
 pub mod collaboration_carrier;
 pub mod collaboration_config;
@@ -72,7 +74,9 @@ mod start_census_tests;
 // The Runtime's component admission check and its import table, for callers
 // outside this crate: the capsule kit's host tests call them (kit item A2) so
 // there is one owner and no copy to drift.
-pub use component::{validate_component_imports, ALLOWED_BUS_IMPORTS};
+pub use component::{
+    validate_component_imports, validate_component_imports_for_contract, ALLOWED_BUS_IMPORTS,
+};
 pub mod content;
 pub mod crypto;
 pub(crate) mod custody_consent;
@@ -95,6 +99,7 @@ pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
+pub mod home_audit;
 #[cfg(unix)]
 pub(crate) mod home_key_custody;
 #[cfg(unix)]
@@ -133,6 +138,7 @@ pub mod ownership;
 pub(crate) mod page_launch;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
+pub(crate) use protected_content_elacity_metadata::rfc3339_utc;
 pub(crate) mod protected_content_market;
 pub mod protected_content_play_receipt;
 pub(crate) mod protected_content_pool_open;

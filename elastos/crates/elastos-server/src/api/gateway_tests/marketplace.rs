@@ -2,6 +2,117 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn marketplace_and_model_detail_share_one_installed_release_read_during_startup() {
+    use crate::api::capsule_inventory::tests::{
+        model_catalog_fixture, write_model_catalog_fixture,
+    };
+    use crate::installed_release::MARKETPLACE_DIGESTS;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let state = test_state_without_source_mode(&data);
+    let model = model_catalog_fixture();
+    write_model_catalog_fixture(&data, &model);
+    write_test_capsule_manifest(&data, MARKETPLACE_CAPSULE_ID);
+    write_test_wasm_entrypoint(&data, MARKETPLACE_CAPSULE_ID);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        &data,
+        &[MARKETPLACE_CAPSULE_ID],
+    );
+    let token = issue_home_launch_token(&data, MARKETPLACE_CAPSULE_ID).unwrap();
+    let app = gateway_router(state);
+    let runtime = data.join("fixture-runtime-bin");
+    MARKETPLACE_DIGESTS
+        .set((runtime.clone(), Default::default()))
+        .unwrap();
+    let reads = || {
+        MARKETPLACE_DIGESTS
+            .get()
+            .unwrap()
+            .1
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let request = |route: &'static str| {
+        let response = app.clone().oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri(route)
+                .header("x-elastos-home-token", token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        );
+        async move {
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let catalog = || request("/api/capsules/catalog");
+    let interfaces = || request("/api/capsules/interfaces");
+    let publisher = |reply: &Value| {
+        let rows = reply["capsules"].as_array().unwrap();
+        let signed = rows
+            .iter()
+            .find(|row| row["cid"] == model["entries"][0]["cid"])
+            .unwrap();
+        assert_eq!(signed["signature_state"], "catalog-signature-verified");
+        assert!(signed["publisher_did"].is_string());
+        rows.iter()
+            .find(|row| row["name"] == MARKETPLACE_CAPSULE_ID)
+            .unwrap()["publisher_did"]
+            .clone()
+    };
+
+    // Marketplace loads both routes while the journey reads its own projection.
+    // Opening the model repeats both reads after Home releases its start lock.
+    crate::setup::wait_until_browser_stamps_are_stable(&data);
+    let start_lock = data.join("managed-runtime-start.lock");
+    fs::write(&start_lock, b"starting").unwrap();
+    let (store, _, projection) = tokio::join!(catalog(), interfaces(), catalog());
+    fs::remove_file(start_lock).unwrap();
+    let (detail, _) = tokio::join!(catalog(), interfaces());
+    let did =
+        crate::crypto::encode_signing_key_did(&ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]));
+    for reply in [&store, &projection, &detail] {
+        assert_eq!(publisher(reply), did);
+    }
+    assert_eq!(reads(), 1, "unchanged catalogue reads rehashed the runtime");
+
+    let launch = || crate::setup::verify_installed_launch_closure(&data, MARKETPLACE_CAPSULE_ID);
+    launch().await.unwrap();
+    launch().await.unwrap();
+    assert_eq!(reads(), 3, "each launch verifies independently");
+    let original = fs::read(&runtime).unwrap();
+    fs::write(&runtime, b"changed runtime").unwrap();
+    assert_eq!(publisher(&catalog().await), Value::Null);
+    assert_eq!(reads(), 4, "changed runtime was not checked");
+    assert_eq!(publisher(&catalog().await), Value::Null);
+    assert_eq!(reads(), 5, "failed verification was cached");
+    assert_eq!(
+        launch().await.unwrap_err().to_string(),
+        "Installed release envelope verification failed"
+    );
+    assert_eq!(reads(), 6);
+
+    // The repaired runtime can name its publisher again. Even a harmless
+    // whitespace edit to the signed components must invalidate that result.
+    fs::write(&runtime, original).unwrap();
+    crate::setup::wait_until_browser_stamps_are_stable(&data);
+    assert_eq!(publisher(&catalog().await), did);
+    assert_eq!(reads(), 7);
+    let manifest = data.join("components.json");
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes.push(b' ');
+    fs::write(manifest, bytes).unwrap();
+    assert_eq!(publisher(&catalog().await), Value::Null);
+    assert_eq!(reads(), 8);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn test_marketplace_uses_canonical_catalog_and_alias_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));

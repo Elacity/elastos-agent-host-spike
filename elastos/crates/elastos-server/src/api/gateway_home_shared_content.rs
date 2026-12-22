@@ -407,7 +407,7 @@ pub(super) async fn home_shared_content_check(
         Json(body).into_response()
     };
     let Some(source) = input.source else {
-        let here = crate::content::content_pinned_here(&registry, &cid).await;
+        let here = crate::content::content_readable_here(&registry, &cid).await;
         return reply(if here { "local" } else { "not_here" }, json!({}));
     };
     let cited = {

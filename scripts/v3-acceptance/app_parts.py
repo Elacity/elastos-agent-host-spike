@@ -18,20 +18,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # as in v3home.py
 PART = "modules/greeting.wasm"
 REFUSED = 'the app\'s part "greeting" '
 
 
-def make_project(home, name="app-parts"):
-    """The example as a developer gets it, with its part compiled beside it."""
+def make_project(home, name="app-parts", edits=()):
+    """The example as a developer gets it, with its part compiled beside it. `edits` change its source first."""
     project = home.folder / name
     shutil.copytree(ROOT / "examples/app-parts", project,
                     ignore=shutil.ignore_patterns("target", "modules", "dist"))
     cargo = project / "Cargo.toml"
     cargo.write_text(cargo.read_text().replace("../../elastos/", f"{ROOT}/elastos/"))
+    for path, old, new in edits:
+        source = (project / path).read_text()
+        assert source.count(old) == 1, f"{path} no longer has the line this test changes"
+        (project / path).write_text(source.replace(old, new))
     make_part(home, project)
     return project
 
@@ -79,6 +84,67 @@ def sign_part(home, path, key):
     name = b"elastos.module.v1"
     body = bytes([len(name)]) + name + text
     path.write_bytes(module + b"\0" + bytes([len(body) & 0x7f | 0x80, len(body) >> 7]) + body)
+
+
+# The app hands its own loader wrong files. Home delivered the right ones, so only the check inside the app
+# can refuse these, and the screen shows what it said.
+LOADER_TRIAL = ("src/lib.rs", "        let part = checked_part(modules::inputs()?)?;\n", """
+        let mut said = String::new();
+        for harm in 0..4 {
+            let mut given = modules::inputs()?;
+            match harm {
+                0 => {}
+                1 => *given.dependencies[0].bytes.last_mut().unwrap() ^= 1,
+                2 => given.dependencies.clear(),
+                _ => given.dependencies.push(modules::ModuleInput { name: "rogue".into(), bytes: vec![0] }),
+            }
+            match checked_part(given) {
+                Ok(_) => said += "accepted; ",
+                Err(BusError::Denied(why)) => said += &format!("{why}; "),
+                Err(_) => said += "other error; ",
+            }
+        }
+        let part: Vec<u8> = vec![];
+        if true {
+            present(screen(&said)).await?;
+            while events.next().await.is_some() {}
+            return Ok(());
+        }
+""")
+LOADER_SAID = ("accepted; dependency hash mismatch: greeting; missing dependency: greeting; "
+               "extra dependency: rogue; ")
+# A part that never answers when the words begin with z.
+ENDLESS = ("part/src/lib.rs", "    output[..PREFIX.len()].copy_from_slice(PREFIX);\n", """
+    if input[0] == b'z' {
+        let mut turn = 0u8;
+        loop {
+            turn = turn.wrapping_add(1);
+            unsafe { core::ptr::write_volatile(&mut output[end], turn) };
+        }
+    }
+    output[..PREFIX.len()].copy_from_slice(PREFIX);
+""")
+
+ENDLESS_SAID = "the app ended: denied: the part used up the computing time its app could lend: greeting"
+
+
+def shown(home, app):
+    """The text of the app's paragraph, however many spans hold it."""
+    nodes = home.frame(app)["nodes"]
+    return "".join(span["text"] for node in nodes if node.get("kind") == "paragraph" for span in node["spans"])
+
+
+def ask(home, app, text):
+    """Type `text` into the app as a person does, and wait until it shows its part's answer to it."""
+    revision = home.frame(app)["revision"]
+    reply = home.post("/api/apps/home/frame/submit", {"app": app, "action": "ask", "text": text, "revision": revision})
+    assert reply.status in (200, 204), f"writing to the app answered {reply}"
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if shown(home, app) == "The part read: " + text:
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"the app did not show the answer to {len(text)} letters: {shown(home, app)[:120]}")
 
 
 def named(answer, words):
@@ -144,11 +210,43 @@ def prove(home, proven):
     opened = home.launch(cid)
     assert opened.status == 200, f"the app does not start: {opened}"
     app = opened.json["id"]
-    screen = home.frame(app, "The part read: hello")
-    reply = home.post("/api/apps/home/frame/submit", {"app": app, "action": "ask", "text": "good morning",
+    home.frame(app, "The part read: hello")
+    ask(home, app, "good morning")
+    # As much as a person can send, and letters of every size, quotes, a tab and a new line.
+    ask(home, app, ("long words " * 100)[:1000])
+    ask(home, app, "\u00e9 \u4e2d \U0001f600 \"quoted\" <b>\tnext\nline")
+    ask(home, app, "still here")
+
+    # The loader inside the app checks for itself.
+    trial = build(home, make_project(home, "loader", [LOADER_TRIAL]), key)
+    accepted, trial_cid = home.install_app(trial)
+    assert accepted, f"the loader trial was refused: {trial_cid}"
+    opened = home.launch(trial_cid)
+    assert opened.status == 200, f"the loader trial does not start: {opened}"
+    said = shown(home, opened.json["id"])
+    assert said == LOADER_SAID, f"the app's own loader said: {said}"
+
+    # A part that never answers ends its own app, and the owner reads why in System. The other app goes on.
+    accepted, endless = home.install_app(build(home, make_project(home, "endless", [ENDLESS]), key))
+    assert accepted, f"the endless app was refused: {endless}"
+    opened = home.launch(endless)
+    assert opened.status == 200, f"the endless app does not start: {opened}"
+    victim = opened.json["id"]
+    screen = home.frame(victim, "The part read: hello")
+    reply = home.post("/api/apps/home/frame/submit", {"app": victim, "action": "ask", "text": "zzz",
                                                       "revision": screen["revision"]})
-    assert reply.status in (200, 204), f"writing to the app answered {reply}"
-    home.frame(app, "The part read: good morning")
+    assert reply.status in (200, 204), f"writing to the endless app answered {reply}"
+    deadline, stopped = time.monotonic() + 30, []
+    while not stopped:
+        assert time.monotonic() < deadline, "System did not say within 30 seconds that the endless app was stopped"
+        time.sleep(0.2)
+        system = home.app("/api/apps/system/summary")
+        assert system.status == 200, f"System answered {system}"
+        stopped = [event["summary"] for event in system.json["runtime_log"]["events"]
+                   if event["summary"].startswith(f"Stopped {victim}")]
+    assert len(stopped) == 1 and stopped[0].endswith(ENDLESS_SAID), f"System gives another reason: {stopped}"
+    assert not home.ok(f"/api/apps/home/frame?app={victim}")["nodes"], "the stopped app still has a screen"
+    ask(home, app, "after the endless one")
 
     # The installed copy is checked again at each start.
     slot = home.data / "capsules/by-cid" / cid
@@ -164,10 +262,13 @@ def prove(home, proven):
     (slot / PART).write_bytes(saved)
     again = home.launch(cid)
     assert again.status == 200, f"the repaired app does not start: {again}"
-    home.frame(again.json["id"], "The part read:")
+    assert again.json["id"] != app, "Home showed the app that was already open instead of starting it again"
+    home.frame(again.json["id"], "The part read: hello")
+    ask(home, again.json["id"], "after the repair")
     assert home.get("/healthz").status == 200, "Home stopped answering"
-    proven("an app ran its signed part; a changed, a missing and a stranger's part were "
-           "refused by name; a false signature in the app's own record was refused and left nothing behind")
+    proven("an app ran its signed part and showed long and foreign text; the check inside the app refused wrong files "
+           "by itself; a changed, a missing and a stranger's part were refused by name; a false signature in the app's "
+           "own record was refused and left nothing behind; a part that never ends stopped only its own app, and System says why")
 
 
 def main():
@@ -181,7 +282,10 @@ def main():
         for name in ("V3_WORK", "V3_SAFE"):
             if name not in os.environ:
                 os.environ[name] = stack.enter_context(tempfile.TemporaryDirectory(dir=base))
-        from v3home import Case
+        try:
+            from v3home import Case
+        except ModuleNotFoundError:
+            sys.exit("v3home.py is not here; name the folder that holds it in V3_HARNESS")
         with Case("KIT-2") as case:
             home = case.home().install().start()
             home.enrol()

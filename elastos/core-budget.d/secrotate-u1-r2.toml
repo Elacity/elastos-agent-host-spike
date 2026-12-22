@@ -1,0 +1,2 @@
+delta = 14
+reason = "SEC-ROTATE unit 1 reports epoch save failures before revoking grants, refuses unsupported directory writes and gives recovery steps for a damaged epoch."

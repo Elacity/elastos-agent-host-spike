@@ -1,8 +1,8 @@
 # Studio merge-queue runner: host-side controls
 
-CI's `test-elastos` job runs on our own Mac Studio for merge-queue runs of this
-fork's `spike/agent-host` branch (`.github/workflows/ci.yml`, job
-`test-elastos`). Everything else stays on GitHub's hosted runners. The
+CI's `test-elastos` and `test-elastos-agents` jobs (`.github/workflows/ci.yml`)
+run on our own Mac Studio for merge-queue runs of this fork's
+`spike/agent-host` branch. Everything else stays on GitHub's hosted runners. The
 repository is public, so the runner must never take any other job.
 
 This folder holds reviewable copies of the host-side files that enforce that:
@@ -32,8 +32,8 @@ files.
 A job reaches the Studio only if all of these let it through.
 
 1. **`runs-on` picks the Studio label only for this repo's queue.** In
-   `ci.yml`, `test-elastos` asks for `[self-hosted, linux, arm64, elastos-mq]`
-   only when the event is `merge_group`, the repository is
+   `ci.yml`, `test-elastos` and `test-elastos-agents` ask for
+   `[self-hosted, linux, arm64, elastos-mq]` only when the event is `merge_group`, the repository is
    `Elacity/elastos-agent-host-spike`, and the ref starts with
    `refs/heads/gh-readonly-queue/spike/agent-host/pr-`. Every other event,
    repository or ref gets `ubuntu-24.04`. `scripts/ci-release-policy-test.py`

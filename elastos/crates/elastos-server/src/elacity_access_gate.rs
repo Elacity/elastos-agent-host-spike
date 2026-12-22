@@ -131,24 +131,44 @@ impl ElacityAccessGate {
         chain_id: u64,
         token: &str,
         address: &str,
-    ) -> Option<(bool, u64, u64)> {
+    ) -> Result<(bool, u64, u64), AccessDenial> {
+        let unconfirmed = || Unavailable("the chain could not confirm ownership".into());
         let id = format!("item:{:032x}", rand::random::<u128>());
         let request = json!({"op":"resolve_protected_content_item_access","block":"latest",
             "request_id":id,"network":p.chain,"wallet":address,
             "ledger":p.contract,"token_id":token});
-        let r = self.chain(&request).await?;
-        let at = r["observed_at"].as_u64()?;
-        let block = r["finalized_block_number"].as_u64()?;
-        (r["schema"] == "elastos.chain.protected-content-item-access/v1"
-            && r["request_id"] == id
-            && r["network"] == p.chain
-            && r["chain_id"] == chain_id
-            && r["wallet"].as_str()?.eq_ignore_ascii_case(address)
-            && r["ledger"].as_str()?.eq_ignore_ascii_case(&p.contract)
-            && r["token_id"] == token
-            && at > 0)
-            .then_some((r["has_access"].as_bool()?, block, at))
+        let reply = self.registry.send_raw("chain", &request).await;
+        let reply = reply.map_err(|_| unconfirmed())?;
+        if reply["code"] == "carrier_www_unavailable" {
+            // The owner must allow an address first; the refusal names it.
+            let text = reply["message"].as_str().map(str::to_owned);
+            return Err(text.map_or_else(unconfirmed, Unavailable));
+        }
+        let answer = success(reply).and_then(|r| owned(&r, &id, p, chain_id, token, address));
+        answer.ok_or_else(unconfirmed)
     }
+}
+
+/// The answer, when it is about exactly the item and address that were asked.
+fn owned(
+    r: &Value,
+    id: &str,
+    p: &AccessPolicy,
+    chain_id: u64,
+    token: &str,
+    address: &str,
+) -> Option<(bool, u64, u64)> {
+    let at = r["observed_at"].as_u64()?;
+    let block = r["finalized_block_number"].as_u64()?;
+    (r["schema"] == "elastos.chain.protected-content-item-access/v1"
+        && r["request_id"] == id
+        && r["network"] == p.chain
+        && r["chain_id"] == chain_id
+        && r["wallet"].as_str()?.eq_ignore_ascii_case(address)
+        && r["ledger"].as_str()?.eq_ignore_ascii_case(&p.contract)
+        && r["token_id"] == token
+        && at > 0)
+        .then_some((r["has_access"].as_bool()?, block, at))
 }
 
 #[async_trait]
@@ -171,8 +191,17 @@ impl AccessGate for ElacityAccessGate {
             .filter(|r| {
                 r["kind"] == "evm_json_rpc"
                     && r["configured"] == true
-                    // Each advertised rights method carries its own configured bit.
-                    && r["rights_methods"][0]["configured"] == true
+                    && r["rights_methods"].as_array().is_some_and(|methods| {
+                        // Use the same 256-row bound as the enclosing list.
+                        if methods.len() > 256 {
+                            return false;
+                        }
+                        let mut rights = methods
+                            .iter()
+                            .filter(|m| m["id"] == "has_access_by_content_id");
+                        rights.next().is_some_and(|m| m["configured"] == true)
+                            && rights.next().is_none()
+                    })
                     && found.next().is_none()
             })
             .and_then(|r| r["chain_id"].as_u64())
@@ -204,9 +233,9 @@ impl AccessGate for ElacityAccessGate {
         };
         for address in wallets {
             match self.ownership(p, chain_id, &token, address).await {
-                Some((true, block, checked_at)) => return Ok(grant(block, checked_at)),
-                Some((false, ..)) => {}
-                None => denial = Unavailable("the chain could not confirm ownership".into()),
+                Ok((true, block, checked_at)) => return Ok(grant(block, checked_at)),
+                Ok((false, ..)) => {}
+                Err(unavailable) => denial = unavailable,
             }
         }
         Err(denial)
@@ -238,6 +267,7 @@ mod quantities {
 #[cfg(unix)]
 pub(crate) mod managed {
     use super::*;
+    use crate::api::viewer_gateway::CAPSULE_LAUNCH_TIMEOUT;
     use crate::runtime_control as control;
     use aes_gcm::{
         aead::{Aead, Payload},
@@ -282,16 +312,35 @@ pub(crate) mod managed {
         Aes256Gcm::new_from_slice(&*key).ok()
     }
 
+    // Reserve 12 bytes for the nonce and 16 for the authentication tag.
+    const MAX_PLAIN: usize = LIMIT - 12 - 16;
+
+    // Keep the whole buffer under the guard while the writer advances its slice.
+    struct Plaintext<'a>(&'a mut [u8; MAX_PLAIN]);
+
+    impl zeroize::Zeroize for Plaintext<'_> {
+        fn zeroize(&mut self) {
+            self.0.zeroize();
+        }
+    }
+
     fn seal(key: &Aes256Gcm, value: impl Serialize, aad: &[u8]) -> Option<Vec<u8>> {
+        seal_in(key, value, aad, &mut [0; MAX_PLAIN])
+    }
+
+    fn seal_in(
+        key: &Aes256Gcm,
+        value: impl Serialize,
+        aad: &[u8],
+        storage: &mut [u8; MAX_PLAIN],
+    ) -> Option<Vec<u8>> {
+        let mut plain = zeroize::Zeroizing::new(Plaintext(storage));
         let mut nonce = [0; 12];
         getrandom::getrandom(&mut nonce).ok()?;
-        // Reserve 12 bytes for the nonce and 16 for the authentication tag.
-        const MAX_PLAIN: usize = LIMIT - 12 - 16;
-        let mut plain = [0u8; MAX_PLAIN];
-        let mut remaining = plain.as_mut_slice();
+        let mut remaining = plain.0.as_mut_slice();
         serde_json::to_writer(&mut remaining, &value).ok()?;
         let len = MAX_PLAIN - remaining.len();
-        let msg = &plain[..len];
+        let msg = &plain.0[..len];
         let ciphertext = key.encrypt((&nonce).into(), Payload { msg, aad }).ok()?;
         Some([nonce.as_slice(), &ciphertext].concat())
     }
@@ -390,19 +439,131 @@ pub(crate) mod managed {
         }
     }
 
-    async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
-        // The provider bridge has a 30s deadline per call. The outer
-        // request allows 18 calls (lists + 16 wallets) plus 5s for IPC.
+    pub(super) fn check_request(
+        url: url::Url,
+        request: Vec<u8>,
+    ) -> Option<reqwest::RequestBuilder> {
         static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
             std::sync::LazyLock::new(|| {
                 crate::tls_provider::reqwest_client_builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(545))
                     .build()
                     .ok()
             });
-        CLIENT.as_ref()?.post(url).body(request).send().await.ok()
+        // Resident and content launches wait 70s. Both lists and all wallet
+        // reads share 60s, leaving 10s for other launch work and the reply.
+        // A slow lookup returns Unavailable even if a later wallet would grant.
+        Some(
+            CLIENT
+                .as_ref()?
+                .post(url)
+                .body(request)
+                .timeout(CAPSULE_LAUNCH_TIMEOUT - Duration::from_secs(10)),
+        )
+    }
+
+    async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
+        check_request(url, request)?.send().await.ok()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn auditmed_seal_wipes_serialization_storage() {
+        let key = cipher(&hex::encode(rand::random::<[u8; 32]>())).unwrap();
+        let mut storage = [0xa5; MAX_PLAIN];
+        let value = json!(["Ada: wallet 🪙", {"session":"fixture"}]);
+        let packet = seal_in(&key, &value, b"check", &mut storage).unwrap();
+        assert_eq!(open::<Value>(&key, &packet, b"check"), Some(value));
+        assert!(storage.iter().all(|&byte| byte == 0));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn auditmed_seal_wipes_partial_write() {
+        let key = cipher(&hex::encode(rand::random::<[u8; 32]>())).unwrap();
+        let mut storage = [0xa5; MAX_PLAIN];
+        // The closing JSON quote exceeds the packet limit by one byte.
+        let value = "x".repeat(MAX_PLAIN - 1);
+        assert!(seal_in(&key, value, b"check", &mut storage).is_none());
+        assert!(storage.iter().all(|&byte| byte == 0));
+    }
+
+    #[cfg(test)]
+    #[tokio::test(start_paused = true)]
+    async fn auditmed_gateway_leaves_time_for_start() {
+        let url = format!("http://[::1]:1234{PATH}").parse().unwrap();
+        let request = check_request(url, vec![1]).unwrap().build().unwrap();
+        assert!(request.timeout().unwrap() < &CAPSULE_LAUNCH_TIMEOUT);
+        assert_eq!(request.timeout(), Some(&Duration::from_secs(60)));
+        // Stall connection setup without opening a socket. Bound the test
+        // at 61s of virtual time, one second beyond the request deadline.
+        let stalled = tower::ServiceBuilder::new().map_future(|connect| async move {
+            std::future::pending::<()>().await;
+            connect.await
+        });
+        let client = crate::tls_provider::reqwest_client_builder()
+            .no_proxy()
+            .connector_layer(stalled.clone())
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(61), client.execute(request)).await;
+        assert!(result.unwrap().unwrap_err().is_timeout());
+        assert_eq!(start.elapsed().as_secs(), 60);
+
+        // Exercise the shared outer client too. A missing timeout must fail by 71s.
+        let launch = crate::api::viewer_gateway::capsule_launch_client_builder()
+            .no_proxy()
+            .connector_layer(stalled)
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let send = launch.post("http://[::1]:1234/api/launch/open").send();
+        let result = tokio::time::timeout(Duration::from_secs(71), send).await;
+        assert!(result.unwrap().unwrap_err().is_timeout());
+        assert_eq!(start.elapsed().as_secs(), CAPSULE_LAUNCH_TIMEOUT.as_secs());
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn auditmed_gateway_times_out_on_silent_loopback() {
+        use tokio::{io::AsyncReadExt, net::TcpListener, time};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let coords = serde_json::from_value(json!({
+            "pid":std::process::id(), "runtime_kind":"gateway",
+            "api_url":format!("http://{}", listener.local_addr().unwrap()),
+            "attach_secret":hex::encode(rand::random::<[u8; 32]>()),
+        }))
+        .unwrap();
+        control::write_runtime_coords(&control::gateway_runtime_coord_path(home.path()), &coords)
+            .unwrap();
+        let gateway = Gateway(home.path().into());
+        let query = super::tests::paid_query();
+        let send = gateway.check_access(&query);
+        tokio::pin!(send);
+        // Wait up to 5 real seconds for the POST, then advance only Tokio time.
+        let receive = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut method = [0; 5];
+            socket.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"POST ");
+            socket
+        };
+        let _silent = tokio::select! {
+            _ = &mut send => panic!("Request ended before the gateway received it"),
+            socket = time::timeout(Duration::from_secs(5), receive) => socket.unwrap(),
+        };
+        time::pause();
+        let start = time::Instant::now();
+        // The 61s test deadline outlasts the 60s HTTP timeout.
+        assert_eq!(
+            time::timeout(Duration::from_secs(61), send).await.unwrap(),
+            Err(Unavailable("Home could not answer the rights check".into()))
+        );
+        assert!(start.elapsed() >= Duration::from_secs(55));
     }
 
     #[async_trait]
@@ -432,6 +593,7 @@ mod tests {
         chains: Value,
         accounts: Value,
         answers: Value,
+        list_delay_secs: Option<u64>,
         calls: AtomicUsize,
         lists: AtomicUsize,
     }
@@ -443,6 +605,7 @@ mod tests {
                 "address":ADDRESS,"proof_type":"managed_evm","proof_binding_id":"proof:managed:1",
                 "revoked_at":null,"label":"Ada: wallet 🪙"}]),
             answers: json!([true]),
+            list_delay_secs: None,
             calls: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         }
@@ -460,6 +623,13 @@ mod tests {
             unreachable!()
         }
         async fn send_raw(&self, q: &Value) -> Result<Value, ProviderError> {
+            if let Some(delay) = self.list_delay_secs {
+                let seconds = match q["op"].as_str().unwrap() {
+                    "networks" | WALLET_BUS_OPERATION => delay,
+                    _ => 19,
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            }
             let data = match q["op"].as_str().unwrap() {
                 "networks" => json!({"networks":self.chains}),
                 WALLET_BUS_OPERATION => {
@@ -487,6 +657,10 @@ mod tests {
                     assert_eq!(q["ledger"], LEDGER);
                     assert_eq!(q["token_id"], "0x2a");
                     assert_eq!(q["block"], "latest");
+                    if self.answers[i] == "refused" {
+                        return Ok(json!({"status":"error","code":"carrier_www_unavailable",
+                            "message":"allow chain.example"}));
+                    }
                     if self.answers[i].is_null() {
                         return Err(ProviderError::Provider("timeout".into()));
                     }
@@ -539,7 +713,9 @@ mod tests {
             policy.item_id = "42?".into();
             let bad = rt.check_capsule_access(PERSON, &policy, None).await;
             assert_eq!(bad, Err(Unavailable("the item number is invalid".into())));
-        } else if !matches!(result, Err(OwnershipDenied)) && result != Err(outage()) {
+        } else if !matches!(result, Err(OwnershipDenied))
+            && ![Err(outage()), Err(not_allowed())].contains(&result)
+        {
             assert_eq!(p.calls.load(Ordering::SeqCst), 0);
         }
         if result == Err(OwnershipDenied) {
@@ -599,7 +775,7 @@ mod tests {
         );
     }
 
-    fn paid_query() -> AccessQuery {
+    pub(super) fn paid_query() -> AccessQuery {
         AccessQuery {
             principal_id: PERSON.into(),
             session: None,
@@ -802,6 +978,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auditmed_rights_method_by_id() {
+        let mut p = pair();
+        let right = p.chains[0]["rights_methods"][0].clone();
+        p.chains[0]["rights_methods"] = json!([{"id":"other","configured":false},right]);
+        assert_eq!(check(p, BOTH).await.map(|g| g.block), Ok(9001));
+    }
+
+    #[tokio::test]
+    async fn auditmed_unrelated_method_cannot_grant() {
+        let right = pair().chains[0]["rights_methods"][0].clone();
+        let other = json!({"id":"other","configured":true});
+        let mut disabled = right.clone();
+        disabled["configured"] = json!(false);
+        let mut many = vec![other.clone(); 256];
+        many[255] = right.clone();
+        let mut p = pair();
+        p.chains[0]["rights_methods"] = json!(many);
+        assert_eq!(check(p, BOTH).await.map(|g| g.block), Ok(9001));
+        many.push(other.clone());
+        for methods in [
+            json!([other]),
+            json!([other, disabled]),
+            json!([right, right]),
+            json!([{"configured":true,"has_access_by_content_id":"id"}]),
+            json!(many),
+        ] {
+            let mut p = pair();
+            p.chains[0]["rights_methods"] = methods;
+            assert_eq!(check(p, BOTH).await, Err(UnsupportedChain("base".into())));
+        }
+        let ids = "HAS_ACCESS_BY_CONTENT_ID|Has_access_by_content_id|has_access_by_content_ids|\
+            hasAccessByContentId|has_access_by_content_id?|has_access_by_content_id#||.|..|::1";
+        for id in ids.split('|') {
+            let mut p = pair();
+            p.chains[0]["rights_methods"][0]["id"] = json!(id);
+            assert_eq!(check(p, BOTH).await, Err(UnsupportedChain("base".into())));
+        }
+    }
+
+    #[tokio::test]
     async fn chain_without_rights_stops_before_wallet_lookup() {
         for methods in [
             json!([]),
@@ -904,6 +1120,54 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn auditmed_gateway_allows_later_wallet_grant() {
+        // Two 9s lists and two 19s ownership reads fit within 60s.
+        later_wallet(9, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auditmed_gateway_stops_waiting_for_a_late_grant() {
+        // Two 29s lists and two 19s reads need 96s, beyond launch.
+        later_wallet(29, true).await;
+    }
+
+    async fn later_wallet(list_delay_secs: u64, late: bool) {
+        use tokio::time::{timeout, Duration, Instant};
+
+        let home = home_with_profile();
+        let did = load_runtime_custody_profile_did(home.path(), PERSON).unwrap();
+        let mut providers = wallets(2);
+        providers.list_delay_secs = Some(list_delay_secs);
+        providers.answers = json!([false, true]);
+        let pair = Arc::new(providers);
+        let registry = registered_pair(&pair, BOTH).await;
+        let gate = local_gate(registry, home.path().into()).await;
+        let url = "http://[::1]:1234/api/home/check-access".parse().unwrap();
+        let request = managed::check_request(url, vec![])
+            .unwrap()
+            .build()
+            .unwrap();
+        // Run the gateway's local check under the actual child request deadline.
+        let start = Instant::now();
+        let query = paid_query();
+        let check = gate.check_access(&query);
+        tokio::pin!(check);
+        let result = timeout(*request.timeout().unwrap(), &mut check).await;
+        let grant = if late {
+            assert!(result.is_err());
+            assert_eq!(start.elapsed().as_secs(), 60);
+            // Finish the local check separately to prove the late grant was real.
+            timeout(Duration::from_secs(40), check).await.unwrap()
+        } else {
+            result.unwrap()
+        };
+        assert_eq!(grant, Ok(expected_grant(did)));
+        assert_eq!(pair.lists.load(Ordering::SeqCst), 1);
+        assert_eq!(pair.calls.load(Ordering::SeqCst), 2);
+        assert!(start.elapsed() >= Duration::from_secs(if late { 96 } else { 56 }));
+    }
+
     #[tokio::test]
     async fn wallet_fallback_and_outage() {
         for (answers, expected) in [
@@ -912,6 +1176,8 @@ mod tests {
             (json!([false, false]), Err(OwnershipDenied)),
             (json!([null, false]), Err(outage())),
             (json!([false, null]), Err(outage())),
+            // A refusal by the owner's web access list names the address.
+            (json!([false, "refused"]), Err(not_allowed())),
         ] {
             let mut p = pair();
             p.answers = answers;
@@ -919,6 +1185,11 @@ mod tests {
             p.accounts[1]["address"] = json!(LEDGER);
             assert_eq!(check(p, BOTH).await.map(|g| g.block), expected);
         }
+    }
+
+    /// What the owner's web access list answers for an address not on it.
+    fn not_allowed() -> AccessDenial {
+        Unavailable("allow chain.example".into())
     }
 
     fn outage() -> AccessDenial {

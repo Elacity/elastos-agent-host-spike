@@ -5,6 +5,7 @@ import {
   readText,
   unitsToNumber,
 } from "./wallet-format.js?v=wallet-20260819f";
+import { WEB_ACCESS_REFUSED } from "./wallet-web-access.js?v=wallet-20261222a";
 
 export function createWalletStateLoader({ fetchJson, shellHeaders }) {
   // requestAccess asks Runtime to raise the market-price approval in Inbox
@@ -67,6 +68,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         note: "No balance source for this network yet",
       };
     }
+    let refused = false;
     try {
       const payload = await fetchJson("/api/provider/chain/balance", {
         method: "POST",
@@ -77,6 +79,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         }),
       });
       if (payload.status !== "ok") {
+        refused = payload.code === WEB_ACCESS_REFUSED;
         throw new Error(readText(payload.message) || "balance unavailable");
       }
       const data = payload.data || {};
@@ -100,6 +103,8 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         amount: 0,
         rawValue: 0n,
         available: false,
+        refused,
+        network: config.network,
         note: String(error.message || error),
       };
     }

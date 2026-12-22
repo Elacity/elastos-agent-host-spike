@@ -2158,3 +2158,23 @@ textarea {
 .wallet-request-outcome { margin: 0; }
 
 .wallet-request-site > span { display:inline; }
+
+.wallet-web-access {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 10px;
+}
+
+.wallet-web-access[hidden] {
+  display: none;
+}
+
+.wallet-web-access p {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}

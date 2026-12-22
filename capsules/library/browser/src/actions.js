@@ -419,6 +419,7 @@ export function createLibraryActions({
   }
 
   function protectAndListFailureStatus(object, error) {
+    if (error?.code === "copy_record_unreadable" || error?.code === "copy_record_failed") return libraryErrorText(error);
     const message = String(error?.message || error || "");
     if (/pending/i.test(message)) {
       return `Protection for ${object.name} is pending approval or confirmation.`;
@@ -434,9 +435,12 @@ export function createLibraryActions({
 
   async function unpublishObject(object) {
     setStatus(`Stopping sharing ${object.name}...`);
-    await providerApi("unpublish", { uri: object.uri, if_revision: object.revision });
-    setStatus(`Stopped sharing ${object.name}.`);
-    await loadCurrentFolder();
+    const result = await providerApi("unpublish", { uri: object.uri, if_revision: object.revision });
+    await showAfterReload(withCopyResult(`Stopped sharing ${object.name}.`, result?.availability?.note));
+  }
+
+  function withCopyResult(message, note) {
+    return [message, note, "Copies others downloaded stay with them."].filter(Boolean).join(" ");
   }
 
   async function publishObject(object) {
@@ -591,12 +595,20 @@ export function createLibraryActions({
     const list = objects.filter(Boolean);
     if (!list.length) return;
     setStatus(`${label} ${list.length} item${list.length === 1 ? "" : "s"}...`);
+    let note;
+    let confirmed = true;
     for (const object of list) {
-      await action(object);
+      const result = await action(object);
+      const next = result?.availability?.note || "";
+      confirmed &&= next === "Home deleted the stored copy." || next === "Home kept the stored copy because another item uses it.";
+      if (note === undefined) note = next;
+      else if (note !== next) note = confirmed
+        ? "Home deleted some stored copies and kept others because another item uses them."
+        : "Home could not confirm deletion for every item.";
     }
     clearSelection(false);
-    setStatus(`${label} ${list.length} item${list.length === 1 ? "" : "s"}.`);
-    await loadCurrentFolder();
+    const message = `${label} ${list.length} item${list.length === 1 ? "" : "s"}.`;
+    await showAfterReload(label === "Stopped sharing" ? withCopyResult(message, note) : message);
   }
 
   async function unpublishSelectedObjects() {

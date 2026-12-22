@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Run the path tests of scripts/v3-installed-binary-acceptance.sh and write the table.
+
+Every check below always gets exactly one row. A test file that is missing, that says nothing about a
+check, that stops, or that hangs can never turn into a PASS.
+
+The runner cannot judge whether a test asks the right question, or enough of them: a PASS says that the test
+in that path file passes, and review of that file says what this proves. So the shared path files say PASS
+only where they cover the whole check; elsewhere the check's owner brings the test.
+
+A PASS also needs a trace that the installed program itself was used for that check, and the program that
+was installed must be the one that was built. A result names a commit only when git itself says so, the same
+before the build, before the tests and after them.
+
+One run speaks for one system only. A check is closed when it passes on Mac ARM64, Linux ARM64 and Linux x86-64,
+for the same commit: scripts/v3-acceptance/combine.py puts the three results together.
+
+This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
+test saw goes only to the file named by --private, which CI may not use.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+SCHEMA = "elastos.v3-acceptance/v2"
+STATES = ("PASS", "FAIL", "NOT CONNECTED", "NO RESULT")
+NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
+           "FAIL": "the acceptance test does not pass; its owner has the details",
+           "NOT CONNECTED": "the installed program does not offer this yet, or no full test exists",
+           "NO RESULT": "the test could not find out, for example on a busy machine; run it again"}
+TIME_LIMIT = int(os.environ.get("V3_PATH_SECONDS", 3600))
+# The 12 paths of the wiring map, three more for CC-3, SEC-CON-1 and KIT-1, and the checks each one proves.
+PATHS = {
+    1: ("First start and Home startup", ["CORE-2", "SEC-CON-2"]),
+    2: ("App install and admission", ["CORE-1", "BUS-1", "NS-1", "KIT-2"]),
+    3: ("App launch in the key-free worker", ["CORE-3"]),
+    4: ("App revocation and live stop", ["CC-4"]),
+    5: ("Paid content", ["PAID-1"]),
+    6: ("Agents", ["ID-1"]),
+    7: ("Secure storage area", ["SEC-ENC"]),
+    8: ("Lock, unlock and setup keys", ["SEC-NSU"]),
+    9: ("Messages and web access", ["BUS-2", "WEB-1", "CARRIER-1"]),
+    10: ("Signed updates and rollback", ["UPG-1"]),
+    11: ("Developer tools", ["CC-1", "CC-2"]),
+    12: ("Security audit records", ["SEC-AUD"]),
+    13: ("Install an app from another Home", ["CC-3"]),
+    14: ("The local AI engine in its own box", ["SEC-CON-1"]),
+    15: ("The app kit: files and images", ["KIT-1"]),
+}
+# Not a path: scripts/perf-gate.py measures it on three systems, and combine.py --perf reads what it wrote.
+MEASURED = {"PERF-1": "Speed and size, by its own gate"}
+WITHOUT_ROW = ("v3 checks without a row: APP-1 to APP-4 and E2E-1 (planned for v3.1), E2E-2 to E2E-5 (the last proof, "
+               "after the core has landed), DEMO-RONG (a demo with a person).")
+
+
+def test_files(number, folder, tree):
+    """The branch's own test for this path when it has one, else the shared one: ([files], whose)."""
+    for place, whose in ((tree / "scripts/v3-acceptance", "branch"), (folder, "shared")):
+        files = [file for file in sorted(place.glob(f"path-{number:02d}-*")) if file.suffix == ".py"]
+        if files:
+            return files, whose
+    return [], "none"
+
+
+def harness():
+    """Which version of the shared part of these tests this is. combine.py accepts no other version's results."""
+    parts = (HERE / "run.py", HERE / "v3home.py", HERE.parent / "v3-installed-binary-acceptance.sh")
+    return hashlib.sha256("".join(digest(part) for part in parts).encode()).hexdigest()
+
+
+def processes(work):
+    """The processes that belong to this test: its folder is in their command line, or they run in a session
+    that the test started. Linux starts a helper from an open file, so its command line may name nothing."""
+    marks = {str(work) + "/", str(work.resolve()) + "/"}
+    started = work / "sessions"
+    sessions = {int(line) for line in started.read_text().split()} if started.is_file() else set()
+    found = []
+    for row in subprocess.run(["ps", "-axwwo", "pid=,uid=,command="], capture_output=True,
+                              text=True).stdout.splitlines():
+        pid, user, command = row.split(None, 2)
+        if int(user) != os.getuid() or int(pid) == os.getpid():
+            continue
+        try:
+            if any(mark in command for mark in marks) or os.getsid(int(pid)) in sessions:
+                found.append(int(pid))
+        except OSError:
+            pass  # it has ended
+    return found
+
+
+def sweep(work):
+    """Stop what a test left running, such as a Home in its own session. True when nothing is left."""
+    for action, seconds in ((signal.SIGTERM, 15), (signal.SIGKILL, 5)):
+        for pid in processes(work):
+            try:
+                os.kill(pid, action)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + seconds
+        while processes(work) and time.monotonic() < deadline:
+            time.sleep(0.2)
+    return not processes(work)
+
+
+def program_was_used(check, work, expected):
+    """Why this PASS does not count, or None. The trace comes from v3home, which runs the installed program."""
+    trace = work / "program-used"
+    lines = [line.split("\t") for line in trace.read_text().splitlines()] if trace.is_file() else []
+    programs = {line[1] for line in lines if line[0] == check}
+    if not programs:
+        return "the installed program was not used for this check"
+    if programs != {expected} and check != "UPG-1":  # an update starts from another release
+        return "a program other than the one that was built was used for this check"
+    if expected not in programs:
+        return "the built program was not used for this check"
+    return None
+
+
+def run_path(number, files, work, expected=None):
+    """{check: (state, reason)} for one path."""
+    title, checks = PATHS[number]
+    rows = {}
+    if len(files) != 1:
+        why = "no acceptance test is plugged in for this path" if not files else "more than one test file for this path"
+        return {check: ("NOT CONNECTED" if not files else "NO RESULT", why) for check in checks}
+    # Always with the v3home.py beside this runner, also when a branch has an older copy beside its own test.
+    command = [sys.executable, "-c", "import runpy, sys; here, own, test = sys.argv[1:]; sys.path[:1] = [here]; "
+               "import v3home; sys.path[:1] = [own]; sys.argv = [test]; runpy.run_path(test, run_name='__main__')",
+               str(HERE), str(files[0].parent), str(files[0])]
+    # PYTHONOPTIMIZE would remove every assertion and leave the PASS, so no Python setting is passed on.
+    env = {name: value for name, value in os.environ.items() if not name.startswith(("PYTHON", "GIT_"))}
+    env.update(V3_WORK=str(work), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(HERE))
+    # Both streams go to files: a program the test left running would keep a pipe open for ever.
+    with (work / "test.log").open("w") as log, (work / "results").open("w") as results:
+        process = subprocess.Popen(command, stdout=results, stderr=log, env=env, cwd=work, start_new_session=True)
+        try:
+            ended = process.wait(TIME_LIMIT)
+        except subprocess.TimeoutExpired:
+            ended = "timeout"
+            process.terminate()
+            try:
+                process.wait(60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    clean = sweep(work)
+    output = (work / "results").read_text(errors="replace")
+    errors = [line.strip() for line in (work / "test.log").read_text(errors="replace").splitlines() if line.strip()]
+    for line in output.splitlines():
+        parts = line.split("\t", 3)
+        if parts[0] != "RESULT":
+            continue
+        if len(parts) != 4 or parts[1] not in checks or parts[2] not in STATES or not parts[3].strip():
+            return {check: ("NO RESULT", f"the test printed a result line that cannot be read: {line[:80]}") for check in checks}
+        if parts[1] in rows:
+            rows[parts[1]] = ("NO RESULT", "the test gave two results for this check")
+        else:
+            rows[parts[1]] = (parts[2], parts[3].strip())
+    problem = None
+    if ended == "timeout":
+        problem = f"the test did not end within {TIME_LIMIT} seconds"
+    elif ended != 0:
+        problem = f"the test ended with code {ended}: {errors[-1][:160] if errors else 'no message'}"
+    if not clean:
+        problem = problem or "the test left a program running that could not be stopped"
+    for check in checks:
+        if rows.get(check, ("",))[0] == "PASS" and not problem:
+            unproven = program_was_used(check, work, expected)
+            if unproven:
+                rows[check] = ("NO RESULT", unproven)
+        if problem and rows.get(check, ("PASS",))[0] == "PASS":
+            rows[check] = ("NO RESULT", problem)
+        rows.setdefault(check, ("NO RESULT", problem or "the test said nothing about this check"))
+    return rows
+
+
+def clear(work, base):
+    """Delete a folder this run made. Refuse anything that is not directly inside our own base."""
+    real, root = work.resolve(strict=True), base.resolve(strict=True)
+    if work.is_symlink() or real.parent != root or root.name != "elastos-v3-acceptance" or not real.name.startswith("p"):
+        raise SystemExit(f"refused to delete {real}: it is not a test folder directly inside {root}")
+    shutil.rmtree(real, ignore_errors=True)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def source(tree):
+    """The commit these programs were built from, or a plain statement that nobody knows."""
+    if os.environ.get("V3_BUILT") != "1":
+        return "unknown (programs given with --bin)"
+
+    def state(folder, *paths):
+        """The commit checked out in this folder, with -dirty after local changes. None when git cannot tell."""
+        def git(*args):
+            done = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True)
+            return done.stdout.strip() if done.returncode == 0 else None
+        top, head = git("rev-parse", "--show-toplevel"), git("rev-parse", "--verify", "HEAD")
+        changes = git("status", "--porcelain", "--untracked-files=normal", "--", *paths)
+        if not top or Path(top).resolve() != folder.resolve() or not head or changes is None:
+            return None
+        return head + ("-dirty" if changes else "")
+
+    commit = state(tree)
+    if not commit:
+        return "unknown (not a git checkout)"
+    # The shared tests may come from another checkout. Tests that nobody committed close nothing either.
+    if not commit.endswith("-dirty") and (state(ROOT, "scripts") or "").endswith("-dirty"):
+        commit += "-dirty"
+    return commit
+
+
+def collect(folder):
+    """Put the programs that Cargo says it just built into this folder, under their own names, and nothing else.
+    Cargo's words come on standard input, so a file that an older build left somewhere is never taken for a new one."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for line in sys.stdin:
+        built = json.loads(line) if line.startswith("{") else {}
+        if built.get("reason") == "compiler-artifact" and built.get("executable"):
+            place = folder / built["target"]["name"]
+            place.unlink(missing_ok=True)
+            os.link(built["executable"], place)
+
+
+def drop(folder):
+    """Remove the links that collect() made, and their folder. Never anything else, and nothing below it."""
+    if os.environ.get("V3_BUILT") == "1" and folder.name.startswith("v3-programs-") and not folder.is_symlink():
+        for link in folder.iterdir():
+            link.unlink()
+        folder.rmdir()
+
+
+def main():
+    if sys.argv[1:2] == ["--collect"]:
+        return collect(Path(sys.argv[2]))
+    if sys.argv[1:] == ["--source"]:  # asked before the build
+        print(source(Path(os.environ.get("V3_TREE") or ROOT)))
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--path", type=int, action="append", choices=sorted(PATHS))
+    parser.add_argument("--require-all", action="store_true")
+    parser.add_argument("--tests", type=Path, default=HERE, help=argparse.SUPPRESS)
+    parser.add_argument("--private", type=Path, help="also write what the tests saw to this file")
+    options = parser.parse_args()
+    if options.private and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
+        raise SystemExit("--private is refused in CI: its logs and uploads are public")
+    tree = Path(os.environ.get("V3_TREE") or ROOT)
+    options.out.mkdir(parents=True, exist_ok=True)
+    program = Path(os.environ["V3_BIN"]) / "elastos"
+    commit, expected = source(tree), digest(program)
+    rows, private, chosen = [], [], options.path or sorted(PATHS)
+    # The signer's helper must not sit in /tmp: the signer refuses a folder that other users can write above.
+    safe = Path(os.environ.get("RUNNER_TEMP") or Path.home() / ".cache") / "elastos-v3-acceptance"
+    base = Path(os.environ["V3_WORK_ROOT"]) / "elastos-v3-acceptance" if os.environ.get("V3_WORK_ROOT") else safe
+    for folder in (safe, base):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.environ["V3_SAFE"] = str(safe)
+    for number, (title, checks) in PATHS.items():
+        if number not in chosen:
+            rows += [dict(check=check, path=number, title=title, state="NOT CONNECTED", ran=False, test="none",
+                          reason="not run this time (--path)") for check in checks]
+            continue
+        began = time.monotonic()
+        work = Path(tempfile.mkdtemp(prefix=f"p{number}-", dir=base))
+        files, whose = test_files(number, options.tests, tree)
+        one = len(files) == 1
+        asked = {"test_file": f"scripts/v3-acceptance/{files[0].name}" if one else None,
+                 "test_sha256": digest(files[0]) if one else None}
+        found = run_path(number, files, work, expected)
+        if options.private and (work / "test.log").is_file():
+            private.append(f"--- path {number} log, last lines\n" + "\n".join(
+                (work / "test.log").read_text(errors="replace").splitlines()[-40:]))
+        clear(work, base)
+        for check in checks:
+            state, reason = found[check]
+            private.insert(sum(row["path"] in chosen for row in rows), f"{check:<10} {state:<14} {reason}")
+            rows.append(dict(check=check, path=number, title=title, state=state, ran=bool(files), test=whose,
+                             reason=NEUTRAL.get(state, reason), **asked))
+        print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
+              ", ".join(f"{check} {found[check][0]}" for check in checks), file=sys.stderr, flush=True)
+    rows += [dict(check=check, path=0, title=title, state="NO RESULT", ran=False, test="none",
+                  reason="measured on three systems; combine.py --perf reads it") for check, title in MEASURED.items()]
+    if os.environ.get("V3_BUILT") == "1" and not commit == source(tree) == os.environ.get("V3_COMMIT"):
+        private.insert(0, f"the source was {os.environ.get('V3_COMMIT')} before the build, {commit} before the tests "
+                          f"and {source(tree)} after them, so nobody can tell what was tested")
+        commit = "unknown (the source changed during the run)"
+    if digest(program) != expected:
+        for row in rows:
+            if row["state"] == "PASS":
+                row.update(state="NO RESULT", reason=NEUTRAL["NO RESULT"])
+        private.insert(0, "the built program changed while the tests ran, so no PASS counts")
+    drop(program.parent)
+    ran = [row for row in rows if row["ran"]]
+    count = {state: sum(row["state"] == state for row in ran) for state in STATES}
+    result = {"schema": SCHEMA, "harness": harness(), "commit": commit,
+              "program_sha256": expected, "platform": f"{os.uname().sysname}-{os.uname().machine}",
+              "count": count, "passed": sorted(
+                  row["check"] for row in rows if row["state"] == "PASS"
+                  and not commit.startswith("unknown") and not commit.endswith("-dirty")), "rows": rows}
+    (options.out / "v3-acceptance.json").write_text(json.dumps(result, indent=2) + "\n")
+    lines = [f"{'check':<10} {'path':<38} {'state':<20} reason"]
+    system = " ".join({"Darwin": "Mac", "arm64": "ARM64", "aarch64": "ARM64", "x86_64": "x86-64"}.get(word, word)
+                      for word in (os.uname().sysname, os.uname().machine))
+    shown = {row["check"]: f"PASS on {system}" if row["state"] == "PASS" else row["state"] for row in rows}
+    lines += [f"{row['check']:<10} {row['path'] or '-':>2} {row['title']:<35} {shown[row['check']]:<20} {row['reason']}"
+              for row in rows]
+    lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program on {system}; {count['FAIL']} fail, "
+                 f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "
+                 + (commit if commit.startswith("unknown") else commit[:12] + commit[40:]) + ".")
+    lines.append(WITHOUT_ROW)
+    (options.out / "v3-acceptance.txt").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    if options.private:
+        options.private.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(options.private, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+            file.write("PRIVATE: may describe unfixed faults. Do not commit, post or upload.\n" + "\n".join(private) + "\n")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as page:
+            page.write("### v3 checks in the installed program\n\n| check | path | state | reason |\n|---|---|---|---|\n")
+            page.writelines(f"| {row['check']} | {row['path']} {row['title']} | {shown[row['check']]} | "
+                            f"{row['reason'].replace('|', '/')} |\n" for row in rows)
+    wanted = [row for row in rows if row["path"] in chosen]
+    return 1 if options.require_all and len(result["passed"]) < len(wanted) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

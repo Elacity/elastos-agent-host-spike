@@ -9,7 +9,7 @@
 # are synchronous, and a Tokio timer does not interrupt them.
 #
 # There is no outer timeout re-exec. The wall clock is MUSL_FENCE_LIMIT
-# (default 64m, under the 65m step). Each command gets min(its cap, remaining
+# (99m on ARM64, 64m otherwise). Each command gets min(its cap, remaining
 # wall clock). A deadline signals the command's whole session: the leader's
 # process group plus every process whose session id is the leader's pid, so a
 # child that called setpgid cannot survive. Output goes to a file rather than
@@ -301,6 +301,13 @@ start_under='timeout --kill-after=20s "$0" "$@" || { s=$?; case "$s" in 124|137)
 # workflow step's timeout-minutes, so this script names the command that ran
 # out before GitHub kills the step.
 FENCE_DEFAULT_LIMIT=64m
+host_compile_limit=39m
+if [[ "${1:-}" == aarch64-unknown-linux-musl ]]; then
+  # A cold compile exceeded 39m. The 70m cap leaves 25% spare through
+  # 52m30s. The other 29m cover helpers, statistics and the bounded start.
+  FENCE_DEFAULT_LIMIT=99m
+  host_compile_limit=70m
+fi
 
 # A failing command inside $(...) does not stop the script under set -e.
 # Return the build's own status so a timeout or a cargo error cannot fall
@@ -349,6 +356,13 @@ host_test_result() {
   grep -q "musl helper fence: started" "$log"
 }
 
+# SECONDS counts whole seconds of the wall clock. A one-second budget that starts just before
+# the next tick is used up at once, and the check then reads "missed" for "did not finish".
+at_second_start() {
+  local tick=$SECONDS
+  while [[ "$SECONDS" -eq "$tick" ]]; do sleep 0.01; done
+}
+
 if [[ "${1:-}" == "--self-test" ]]; then
   # Bash 3.2 rejects a negative substring offset. The removal form is what
   # both that bash and a current bash accept.
@@ -361,8 +375,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
       exit 1
       ;;
   esac
-  # The default wall clock. The arm64 runner failed three times at 39m while
-  # still compiling (19 Dec); 64m stays a minute under the 65m step.
+  # The default outside ARM64 stays a minute under the 65m step.
   got="$(limit_to_seconds "$FENCE_DEFAULT_LIMIT")" || exit 1
   if [[ "$got" -ne 3840 ]]; then
     echo "musl helper fence: self-test default ${FENCE_DEFAULT_LIMIT} was ${got}s, not 3840s" >&2
@@ -403,6 +416,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   status=0
   FENCE_LIMIT=1s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=0
   run_with_budget 30s "self-test sleep" sleep 30 >"$log" 2>&1 || status=$?
   if [[ "$status" -ne 123 ]] ||
@@ -420,6 +434,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   status=0
   FENCE_LIMIT=2s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=1
   run_with_budget 30s "self-test remaining" sleep 30 >"$log" 2>&1 || status=$?
   if [[ "$status" -ne 123 ]] ||
@@ -437,6 +452,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   status=0
   FENCE_LIMIT=1s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=0
   run_with_budget 30s "self-test group" bash -c 'sleep 30 & wait' >"$log" 2>&1 || status=$?
   elapsed=$SECONDS
@@ -486,6 +502,7 @@ PY
   status=0
   FENCE_LIMIT=2s
   FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
+  at_second_start
   SECONDS=0
   export MUSL_FENCE_GRACE_SECS=1
   run_with_budget 30s "self-test survivors" \
@@ -680,7 +697,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 # Under the workflow step timeout, so this message is printed before GitHub
-# kills the step. FENCE_DEFAULT_LIMIT leaves a minute inside the 65m step.
+# kills the step. Both defaults leave a minute for session cleanup.
 FENCE_LIMIT="${MUSL_FENCE_LIMIT:-$FENCE_DEFAULT_LIMIT}"
 FENCE_DEADLINE_SECS="$(limit_to_seconds "$FENCE_LIMIT")"
 SECONDS=0
@@ -699,12 +716,18 @@ done
 # Compile under the remaining wall clock, then bound the start. `send_raw`
 # waits forever when a helper never answers. Nested deadlines, inner first:
 # the host-test runner is 180s with --kill-after=5s; the start timeout is
-# 600s with --kill-after=20s. Each host command gets at most 39m of the
-# remaining 64m script budget, inside the 65m step and 90m job.
+# 600s with --kill-after=20s inside the 39m start command cap.
+# Compile / script / step / job: ARM64 70/99/100/140m, x86 39/64/65/90m.
 # `timeout` signals the cargo process group, and a deadline here also kills
 # the command's whole session, so a wedged test cannot outlive this bound.
 log="$(mktemp)"
-trap 'rm -f "$log"' EXIT
+stats=""
+stats_err=""
+trap 'rm -f "$log" "$stats" "$stats_err"' EXIT
+if [[ "${RUSTC_WRAPPER:-}" == sccache ]]; then
+  stats="$(mktemp)" || stats=""
+  stats_err="$(mktemp)" || stats_err=""
+fi
 limit=180s
 status=0
 (
@@ -723,13 +746,21 @@ status=0
   if [[ "$target" == aarch64-unknown-linux-musl ]]; then
     set -- --config 'profile.test.package."*".opt-level=0'
   fi
-  echo "musl helper fence: building host test ($limit execution limit)"
+  echo "musl helper fence: building host test ($limit execution limit, fence budget $FENCE_LIMIT)"
   # The caller captures this subshell's status with ||, so errexit is inactive.
   compile_started=$SECONDS
   compile_status=0
-  run_with_budget 39m "host test compile for $target" \
+  run_with_budget "$host_compile_limit" "host test compile for $target" \
     cargo test --locked -p elastos-server --lib "$@" --no-run || compile_status=$?
-  echo "musl helper fence: host test compile took $((SECONDS - compile_started))s (status $compile_status)"
+  elapsed=$((SECONDS - compile_started))
+  # Keep query diagnostics out of the runner timeout parser and keep
+  # both streams on regular files so a child cannot hold the step open.
+  rate=""
+  if [[ -n "$stats" && -n "$stats_err" ]] &&
+    run_with_budget 5s "Rust cache statistics" sccache --show-stats >"$stats" 2>"$stats_err"; then
+    rate="$(awk '/^Cache hits rate \(Rust\) +[0-9]+[.][0-9]+ +%$/ && $5 <= 100 {print $5 "%"; exit}' "$stats")"
+  fi
+  echo "musl helper fence: host test compile took ${elapsed}s (status $compile_status) job Rust cache hit rate ${rate:-unavailable}"
   if (( compile_status != 0 )); then
     exit "$compile_status"
   fi
@@ -738,6 +769,7 @@ status=0
     bash -c "$start_under" 600 \
     cargo test --locked -p elastos-server --lib "$@" -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
 ) >"$log" 2>&1 || status=$?
+if [[ -s "$stats_err" ]]; then cat "$stats_err" >&2 || true; fi
 # A regular file, not a pipe: a rustc or helper left behind by a killed cargo
 # cannot hold this step open after its deadline. Show what was written.
 cat "$log"

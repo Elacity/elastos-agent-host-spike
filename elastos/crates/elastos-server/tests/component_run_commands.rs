@@ -718,9 +718,12 @@ fn modular_stage_checks_each_record_before_writing() {
     refused(r#"bundle_part_missing: the app's part "other" is missing"#);
     embed(&good);
     let sidecar = folder.join("record.json");
-    fs::write(&sidecar, bad).unwrap();
-    refused("bundle_record_unparsed: bad signature in record.json");
-    fs::write(sidecar, good).unwrap();
+    // The same bytes beside the record inside are refused as well.
+    for beside in [bad, good] {
+        fs::write(&sidecar, beside).unwrap();
+        refused("bundle_record_unparsed: the app has its signed record inside; remove record.json and sign again");
+    }
+    fs::remove_file(sidecar).unwrap();
     let receipt = stage_signed(home.path(), &folder, &key);
     let pins = manifest["wit_interfaces"].as_object_mut().unwrap();
     pins.remove("elastos:ui@0.2");

@@ -115,8 +115,6 @@ jobs:
         run: ./scripts/test-source-gate.sh prepush
       - name: product UI source proofs
         run: ./scripts/test-source-gate.sh product-ui
-      - name: release artifact source proofs
-        run: ./scripts/test-source-gate.sh release
       - name: lab red-team plant anchors
         run: ./scripts/test-source-gate.sh redteam
       - name: bus v2 WIT and fixture contract
@@ -124,9 +122,50 @@ jobs:
       - name: trusted code list
         run: ./scripts/test-source-gate.sh trusted
 
+  # A part of the source gate with a clock of its own: this section took 11 of the
+  # 15 minutes that source-gate has. Whatever waits for source-gate waits for this
+  # job too.
+  release-proofs:
+    name: release-proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - name: fetch locked packages for the offline build
+        # The proofs build offline, and this job starts with no packages of its own.
+        run: cargo fetch --locked --manifest-path elastos/Cargo.toml
+      - name: release artifact source proofs
+        run: ./scripts/test-source-gate.sh release
+
+  # Another part of the source gate with a clock of its own, on the same terms.
+  # Python 3.12 of the runner image is enough; nothing here compiles.
+  production-callers:
+    name: production-callers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      # A v3 module or entry point that the shipped program cannot reach fails
+      # here. The list of known cases is compared with the base commit's list.
+      - name: production callers
+        env:
+          CALLERS_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          [[ -z "$CALLERS_BASE" ]] || git fetch --no-tags --depth=1 origin "$CALLERS_BASE"
+          ./scripts/test-source-gate.sh callers
+
   # cancel-on-failure cannot run for a fork pull request (its token cannot cancel), so
-  # there the compile jobs wait here for source-gate's verdict and are skipped when it
-  # fails. Every other run passes this job at once and compiles beside the gate.
+  # there the compile jobs wait here for the verdicts of source-gate, release-proofs
+  # and production-callers and are skipped when one fails. Every other run passes this
+  # job at once and compiles beside the gate.
   fork-gate:
     name: fork-gate
     runs-on: ubuntu-24.04
@@ -134,20 +173,25 @@ jobs:
     permissions:
       actions: read
     steps:
-      - name: wait for source-gate on a fork pull request
+      - name: wait for source-gate and its two parts on a fork pull request
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          # The latest state of each job. After "Re-run failed jobs" the one that passed
+          # before is still in this listing, with its earlier success. Measured on 22 Dec
+          # 2026 with this very request on the re-runs 50934684344, 50880510108,
+          # 50869749672 and 50965737357: each lists the source-gate that had passed before.
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
           while true; do
             # An unreadable listing waits again; the job timeout bounds the wait.
-            conclusion="$(gh api "$jobs" --jq '[.jobs[] | select(.name == "source-gate")][0].conclusion // "pending"')" || conclusion=pending
+            # The first verdict that is not a success, else success once all three jobs have one.
+            conclusion="$(gh api "$jobs" --jq '[.jobs[] | select(.name == "source-gate" or .name == "release-proofs" or .name == "production-callers") | .conclusion // "pending"] | (map(select(. != "success" and . != "pending"))[0]) // (if length == 3 and all(. == "success") then "success" else "pending" end)')" || conclusion=pending
             case "$conclusion" in
               success) exit 0 ;;
               pending) sleep 15 ;;
-              *) echo "::error::source-gate concluded $conclusion; this fork pull request's compile jobs are skipped"; exit 1 ;;
+              *) echo "::error::source-gate, release-proofs or production-callers concluded $conclusion; this fork pull request's compile jobs are skipped"; exit 1 ;;
             esac
           done
 
@@ -175,7 +219,7 @@ jobs:
     name: test-behaviour
     runs-on: ubuntu-24.04
     timeout-minutes: 50
-    needs: source-gate
+    needs: [source-gate, release-proofs, production-callers]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -308,126 +352,13 @@ jobs:
   # workflows include the APT package manifest in the recipe.
   engine-llama-amd64:
     name: engine-llama-amd64
-    runs-on: ubuntu-24.04
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
-    timeout-minutes: 45
     needs: fork-gate
-    container:
-      image: ubuntu@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
-    defaults:
-      run:
-        shell: bash
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      BUILD_CONTAINER_IMAGE: ubuntu@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
-      ENGINE_BUILD_TOOLS: build-essential cmake git ca-certificates curl binutils file python3
-    steps:
-      # The Ubuntu container may lack git. This first checkout supplies the apt
-      # helper through checkout's REST fallback; the original checkout below
-      # obtains git metadata after the cached tools are installed.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
-          persist-credentials: false
-      - name: restore engine build-tool archives
-        if: env.CI_USE_CACHE == 'true'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            /var/cache/apt/archives/*.deb
-            /var/cache/apt/ci-lists
-            /var/cache/apt/ci-mirror
-            /var/cache/apt/ci-packages
-          key: apt-engine-ubuntu-24.04-${{ runner.arch }}-${{ env.BUILD_CONTAINER_IMAGE }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.ENGINE_BUILD_TOOLS }}-${{ github.run_id }}
-          restore-keys: apt-engine-ubuntu-24.04-${{ runner.arch }}-${{ env.BUILD_CONTAINER_IMAGE }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.ENGINE_BUILD_TOOLS }}-
-      - name: install engine build tools
-        id: apt-prerequisites
-        timeout-minutes: 13
-        run: bash scripts/ci-apt-prerequisites.sh
-      - name: save engine build-tool archives
-        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.apt-prerequisites.outputs.changed == 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            /var/cache/apt/archives/*.deb
-            /var/cache/apt/ci-lists
-            /var/cache/apt/ci-mirror
-            /var/cache/apt/ci-packages
-          key: apt-engine-ubuntu-24.04-${{ runner.arch }}-${{ env.BUILD_CONTAINER_IMAGE }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.ENGINE_BUILD_TOOLS }}-${{ github.run_id }}
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
-          persist-credentials: false
-      - name: bind engine cache to build recipe
-        id: engine-recipe
-        run: |
-          recipe_hash=$( {
-            cat scripts/build/build-llama-server-bundle.sh
-            cat scripts/verify-linux-engine.py
-            printf '\n%s\n%s\n' "$BUILD_CONTAINER_IMAGE" "$ENGINE_BUILD_TOOLS"
-            sha256sum /var/cache/apt/ci-packages
-          } | sha256sum | cut -d ' ' -f 1)
-          echo "cache-key=develop-llama-amd64-${recipe_hash}" >> "$GITHUB_OUTPUT"
-      - name: restore pinned AMD64 engine
-        id: engine-cache
-        if: env.CI_USE_CACHE == 'true'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/llama-amd64-bundle
-          key: ${{ steps.engine-recipe.outputs.cache-key }}
-      - name: build and validate pinned AMD64 engine
-        id: engine-build
-        if: steps.engine-cache.outputs.cache-hit != 'true'
-        run: |
-          RECIPE_COMMIT="$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)"
-          export RECIPE_COMMIT
-          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 "$RUNNER_TEMP/llama-amd64-bundle"
-      - name: verify accepted AMD64 engine archive
-        run: |
-          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle" || verify_status=$?
-          # Report the count even when the pinned archive is missing.
-          shopt -s nullglob
-          archives=("$RUNNER_TEMP"/llama-amd64-bundle/llama-*-bin-*-amd64-cpu.tar.gz)
-          if (( ${#archives[@]} != 1 )); then
-            echo "expected one AMD64 engine archive, found ${#archives[@]}" >&2
-            exit 1
-          fi
-          if [[ -n ${verify_status:-} ]]; then exit "$verify_status"; fi
-          test -f "${archives[0]}"
-          archive_name=${archives[0]##*/}
-          binary_sha=$(tar -xOf "${archives[0]}" "${archive_name%%-bin-*}/llama-server" | sha256sum)
-          gcc_version=$(gcc --version)
-          gxx_version=$(g++ --version)
-          ld_version=$(ld --version)
-          cmake_version=$(cmake --version)
-          binutils_version=$(dpkg-query -W -f='${Version}' binutils)
-          cmake_package=$(dpkg-query -W -f='${Version}' cmake)
-          printf 'llama-server sha256: %s\n' "${binary_sha%% *}"
-          printf 'Toolchain (this job):\n'
-          printf 'gcc: %s\n' "${gcc_version%%$'\n'*}"
-          printf 'g++: %s\n' "${gxx_version%%$'\n'*}"
-          printf 'binutils: %s\n' "$binutils_version"
-          printf 'ld: %s\n' "${ld_version%%$'\n'*}"
-          printf 'cmake: %s\n' "${cmake_version%%$'\n'*}"
-          printf 'cmake-package: %s\n' "$cmake_package"
-      - name: save pinned AMD64 engine
-        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.engine-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/llama-amd64-bundle
-          key: ${{ steps.engine-cache.outputs.cache-primary-key }}
-      - name: upload pinned AMD64 engine input
-        # Retain build receipts on a pin mismatch for review; dependent jobs
-        # require this job to succeed before they can consume the archive.
-        if: "!cancelled() && (steps.engine-cache.outputs.cache-hit == 'true' || steps.engine-build.outcome == 'success')"
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        with:
-          name: llama-amd64-bundle
-          path: ${{ runner.temp }}/llama-amd64-bundle/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
+    uses: ./.github/workflows/engine-llama-amd64.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      use-cache: ${{ github.ref_type != 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.ref != '') }}
 
   engine-llama-arm64:
     name: engine-llama-arm64
@@ -534,6 +465,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           components: clippy
+          targets: x86_64-pc-windows-msvc
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
@@ -551,25 +483,43 @@ jobs:
       - name: cargo clippy
         working-directory: elastos
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # ring's C build has no FreeBSD headers here, so the unsupported dispatch
-      # is compiled on the host with this cfg. The workflow's RUSTFLAGS already
-      # deny warnings; this step adds the cfg and keeps that denial. It also
-      # runs the elastos-server OS-refusal tests under the same cfg, with a
-      # separate --target-dir so the normal build cache stays untouched.
+      # `elastos-common` has no C build and is checked directly against the
+      # non-Unix Windows target (`cfg(unix)` off) under `-D warnings`, including
+      # its test targets. `elastos-runtime` and `elastos-server` are compiled
+      # on native Windows in the `windows-check` job below, and their
+      # unsupported-OS arm is also checked on the host with
+      # `elastos_unsupported_os_check` (keeping `-D warnings`), which also runs
+      # the Runtime and server refusal tests under the same cfg with a separate
+      # --target-dir so the normal build cache stays untouched.
       # The binary filter covers server_infra. The agent-launch row is a
       # integration test and runs only with the agents feature; exactly one pass
       # is required, so a missing row cannot pass.
-      # The enclave key refusal is a library test under this cfg. Exactly one
-      # pass is required, so a missing test cannot pass.
+      # Check the capability, emergency CLI and enclave refusals by exact name.
       - name: unsupported operating system arm
         working-directory: elastos
         run: |
+          set -o pipefail
+          cargo check --locked --target x86_64-pc-windows-msvc -p elastos-common --all-targets
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib --tests
-          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-runtime --lib --target-dir target-unsupported capability::manager::tests::unsupported_platform_refuses_capability_writes -- --exact --color never 2>&1 | tee unsupported-os-capability.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-capability.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported security_cmd::emergency_refuses_before_creating_a_key -- --exact --color never 2>&1 | tee unsupported-os-emergency.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-emergency.log
+          # The local AI engine and every provider refuse to start without a box; each named row must run.
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-runtime --lib --target-dir target-unsupported -- unsupported_os 2>&1 | tee unsupported-os-runtime.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-runtime.log
+          grep -Eq '^test provider::engine_owner::tests::unsupported_os_engine_ensure_refuses_and_starts_nothing \.\.\. ok$' unsupported-os-runtime.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal model_provider_confinement_refuses_unsupported_os 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
+          for row in signed_folder_admission_has_an_os_refusal did_os_refusal_keeps_child_and_route_absent \
+              wallet_os_refusal_leaves_marker_storage_and_route_absent model_provider_confinement_refuses_unsupported_os; do
+            grep -Eq "^test (.*::)?$row \.\.\. ok\$" unsupported-os-refusal.log || { echo "$row did not pass"; exit 1; }
+          done
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported enclave::key::imp::unsupported_platform_refuses_key_creation -- --exact 2>&1 | tee unsupported-os-enclave-key.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-enclave-key.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported carrier_service::unsupported_os_tests::carrier_service_unsupported_platform_refuses_request -- --exact 2>&1 | tee unsupported-os-carrier-service.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-carrier-service.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-agent-launch.log
       - name: Rust compile cache statistics
@@ -598,6 +548,39 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+
+  windows-check:
+    name: windows-check
+    runs-on: windows-2025
+    timeout-minutes: 45
+    needs: fork-gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      # Real non-Unix (`cfg(windows)`, `cfg(unix)` off) compile and refusal
+      # proof for the framing crates under `-D warnings`. `elastos-server` must
+      # compile too, with warnings allowed: some code of other features has no
+      # caller on Windows. It disables default features because
+      # `product-bundle` pulls in the Unix-only `custody-provider` (`nix`);
+      # `passphrase-unlock` stays checked without Unix dependencies. Its library
+      # is compiled, not tested: many of its test modules use Unix calls. On
+      # Windows nothing in that library can make the carrier service, and `lint`
+      # runs its refusal test with `elastos_unsupported_os_check`.
+      - name: check framing crates on Windows
+        shell: bash
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          cargo check --locked -p elastos-common --all-targets
+          cargo check --locked -p elastos-runtime --lib --tests
+          RUSTFLAGS="" cargo check --locked -p elastos-server --no-default-features --lib
+          RUSTFLAGS="" cargo check --locked -p elastos-server --no-default-features --features passphrase-unlock --lib
+          cargo test --locked -p elastos-common --lib bounded_line 2>&1 | tee windows-bounded-line.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' windows-bounded-line.log
+          cargo test --locked -p elastos-runtime --lib handler::io_bridge::tests::io_bridge_policy_matches_security_claims -- --exact 2>&1 | tee windows-io-bridge.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' windows-io-bridge.log
 
   lab-gates:
     name: lab-gates
@@ -808,6 +791,164 @@ jobs:
           cargo fmt -- --check
           cargo test --locked
 
+  # CC-2: one locked source gives one bundle CID on macOS and on Linux. Both halves are
+  # built live from the same commit and compared directly: Linux here, macOS on an Intel
+  # Mac below. GitHub's Apple chip runners cannot start a Linux virtual machine, so Apple
+  # chips are covered by a record made on a Mac Studio and committed. This job also
+  # compares with that record. A changed input fails it until someone makes the record
+  # again. Newer build code alone gives a warning here; the release workflow refuses it.
+  cc2-repro-linux:
+    name: cc2-repro-linux
+    runs-on: ubuntu-24.04
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
+    timeout-minutes: 60
+    needs: fork-gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          persist-credentials: false
+      # The build mounts this toolchain's wasm32 library after checking it against builder-pin.json.
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: fetch the pinned builder image
+        run: |
+          image=$(jq -er '.builder_image' tools/capsule-builder/builder-pin.json)
+          if [[ ! "$image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected a digest-pinned builder_image in builder-pin.json"
+            exit 1
+          fi
+          # Match the hermetic build's choice of local image store.
+          engine=docker
+          command -v docker >/dev/null || engine=podman
+          "$engine" pull --platform=linux/amd64 "$image"
+      - name: build the starter app and compare with the Mac Studio receipt (not a live macOS build)
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cc2-target"
+          (cd elastos && cargo build --locked -p elastos-server --bin elastos)
+          cli="$CARGO_TARGET_DIR/debug/elastos"
+          # init writes the pinned Cargo.lock.
+          (cd "$RUNNER_TEMP" && "$cli" init cc2-app --type bus2)
+          cargo fetch --locked --manifest-path "$RUNNER_TEMP/cc2-app/Cargo.toml"
+          scripts/cc2-cross-os-cid-check.sh build --elastos "$cli" --scaffold "$RUNNER_TEMP/cc2-app" \
+            --out-receipt "$RUNNER_TEMP/linux-receipt.json" \
+            --against tools/capsule-builder/macos-receipt.json
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: cc2-linux-receipt
+          path: ${{ runner.temp }}/linux-receipt.json
+          if-no-files-found: error
+
+  # The live macOS half takes about 35 minutes, so it runs only when an input of the build
+  # changed, every night and by hand. The rule is the base commit's copy, as for the archive
+  # viewer; anything but its exact answer "run=false" runs the job. A push after a merge
+  # does not: the merge queue has just judged the same change.
+  cc2-macos-paths:
+    name: cc2-macos-paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.decide.outputs.run != 'false') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: decide whether the live macOS half must run
+        id: decide
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          rule="$RUNNER_TEMP/cc2-macos-paths-rule.py"
+          answer="$RUNNER_TEMP/cc2-macos-paths-answer"
+          : > "$answer"
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40,64}$ ]] \
+              && git show "${BASE_SHA}:scripts/ci-cc2-macos-paths.py" > "$rule" \
+              && GITHUB_OUTPUT="$answer" python3 -I "$rule" \
+              && printf 'run=false\n' | cmp -s - "$answer"; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The Intel Mac runner is a standard runner, free for a public repository. GitHub
+  # announced it until August 2027.
+  cc2-repro-macos:
+    name: cc2-repro-macos
+    runs-on: macos-15-intel
+    if: (needs.cc2-macos-paths.outputs.run == 'true') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
+    timeout-minutes: 90
+    needs: [cc2-macos-paths, cc2-repro-linux]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: build elastos
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cc2-target"
+          (cd elastos && cargo build --locked -p elastos-server --bin elastos)
+      # The runner has no container engine. Nothing in these files runs before both the
+      # SHA-256 its publisher lists and, for the disk image, the SHA-512 Colima names match.
+      - name: fetch and check the container engine
+        run: |
+          mkdir "$RUNNER_TEMP/files" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/lima" "$RUNNER_TEMP/docker"
+          cd "$RUNNER_TEMP/files"
+          get() { curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$1" "$2"; }
+          get colima https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64
+          get lima.tar.gz https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz
+          get docker.tgz https://download.docker.com/mac/static/stable/x86_64/docker-29.10.2.tgz
+          get disk.raw.gz https://github.com/abiosoft/colima-core/releases/download/v0.10.4/ubuntu-24.04-minimal-cloudimg-amd64-docker.raw.gz
+          shasum -a 256 --check --strict <<'SUMS'
+          3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b  colima
+          56a2c9f6a78267d333ebd48da3e254898dc5dce81eb16757e8908404de909baf  lima.tar.gz
+          9c6e016313cca6e838e902a8506e3da2aed0ebcbe0f1d40ca483e65e5523a14d  docker.tgz
+          4cd967d2c58aa6971621343d372255b14ffbfe28a185cda0e3c34ac8a1eb15e6  disk.raw.gz
+          SUMS
+          shasum -a 512 --check --strict <<'SUMS'
+          27652801b6606b457f4f34836358c0e9978aeb98757d0271165e3f09672f930ccc2d957e15726f7e7f22c302b20a3d30c64ead68adaa5f24a4f959cd34b56b5b  disk.raw.gz
+          SUMS
+          install -m 755 colima "$RUNNER_TEMP/bin/colima"
+          tar -xzf lima.tar.gz -C "$RUNNER_TEMP/lima"
+          tar -xzf docker.tgz -C "$RUNNER_TEMP/docker"
+          printf '%s\n' "$RUNNER_TEMP/bin" "$RUNNER_TEMP/lima/bin" "$RUNNER_TEMP/docker/docker" >> "$GITHUB_PATH"
+      - name: start the Linux virtual machine and fetch the pinned builder image
+        run: |
+          colima start --runtime docker --vm-type vz --mount-type virtiofs --mount "$RUNNER_TEMP:w" \
+            --cpus 4 --memory 6 --disk 20 --ssh-config=false --disk-image "$RUNNER_TEMP/files/disk.raw.gz"
+          image=$(jq -er '.builder_image' tools/capsule-builder/builder-pin.json)
+          if [[ ! "$image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected a digest-pinned builder_image in builder-pin.json"
+            exit 1
+          fi
+          docker pull --platform=linux/amd64 "$image"
+      # This run's own artifact: the script also refuses a receipt from any other run.
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: cc2-linux-receipt
+          path: ${{ runner.temp }}/linux
+      - name: build the starter app live and compare with the live Linux half
+        run: |
+          # The virtual machine sees only this folder, so the build's scratch files go there.
+          mkdir "$RUNNER_TEMP/scratch"
+          export TMPDIR="$RUNNER_TEMP/scratch"
+          cli="$RUNNER_TEMP/cc2-target/debug/elastos"
+          (cd "$RUNNER_TEMP" && "$cli" init cc2-app --type bus2)
+          cargo fetch --locked --manifest-path "$RUNNER_TEMP/cc2-app/Cargo.toml"
+          scripts/cc2-cross-os-cid-check.sh build --elastos "$cli" --scaffold "$RUNNER_TEMP/cc2-app" \
+            --out-receipt "$RUNNER_TEMP/macos-receipt.json" \
+            --against "$RUNNER_TEMP/linux/linux-receipt.json"
+
   test-elastos:
     name: test-elastos
     # Merge-queue runs of this fork's spike/agent-host go to our own Mac Studio: a fresh Linux ARM64
@@ -847,10 +988,10 @@ jobs:
           save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
       - name: build provider process binaries for tests
         run: bash scripts/prepare-providers.sh
-      # The elastos-server lib-test compile below, and again in the prototype-agents
-      # step, is one rustc whose peak RSS is 14.5 GB (VmHWM), on a runner with 16 GB
+      # The elastos-server lib-test compile below, and again in test-elastos-agents,
+      # is one rustc whose peak RSS is 14.5 GB (VmHWM), on a runner with 16 GB
       # for everything. Swap alone (run 47742317828) still lost the runner: pressure on
-      # the whole machine starves the runner agent. So the three compile steps below and
+      # the whole machine starves the runner agent. So the compile steps below and
       # the sccache daemon run in one cgroup capped at 12 GB with swap allowed: reclaim
       # and swapping hit only the compile, and the agent keeps its memory. Lab (lima1,
       # 4-CPU cgroup, baa54dbeb): 12 GB + swap passes in 257 s with 2.6 GB swapped, vs
@@ -944,46 +1085,6 @@ jobs:
           cargo test --workspace --no-fail-fast
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
-      # The workspace run above uses default features, so no test behind
-      # `prototype-agents` runs in CI. Run the same provider-backed lib suite
-      # with the feature on. The provider binaries built above let every test
-      # run, so none is skipped by name.
-      - name: cargo test with prototype-agents
-        working-directory: elastos
-        env:
-          ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
-          ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
-          ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
-        run: |
-          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --locked -p elastos-server --lib --features prototype-agents
-      - name: cargo test custody without product-bundle
-        working-directory: elastos
-        run: |
-          set -euo pipefail
-          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          for name in \
-            auth::reads::locked_startup_requires_passphrase_support \
-            auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
-            protected_content_runtime::custody::custody_adapters_require_product_bundle \
-            protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
-            protected_content_runtime::custody::custody_boot_without_protected_content_skips_optional_provider \
-            protected_content_runtime::custody::custody_boot_with_protected_content_checks_optional_provider \
-            custody_consent::tests::feature_off_delivery_pass_preserves_minter_copy_admissions \
-            custody_consent::tests::feature_off_offer_on_empty_home \
-            custody_consent::tests::feature_off_offer_failure_preserves_file \
-            custody_pool_setup::tests::custody_local_node_keyed_is_unknown_without_product_bundle \
-            custody_pool_setup::tests::feature_off_removal_preserves_tombstone
-          do
-            log="${RUNNER_TEMP}/custody-feature-off.log"
-            cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
-            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
-              || { echo "::error::${name} selected no test or failed"; exit 1; }
-          done
-      - name: Agent Host real guest and joined planner rows
-        env:
-          RUST_TEST_THREADS: '2'
-        run: ./examples/agent-host/run-e2e.sh
       # B4-R slice 4: the same named rows run here and in source-home-macos.
       # `--exact` plus the one-passed guard rejects a filter that selects nothing.
       - name: B4-R named localhost decision tests
@@ -1056,6 +1157,164 @@ jobs:
           ELASTOS_PLAYWRIGHT_MODULE: ${{ runner.temp }}/content-sandbox-browser/node_modules/playwright/index.mjs
         # Match the unit suite's workspace feature graph and reuse its test binaries.
         run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture
+      - name: Rust compile cache statistics
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: sccache --show-stats
+      - name: Rust compile cache holds no Actions credential
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: |
+          test -z "${ACTIONS_RUNTIME_TOKEN:-}"
+          # The daemon that the cache action started compiled every step above.
+          seen=0
+          for pid in $(pgrep -x sccache || true); do
+            if [ "$RUNNER_OS" = Linux ]; then
+              environ=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" || true)
+            else
+              environ=$(ps -wwE -o command= -p "$pid" || true)
+            fi
+            if grep -qF ACTIONS_RUNTIME_TOKEN= <<< "$environ"; then
+              echo "::error::sccache daemon $pid holds ACTIONS_RUNTIME_TOKEN"
+              exit 1
+            fi
+            if grep -qF SCCACHE_DIR= <<< "$environ"; then seen=$((seen + 1)); fi
+          done
+          # Both runners show a same-user daemon's environment; reading none proves nothing.
+          if [ "$seen" = 0 ]; then
+            echo "::error::no readable sccache daemon environment"
+            exit 1
+          fi
+
+  # The elastos-server suites that are built with other features than the workspace run in
+  # test-elastos. Each needs its own build of the same large lib-test, so they gain nothing
+  # from that job and took half of its time. Same runner, conditions and memory cap;
+  # scripts/ci-release-policy-test.py holds the shared steps equal.
+  test-elastos-agents:
+    name: test-elastos-agents
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
+    timeout-minutes: 120
+    needs: fork-gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          # The B3 R-DIFF rows read the pinned lab reference with `git show d0dd5693:...`, so this job needs history.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: configure Rust compile cache
+        if: env.CI_USE_CACHE == 'true'
+        uses: ./.github/actions/rust-compile-cache
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: env.CI_USE_CACHE == 'true'
+        with:
+          workspaces: elastos
+          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          cache-targets: false
+          cache-bin: false
+          cache-directories: ${{ env.SCCACHE_DIR }}
+          save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
+      - name: build provider process binaries for tests
+        run: bash scripts/prepare-providers.sh
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          # The sccache daemon (RUSTC_WRAPPER) runs rustc for the crates it caches. Crates
+          # it cannot cache (test, bin and proc-macro crates, this lib-test among them) run
+          # under the Cargo process instead, so each compile step below joins the cgroup too.
+          daemons=$(pgrep -x sccache || true)
+          for pid in $daemons; do echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null; done
+          if [ -z "$daemons" ]; then
+            echo "::warning::no sccache daemon to move into $cg; any daemon a capped compile step starts is capped with it"
+          fi
+          swapon --show
+          free -m
+          df -h /
+      # test-elastos first proves that stock Ubuntu refuses the engine without this setting.
+      # https://documentation.ubuntu.com/release-notes/24.04/
+      - name: allow confined engine tests
+        if: runner.environment == 'github-hosted'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The workspace run in test-elastos uses default features, so no test behind
+      # `prototype-agents` runs there. Run the same provider-backed lib suite
+      # with the feature on. The provider binaries built above let every test
+      # run, so none is skipped by name.
+      - name: cargo test with prototype-agents
+        working-directory: elastos
+        env:
+          ELASTOS_TEST_PROTECT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider
+          ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
+          ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo test --locked -p elastos-server --lib --features prototype-agents
+      - name: cargo test custody without product-bundle
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          for name in \
+            auth::reads::locked_startup_requires_passphrase_support \
+            auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
+            protected_content_runtime::custody::custody_adapters_require_product_bundle \
+            protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
+            protected_content_runtime::custody::custody_boot_without_protected_content_skips_optional_provider \
+            protected_content_runtime::custody::custody_boot_with_protected_content_checks_optional_provider \
+            custody_consent::tests::feature_off_delivery_pass_preserves_minter_copy_admissions \
+            custody_consent::tests::feature_off_offer_on_empty_home \
+            custody_consent::tests::feature_off_offer_failure_preserves_file \
+            custody_pool_setup::tests::custody_local_node_keyed_is_unknown_without_product_bundle \
+            custody_pool_setup::tests::feature_off_removal_preserves_tombstone
+          do
+            log="${RUNNER_TEMP}/custody-feature-off.log"
+            cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
+              || { echo "::error::${name} selected no test or failed"; exit 1; }
+          done
+      - name: Agent Host real guest and joined planner rows
+        env:
+          RUST_TEST_THREADS: '2'
+        run: ./examples/agent-host/run-e2e.sh
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
       - name: Rust compile cache statistics
         if: always() && env.RUSTC_WRAPPER == 'sccache'
         run: sccache --show-stats
@@ -1857,6 +2116,16 @@ jobs:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
           CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' }}
         run: scripts/ci-installed-journeys.sh prepare
+      # The box is read from outside the running engine. Ubuntu 24.04 first
+      # proves its stock refusal, then the documented remedy.
+      - name: local AI engine box on an installed Home
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 15
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+          ELASTOS_LLAMA_AMD64_BUNDLE: ${{ runner.temp }}/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz
+          ELASTOS_LLAMA_ARM64_BUNDLE: ${{ runner.temp }}/llama-arm64-bundle/llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz
+        run: scripts/ci-installed-journeys.sh engine-box
       # Only the x86-64 job proves one reply Get from a separate holder Home over Carrier.
       - name: installed Marketplace Get and Assistant reply
         if: matrix.shard == 'all' || matrix.shard == 'core'
@@ -2054,7 +2323,7 @@ jobs:
     timeout-minutes: 235
     # cancel-on-failure never runs after merge, so the gate's verdict is what
     # spares about 80 macOS minutes when it fails; macOS is off the PR path.
-    needs: source-gate
+    needs: [source-gate, release-proofs, production-callers]
     env:
       ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       # Cargo and its C dependencies target macOS 11.0, not the runner SDK.
@@ -2273,6 +2542,11 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh prepare
+      - name: local AI engine box on an installed Home
+        timeout-minutes: 15
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh engine-box
       - name: installed Marketplace Get and Assistant reply
         timeout-minutes: 15
         env:
@@ -2951,6 +3225,65 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # The released Linux binaries are static musl; the engine they start is not.
+  # This builds that shape with the shipped release profile and proves the box on
+  # both chip families, with the engines the two jobs above it build and pin. The
+  # cold build is long, so it runs after a merge and on a manual run of a branch.
+  engine-box-static:
+    name: engine-box-static (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 200
+    needs: [engine-llama-amd64, engine-llama-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-musl, arch: amd64}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, arch: arm64}
+    env:
+      CI_APT_PACKAGES: musl-tools
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: ${{ matrix.target }}
+      - name: install the musl toolchain
+        timeout-minutes: 10
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: download the pinned engine input
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: llama-${{ matrix.arch }}-bundle
+          path: ${{ runner.temp }}/llama-bundle
+      - name: build the static release binaries
+        timeout-minutes: 150
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          (cd elastos && for package in elastos-server:elastos localhost-provider:localhost-provider shell:shell \
+              elastos-bundle-identity:bundle-cid; do
+            cargo build --locked --release --target "$TARGET" -p "${package%%:*}" --bin "${package##*:}"
+          done)
+          export CARGO_TARGET_DIR="$PWD/elastos/target"
+          for name in did-provider model-provider; do
+            cargo build --locked --release --target "$TARGET" --manifest-path "capsules/$name/Cargo.toml" --bin "$name"
+          done
+      - name: fetch the pinned SmolLM2 fixture
+        timeout-minutes: 10
+        run: scripts/pinned-model-consumer-proof.sh "$RUNNER_TEMP/model-inputs" --fetch --check-inputs
+      - name: prove the box with the static binaries
+        timeout-minutes: 15
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash scripts/ci-engine-box.sh "elastos/target/$TARGET/release" "$RUNNER_TEMP"/llama-bundle/llama-*.tar.gz \
+            "$RUNNER_TEMP/model-inputs/inputs/SmolLM2-135M-Instruct-Q8_0.gguf" "$RUNNER_TEMP/engine-box" --require-static
+
   # The musl release check moved out of the source-home journeys: it compiles the
   # same release targets per architecture while the journeys rebuild their Homes.
   musl-check-linux:
@@ -3047,7 +3380,7 @@ jobs:
     runs-on: ubuntu-22.04-arm
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
-    timeout-minutes: 90  # the 65-minute fence step plus 25 minutes of setup
+    timeout-minutes: 140  # 100 for the fence, 30 for the native check, 10 for setup and cleanup
     needs: [installed-app-paths, fork-gate]
     env:
       # musl-tools is the only host package the musl release check needs.
@@ -3140,10 +3473,9 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # The host compile has 39 minutes inside the 64-minute script budget.
-        # The extra minute before the 65-minute step ends lets the script
-        # stop the stalled command and name it. The job limit is 90 minutes.
-        timeout-minutes: 65
+        # A cold host compile exceeded 39m. Allow 70m inside the 99m
+        # script budget, then 1m for session cleanup before the step ends.
+        timeout-minutes: 100
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl
@@ -3191,20 +3523,21 @@ jobs:
   # The one check that sums up the run, for branch protection to require: it fails
   # unless every job succeeded or was skipped by its own guard for a reason pinned
   # here. A required job that is skipped otherwise, such as test-behaviour after a
-  # failed source-gate, would count as passed. cancel-on-failure is not needed: it
-  # controls the run, and it waits for this job.
+  # failed source-gate or one of its two parts, would count as passed.
+  # cancel-on-failure is not needed: it controls the run, and it waits for this job.
   required:
     name: required
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]
+    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]
     steps:
       - name: every job passed or was skipped by its own guard
         env:
           NEEDS: ${{ toJSON(needs) }}
           SPARK_PULL_REQUEST: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/') }}
           POST_MERGE: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+          STATIC_BOX_EVENT: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
           PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
           CUSTODY_EVENT: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')) }}
         run: |
@@ -3212,15 +3545,17 @@ jobs:
           import json, os
           needs = json.loads(os.environ["NEEDS"])
           # Lane pull requests (spark/*) run only the quick checks.
-          full_proof = {"engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
+          full_proof = {"engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-elastos-agents", "test-capsules",
                         "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
                         "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
-                        "musl-check-linux", "musl-check-linux-arm64"}
+                        "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux", "cc2-repro-macos"}
           may_skip = set(full_proof) if os.environ["SPARK_PULL_REQUEST"] == "true" else set()
           if os.environ["PULL_REQUEST"] != "true":
               may_skip.add("pr-substance")
           if os.environ["POST_MERGE"] != "true":
               may_skip.add("source-home-macos")
+          if os.environ["STATIC_BOX_EVENT"] != "true":
+              may_skip.add("engine-box-static")
           if os.environ["CUSTODY_EVENT"] != "true":
               may_skip.add("custody-harness-smoke")
           if needs.get("release-upstream-paths", {}).get("outputs", {}).get("run") != "true":
@@ -3234,6 +3569,9 @@ jobs:
           # it. An empty answer, a missing answer, or any other word does not skip it.
           if (os.environ["PULL_REQUEST"] == "true" or os.environ["POST_MERGE"] == "true") and needs.get("archive-viewer-paths", {}).get("outputs", {}).get("run") == "false":
               may_skip.add("archive-viewer-parser")
+          # The live macOS half of CC-2 may be skipped only on its paths job's exact answer run=false.
+          if needs.get("cc2-macos-paths", {}).get("outputs", {}).get("run") == "false":
+              may_skip.add("cc2-repro-macos")
           failed = [f"{job}: {need['result']}" for job, need in sorted(needs.items())
                     if need["result"] != "success" and not (need["result"] == "skipped" and job in may_skip)]
           for line in failed:
@@ -3249,7 +3587,8 @@ jobs:
   cancel-on-failure:
     name: cancel-on-failure
     runs-on: ubuntu-24.04
-    timeout-minutes: 160
+    # Keep 70m for dependencies and queueing above the 140m ARM64 job.
+    timeout-minutes: 210
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write

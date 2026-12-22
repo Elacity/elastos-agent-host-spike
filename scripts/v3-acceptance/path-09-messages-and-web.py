@@ -14,11 +14,14 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import v3home
 from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
+WALLET_NEEDS = "/api/apps/wallet/web-access"
+ITEM = "Mountain film"
 GATEWAY = "https://gateway.invalid"  # a name that never resolves: nothing can be sent there
 ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
 
@@ -46,7 +49,18 @@ class WebServer:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if self.command == "POST":
+                if self.path == "/graphql":  # the list of other people's items
+                    media = {"uri": "ipfs://Qma6zsq5rQXK1dwtF6xvFSGNvVY8q5yGGUugH3bVTst5m8", "contentType": "video"}
+                    key = "27df70c564295e2fbc1967719ffdb12e"
+                    reply = {"data": {"result": {"total": 1, "data": [{
+                        "__typename": "ProtectedAsset", "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
+                        "hexTokenID": "0xba7651", "name": ITEM, "contentType": None, "price": 0.1, "priceInUSD": None,
+                        "tokenURI": "ipfs://Qmci4hRgVsUg2oN254FrnG1TBCPXwbkHc2v3KKDUHSxXYi/metadata.json", "views": 7,
+                        "paymentToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "createdAt": 1790138251000,
+                        "metadata": {"kid": key, "media": media},
+                        "operative": {"address": "0x1aa4dd2cb9c9b784eaccedf5c679fd267cab1033", "opType": 2,
+                                      "contentId": key, "access": {"listings": []}}}]}}}
+                elif self.command == "POST":
                     reply = {"jsonrpc": "2.0", "id": json.loads(body)["id"], "result": "0x2a"}
                 elif "address" in self.path:
                     spent = {"funded_txo_sum": 42, "spent_txo_sum": 0, "tx_count": 1}
@@ -138,7 +152,7 @@ def key_of(did):
 
 def web_home(case, allowed, other):
     """A new Home whose Base address is `allowed` and whose Bitcoin address is `other`."""
-    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet")))
+    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
     home = case.home("web").install()
     sources = home.data / "sources.json"
     trusted = json.loads(sources.read_text())
@@ -156,7 +170,10 @@ def web_home(case, allowed, other):
         "loopback_ca_pem": authority,
         "venice_rate_limits_url": f"{other.url}/limits", "venice_models_url": f"{other.url}/models"}))
     os.chmod(helper / "validate-fixtures.json", 0o600)
-    home.addresses = {"BASE_RPC_URL": allowed.url, "BITCOIN_REST_URL": other.url}
+    home.addresses = {
+        "BASE_RPC_URL": allowed.url, "BITCOIN_REST_URL": other.url,
+        "ELASTOS_ONCHAIN_GRAPHQL_URL": f"{allowed.url}/graphql",
+        "ELASTOS_MARKETPLACE_DIRECTORY_SOURCE": "onchain_graphql", "ELASTOS_MARKETPLACE_DIRECTORY_HTTP_APPROVED": "1"}
     home.start(env=home.addresses)
     home.enrol()
     open_apps(home)
@@ -193,12 +210,12 @@ def read_list(home):
     return reply.json
 
 
-def save_list(home, enabled, hosts):
+def save_list(home, enabled, hosts, route=WEB_LIST):
     """What System's Save button does."""
     change = {"enabled": enabled, "allowed_hosts": hosts}
     assert home.app(WEB_LIST, change, token=home.system).status == 403, "the list can be changed without a fresh passkey"
     proof = home.step_up("system.www.set", change, home.system)
-    saved = home.app(WEB_LIST, dict(change, step_up_token=proof), token=home.system)
+    saved = home.app(route, dict(change, step_up_token=proof), token=home.system)
     assert saved.status == 200, f"the owner cannot save the web access list in System: {saved}"
     assert (home.data / "carrier/www-policy.json").is_file(), "the owner's list was not saved where the web gate reads it"
     now = read_list(home)
@@ -221,20 +238,119 @@ def another_app_cannot_save(home):
     assert read_list(home) == before, "the list changed"
 
 
+def allow_from_wallet(home, allowed, other):
+    """What Wallet's Allow button does: it adds the one address Home named, and nothing a page made up."""
+    seen = home.app(WALLET_NEEDS, token=home.wallet)
+    assert seen.status == 200 and seen.json["can_allow"], f"Wallet cannot tell its owner what it needs: {seen}"
+    need = {"host": "127.0.0.1", "purpose": "balances", "network": "base-mainnet"}
+    assert need in seen.json["needs"], f"Wallet is not told which address it needs: {seen}"
+
+    def press(hosts, proof=None):
+        change = {"hosts": hosts}
+        proof = home.step_up("web-access.allow", change, home.wallet) if proof is None else proof
+        return home.app(WALLET_NEEDS, dict(change, step_up_token=proof), token=home.wallet)
+
+    assert press(["127.0.0.1"], "").status == 403, "Allow works without a passkey"
+    assert press(["made-up.example"]).status == 403, "a page can ask for an address Home did not name"
+    assert refused(balance(home, "base-mainnet")) and not allowed.asked, "an Allow that was refused still opened access"
+    done = press(["127.0.0.1"])
+    assert done.status == 200 and done.json == {"allowed": ["127.0.0.1"]}, f"the owner's Allow is not accepted: {done}"
+    reply = balance(home, "base-mainnet")
+    assert reply.status == 200 and "0x2a" in reply.text, f"the balance is still refused after Allow: {reply}"
+    assert refused(balance(home, "btc-mainnet")) and not other.asked, "Allow opened more than the address it named"
+    assert read_list(home)["allowed_hosts"] == ["127.0.0.1"], "Allow saved more than the address it named"
+    assert need not in home.app(WALLET_NEEDS, token=home.wallet).json["needs"], "Wallet keeps asking for an allowed address"
+    save_list(home, False, [])
+    allowed.asked.clear()
+
+
+def switch_media_on(home, allowed):
+    """Marketplace shows Media only on a Home with protected content. Its addresses become this machine's."""
+    home.stop()
+    config = home.data / "config.toml"
+    config.write_text("protected_content = true\n" + config.read_text())
+    home.start(env=home.addresses)  # writes the file with the addresses; nothing is allowed, so nothing is asked
+    home.stop()
+    file = home.data / "protected-content/chain-provider.json"
+    text = file.read_text()
+    for number, url in enumerate(sorted(set(re.findall(r'https?://[^"]+', text)), key=len, reverse=True)):
+        text = text.replace(url, f"{allowed.url}/source{number}")
+    file.write_text(text)
+    home.start(env=home.addresses)
+    sign_in(home)
+
+
+def press_allow_in_a_browser(home, hosts):
+    """The owner in Home's own page: reads the sentence, presses Allow, reads the box, uses the passkey, sees the item."""
+    real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
+    node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
+    if not node:
+        raise NoResult("this machine has no node, so nobody pressed Allow")
+    # The repository's own loader finds Playwright: where `scripts/test-behaviour.sh inputs` installs it, or where
+    # ELASTOS_PLAYWRIGHT_MODULE says.
+    names = ("ELASTOS_PLAYWRIGHT_MODULE", "BEHAVIOUR_INPUTS", "BROWSER_OPERATOR_PLAYWRIGHT_CORE", "RUNNER_TEMP", "BRAVE_BIN")
+    chosen = {name: os.environ[name] for name in names if name in os.environ}
+    key = subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in", str(home.passkey.path)],
+                         check=True, capture_output=True).stdout
+    home.passkey.count += 1000
+    owner = {"name": "Owner", "id": base64.b64encode(home.passkey.id).decode(), "key": base64.b64encode(key).decode(),
+             "count": home.passkey.count, "hosts": hosts}
+    pictures = home.folder / "pictures"
+    pictures.mkdir()
+    # The passkey goes through standard input: a command line can be read by others.
+    done = subprocess.run([node, str(ROOT / "scripts/web-access-browser.mjs"), home.origin, ITEM, str(pictures)],
+                          env=dict(home.env, HOME=str(real), **chosen),
+                          input=json.dumps(owner), capture_output=True, text=True, timeout=600)
+    home.passkey.count += 1000
+    home.record(home.running, "Marketplace in a browser")
+    if "BROWSER DID NOT START" in done.stderr:
+        raise NoResult(f"the browser for tests did not start: {done.stderr[-400:]}")
+    assert done.returncode == 0, f"Marketplace in Home's page: {done.stderr[-900:]}"
+    assert done.stdout.count("PASS ") == 2, f"not every size was tried: {done.stdout}"
+
+
+def allow_from_marketplace(home, allowed):
+    """What Marketplace does on an updated Home: its page asks, the owner allows, and other people's items appear."""
+    switch_media_on(home, allowed)
+    token, needs = home.open_app("marketplace"), "/api/apps/marketplace/web-access"
+
+    def shelf():
+        """What the page reads for Media: whether it shows Media at all, and the items it puts there."""
+        policy = home.app("/api/capsules/catalog", token=token).json["policy"]
+        reply = home.app("/api/apps/marketplace/items", token=token)
+        assert reply.status == 200, f"Marketplace cannot ask for items: {reply}"
+        return [item["displayName"] for item in reply.json["items"]] if policy["protected_content"] is True else None
+
+    allowed.asked.clear()
+    assert shelf() == [] and not allowed.asked, f"Media is off, or asked an address nobody allowed: {allowed.asked}"
+    seen = home.app(needs, token=token)
+    assert seen.status == 200 and seen.json["can_allow"], f"Marketplace cannot ask the owner: {seen}"
+    asked_for = {(row["purpose"], row["host"]) for row in seen.json["needs"]}
+    assert {("items", "127.0.0.1"), ("purchases", "127.0.0.1")} <= asked_for, f"Marketplace does not ask for what Media needs: {seen}"
+    hosts = list(dict.fromkeys(row["host"] for row in seen.json["needs"]))  # the button sends all that the page names
+    assert set(hosts) <= {"127.0.0.1", "localhost", "gateway.invalid"}, f"this test would reach a real address: {hosts}"
+    press_allow_in_a_browser(home, hosts)
+    assert shelf() == [ITEM] and allowed.asked, "Media shows no item after the owner allowed its address"
+    assert not home.app(needs, token=token).json["needs"], "Marketplace keeps asking for what the owner allowed"
+
+
 def web_access(case):
     allowed, other = WebServer("127.0.0.1"), WebServer("localhost")
     home = web_home(case, allowed, other)
 
+    assert not notices(home), "a new Home shows the notice for updated Homes"
     first = read_list(home)
     for network in ADDRESS:
         reply = balance(home, network)
         assert refused(reply), f"a new Home asked an outside address for a {network} balance: {reply}"
+        assert reply.json["code"] == "carrier_www_unavailable", f"a new Home refused for another reason: {reply}"
     assert not first["enabled"], "a Home where nobody set a list answers that web access is on"
     assert not allowed.asked + other.asked, f"a new Home sent {allowed.asked + other.asked}"
 
     another_app_cannot_save(home)
+    allow_from_wallet(home, allowed, other)
 
-    save_list(home, True, ["127.0.0.1"])
+    save_list(home, True, ["127.0.0.1"], route="/api/home/system/carrier-www")
     another_app_cannot_save(home)
     home.stop()
     home.start(env=home.addresses)
@@ -268,11 +384,13 @@ def web_access(case):
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
 
-    hosted = ""
+    hosted = " over plain http; the encrypted model connection is set up on macOS only and was not tried here"
     if sys.platform == "darwin":  # System sets up an online model on macOS only
         hosted_model(home, home.models, other)
-        hosted = " and an online model connection"
-    return ("a new Home refuses every outside request; the owner saves the list in System, it survives a restart and "
+        hosted = " and an encrypted online model connection"
+    updated_home_says_so_once(home)
+    allow_from_marketplace(home, allowed)
+    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and in a real browser the owner presses Allow in Marketplace, confirms with the passkey, and the item appears; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
             f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
 
@@ -362,6 +480,35 @@ def signed_gateways(home):
     home.start(env=home.addresses)
     sign_in(home)
     assert gateway_list(home)[1] == [GATEWAY], "the signed gateways did not survive a restart"
+    # A Home from before this list was signed has the owner's hosts and no such file.
+    home.stop()
+    file.unlink()
+    home.start(env=home.addresses)
+    sign_in(home)
+    assert gateway_list(home)[1] == [GATEWAY], "an updated Home lost a gateway that its owner already allowed"
+
+
+def notices(home):
+    reply = home.app("/api/apps/inbox/summary", token=home.open_app("inbox"))
+    assert reply.status == 200, f"the owner cannot read Inbox: {reply}"
+    return [entry["id"] for entry in reply.json["notifications"]["entries"] if entry["kind"] == "web_access_notice"]
+
+
+def updated_home_says_so_once(home):
+    """A Home from before owners were asked has an owner and no list. Its owner gets one notice, and can put it away."""
+    home.stop()
+    for file in ("web-access-notice.json", "carrier/www-policy.json"):
+        (home.data / file).unlink()
+    home.start(env=home.addresses)
+    sign_in(home)
+    shown = notices(home)
+    assert len(shown) == 1, f"an updated Home does not tell its owner that apps wait for permission: {shown}"
+    put_away = home.app("/api/apps/inbox/actions", {"action_id": f"notification-dismiss:{shown[0]}"}, token=home.open_app("inbox"))
+    assert put_away.status == 200, f"the notice cannot be put away: {put_away}"
+    home.stop()
+    home.start(env=home.addresses)
+    sign_in(home)
+    assert not notices(home), "the notice came back after the owner put it away"
 
 
 def hosted_model(home, allowed, other):
@@ -392,106 +539,13 @@ def hosted_model(home, allowed, other):
     reply = connect("venice")
     assert reply.status >= 400 and "This host is not allowed" in reply.text and not other.asked, f"another service: {reply}"
     allowed.redirect = other.url + "/elsewhere"
+    count = len(allowed.asked)
     reply = connect("openrouter")
-    assert reply.status >= 400 and not other.asked, f"model setup followed a redirect: {reply} {other.asked}"
+    assert len(allowed.asked) == count + 1, f"the redirect test did not reach the model service: {reply}"
+    assert "Runtime blocked this hosted route" in reply.text, f"the redirect was not what stopped model setup: {reply}"
+    assert not other.asked, f"model setup followed a redirect: {other.asked}"
     allowed.redirect = None
     ends_at_once(home, allowed, lambda: connect("openrouter"))
-
-
-# An app that sends a message to a person and waits for the next one. The test types one command at a time into it.
-MESSAGE_APP = r'''wit_bindgen::generate!({
-    path: ["wit/core-0.1", "wit/ui-0.2", "wit/messaging-0.1"],
-    inline: "package test:chat; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:messaging/inbox@0.1.0; }",
-    world: "test:chat/app",
-    generate_all,
-});
-use elastos::core::types::{BusError, Event};
-use elastos::ui::ui::{present, Block, Button, Span};
-use elastos::messaging::inbox::{next_event, send};
-use elastos::messaging::types::{InboxEvent, MessagingError};
-struct Capsule;
-fn refusal(error: MessagingError) -> String {
-    let (kind, text) = match error {
-        MessagingError::Unreachable(text) => ("unreachable", text),
-        MessagingError::Busy(text) => ("busy", text),
-        MessagingError::Rejected(text) => ("rejected", text),
-        MessagingError::NoCapability(text) => ("no-capability", text),
-        MessagingError::Offline(text) => ("offline", text),
-        MessagingError::Timeout(text) => ("timeout", text),
-        MessagingError::PayloadTooLarge(text) => ("payload-too-large", text),
-    };
-    format!("refused|{kind}|{text}")
-}
-async fn answer(command: &str) -> String {
-    let mut words = command.splitn(3, '|');
-    match (words.next(), words.next(), words.next()) {
-        (Some("ask"), Some(verb), _) => {
-            let asked = elastos::core::capabilities::request(
-                format!("elastos://messaging/inbox/{verb}"), vec!["message".to_string()], "messages".to_string()).await;
-            match asked { Ok(_) => "granted".to_string(), Err(error) => format!("ask refused|{error:?}") }
-        }
-        (Some("send"), Some(to), Some(body)) => match send(to.to_string(), body.to_string(), Vec::new()).await {
-            Ok(id) => format!("sent|{id}"),
-            Err(error) => refusal(error),
-        },
-        (Some("send large"), Some(to), _) => match send(to.to_string(), "x".repeat(32 * 1024 + 1), Vec::new()).await {
-            Ok(id) => format!("sent|{id}"),
-            Err(error) => refusal(error),
-        },
-        (Some("attach"), Some(to), Some(object)) => match send(to.to_string(), "see this".to_string(), vec![object.to_string()]).await {
-            Ok(id) => format!("sent|{id}"),
-            Err(error) => refusal(error),
-        },
-        // Around the messaging interface, through the call for any other service.
-        (Some("invoke"), Some(verb), Some(grant)) => {
-            let asked = elastos::core::capabilities::request(
-                format!("elastos://messaging/inbox/{verb}"), vec!["message".to_string()], "messages".to_string()).await;
-            let id = match asked { Ok(held) => held.id, Err(_) => grant.to_string() };
-            let call = elastos::core::types::InvokeRequest {
-                resource: format!("elastos://messaging/inbox/{verb}"), operation: verb.to_string(), grant: Some(id), params: b"{}".to_vec() };
-            match elastos::core::providers::invoke(call, None).await {
-                Ok(_) => "invoked".to_string(),
-                Err(error) => format!("invoke refused|{error:?}"),
-            }
-        }
-        (Some("next"), _, _) => match next_event().await {
-            Ok(InboxEvent::Received((id, from, body, _))) => format!("received|{id}|{from}|{body}"),
-            Ok(InboxEvent::Delivered(id)) => format!("delivered|{id}"),
-            Ok(InboxEvent::Read(id)) => format!("read|{id}"),
-            Err(error) => refusal(error),
-        },
-        _ => "unknown command".to_string(),
-    }
-}
-async fn show(text: String) -> Result<(), BusError> {
-    present(vec![
-        Block::Paragraph(vec![Span::Plain(text)]),
-        Block::Composer(Button { action: "command".to_string(), label: vec![Span::Plain("Command".to_string())], grant: None }),
-    ]).await
-}
-impl exports::elastos::core::lifecycle::Guest for Capsule {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let mut count = 0_u32;
-        show("#0 ready".to_string()).await?;
-        while let Some(event) = events.next().await {
-            match event {
-                Event::TextSubmitted((_, text)) => {
-                    count += 1;
-                    let text = answer(&text).await;
-                    show(format!("#{count} {text}")).await?;
-                }
-                Event::StopRequested => break,
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-}
-export!(Capsule);
-'''
-INBOX = "elastos://messaging/inbox/"
-DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes find each other on this machine only
-STRANGER = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"  # a valid key that belongs to no contact
 
 
 class Messenger:

@@ -107,7 +107,7 @@ pub(super) fn scan_forbidden_host_paths(
     Ok(())
 }
 
-fn path_text(path: &Path) -> anyhow::Result<String> {
+pub(super) fn path_text(path: &Path) -> anyhow::Result<String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("cannot remap a non-UTF-8 build path"))

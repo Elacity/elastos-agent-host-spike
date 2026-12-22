@@ -40,8 +40,10 @@ rights. The did provider and the wallet provider start through
 Seatbelt profile whose first lines are `(deny default)` and `(deny network*)`,
 using a verified copy of the binary. On Linux x86_64 and aarch64 the
 child installs the admitted rights rows between fork and exec. Every other
-operating system refuses that start. Runtime starts the model provider and its
-separate `llama-server` child through `child::start`, using `model_plan.rs` and
+operating system refuses that start. The localhost, object and chain providers
+start through `ProviderBridge::spawn_path_allow` with a list of the paths they
+may use. The other native providers have no such box yet. Runtime starts the
+model provider and its separate `llama-server` child through `child::start`, using `model_plan.rs` and
 `engine_plan.rs`. On macOS, both use Seatbelt profiles that begin with
 `(deny default)` and `(deny network*)`, through a pinned Runtime watcher.
 On Linux x86_64 and aarch64, both use Landlock and seccomp confinement.
@@ -58,7 +60,10 @@ restriction when applicable and points to the operator remedies in
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and
-cancel/release signaling. The trusted shell helper
+cancel/release signaling. The rights of both come from the signed Runtime; a
+changed manifest in the Home folder is ignored.
+[What the engine's box holds](docs/MODEL_PROVIDER.md#what-the-engines-box-holds)
+lists each limit and how it is checked. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
@@ -210,23 +215,40 @@ and [replicas on your own devices (#498)](https://github.com/elastos/elastos-run
 own that work. The [target storage model](docs/STORAGE_AND_ACCESS.md) explains
 working copies, revisions, heads, keys, and replicas.
 
+## This Home's audit record
+
+Home keeps a signed record of security events: sign-ins, passkey changes, owner
+approvals, agent stops and key rotations. Each entry is signed with this Home's
+device key and holds the hash of the entry before it. A separate signed end mark
+says where the record ends. Home checks the record at every start, and
+`elastos security verify-audit` checks it at any time without changing it.
+
+The check refuses a record with a changed, removed, added or reordered entry, an
+older copy of the record, and a missing end mark. Home keeps the newest 512
+entries; a signed anchor ties them to the entries before.
+
+Home's own check at a start is the same with one exception. When only the end mark
+is missing, a start takes that for a first save that was interrupted, for example
+by a power cut, and writes a new end mark. Refusing there would lock the owner
+out. After such a start the command cannot tell that the end mark was missing. So
+run it before you start Home again when something looks wrong. A key rotation
+adds nothing to a record that the command refuses.
+
+The device key is on the same computer. Someone who can read that key can sign a
+new record, and someone who puts back an older copy of both files gets an older
+record that checks out. So write down the last record number and the check value
+that the command prints, and keep them in another place.
+
+This record is not an independent audit. The security review of the source is a
+separate signed file, checked by the same command. No such signed review exists
+yet. [Its scope](docs/security-audit/SCOPE.json) and
+[its rules](docs/security-audit/PROTOCOL.md) are in this repository. A review
+verifies only when no Critical or High finding is listed below, and when the
+person who signed it accepted every listed finding by name.
+
 ## Open Findings
 
 The following security-relevant findings remain open in the current runtime and are documented here for transparency.
-
-### Capability state and key rotation are not restart safe
-
-**Severity:** Medium
-**Files:** `elastos/crates/elastos-runtime/src/capability/manager.rs`, `elastos/crates/elastos-server/src/security_cmd.rs`
-**Status:** Open
-
-Capability signing-key creation and `elastos emergency rotate` log persistence
-errors but continue with in-memory state. The emergency command can therefore
-report success even when the new key was not written. Rotation also advances a
-fresh in-process capability store rather than a durable epoch record. Until the
-key and revocation state are committed atomically, operators must verify the
-persisted key and restart result instead of treating command completion as a
-durable rotation receipt.
 
 ### Runtime owns Carrier admission
 
@@ -241,13 +263,14 @@ authenticated device belongs to an accepted contact of the person who
 published it, as receiving Homes take files only from contacts. A protected
 listing's sealed payload is served to any peer; opening it needs the key
 release a purchase grants. A pin is only local storage: files received in
-Chat, models and withdrawn publications stay pinned, and pinned alone is never
-served to peers. Unpublish withdraws the record, which stops new transfers of
+Chat and models stay pinned. A pin alone does not permit peer reads.
+Unpublish withdraws the record, which stops new transfers of
 that file at once, unless another file still shared on this Home (yours or
-another person's) has the same contents. After an ordinary Library Unpublish,
-the readable copy stays pinned in Home's IPFS repository (`ipfs-repo`). Home
-has no cleanup that removes it, and no user control or documented command yet
-to remove an individual retained copy.
+another person's) has the same contents. For new ordinary Library publications,
+Unpublish releases that publication's stored copy and requests deletion of
+its blocks. Other pins protect shared contents. Earlier copies and copies
+left after interrupted cleanup can remain. Home has no separate control or
+command to remove those copies.
 A Home answers a peer's read in one message and checks again just before
 sending it, so a read under way when the publication is withdrawn is refused
 on the same terms. Bytes already sent can't be recalled.
@@ -275,16 +298,6 @@ Host-process provider capsules use a raw operation and path envelope without a
 capsule capability token. Runtime owns admission for this trusted provider
 class. Manifests and audit output must show this boundary. The envelope does
 not grant capsule authority.
-
-### I/O bridge line reads are not bounded while reading
-
-**Files:** `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`
-**Status:** Open
-
-The I/O bridge rejects complete lines above 1 MiB, but its line readers
-allocate before that check. Size checks after reading do not bound memory use
-or an incomplete frame's lifetime. Add bounds while reading, with oversized
-and slow-frame tests.
 
 ### Contact requests by DID
 
@@ -317,6 +330,57 @@ It checks the size, end of stream and content ID before import. The sender
 checks access before reading and again before sending. Local providers
 still handle complete objects.
 
+### Capability state and key rotation are not restart safe
+
+**Severity:** High
+**Status:** Fixed in source for rotation
+
+`elastos emergency rotate` reports success after Runtime saves the key and
+epoch. Runtime creates private temporary files beside each destination,
+syncs their contents, then replaces the key and syncs its directory first.
+If power fails before the epoch changes, the new key already rejects all
+old signatures. Runtime restores the previous files on a write error and
+keeps the active key and epoch until both directory syncs succeed.
+The rotation starts only when Home can add it to its signed audit record; the
+owner can decide otherwise with `--without-record`, and the command then says
+that the record does not show it. Restart the running Home to load the new key. Home also refuses to start
+when it cannot save its first key, or cannot read the saved one: it never
+runs with a key that exists only in memory.
+
+On Unix, the shell confirms a request to revoke all grants after Runtime
+saves the new epoch. If the store is busy, retry when the other writer
+finishes. On platforms without the required directory operations, Runtime
+refuses key rotation and persistent epoch changes.
+
+**Recovery for a damaged capability epoch**
+
+Home accepts the existing decimal `capability_store/epoch` format. Older
+Homes can have an empty or damaged file after an interrupted write. Home
+stops at startup if the file is unreadable or invalid. Keep Home stopped
+and restore the latest verified epoch for this Home. Use a copy that
+includes every completed revocation for the current signing key. If you
+cannot verify that value, keep Home offline and contact the operator for
+recovery. Deleting the file or resetting it to zero can restore revoked
+grants because a Home without an epoch file starts at zero.
+
+Home also stops at startup if `capability_store/revoked_tokens` holds a line
+it cannot read, or if either file is a link, a pipe or a folder. Restore the
+file from a verified copy in the same way.
+
+Two processes can have the same store open. One with an older epoch cannot save
+its state over the newer one. A save of the revocation list keeps every
+revocation that another process saved before it
+(`separate_stores_only_move_the_epoch_forward`).
+
+`startup_refuses_damaged_epoch_until_restored` checks refusal and recovery.
+`revoke_all_refuses_busy_store_before_changing_grants` checks the shell
+response and retry. The capability manager tests cover failed writes
+(`rotation_write_failure_preserves_authority`, `rotation_rolls_back_after_rename`),
+restart (`rotation_survives_restart`), links (`rotation_refuses_key_symlink`)
+and file permissions (`rotation_replaces_inode_with_private_file`).
+`a_key_that_cannot_be_read_or_saved_is_refused_and_left_alone` covers the
+first key.
+
 ### I/O bridge parse-size check
 
 **Severity:** Low (reduced from Medium)
@@ -324,8 +388,44 @@ still handle complete objects.
 **Status:** Fixed (2026-03-28)
 
 The I/O bridge rejects complete request lines above 1 MiB before parsing. The
-old `carrier_bridge.rs` has been removed. This resolved parse-size check does
-not close the read-time framing gap above.
+old `carrier_bridge.rs` has been removed.
+
+### I/O bridge line reads are bounded while reading
+
+**Files:** `elastos/crates/elastos-server/src/resource_bridge.rs`, `elastos/crates/elastos-server/src/carrier_service.rs`, `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`
+**Status:** Fixed
+
+Each of these readers uses one `FramePolicy` from `elastos_common::bounded_line`.
+The owned 8 KiB buffer stamps the instant of the OS read that produced each
+chunk. A follow-on frame keeps that chunk time, including bytes first seen
+during a later refill. A complete frame already in the buffer is accepted
+even when handling the previous request took longer than the frame timeout.
+A read that finishes after the deadline is refused.
+
+The microVM resource bridge (`WireIncludingNewline`, `WaitWithoutDeadline`,
+`FailImmediately`, 10 seconds, 1 MiB of wire bytes including the newline)
+answers an oversized, late or unterminated frame with an error and closes the
+connection. A frame must be complete within 10 seconds of the moment the bridge
+first sees one of its bytes, whether it sees it while reading, while handling
+the previous request or while writing that request's reply. The bridge accepts
+one connection for each VM launch, so restart the VM to restore provider access.
+Only a guest with nothing buffered between frames is left to wait
+without a deadline; the bridge then holds its 8 KiB read buffer but no frame
+buffer.
+
+An incomplete host-process service reply (`WireIncludingNewline`,
+`UseFrameDeadline`, `FailImmediately`, 15 seconds, 1 MiB of wire bytes)
+times out after 15 seconds, and Runtime then kills and reaps that child.
+Stdin writes use the same 15 second bound. That service runs only on macOS
+and Linux; other platforms refuse it.
+
+The runtime-control I/O bridge (`CapsuleIoBridge`) is built only in tests
+today (`PayloadExcludingCrlf`, `WaitWithoutDeadline`, `FailImmediately`,
+15 seconds, 1 MiB of payload). Its sync and async readers wait without a
+deadline until the first byte of a frame, then time out an incomplete frame
+after 15 seconds. Async reply writes stop after 15 seconds. A follow-on
+frame already buffered with the previous request keeps that first
+observation time.
 
 ### Carrier and operator peer reads
 

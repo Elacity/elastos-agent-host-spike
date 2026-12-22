@@ -658,6 +658,7 @@ pub(crate) fn expire_pending_agent_plans(data_dir: &FsPath) -> anyhow::Result<us
 /// from the test provider when that provider can name the step. No product
 /// provider can answer "did this step happen" today, so a step the test
 /// provider does not name is `unresolved` and is not dispatched again.
+#[cfg(unix)]
 pub(crate) fn reconcile_lost_plan_receipts(data_dir: &FsPath) -> anyhow::Result<usize> {
     expire_pending_agent_plans(data_dir)?;
     let records = store::load_agent_plan_records(data_dir)?;
@@ -680,11 +681,11 @@ pub(crate) fn reconcile_lost_plan_receipts(data_dir: &FsPath) -> anyhow::Result<
     Ok(settled)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static TEST_PROVIDER_STEPS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
     std::sync::Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn note_test_provider_step(step_id: &str, outcome: &str) {
     let mut steps = TEST_PROVIDER_STEPS
         .lock()
@@ -694,6 +695,7 @@ pub(crate) fn note_test_provider_step(step_id: &str, outcome: &str) {
         .insert(step_id.to_string(), outcome.to_string());
 }
 
+#[cfg(unix)]
 fn test_provider_step_outcome(step_id: &str) -> Option<String> {
     #[cfg(test)]
     {
