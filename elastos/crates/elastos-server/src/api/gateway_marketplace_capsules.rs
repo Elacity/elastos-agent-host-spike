@@ -120,7 +120,11 @@ pub(super) async fn capsules(
                 .split_whitespace()
                 .find(|&c| c == code)
                 .unwrap_or("capsule_request_refused");
-            (StatusCode::BAD_REQUEST, Json(json!({"code": safe}))).into_response()
+            // What the owner can do, in the words of the window and the terminal.
+            let refusal = e.downcast_ref::<crate::bundle_admission::BundleRefusal>();
+            let message = refusal.and_then(|refusal| refusal.advice());
+            let body = json!({"code": safe, "message": message});
+            (StatusCode::BAD_REQUEST, Json(body)).into_response()
         }
     }
 }

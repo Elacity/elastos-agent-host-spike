@@ -73,7 +73,7 @@ export async function installFoundApp({ fetch, token, app }) {
     return { done: true, message: "This version asks for more. Review it in Inbox. The version you have stays." };
   }
   if (response.status === 403) return { failed: true, message: "Only the owner of this Home can install apps." };
-  return { failed: true, message: REFUSALS[body.code]
+  return { failed: true, message: REFUSALS[body.code] || body.message
     || "The app was not installed. Its publisher may be offline. Try again later." };
 }
 

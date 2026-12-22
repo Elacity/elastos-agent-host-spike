@@ -60,7 +60,8 @@ test("every answer has a plain sentence, and a refusal never looks like success"
   for (const [status, body, words] of [
     [400, { code: "announcement_manifest_mismatch" }, /not what its publisher announced/],
     [400, { code: "installed_from_another_publisher" }, /from another publisher\. Remove that one first\./],
-    [400, { code: "something_new" }, /may be offline/],
+    [400, { code: "something_new", message: null }, /may be offline/],
+    [400, { code: "something_new", message: "Get the app again from the publisher with the key ab12." }, /with the key ab12/],
     [403, {}, /Only the owner/],
   ]) {
     const refused = await installFoundApp({ fetch: answer(status, body), token: "t", app });
