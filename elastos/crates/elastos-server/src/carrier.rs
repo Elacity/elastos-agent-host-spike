@@ -17784,7 +17784,7 @@ pub(crate) mod tests {
 
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
-    // Keep independent tests from competing for the same two process-wide slots.
+    // Keep independent tests from competing for the two slots of the "." Home.
     static STREAM_TEST: Mutex<()> = Mutex::const_new(());
 
     enum StreamHooks {
@@ -17956,6 +17956,35 @@ pub(crate) mod tests {
         }
         drop(first);
         assert_eq!(&stream_probe(1, StreamHooks::Delay(0)).await[8..], b"abc");
+    }
+
+    // REG-SLOWSENDER: test Homes share one process. When the slots were
+    // process-wide, slow holders in other tests made this Home answer busy.
+    #[tokio::test(start_paused = true)]
+    async fn content_stream_capacity_belongs_to_each_home() {
+        let _serial = STREAM_TEST.lock().await;
+        let mut first = Box::pin(stream_probe(1, StreamHooks::Delay(10)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut second = Box::pin(stream_probe(2, StreamHooks::Delay(10)));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let full = stream_probe(3, StreamHooks::Delay(0)).await;
+        assert_stream_busy(&full, "This Home is busy sending content. Try again soon.");
+        // Another Home keeps its own two slots, also for a peer that the
+        // full Home is sending to now.
+        for peer in [1, 3] {
+            let reply = stream_exchange(
+                Path::new("another-home"),
+                &Arc::new(ProviderRegistry::new()),
+                peer,
+                StreamHooks::Delay(0),
+                serde_json::json!({"op":"content_stream","cid":FIXTURE_CID}),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(&reply[8..], b"abc", "peer {peer}");
+        }
+        assert_eq!(stream_probe(3, StreamHooks::Delay(0)).await, full);
     }
 
     #[tokio::test(start_paused = true)]
