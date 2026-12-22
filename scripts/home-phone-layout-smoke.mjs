@@ -541,6 +541,7 @@ async function handleApi(req, res, url) {
       }
       fixture.documents.revision = 1;
     }
+    if (target === "documents" || target === "people") await fixture.holdLaunch?.(target);
     const origin = String(input?.query?.home_origin || "");
     const title = target === "home-gui"
       ? "Desktop"
@@ -987,6 +988,86 @@ async function openWindow(frame, target) {
     `${target} window`,
   );
   await sleep(SHEET_SETTLE_MS);
+}
+
+// Hold two accepted launches while the actual Inbox toast asks for a Wallet review.
+async function runLaunchProgress(browser, engine, origin, { id, ...profile }) {
+  const dir = join(outputRoot, engine, id);
+  mkdirSync(dir, { recursive: true });
+  const context = await browser.newContext({ ...profile, reducedMotion: "reduce" });
+  const calls = [];
+  let release, timer;
+  try {
+    const { page, frame } = await bootHome(context, origin);
+    fixture.documents = { revision: 0 };
+    // The 5 s progress notices appear inside the fixture's 20 s safety limit.
+    const held = new Promise(resolve => { release = resolve; });
+    timer = setTimeout(release, BOOT_TIMEOUT_MS);
+    fixture.holdLaunch = target => {
+      assert(!calls.includes(target), "duplicate launch while waiting", target);
+      calls.push(target);
+      return held;
+    };
+    await frame.evaluate(async uri => {
+      const { openTarget } = await import(new URL("./shell-windows.js?v=home-20261101d", location.href).href);
+      openTarget("documents", { query: { uri } });
+      openTarget("people");
+    }, PHONE_DOCUMENT.uri);
+    const documents = frame.getByText("Documents is still opening.", { exact: true });
+    const people = frame.getByText("People is still opening.", { exact: true });
+    await documents.waitFor({ timeout: 10_000 });
+    await people.waitFor({ timeout: 5_000 });
+    await frame.evaluate(async () => {
+      const { maybeShowInboxRequestToast } = await import(new URL("./shell-surface.js?v=home-20261101d", location.href).href);
+      maybeShowInboxRequestToast({}, {
+        targets: [{ target: "inbox" }],
+        notifications: { entries: [{ kind: "wallet_approval_request", action_ref: { action_id: "fixture-review" } }] },
+      });
+    });
+    const wallet = frame.locator("#home-notification-toast");
+    await wallet.getByText("Wallet approval request", { exact: true }).waitFor({ timeout: 3_000 });
+    await screenshot(page, dir, "launch-progress");
+    const boxes = await Promise.all([documents, people, wallet].map(async locator => {
+      const box = await locator.boundingBox();
+      const visible = await locator.evaluate(node => {
+        if (node.closest('[hidden], [inert], [aria-hidden="true"]') ||
+            !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+        // The passive status lets clicks through. Hit-test its paint order
+        // without changing the layout, then restore the original behavior.
+        const { x, y, width, height } = node.getBoundingClientRect();
+        const previous = node.style.pointerEvents;
+        try {
+          node.style.pointerEvents = "auto";
+          return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        } finally {
+          node.style.pointerEvents = previous;
+        }
+      });
+      assert(visible && box && box.width > 0 && box.height > 0 && box.x >= 0 && box.y >= 0 &&
+        box.x + box.width <= profile.viewport.width && box.y + box.height <= profile.viewport.height,
+        "launch and Wallet notices must be visible in the viewport", box);
+      return box;
+    }));
+    const separate = (a, b) => a.x + a.width <= b.x || b.x + b.width <= a.x ||
+      a.y + a.height <= b.y || b.y + b.height <= a.y;
+    assert(separate(boxes[0], boxes[2]) && separate(boxes[1], boxes[2]),
+      "launch progress covers the Wallet question", boxes);
+    assert(separate(boxes[0], boxes[1]), "concurrent launch notices overlap", boxes);
+    await wallet.getByRole("button", { name: "Review" }).click({ trial: true, timeout: 2_000 });
+    assert(calls.length === 2, "one held POST per app", calls);
+    release();
+    await page.locator("#home-v2-frame").getByRole("heading", { name: "Phone notes" }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    await documents.waitFor({ state: "detached", timeout: 3_000 });
+    await people.waitFor({ state: "detached", timeout: 3_000 });
+    console.log(`[home-phone-layout] ${engine}/${id} launch-progress PASS`);
+    return { engine, profile: id, boxes, calls };
+  } finally {
+    clearTimeout(timer);
+    release?.();
+    delete fixture.holdLaunch;
+    delete fixture.documents;
+    await context.close();
+  }
 }
 
 async function probeDocumentsFrame(page, frame, dir, surfaces) {
@@ -3982,9 +4063,9 @@ async function launchEngine(playwright, engineId) {
   return engine.launch({ ...(engineId === "chromium" ? { executablePath: executable } : {}), headless: true, args });
 }
 
-// Run the reconnect/Dock probe without the unrelated layout and stage probes.
+// Allow each focused smoke to run without the unrelated layout and stage probes.
 const requestedCase = process.env.HOME_PHONE_SMOKE_CASE;
-assert(!requestedCase || requestedCase === "closed-stream", `unsupported phone smoke case ${requestedCase}`);
+assert(!requestedCase || ["closed-stream", "launch-progress"].includes(requestedCase), `unsupported phone smoke case ${requestedCase}`);
 const closedStreamOnly = requestedCase === "closed-stream";
 
 const requestedEngines = (process.env.HOME_PHONE_SMOKE_ENGINES || "chromium,webkit")
@@ -4001,6 +4082,7 @@ const origin = await listen();
 mkdirSync(outputRoot, { recursive: true });
 const report = { generatedAt: new Date().toISOString(), origin, source: sourceTruths(), runs: [], closedStreamRuns: [], stageResetRuns: [] };
 const failures = sourceFailures(report.source);
+report.launchProgressRuns = [];
 const skippedEngines = [];
 try {
   const playwright = await importProductSmokePlaywright();
@@ -4012,6 +4094,12 @@ try {
       continue;
     }
     try {
+      if (!closedStreamOnly) {
+        for (const profile of [{ id: "desktop", viewport: STAGE_RESET_DESKTOP }, CLOSED_STREAM_PROFILE]) {
+          report.launchProgressRuns.push(await runLaunchProgress(browser, engineId, origin, profile));
+        }
+        if (requestedCase === "launch-progress") continue;
+      }
       for (const profile of PROFILES) {
         if (closedStreamOnly || !requestedProfiles.includes(profile.id)) {
           continue;
@@ -4035,7 +4123,8 @@ try {
       await browser.close().catch(() => {});
     }
   }
-  const completedRuns = closedStreamOnly ? report.closedStreamRuns : report.runs;
+  const completedRuns = requestedCase === "launch-progress" ? report.launchProgressRuns
+    : closedStreamOnly ? report.closedStreamRuns : report.runs;
   assert(
     completedRuns.length > 0,
     `home-phone-layout-smoke ran no engine; requested ${requestedEngines.join(",")} but Playwright Chromium is not installed`,
