@@ -8,8 +8,6 @@ browser. On its own, with nothing but one program:
   python3 scripts/v3-acceptance/app_journey.py path/to/elastos
 
 It copies the program to an empty folder with its own HOME outside any checkout, and exits 1 unless all of it was tried and works.
---inner-record-may-be-missing accepts one untried case, an app whose built-in record was changed; it still says
-INCOMPLETE, never PASS. Remove the option with #2403, which lets `capsule build` put a record inside an app.
 The machine needs Rust with the wasm32-unknown-unknown target. Standard library only.
 """
 import base64
@@ -341,8 +339,7 @@ def with_new_developer(source, journey):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def main(source, record_missing):
-    tried = []
+def main(source):
 
     def journey(program, folder, data):
         project = folder / "demo-app"
@@ -354,22 +351,15 @@ def main(source, record_missing):
         refusals(program, project, folder / "someone-else")
         crash(program, project)
         change(program, project)
-        tried.append(record_refusal(program, project, data))
+        assert record_refusal(program, project, data), "this program puts no record inside an app"
 
     took = with_new_developer(source, journey)
     where = f"on {os.uname().sysname} {os.uname().machine}, " + (
         "with the crates of this machine" if offline() else "from an empty crate cache")
-    if tried != [True]:
-        print(f"app journey INCOMPLETE {where}: this program puts no record inside an app, so an app whose inner record "
-              f"was changed was NOT TRIED. Everything else works, in {took:.0f} s")
-        return 0 if record_missing else 1
     print(f"app journey PASS in {took:.0f} s {where}: create, build, sign, preview, use, change, stop, and every refusal")
-    return 0
 
 
 if __name__ == "__main__":
-    known = "--inner-record-may-be-missing"
-    rest = [word for word in sys.argv[1:] if word != known]
-    if len(rest) != 1:
+    if len(sys.argv) != 2:
         raise SystemExit(__doc__)
-    sys.exit(main(Path(rest[0]).resolve(strict=True), known in sys.argv))
+    main(Path(sys.argv[1]).resolve(strict=True))
