@@ -1833,9 +1833,8 @@ async fn setup_server_infrastructure_impl(
                     );
                     match object_bridge.await {
                         Ok(bridge) => {
-                            let object_provider: Arc<dyn provider::Provider> = Arc::new(
-                                provider::CapsuleProvider::with_scheme(bridge.clone(), "object"),
-                            );
+                            let object_provider =
+                                elastos_server::library::installed_object_provider(bridge);
                             if let Err(e) = provider_registry
                                 .register_sub_provider("object", object_provider)
                                 .await

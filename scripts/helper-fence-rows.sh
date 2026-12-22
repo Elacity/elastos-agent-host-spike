@@ -66,6 +66,8 @@ require_summary "$log" '^test result: ok\. [1-9][0-9]* passed; 0 failed;' \
 case "$(uname -s)" in
   Darwin)
     names=(
+      # macOS hides another process's core-dump limit, so the boxed engine reports its own.
+      provider::engine_owner::tests::confined_engine_runs_with_root_cwd_and_zero_core_limit
       provider::os_entry::tests::a_root_swapped_between_render_and_sandbox_exec_is_refused_and_starts_nothing
       provider::os_entry::tests::a_symlink_subpath_resolves_outside_and_the_device_key_stays_unread
       provider::os_entry::tests::localhost_object_and_chain_cannot_open_device_key

@@ -3358,16 +3358,27 @@ impl SharedContentGet {
     }
 }
 
-/// Whether `cid` is pinned on this Home's backend now. A receipt alone is not
-/// enough: a failed pin can leave a `repair_needed` receipt with no bytes here.
+/// An incoming Chat file needs its own pin. A publication directory can
+/// disappear on Unpublish, so both Check and Get require the recursive pin.
 pub(crate) async fn content_pinned_here(registry: &ProviderRegistry, cid: &str) -> bool {
     crate::carrier::local_cid_pinned(registry, cid).await == Some(true)
+}
+
+/// A source-less preview only asks whether the bytes are readable now.
+pub(crate) async fn content_readable_here(registry: &ProviderRegistry, cid: &str) -> bool {
+    let request = json!({"op":"pin_status","cid":cid,"include_indirect":true});
+    registry
+        .send_raw("ipfs", &request)
+        .await
+        .is_ok_and(|reply| reply["status"] == "ok" && reply["data"]["pinned"] == true)
 }
 
 // Only the local get may pass an already verified handle to import_exact.
 // The peer and the JSON caller cannot supply a filesystem path.
 tokio::task_local! {
     static IMPORT_FILE: std::cell::RefCell<Option<tokio::fs::File>>;
+    // Library alone supplies this pin target. Receipts and tasks name the file.
+    pub(crate) static LIBRARY_REPAIR_ROOT: Option<String>;
 }
 
 /// Gets `cid` from the Home at `peer_did` with its existing local-only
@@ -4461,6 +4472,10 @@ impl ContentProvider {
                         ));
                     }
                 };
+                if let (Some("file"), Some(id)) = (kind, request["copy_id"].as_str()) {
+                    ipfs_request["filename"] = json!(id);
+                    ipfs_request["wrap"] = json!(true);
+                }
                 if include_file_cids {
                     if kind != Some("directory") {
                         return Ok(provider_error(
@@ -4666,6 +4681,9 @@ impl ContentProvider {
             "repair_task": repair_task,
             "receipt": receipt,
         });
+        if let Some(root) = ipfs_response["data"].get("stored_root") {
+            data["stored_root"] = root.clone();
+        }
         if let Some(file_cids) = file_cids {
             data["file_cids"] = file_cids;
         }
@@ -5054,6 +5072,14 @@ impl ContentProvider {
                 provider_response_ok(&ipfs_response, "content unpublish")?;
             }
         }
+        self.record_withdrawal(request, cid)
+    }
+
+    pub(crate) fn record_withdrawal(
+        &self,
+        request: &Value,
+        cid: &str,
+    ) -> Result<Value, ProviderError> {
         let previous_receipt = self.latest_receipt_for_cid(cid).transpose()?;
         let outcome = AvailabilityOutcome {
             provider: "ipfs-provider".to_string(),
@@ -5160,7 +5186,8 @@ impl ContentProvider {
             .and_then(|cid| cid.as_str())
             .filter(|cid| !cid.trim().is_empty())
             .ok_or_else(|| ProviderError::Provider("content repair requires cid".into()))?;
-        if !is_valid_cid(cid) {
+        let root = LIBRARY_REPAIR_ROOT.try_with(Clone::clone).ok().flatten();
+        if !is_valid_cid(cid) || root.as_deref().is_some_and(|r| !is_valid_cid(r)) {
             return Ok(provider_error(
                 "invalid_cid",
                 "content repair requires a valid CID",
@@ -5175,7 +5202,7 @@ impl ContentProvider {
                 "pin",
                 json!({
                     "op": "pin",
-                    "cid": cid,
+                    "cid": root.as_deref().unwrap_or(cid),
                 }),
                 ProviderTransfer::Json,
             )
@@ -5185,6 +5212,10 @@ impl ContentProvider {
             .get("status")
             .and_then(|status| status.as_str())
             == Some("error");
+        // A generic retry would pin the file independently of its directory.
+        if pin_failed && root.is_some() {
+            return Ok(ipfs_response);
+        }
         let imported_local_object = if pin_failed {
             self.import_complete_local_object_matching(&registry, cid)
                 .await?
@@ -14651,6 +14682,36 @@ mod tests {
             .unwrap();
         assert_eq!(task.policy, LOCAL_PIN_AVAILABILITY_POLICY);
         assert_eq!(task.status, "local_only");
+    }
+
+    #[tokio::test]
+    async fn chat_checks_indirect_pins_without_changing_pin_ownership() {
+        let (_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        *ipfs.pin_status.lock().await = Some(true);
+        assert!(content_readable_here(&registry, TEST_CID).await);
+        assert_eq!(
+            crate::carrier::local_cid_pinned(&registry, TEST_CID).await,
+            Some(true)
+        );
+        let calls = ipfs.requests.lock().await;
+        assert_eq!(calls[0]["include_indirect"], true);
+        assert!(calls[1].get("include_indirect").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_receive_requires_the_files_own_pin() {
+        let (_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        for pinned in [None, Some(false), Some(true)] {
+            *ipfs.pin_status.lock().await = pinned;
+            assert_eq!(
+                content_pinned_here(&registry, TEST_CID).await,
+                pinned == Some(true)
+            );
+            assert_eq!(
+                ipfs.requests.lock().await.pop().unwrap(),
+                json!({"op":"pin_status","cid":TEST_CID})
+            );
+        }
     }
 
     #[tokio::test]

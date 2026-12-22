@@ -68,7 +68,7 @@ async fn spawn_confined_for_test(
         )
     )
 ))]
-fn provider_binary(name: &str) -> PathBuf {
+pub(crate) fn provider_binary(name: &str) -> PathBuf {
     let env_key = format!("CARGO_BIN_EXE_{}", name.replace('-', "_"));
     if let Some(value) = std::env::var_os(&env_key) {
         let path = PathBuf::from(value);
@@ -1632,7 +1632,7 @@ fn pinned_helper(path: &Path, data_dir: &Path) -> elastos_runtime::provider::Che
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-fn helper_data_root() -> (std::sync::Arc<tempfile::TempDir>, PathBuf) {
+pub(crate) fn helper_data_root() -> (std::sync::Arc<tempfile::TempDir>, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let temp = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let path = std::fs::canonicalize(temp.path()).unwrap();
@@ -1723,7 +1723,7 @@ async fn exchange_ok(
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-async fn spawn_object(
+pub(crate) async fn spawn_object(
     heavy: &crate::test_support::HeavyTestPermit,
     hold: &std::sync::Arc<tempfile::TempDir>,
     binary: &Path,

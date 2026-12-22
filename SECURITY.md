@@ -34,8 +34,10 @@ rights. The did provider and the wallet provider start through
 Seatbelt profile whose first lines are `(deny default)` and `(deny network*)`,
 using a verified copy of the binary. On Linux x86_64 and aarch64 the
 child installs the admitted rights rows between fork and exec. Every other
-operating system refuses that start. Runtime starts the model provider and its
-separate `llama-server` child through `child::start`, using `model_plan.rs` and
+operating system refuses that start. The localhost, object and chain providers
+start through `ProviderBridge::spawn_path_allow` with a list of the paths they
+may use. The other native providers have no such box yet. Runtime starts the
+model provider and its separate `llama-server` child through `child::start`, using `model_plan.rs` and
 `engine_plan.rs`. On macOS, both use Seatbelt profiles that begin with
 `(deny default)` and `(deny network*)`, through a pinned Runtime watcher.
 On Linux x86_64 and aarch64, both use Landlock and seccomp confinement.
@@ -52,7 +54,10 @@ restriction when applicable and points to the operator remedies in
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and
-cancel/release signaling. The trusted shell helper
+cancel/release signaling. The rights of both come from the signed Runtime; a
+changed manifest in the Home folder is ignored.
+[What the engine's box holds](docs/MODEL_PROVIDER.md#what-the-engines-box-holds)
+lists each limit and how it is checked. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
@@ -252,13 +257,14 @@ authenticated device belongs to an accepted contact of the person who
 published it, as receiving Homes take files only from contacts. A protected
 listing's sealed payload is served to any peer; opening it needs the key
 release a purchase grants. A pin is only local storage: files received in
-Chat, models and withdrawn publications stay pinned, and pinned alone is never
-served to peers. Unpublish withdraws the record, which stops new transfers of
+Chat and models stay pinned. A pin alone does not permit peer reads.
+Unpublish withdraws the record, which stops new transfers of
 that file at once, unless another file still shared on this Home (yours or
-another person's) has the same contents. After an ordinary Library Unpublish,
-the readable copy stays pinned in Home's IPFS repository (`ipfs-repo`). Home
-has no cleanup that removes it, and no user control or documented command yet
-to remove an individual retained copy.
+another person's) has the same contents. For new ordinary Library publications,
+Unpublish releases that publication's stored copy and requests deletion of
+its blocks. Other pins protect shared contents. Earlier copies and copies
+left after interrupted cleanup can remain. Home has no separate control or
+command to remove those copies.
 A Home answers a peer's read in one message and checks again just before
 sending it, so a read under way when the publication is withdrawn is refused
 on the same terms. Bytes already sent can't be recalled.
