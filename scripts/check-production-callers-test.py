@@ -99,6 +99,15 @@ class CallersTest(unittest.TestCase):
         self.write(SERVER + "src/live.rs", FILES[SERVER + "src/live.rs"].replace("Vault::open().lock();", kept))
         self.assertEqual(self.check()[0], 0, self.check()[1])
 
+    def test_a_program_that_is_not_built_calls_nothing(self):
+        self.plant(SERVER + "src/live.rs", "Vault::open().lock();", "Vault::open();")
+        self.write(SERVER + "src/tool.rs", "fn main() { server::store::Vault::open().lock() }\n")
+        bins = ('[[bin]]\nname = "server"\npath = "src/main.rs"\n[[bin]]\nname = "tool"\npath = "src/tool.rs"\n')
+        self.plant(SERVER + "Cargo.toml", "[dependencies]", bins + "[dependencies]")
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        self.plant(SERVER + "Cargo.toml", 'src/tool.rs"\n', 'src/tool.rs"\nrequired-features = ["off"]\n')
+        self.caught("entry-point: Vault::lock")
+
     def test_naming_a_function_is_not_calling_it(self):
         self.plant(SERVER + "src/live.rs", "Vault::open().lock();", "Vault::open(); let _unused = Vault::lock;")
         self.caught("entry-point: Vault::lock", "fn-reference: lock")

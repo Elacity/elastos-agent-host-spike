@@ -12,8 +12,8 @@ Both results must be for the same commit, built from it, without local changes, 
 beside this script: a result of an older test says nothing about what the test asks today.
 
 PERF-1 is measured by scripts/perf-gate.py. Give its perf.json of all three systems with --perf; without them it is
-NO RESULT. A measurement counts only for this commit, with this commit's limits and gate ("gate_sha256" in
-perf.json), and the verdict is worked out again from its single readings.
+NO RESULT. A measurement counts only for this commit, with this commit's limits, gate and browser script
+("gate_sha256" and "gate_parts_sha256" in perf.json), and the verdict is worked out again from its single readings.
 
 Limit: this guards against mix-ups, not against somebody who writes a false result file.
 """
@@ -73,7 +73,7 @@ def inspect(path, result):
         refuse("has a PASS that its own runner did not count")
 
 
-GATE, BUDGETS = "scripts/perf-gate.py", "elastos/perf-budgets.json"
+GATE, BROWSER, BUDGETS = "scripts/perf-gate.py", "scripts/perf-gate-home.mjs", "elastos/perf-budgets.json"
 
 
 def perf(receipts, commit):
@@ -89,9 +89,11 @@ def perf(receipts, commit):
     source = {"commit": commit, "clean": True, "tree": tree.decode().strip()}
     for receipt in receipts:
         machine, results = receipt["machine"].split(",")[0], receipt["results"]
+        measured_by = dict(receipt.get("gate_parts_sha256") or {}, **{GATE: receipt.get("gate_sha256")})
         if machine not in found or receipt["source"] != source or not all(limits.values()) or \
                 {name: row["limit"] for name, row in results.items()} != limits or \
-                not same(commit, GATE, receipt.get("gate_sha256")) or \
+                not {BROWSER, BUDGETS} <= set(measured_by) or \
+                not all(same(commit, path, sha256) for path, sha256 in measured_by.items()) or \
                 not re.fullmatch(r"sha256:[0-9a-f]{64}", receipt.get("runtime_sha256") or ""):
             continue
         # As the gate judges: the worst reading counts, and for time the median.

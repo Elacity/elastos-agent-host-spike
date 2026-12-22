@@ -451,16 +451,20 @@ esac
   declined(home, "app", "bafy")
   proven("no means no")
 """, seconds=30)[0], state)
-        for title, after, state in (("The app", 1, "PASS"), ("Could not start The app", 1, "FAIL"),
-                                    ("The app", 0, "NO RESULT"), ("The app", 10, "NO RESULT")):
-            with self.subTest(f"{title} {after}"):
+        for title, after, status, state in (
+                ("The app", 1, 204, "PASS"), ("Could not start The app", 1, 204, "FAIL"),
+                ("The app", 0, 204, "NO RESULT"), ("The app", 10, 204, "NO RESULT"), ("The app", 1, 503, "FAIL")):
+            with self.subTest(f"{title} {after} {status}"):
                 self.assertEqual(self.one(helpers + RAN + f"""home, count = c.homes[0], [0]
   def frame(app, want):
       text = f"Presses: {{count[0]}}. Note: The app"
       if want not in text: raise NoResult("it never showed " + want)
       return dict(revision=1, nodes=[dict(kind="heading", spans=[dict(text="{title}")]),
                                      dict(kind="paragraph", spans=[dict(text=text)])])
-  home.frame, home.press = frame, lambda *_: count.__setitem__(0, {after})
+  def post(path, body):  # only the request of Home's page counts
+      if path == "/api/apps/home/press": count[0] = {after}
+      return type("Reply", (), dict(status={status} if path == "/api/apps/home/press" else 200))()
+  home.frame, home.post, home.press = frame, post, lambda *_: count.__setitem__(0, {after})
   works(home, "app-1", "The app")
   proven("it works")
 """)[0], state)
@@ -550,10 +554,14 @@ esac
             "home_idle_memory_mib": 250}))
         gate = tree / "scripts/perf-gate.py"
         gate.write_text("# the gate\n")
+        (tree / "scripts/perf-gate-home.mjs").write_text("// the browser half\n")
         self.git("init", "-q", "-b", "main", tree=tree)
         commit = self.save(tree)
         source = {"commit": commit, "clean": True, "tree": self.git("rev-parse", "HEAD^{tree}", tree=tree)}
-        measured_by = hashlib.sha256(gate.read_bytes()).hexdigest()
+        browser = tree / "scripts/perf-gate-home.mjs"
+        parts = {path.relative_to(tree).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                 for path in (gate, browser, tree / "elastos/perf-budgets.json")}
+        measured_by = parts.pop("scripts/perf-gate.py")
         limits = {"package": 2 * mib, "open": 500, "helper": 24 * mib, "idle": 250 * mib}
         systems = ("Darwin arm64", "Linux x86_64", "Linux aarch64")
 
@@ -561,6 +569,7 @@ esac
             paths = []
             for machine in machines:
                 receipt = {"source": dict(source), "machine": f"{machine}, 8 cores", "gate_sha256": measured_by,
+                           "gate_parts_sha256": dict(parts),
                            "runtime_sha256": "sha256:" + "e" * 64,
                            "helper_basis": "started by Home, running Documents", "not_running": [], "results": {
                                name: {"values": [9] * 5, "counted": 9, "limit": limit} for name, limit in limits.items()}}
@@ -584,6 +593,11 @@ esac
                 ("no program", lambda r: r.update(runtime_sha256=None), "NO RESULT"),
                 ("another gate", lambda r: r.update(gate_sha256="d" * 64), "NO RESULT"),
                 ("a gate that does not say", lambda r: r.pop("gate_sha256"), "NO RESULT"),
+                ("another browser script", lambda r: r["gate_parts_sha256"].update(
+                    {"scripts/perf-gate-home.mjs": "d" * 64}), "NO RESULT"),
+                ("a browser script nobody names", lambda r: r["gate_parts_sha256"].pop(
+                    "scripts/perf-gate-home.mjs"), "NO RESULT"),
+                ("no parts", lambda r: r.pop("gate_parts_sha256"), "NO RESULT"),
                 ("Home not whole", lambda r: r.update(not_running=["shell"]), "FAIL"),
                 ("helper alone", lambda r: r.update(helper_basis="the program alone"), "NOT CONNECTED"),
                 ("one round", lambda r: r["results"]["open"].update(values=[9]), "NO RESULT"),
