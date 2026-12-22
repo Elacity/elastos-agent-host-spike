@@ -247,7 +247,7 @@ async fn replay(
             "type": "resource_invoke",
             "uri": uri,
             "operation": "write",
-            "token": token.to_base64().expect("the used grant encodes"),
+            "token": crate::app_grant_id::id_for_app(token).expect("the app's id"),
             "body": { "content": REPLAY, "if_revision": revision },
         }
     })

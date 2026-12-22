@@ -6090,7 +6090,7 @@ pub(crate) mod tests {
             TokenConstraints::default(),
             None,
         );
-        let token = token.to_base64().expect("token encodes");
+        let token = crate::app_grant_id::id_for_app(&token).expect("the app's id");
         let plan = serde_json::json!({
             "steps": [{
                 "scheme": "localhost",
@@ -6947,7 +6947,7 @@ pub(crate) mod tests {
                 "type": "resource_invoke",
                 "uri": late_uri,
                 "operation": "read",
-                "token": late_token.to_base64().expect("a minted token is base64"),
+                "token": crate::app_grant_id::id_for_app(&late_token).expect("the app's id"),
                 "body": {},
             }
         })
@@ -9951,7 +9951,7 @@ pub(crate) mod tests {
                 "type": "resource_invoke",
                 "uri": resource,
                 "operation": "runs_create",
-                "token": token.to_base64().expect("a minted token is base64"),
+                "token": crate::app_grant_id::id_for_app(&token).expect("the app's id"),
                 "body": {
                     "offer_id": "offer:fixture",
                     "operation": "text.generate",
@@ -11708,7 +11708,7 @@ pub(crate) mod tests {
                 "type": "resource_invoke",
                 "uri": uri,
                 "operation": "write",
-                "token": token.to_base64().expect("a minted token is base64"),
+                "token": crate::app_grant_id::id_for_app(&token).expect("the app's id"),
                 "body": body,
             }
         })
