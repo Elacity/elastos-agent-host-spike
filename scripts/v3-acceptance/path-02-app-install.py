@@ -2,10 +2,11 @@
 import hashlib
 import json
 import shutil
+import subprocess
 
 import app_parts
 import local_names
-from v3home import ROOT, Case, NotConnected, edit_manifest
+from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said
 
 PACKAGES = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2"}
 
@@ -24,10 +25,48 @@ def app_that_needs(home, bundle, name, part):
     return folder, seal, signed["cid"]
 
 
-def shows(home, launched, title):
-    """The app that was started really is this one: only its screen has this title."""
+def works(home, app, title):
+    """The app that was opened really is this one, and it runs: only its screen has this heading, and it counts."""
+    screen = home.frame(app, "Presses: 0")
+    headings = ["".join(span["text"] for span in node["spans"])
+                for node in screen["nodes"] if node["kind"] == "heading"]
+    assert headings == [title], f"the app {title} shows another heading: {headings}"
+    home.press(app, "increment", screen["revision"])
+    home.frame(app, "Presses: 1")
+
+
+def starts(home, cid, title):
+    launched = home.launch(cid)
     assert launched.status == 200, f"the app {title} does not start: {launched}"
-    home.frame(launched.json["id"], title)
+    works(home, launched.json["id"], title)
+
+
+def declined(home, name, cid):
+    """The owner says no to `elastos capsule install`: the command fails and the app stays out of Home."""
+    base, program, asked = "/api/home/cli-mint/", home.installed(), []
+    waiting = subprocess.Popen([str(home.elastos), "capsule", "install", cid], stdout=subprocess.PIPE, text=True,
+                               stderr=subprocess.PIPE, env=home.env, cwd=home.folder)
+
+    def answered():
+        asked[:] = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+        return asked or waiting.poll() is not None
+    try:
+        if not home.until(answered):
+            raise NoResult("the install command neither asked the owner nor ended")
+        assert asked, "the install command ended without asking the owner"
+        home.ok(base + "cancel", {"schema": "elastos.home.cli-mint.cancel/v1", "request_id": asked[0]["request_id"]})
+        out, err = waiting.communicate(timeout=LIMIT)
+    finally:
+        if waiting.poll() is None:
+            waiting.kill()
+    home.record(program, "command capsule install")
+    assert waiting.returncode > 0 and "panicked at" not in err, \
+        f"after the owner's no the command says: {said(err or out)}"
+    shown = [entry["target"] for entry in home.ok("/api/apps/home/summary")["targets"]]
+    assert name not in shown, "Home shows an app that its owner declined"
+    opened = home.post("/api/apps/home/launch", {"target": name, "query": {"home_origin": home.origin}})
+    assert opened.status != 200 or not opened.json.get("capsule_id"), \
+        f"Home opens an app that its owner declined: {opened}"
 
 
 with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
@@ -53,7 +92,7 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         home.refused(bundle, forged, "bundle_signature_not_accepted")
         accepted, cid = home.stage(bundle, signature)
         assert accepted and cid == signed["cid"], f"the signed app was refused: {cid}"
-        shows(home, home.launch(cid), "The first app")
+        starts(home, cid, "The first app")
         # The parts an app needs are named by their exact content.
         edit_manifest(copy(bundle, "absent-2"), name="absent-2")
         absent = home.sign(home.folder / "absent-2/bundle")[0]["cid"]
@@ -61,19 +100,23 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         folder, seal, expected = app_that_needs(home, second, "needs-part", dict(name="notes-demo", cid=cid))
         accepted, whole = home.stage(folder, seal)
         assert accepted and whole == expected, f"an app whose part is installed was refused: {whole}"
-        shows(home, home.launch(whole), "The second app")
+        starts(home, whole, "The second app")
         for name, part, code in (
                 ("needs-absent", dict(name="absent-2", cid=absent), "bundle_missing"),
                 ("needs-other-name", dict(name="another-app", cid=cid), "bundle_requirement_mismatch"),
                 ("needs-unpinned", dict(name="notes-demo"), "bundle_requirement_unpinned")):
             home.refused(*app_that_needs(home, bundle, name, part)[:2], code, at_launch=True)
         # What a person does with the two apps: add them to Home and open them from its launcher.
+        # The owner declines the first request, so that the yes afterwards means something.
+        if home.has_command("capsule", "install"):
+            declined(home, "notes-demo", cid)
         home.add_app(bundle, cid)
         home.add_app(folder, whole)
         for name, content, title in (("notes-demo", cid, "The first app"), ("needs-part", whole, "The second app")):
-            home.frame(home.open_from_launcher(name, content), title)
-        proven("only a signed, unchanged app of an approved publisher installs, a person can add it to Home and "
-               "open it from the launcher, and the parts it needs must be there under their exact content and name")
+            works(home, home.open_from_launcher(name, content), title)
+        proven("only a signed, unchanged app of an approved publisher installs, a person can add it to Home only "
+               "with the owner's yes and open it from the launcher, and the parts it needs must be there under "
+               "their exact content and name")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")

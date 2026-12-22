@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 """Put the v3 tables of macOS and Linux together.
 
-  combine.py MAC/v3-acceptance.json LINUX/v3-acceptance.json [--perf perf.json]... [--main REF]
-             [--out FILE] [--require-all]
+  combine.py MAC.json LINUX.json [--perf perf.json]... [--main REF] [--out FILE] [--require-all]
 
 "passes on both" means that a check passed on macOS and on Linux. It is "closed" only when, besides that, the
-commit is one that main itself was at (REF, by default origin/spike/agent-host; run `git fetch` first) and the
-test that ran is the one in that commit. So a branch, or a test that nobody has merged, can show that a check
-works but cannot close it.
+commit is one that main itself was at (REF, by default origin/spike/agent-host; run `git fetch` first), the test
+that ran is the one in that commit and still the one main has today, and this runner is main's. So a branch, or a
+test that nobody has merged, can show that a check works but cannot close it.
 
 Both results must be for the same commit, built from it, without local changes, and made by the tests that lie
 beside this script: a result of an older test says nothing about what the test asks today.
 
 PERF-1 is measured by scripts/perf-gate.py. Give its perf.json of all three systems with --perf; without them it is
-NO RESULT. A measurement of another commit, or with other limits than that commit has, does not count.
+NO RESULT. A measurement counts only for this commit, with this commit's limits and gate ("gate_sha256" in
+perf.json), and the verdict is worked out again from its single readings.
 """
 import argparse
 import hashlib
 import json
 import re
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -37,21 +38,61 @@ def git(*args):
     return done.stdout if done.returncode == 0 else None
 
 
+def same(commit, path, sha256):
+    """Whether this file had this content in that commit."""
+    there = git("show", f"{commit}:{path}") if sha256 else None
+    return there is not None and hashlib.sha256(there).hexdigest() == sha256
+
+
+def inspect(path, result):
+    """Refuse a result that is not whole, that contradicts itself, or that other tests made."""
+    def refuse(why):
+        raise SystemExit(f"refused: {path} {why}")
+    if result.get("schema") != run.SCHEMA or result.get("harness") != run.harness():
+        refuse("was made by other tests than the ones beside this script; run it again")
+    if not re.fullmatch(r"[0-9a-f]{40}", result["commit"]):
+        refuse(f"does not say what was tested ({result['commit']})")
+    if not re.fullmatch(r"[0-9a-f]{64}", result.get("program_sha256") or ""):
+        refuse("does not say which program was tested")
+    if result["platform"].split("-")[0] not in SYSTEMS:
+        refuse(f"is from {result['platform']}, neither macOS nor Linux")
+    listed = dict({name: number for number, (_, names) in run.PATHS.items() for name in names},
+                  **{name: 0 for name in run.MEASURED})
+    if sorted(row["check"] for row in result["rows"]) != sorted(listed) or \
+            any(row["path"] != listed[row["check"]] or row["state"] not in ORDER for row in result["rows"]):
+        refuse("does not have exactly one row for every check")
+    passed = sorted(row["check"] for row in result["rows"] if row["state"] == "PASS")
+    if passed != result["passed"] or any(row["state"] == "PASS" and not row["ran"] for row in result["rows"]):
+        refuse("has a PASS that its own runner did not count")
+
+
+GATE, BUDGETS = "scripts/perf-gate.py", "elastos/perf-budgets.json"
+
+
 def perf(receipts, commit):
-    """{"Mac": state, "Linux": state} of PERF-1, from the receipts of the performance gate for this commit."""
-    budgets = json.loads(git("show", f"{commit}:elastos/perf-budgets.json") or "{}")
-    limits = {"package": budgets.get("standard_app_package_mib", 0) * 1024 * 1024,
-              "open": budgets.get("first_app_open_ms", 0), "helper": budgets.get("app_helper_memory_mib", 0) * 1024 * 1024,
-              "idle": budgets.get("home_idle_memory_mib", 0) * 1024 * 1024}
+    """{"Mac": state, "Linux": state} of PERF-1, worked out again from the single readings of its gate."""
+    budgets = json.loads(git("show", f"{commit}:{BUDGETS}") or "{}")
+    tree = git("rev-parse", f"{commit}^{{tree}}") or b""
+    mib = 1024 * 1024
+    limits = {"package": budgets.get("standard_app_package_mib", 0) * mib,
+              "open": budgets.get("first_app_open_ms", 0),
+              "helper": budgets.get("app_helper_memory_mib", 0) * mib,
+              "idle": budgets.get("home_idle_memory_mib", 0) * mib}
     found = {"Darwin arm64": [], "Linux x86_64": [], "Linux aarch64": []}
+    source = {"commit": commit, "clean": True, "tree": tree.decode().strip()}
     for receipt in receipts:
         machine, results = receipt["machine"].split(",")[0], receipt["results"]
-        if machine not in found or receipt["source"] != dict(receipt["source"], commit=commit, clean=True) or \
-                not all(limits.values()) or {name: row["limit"] for name, row in results.items()} != limits:
+        if machine not in found or receipt["source"] != source or not all(limits.values()) or \
+                {name: row["limit"] for name, row in results.items()} != limits or \
+                not same(commit, GATE, receipt.get("gate_sha256")) or \
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", receipt.get("runtime_sha256") or ""):
             continue
-        holds = all(row["counted"] and 0 < row["counted"] <= limits[name] for name, row in results.items())
+        # As the gate judges: the worst reading counts, and for time the median.
+        counted = {name: statistics.median(row["values"]) if name == "open" else max(row["values"])
+                   for name, row in results.items() if row["values"]}
+        holds = all(0 < counted.get(name, 0) <= limit for name, limit in limits.items())
         found[machine].append("FAIL" if not holds or receipt["not_running"] else
-                              "NO RESULT" if len(results["open"]["values"]) < 5 else
+                              "NO RESULT" if min(len(results[name]["values"]) for name in ("open", "idle")) < 5 else
                               "PASS" if receipt["helper_basis"].startswith("started by Home") else "NOT CONNECTED")
     state = {machine: min(states, key=ORDER.index) if states else "NO RESULT" for machine, states in found.items()}
     return {"Mac": state["Darwin arm64"], "Linux": min(state["Linux x86_64"], state["Linux aarch64"], key=ORDER.index)}
@@ -67,10 +108,7 @@ def main(argv=None):
     options = parser.parse_args(argv)
     results = [json.loads(path.read_text()) for path in options.results]
     for path, result in zip(options.results, results):
-        if result.get("schema") != run.SCHEMA or result.get("harness") != run.harness():
-            raise SystemExit(f"refused: {path} was made by other tests than the ones beside this script; run it again")
-        if not re.fullmatch(r"[0-9a-f]{40}", result["commit"]):
-            raise SystemExit(f"refused: nobody can tell what was tested ({result['commit']})")
+        inspect(path, result)
     commits = {result["commit"] for result in results}
     if len(commits) != 1:
         raise SystemExit(f"refused: these results are for different commits: {', '.join(sorted(commits))}")
@@ -79,9 +117,7 @@ def main(argv=None):
     seen, tests = {check: {} for _, checks in run.PATHS.values() for check in checks}, {}
     seen["PERF-1"] = {}
     for result in results:
-        system = SYSTEMS.get(result["platform"].split("-")[0])
-        if not system:
-            raise SystemExit(f"refused: {result['platform']} is neither macOS nor Linux")
+        system = SYSTEMS[result["platform"].split("-")[0]]
         for row in result["rows"]:
             if row["ran"]:
                 # The same test on both systems, and a shared one must be the file beside this script.
@@ -98,12 +134,15 @@ def main(argv=None):
                 states[system] = state if old == "NOT TRIED" else min(old, state, key=ORDER.index)
     history = git("rev-list", "--first-parent", options.main)
     on_main = history is not None and commit in history.decode().split()
-    ours = {}  # whether the test that ran is the one in the commit
-    for row in (row for result in results for row in result["rows"] if row["ran"]):
-        there = git("show", f"{commit}:{row['test_file']}")
-        ours[row["check"]] = there is not None and hashlib.sha256(there).hexdigest() == row["test_sha256"]
+    # A runner that main does not have can show that a check works, but closes nothing.
+    runner = all(same(options.main, f"scripts/{name}", run.digest(run.HERE.parent / name)) for name in (
+        "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-installed-binary-acceptance.sh"))
+    # Whether the test that ran is the one in the commit, and still the one main has today.
+    ours = {row["check"]: all(same(where, row["test_file"], row["test_sha256"]) for where in (commit, options.main))
+            for result in results for row in result["rows"] if row["ran"]}
     seen["PERF-1"] = perf([json.loads(path.read_text()) for path in options.perf], commit)
-    ours["PERF-1"] = True  # perf() has compared it with the commit itself
+    ours["PERF-1"] = all(git("show", f"{commit}:{path}") == git("show", f"{options.main}:{path}") is not None
+                         for path in (GATE, BUDGETS))
     rows = []
     for check, states in seen.items():
         states = {system: states.get(system, "NOT TRIED") for system in SYSTEMS.values()}
@@ -111,8 +150,8 @@ def main(argv=None):
         worst = min(tried, key=ORDER.index) if tried else "NOT CONNECTED"
         half = worst == "PASS" and len(tried) < len(states)
         state = "NO RESULT" if half else worst
-        rows.append({"check": check, "state": state, "closed": state == "PASS" and on_main and ours[check],
-                     "systems": states})
+        rows.append({"check": check, "state": state, "systems": states,
+                     "closed": state == "PASS" and on_main and runner and ours[check]})
     closed = sorted(row["check"] for row in rows if row["closed"])
     both = sum(row["state"] == "PASS" for row in rows)
     combined = {"schema": "elastos.v3-acceptance-combined/v2", "commit": commit, "on_main": on_main, "closed": closed,
@@ -125,7 +164,9 @@ def main(argv=None):
                  f"Commit {commit[:12]}, {'on' if on_main else 'not on'} {options.main}.")
     if both > len(closed):
         lines.append("Not closed although it passes: " + (
-            "the test that ran is not in this commit." if on_main else "this commit is not on main."))
+            "this commit is not on main." if not on_main else
+            "this runner is not the one on main." if not runner else
+            "the test that ran is not the one in this commit, or main asks more today."))
     lines.append(run.WITHOUT_ROW)
     print("\n".join(lines))
     if options.out:
