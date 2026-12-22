@@ -656,17 +656,18 @@ Home serves it only for a CID that an active publication on it lists: the
 Library publication records of every person on the Home, kept as a small
 index of published CIDs that changes with the records and is rebuilt from the
 active records alone at start. A pin is only local storage (published files,
-files received in Chat, models and withdrawn publications all use it), so
+files received in Chat, models and earlier withdrawn publications use it), so
 pinned alone is never served. A Library publication is served only to a peer
 whose authenticated Carrier device belongs to an accepted contact of the
 person who published it; a protected listing's sealed payload is served to
 any peer, since opening it needs a purchase's key release. Unpublish withdraws
 the record, and new transfers of that file stop at once, unless another file
 still shared on this Home (by the same or another person) has the same
-contents. After an ordinary Library Unpublish, the readable copy stays pinned
-in Home's IPFS repository (`ipfs-repo`). Home has no cleanup that removes it,
-and no user control or documented command yet to remove an individual retained
-copy.
+contents. For new ordinary Library publications, Unpublish releases that
+publication's stored copy and requests deletion of its blocks. Other pins
+protect shared contents. Earlier copies and copies left after interrupted
+cleanup can remain. Home has no separate control or command to remove those
+copies.
 Library Publish and its Repair pin on this Home only (`local_pin`), with no
 availability wait; Publish pins first and records second, so an interrupted
 publish leaves a pinned CID that is not served. The answer goes out in one
