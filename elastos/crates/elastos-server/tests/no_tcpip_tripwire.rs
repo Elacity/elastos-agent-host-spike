@@ -204,6 +204,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
+    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -215,10 +216,13 @@ fn admission_inventory() -> Vec<Vec<String>> {
         ));
     }
 
-    if builtins
-        .iter()
-        .any(|(builtin_module, builtin_name)| *builtin_module == module && *builtin_name == name)
-    {
+    if builtins.iter().any(|&(builtin, function)| {
+        let expected = match (modular, builtin) {
+            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
+            _ => builtin,
+        };
+        expected == module && function == name
+    }) {
         return Ok(());
     }
     if allowed.contains(&module) {
@@ -237,9 +241,26 @@ fn admission_inventory() -> Vec<Vec<String>> {
         pinned_core_rules,
         "component core import allowance rules changed"
     );
+    // An app with pinned interfaces names its own start function under
+    // `elastos:core` instead of `elastos:bus`. No other name is translated.
+    assert_eq!(
+        core_rules
+            .lines()
+            .filter(|line| line.contains("=> \""))
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        [
+            r#"(true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0","#
+        ],
+        "elastos:core/lifecycle@0.1.0 is the only renamed core import"
+    );
     // KIT-2 unit 1 adds the admission string `elastos:bus/modules@2.0.0`.
     // Bus v2 admits 11 strings: eight world imports, `types` and two messaging interfaces.
     // Bus v1 stays 5. Core builtins stay at 21 pairs (42 strings). Forbidden markers stay 15.
+    // With `modules` an app can load its own checked parts and nothing else:
+    // `child_admission`, `modules_require_a_bundle` and
+    // `modules_guest_runs_only_pinned_helper` in elastos-compute refuse any
+    // other name, any other bytes, and an app that brought no signed parts.
     // `inputs` and `instantiate` are the operations of `modules`. The closed
     // inventory names them. This list names the interface.
     let expected = [

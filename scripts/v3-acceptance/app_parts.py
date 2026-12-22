@@ -94,12 +94,13 @@ def prove(home, proven):
     project = make_project(home)
     bundle = build(home, project, key)
     signed, signature = home.sign(bundle)
-    home.trust_publisher(signed, "parts-demo")
+    if signed["signer_did"] not in home.trusted:
+        home.trust_publisher(signed, "parts-demo")
 
     # Wrong parts are refused when the app is installed.
-    changed = copy(home, bundle, "changed")
+    changed = copy(home, bundle, "parts-changed")
     flip(changed / PART)
-    missing = copy(home, bundle, "missing")
+    missing = copy(home, bundle, "parts-missing")
     (missing / PART).unlink()
     for folder, words in ((changed, "was changed after the app was signed"), (missing, "is missing")):
         accepted, why = home.stage(folder, signature)
@@ -122,7 +123,7 @@ def prove(home, proven):
 
     # A false signature in the record inside the app's own program. The bundle around it is signed again
     # and correctly, so only the record can stop it. Nothing of it may stay in the store.
-    forged = copy(home, bundle, "forged")
+    forged = copy(home, bundle, "parts-forged")
     program = forged / "parts-demo.component.wasm"
     data = program.read_bytes()
     begin = data.rindex(b'"signature":"') + len(b'"signature":"')
