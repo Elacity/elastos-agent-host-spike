@@ -30,7 +30,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, task::spawn_blocking};
+use tokio::{io::AsyncReadExt, sync::oneshot, task::spawn_blocking};
 
 mod channel;
 pub(crate) mod record;
@@ -60,6 +60,9 @@ pub(crate) async fn enter_managed_home(on_ready: fn(&str), no_open: bool) -> Res
 
 /// How long Home waits for a Runtime that is alive but still checking files.
 const CHECK_WAIT: Duration = Duration::from_secs(120);
+
+/// Home opens without a slow service. That service then joins later.
+const SETTLE_WAIT: Duration = Duration::from_secs(20);
 
 fn home_addr() -> String {
     format!("localhost:{BROWSER_HOME_PORT}")
@@ -288,7 +291,12 @@ async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
 
 /// Hold the stream for this Home's lifetime. Runtime owns the listener, the
 /// identity and every message. Home learns only the public state.
-async fn follow_messaging(channel: Endpoint, local: Peer, root: &Path) -> Result<()> {
+async fn follow_messaging(
+    channel: Endpoint,
+    local: Peer,
+    root: &Path,
+    settled: oneshot::Sender<()>,
+) -> Result<()> {
     let data = root.to_owned();
     let config = spawn_blocking(move || load_and_accept_collaboration_startup_configuration(&data))
         .await??;
@@ -298,10 +306,12 @@ async fn follow_messaging(channel: Endpoint, local: Peer, root: &Path) -> Result
             return Ok(());
         };
         tracing::info!(did = ?session.did(), "messaging is up");
+        let _ = settled.send(());
         return std::future::pending().await;
     }
     let mut community = channel.follow_collaboration(local).await?;
     let (did, mut joined, _) = community.snapshot().await?;
+    let _ = settled.send(());
     loop {
         tracing::info!(did, joined, "Community messaging is up");
         joined = community.next().await?;
@@ -396,6 +406,7 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
         },
         collaboration_service: None,
     };
+    let (settled, messaging) = oneshot::channel();
     let followers = async {
         let keep = |name: &'static str, result: Result<()>| {
             if let Err(error) = result {
@@ -414,7 +425,7 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
             async {
                 keep(
                     "messaging",
-                    follow_messaging(links.carrier, local, root).await,
+                    follow_messaging(links.carrier, local, root, settled).await,
                 )
             },
         );
@@ -422,8 +433,20 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
     };
     let mut life = links.life.chain_stream()?;
     let addr = home_addr();
+    // Runtime still writes below ElastOS while it starts, and a page is refused
+    // while a folder it checks is changing. Open the page after those writes.
+    let serve = async {
+        let runtime = async {
+            local_apps::await_local_apps_decision(root).await;
+            let _ = messaging.await;
+        };
+        if tokio::time::timeout(SETTLE_WAIT, runtime).await.is_err() {
+            tracing::info!("Home opens while Runtime is still starting");
+        }
+        serve_managed_home(&addr, plane, on_ready).await
+    };
     tokio::select! {
-        result = serve_managed_home(&addr, plane, on_ready) => result,
+        result = serve => result,
         _ = life.read_u8() => anyhow::bail!("Runtime stopped, so Home stopped too. Open Home again."),
         () = followers => unreachable!("the followers never finish"),
     }
