@@ -567,24 +567,22 @@ fn source_binary(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     }))
 }
 
-/// The program beside which an update of this Home is open. This command works
-/// where the trusted source points. The controller's receipt can name another
-/// place, and is all there is while the sources are replaced.
-fn pending_binary(data_dir: &Path) -> Option<PathBuf> {
+/// The programs beside which an update of this Home is open: what a failure
+/// names and what the next `elastos update` finishes. This command works where
+/// the trusted source points. The controller's receipt can name another place,
+/// and is all there is while the sources are replaced.
+fn pending_binaries(data_dir: &Path) -> impl Iterator<Item = PathBuf> {
     let retained = crate::update_controller::installed_writer_binary(data_dir);
     [source_binary(data_dir), retained]
         .into_iter()
         .filter_map(|found| found.ok().flatten())
-        .find(|binary| InstallTransaction::has_pending_recovery(binary))
+        .filter(|binary| InstallTransaction::has_pending_recovery(binary))
 }
 
 /// Restore an interrupted offline installation before opening release transport.
 /// Check-only callers retain their read-only behavior by omitting this hook.
 pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
-    let Some(binary) = source_binary(data_dir)? else {
-        return Ok(());
-    };
-    if InstallTransaction::has_pending_recovery(&binary) {
+    for binary in pending_binaries(data_dir) {
         let transaction = InstallTransaction::acquire(data_dir, &binary)?;
         let _offline = crate::host_lock::acquire_host_process_lock(
             transaction.data_dir(),
@@ -1016,7 +1014,7 @@ async fn run_update_for_data_dir_with_mode(
         )
     })
     .await
-    .map_err(|error| match pending_binary(data_dir) {
+    .map_err(|error| match pending_binaries(data_dir).next() {
         // A refused release changed nothing, and its own words are the answer.
         Some(binary) if !error.is::<ReleaseRefused>() => {
             crate::install_transaction::explain_recovery(&binary, error)
