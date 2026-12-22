@@ -78,26 +78,30 @@ def follow(publisher, home, did):
              "--connect-ticket", peer["connect_ticket"], "--publisher-node-id", peer["node_id"])
 
 
-def approved(home, sentence, *args):
-    """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey."""
+def asked(home, sentence, *args, agree=True):
+    """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey, or
+    declines it."""
     program = home.installed()
     waiting = subprocess.Popen([str(home.elastos), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, env=home.env, cwd=home.folder)
     base, deadline, answered = "/api/home/cli-mint/", time.monotonic() + LIMIT, False
     while waiting.poll() is None and time.monotonic() < deadline:
-        asked = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
-        if asked:
-            assert asked[0].get("summary") == sentence, f"the owner reads something else: {asked[0]}"
-            request = {"request_id": asked[0]["request_id"]}
+        cards = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+        if cards:
+            assert cards[0].get("summary") == sentence, f"the owner reads something else: {cards[0]}"
+            request = {"request_id": cards[0]["request_id"]}
+            answered = True
+            if not agree:
+                home.ok(base + "cancel", dict(request, schema="elastos.home.cli-mint.cancel/v1"))
+                break
             begun = home.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
             home.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
                                            response=home.passkey.sign(begun["options"]["publicKey"], home.origin)))
-            answered = True
             break
         time.sleep(0.2)
     out, err = waiting.communicate(timeout=LIMIT)
     home.record(program, f"command {args[0]} {args[1]}")
-    assert answered or waiting.returncode, "the command went on without asking the owner"
+    assert answered, f"the command never asked the owner: {said(err or out)}"
     return waiting.returncode, out, err
 
 
@@ -107,7 +111,15 @@ def install(home, bundle, entry):
     seal.write_text(entry["bundle_signature_json"])
     accepted, cid = home.stage(bundle, seal)
     assert accepted and cid == entry["bundle_cid"], f"the published app was refused: {cid}"
-    code, out, err = approved(home, f"Install {entry['name']} {entry['version']}.", "capsule", "install", cid)
+    sentence = f"Install {entry['name']} {entry['version']}."
+    if not home.declined:  # once is enough: without the owner's yes the app stays out of Home
+        home.declined = True
+        code, out, _ = asked(home, sentence, "capsule", "install", cid, agree=False)
+        assert code, f"the owner declined, but the command says it worked: {out}"
+        assert home.ok("/api/home/apps")["apps"] == [], "the owner declined, but Home lists the app"
+        tried = home.post("/api/apps/home/launch", {"target": entry["name"], "query": {"home_origin": home.origin}})
+        assert tried.status != 200, f"the owner declined, but the app opened: {tried}"
+    code, out, err = asked(home, sentence, "capsule", "install", cid)
     assert code == 0 and cid in out, f"the owner cannot install the app: {said(err or out)}"
     return cid, err
 
@@ -148,6 +160,7 @@ with Case("CC-4") as case:
         home = case.home("follower").install().start(env=DIRECT)
         publisher.start(env=DIRECT)
         home.enrol()
+        home.declined = False
         publisher.run("capsule", "init", APP)
         project = publisher.folder / APP
         _, other_bundle = publisher.new_app(OTHER, title="The other app")
@@ -205,7 +218,7 @@ with Case("CC-4") as case:
         install(home, spare_bundle, spare)
         extra = home.open_from_launcher(SPARE, spare["bundle_cid"])
         home.frame(extra, "The other app")
-        code, out, err = approved(home, f"Remove {SPARE} and keep its saved data.", "capsule", "remove", SPARE)
+        code, out, err = asked(home, f"Remove {SPARE} and keep its saved data.", "capsule", "remove", SPARE)
         assert code == 0 and json.loads(out)["saved_state"] == "kept", f"it cannot be removed: {said(err or out)}"
         assert home.until(lambda: stopped(home, extra), 10), "the removed app still runs"
 
@@ -217,7 +230,7 @@ with Case("CC-4") as case:
         reply = home.post("/api/apps/home/launch", {"target": SPARE, "query": {"home_origin": home.origin}})
         assert reply.status != 200 or not reply.json.get("capsule_id"), f"the removed app opened: {reply}"
         home.frame(home.open_from_launcher(OTHER, other), "The other app")
-        proven("the owner installs with a command that shows what the app wants; an update arrives by refresh and "
-               "the app still has its saved note; a withdrawal stops the running app, no way to open it works, also "
-               "after a restart, Home shows the reason, and another app of the same publisher goes on running; an app "
-               "the owner removes stops and stays away")
+        proven("the owner installs with a command that shows what the app wants and waits for their yes; an update "
+               "arrives by refresh and the app still has its saved note; a withdrawal stops the running app, no way "
+               "to open it works, also after a restart, Home shows the reason, and another app of the same publisher "
+               "goes on running; an app the owner removes stops and stays away")
