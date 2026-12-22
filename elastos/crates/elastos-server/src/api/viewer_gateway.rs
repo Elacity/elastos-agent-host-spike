@@ -997,6 +997,14 @@ pub struct HomeLaunchContentRequest {
     cid: String,
 }
 
+pub(crate) const CAPSULE_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(70);
+
+pub(crate) fn capsule_launch_client_builder() -> reqwest::ClientBuilder {
+    crate::tls_provider::reqwest_client_builder()
+        .timeout(CAPSULE_LAUNCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 /// Start one staged resident for the human Home owner.
 pub async fn home_launch_resident(
     State(state): State<GatewayState>,
@@ -1027,10 +1035,7 @@ pub async fn home_launch_resident(
         let coords = load_live_runtime_coords(&state.data_dir)
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-        let client = crate::tls_provider::reqwest_client_builder()
-            .timeout(std::time::Duration::from_secs(70))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = capsule_launch_client_builder().build()?;
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;
@@ -1126,9 +1131,7 @@ async fn open_at_runtime(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| unavailable("local runtime is not running"))?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(std::time::Duration::from_secs(70))
-        .redirect(reqwest::redirect::Policy::none())
+    let client = capsule_launch_client_builder()
         .build()
         .map_err(|_| unavailable("runtime client unavailable"))?;
     let shell =

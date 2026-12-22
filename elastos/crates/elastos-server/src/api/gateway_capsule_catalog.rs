@@ -85,7 +85,7 @@ async fn caller_capsule_catalog_summary(
     // record of the installed signed release; any failure names none.
     let data_dir = state.data_dir.clone();
     let signers =
-        tokio::task::spawn_blocking(move || crate::setup::installed_release_signers(&data_dir))
+        tokio::task::spawn_blocking(move || crate::setup::catalogue_release_signers(&data_dir))
             .await
             .map_err(anyhow::Error::from)
             .and_then(|signers| signers)

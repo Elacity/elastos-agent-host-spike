@@ -204,7 +204,7 @@ pub(crate) fn validate_component_imports_for_manifest(
     validate_component_imports_for_contract(bytes, contract)
 }
 
-pub(crate) fn validate_component_imports_for_contract(
+pub fn validate_component_imports_for_contract(
     bytes: &[u8],
     contract: &str,
 ) -> std::result::Result<(), String> {

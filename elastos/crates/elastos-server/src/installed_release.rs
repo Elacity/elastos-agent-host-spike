@@ -443,7 +443,10 @@ fn admit_pair_and_binary(
 fn program_digest(binary: &Path, launch: bool) -> Result<(String, u64)> {
     #[cfg(unix)]
     if launch {
-        return crate::program_digest::launch_digest(&mut open_regular(binary, false)?);
+        let checked = crate::program_digest::launch_digest(&mut open_regular(binary, false)?)?;
+        #[cfg(test)]
+        note_marketplace_check(binary);
+        return Ok(checked);
     }
     let _ = launch;
     file_digest(binary)
@@ -702,6 +705,13 @@ fn read_capped(file: File, limit: u64, bound: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Observe the actual digest reads for the Marketplace fixture, across blocking workers.
+#[cfg(all(test, unix))]
+pub(crate) static MARKETPLACE_DIGESTS: std::sync::OnceLock<(
+    PathBuf,
+    std::sync::atomic::AtomicUsize,
+)> = std::sync::OnceLock::new();
+
 pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
     let mut file = open_regular(path, false)?;
     let before = file.metadata()?;
@@ -719,7 +729,20 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
         before.len() == after.len() && before.modified()? == after.modified()?,
         "Installed artifact changed during admission"
     );
+    #[cfg(all(test, unix))]
+    note_marketplace_check(path);
     Ok((hex::encode(digest.finalize()), after.len()))
+}
+
+/// Each time the watched program was checked against its signed release, whether
+/// its bytes were read for that or its unchanged file already had a kept hash.
+#[cfg(all(test, unix))]
+fn note_marketplace_check(path: &Path) {
+    if let Some((watched, checks)) = MARKETPLACE_DIGESTS.get() {
+        if path == watched {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 fn stage_inventory(stage: &Path) -> Result<BTreeSet<String>> {

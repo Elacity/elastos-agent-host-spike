@@ -9,18 +9,39 @@ For system context, see the [repository README](../README.md) and
 
 ## Current isolation and target boundary
 
-First-party apps run as web projections in the browser's opaque sandboxed
-frames. Runtime checks each app's signed launch token and actor before it performs an effect.
-Home can currently obtain every app's capability, so a compromised Home can
-reach those apps' authority. The target limits Home to delegation and gives each
-app a separate, revocable capability. The WASM Component authoring path runs in
-Wasmtime with memory and fuel limits and Runtime Bus hostcalls.
+Home opens web projections in sandboxed frames. It uses a typed frame for
+Documents, a Bus v2 Component (`capsules/documents/capsule.json:9-10`).
+Runtime checks the launch token against the executable actor. Home can obtain
+each app's capability. The target gives each app a revocable capability and
+limits Home to delegation. See `elastos/crates/elastos-server/src/api/`,
+`gateway_home_runtime.rs:249-270,420` and `browser_capsules.rs:47-53,113`.
 
-Providers run as native operating-system processes with the Runtime user's
-rights. Only the model provider is partly confined. The trusted shell helper
-also runs as a native host process. The web Terminal is disabled by default;
-host developer mode and closed guest registration are required to enable it.
-An enabled Terminal runs commands with the host user's rights.
+Runtime runs Components in-process with Wasmtime memory and fuel limits.
+The separate key-free worker can run Bus v1 and v2 guests. Home still uses
+Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1611,1815,3159`
+and `elastos/crates/elastos-component-worker/src/resident.rs:57-66`.
+The [wiring table](V3_WIRING_STATUS.md) distinguishes the worker executable
+from the code that Home calls.
+
+Native providers run as host processes. Runtime limits their rights according
+to the launch path. The following launch sites are in
+`elastos/crates/elastos-server/src/`.
+
+- Wallet and DID use confined starts (`server_infra.rs:525,1542`). macOS uses
+  Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
+  (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1522`).
+- The localhost, object and chain providers use path allow-lists
+  (`server_infra.rs:584,916,1409,1828,2161`).
+- Runtime confines the model provider (`server_infra.rs:1998,2012`) and starts
+  `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585`).
+  Both use Seatbelt on macOS and Landlock and seccomp on Linux.
+- Other paths, including the block graph and WebSpace providers
+  (`server_infra.rs:1786,1878`), still use ordinary host processes. See the
+  [isolation boundary](../SECURITY.md#current-isolation-and-target-boundary).
+
+The web Terminal starts disabled. It requires host developer mode and closed
+guest registration. An enabled Terminal runs commands with the host user's
+rights (`elastos/crates/elastos-server/src/api/gateway_home_terminal.rs:80-122,1142`).
 
 The seed operator can read hosted data, wallet keys and recovery material.
 Passkeys control sign-in; stored data and keys remain accessible to the Runtime
@@ -44,8 +65,8 @@ journeys tested on that device.
 
 A Digital Capsule is a portable, signed software or sealed-content package
 with an identity, interface, and lifecycle. Runtime admits and runs executable
-capsules. Carrier handles endpoint-authenticated peer and content transport
-when Runtime selects an off-box route.
+capsules. Runtime selects the route and authenticates peer endpoints for
+remote transfers.
 
 ## Capsule layers
 
@@ -114,18 +135,23 @@ combinations belong to [Capsule authoring](CAPSULE_AUTHORING.md).
 
 ## Capsule kernel contract
 
-A Component capsule receives the `elastos:bus@v1` capsule-kernel surface. It is
-the in-capsule ABI used to request effects without exposing host topology. The
-host Runtime core and any general-purpose OS remain separate layers.
+A Component uses the Bus contract in its manifest to request effects.
+Runtime supports `elastos:bus@v1` during migration and `elastos:bus@2.0.0`.
+The common manifest parser checks modular interface pins, but the current
+loader refuses modular imports (`elastos/crates/elastos-common/src/manifest.rs:1312`
+and `elastos/crates/elastos-server/src/component.rs:191-204`).
 
 Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
-`elastos/crates/elastos-common/src/manifest.rs`). Until that UTC day, Runtime
+`elastos/crates/elastos-common/src/manifest.rs:555`). Until that UTC day, Runtime
 admits existing Bus v1 capsules and prints a deprecation notice, and
 `elastos init` can still scaffold Bus v1. On or after that day, `elastos init`
 refuses a Bus v1 scaffold and writes no project. Runtime refuses
-`elastos:bus@v1` and requires `elastos:bus@2.0.0`.
+`elastos:bus@v1` and requires `elastos:bus@2.0.0`. See
+`elastos/crates/elastos-server/src/init.rs:88,99` and
+`elastos/crates/elastos-common/src/manifest.rs:581-589,1316`.
 
-The imported surface is limited to:
+Bus v1 imports the following interfaces and data
+(`elastos/wit/elastos-bus-v1.wit:84-95`).
 
 - capability requests
 - provider invocation by resource URI and operation
@@ -133,7 +159,9 @@ The imported surface is limited to:
 - identity context
 - an optional audit request ID in provider responses
 
-The capsule exports `lifecycle.run`.
+Bus v2 adds clock, random and typed UI interfaces. Both versions export
+`lifecycle.run`. Bus v2 receives an event stream
+(`elastos/wit-bus-v2/elastos-bus-v2.wit:93-99`).
 
 Component capsules do not receive gateway routes, host files, browser-only APIs,
 IPFS/Kubo APIs, wallet or node RPC, TAP devices, or provider implementation
@@ -146,8 +174,9 @@ Component WIT interface.
 The Component fixture and authoring template test this contract. Product App
 migration requires its own [isolation evidence](https://github.com/elastos/elastos-runtime/issues/173).
 
-The current Component ABI is checked against
-[`elastos-bus-v1.wit`](../elastos/wit/elastos-bus-v1.wit). Exact ABI fields,
+Runtime checks the selected ABI against the
+[Bus v1](../elastos/wit/elastos-bus-v1.wit) or
+[Bus v2](../elastos/wit-bus-v2/elastos-bus-v2.wit) contract. Exact ABI fields,
 SDK behavior, role restrictions, and validation rules belong to
 [Capsule authoring](CAPSULE_AUTHORING.md). Home launch grants and browser-host
 authority belong to the
@@ -171,9 +200,8 @@ principal data uses the corresponding capability path. Current native
 processes can retain host-account access beyond that declaration.
 
 The Runtime, Bus, and provider ownership rule is normative in
-[PRINCIPLES.md](../PRINCIPLES.md). Trust domains and network compatibility
-paths belong to [Architecture](ARCHITECTURE.md) and
-[Carrier](CARRIER.md). Current resource names belong to
+[PRINCIPLES.md](../PRINCIPLES.md). See [Architecture](ARCHITECTURE.md) and the
+[peer transport contract](CARRIER.md) for trust and compatibility. Current resource names belong to
 [Namespaces](NAMESPACES.md). The authority boundary belongs to
 [PRINCIPLES.md](../PRINCIPLES.md), [ESP v0](ESP_V0.md), and the
 [Capsule interface contract](CAPSULE_INTERFACE_CONTRACT.md).

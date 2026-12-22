@@ -1340,12 +1340,40 @@ async fn ensure_managed_runtime(
     runtime_kind: &str,
     allow_resources: &[&str],
     surface_name: &str,
-    early: Option<crate::binaries::EarlyAdmission>,
+    mut early: Option<crate::binaries::EarlyAdmission>,
 ) -> anyhow::Result<RuntimeCoords> {
-    // Nothing below runs before the running program has passed its check.
-    let admitted = match early {
-        Some(early) => early.finish(data_dir).await?,
-        None => crate::binaries::checked_running_runtime(data_dir)?,
+    let coords_path = managed_runtime_coord_path(data_dir, runtime_kind);
+    // Home boot can issue concurrent app/system/browser requests. Serialize the
+    // check/start sequence across processes so only one managed runtime can be
+    // spawned for a runtime data directory.
+    // A launch that finds another one at it waits until that one has decided,
+    // and then makes every check itself, like the first. What answers meanwhile
+    // may be the very Runtime that the other launch is about to replace.
+    let give_up = tokio::time::Instant::now() + MANAGED_RUNTIME_START_LOCK_LIFETIME;
+    let (admitted, start_guard) = loop {
+        // Nothing below runs before the running program has passed its check.
+        let admitted = match early.take() {
+            Some(early) => early.finish(data_dir).await?,
+            None => crate::binaries::checked_running_runtime(data_dir)?,
+        };
+        if let ManagedRuntimeStart::Owner(guard) = acquire_managed_runtime_start_lock(data_dir)? {
+            break (admitted, guard);
+        }
+        let marker = managed_runtime_start_lock_path(data_dir);
+        let decided = poll_until_ready(
+            give_up.saturating_duration_since(tokio::time::Instant::now()),
+            || Ok(None::<()>),
+            || async {
+                (!marker.exists() || managed_runtime_start_marker_is_stale(&marker)).then_some(())
+            },
+        )
+        .await?;
+        anyhow::ensure!(
+            matches!(decided, StartWait::Ready(())),
+            "managed {} runtime start is already in progress but did not become ready within {} seconds",
+            surface_name,
+            MANAGED_RUNTIME_START_LOCK_LIFETIME.as_secs()
+        );
     };
     // Reuse keeps this digest. Holding waits until a spawn.
     let signed_sha = admitted.signed_checksum().ok().map(|checksum| {
@@ -1354,33 +1382,6 @@ async fn ensure_managed_runtime(
             .unwrap_or(checksum)
             .to_string()
     });
-    let coords_path = managed_runtime_coord_path(data_dir, runtime_kind);
-    // Home boot can issue concurrent app/system/browser requests. Serialize the
-    // check/start sequence across processes so only one managed runtime can be
-    // spawned for a runtime data directory.
-    let start_guard = match acquire_managed_runtime_start_lock(data_dir)? {
-        ManagedRuntimeStart::Owner(guard) => guard,
-        ManagedRuntimeStart::Waiter => {
-            let expected = env!("ELASTOS_VERSION");
-            // The owner may still be in setup before its own readiness wait starts,
-            // so wait as long as its lock lasts.
-            if let Some(coords) = wait_for_managed_runtime_ready(
-                &coords_path,
-                expected,
-                MANAGED_RUNTIME_START_LOCK_LIFETIME,
-            )
-            .await
-            {
-                terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
-                return Ok(coords);
-            }
-            anyhow::bail!(
-                "managed {} runtime start is already in progress but did not become ready within {} seconds",
-                surface_name,
-                MANAGED_RUNTIME_START_LOCK_LIFETIME.as_secs()
-            );
-        }
-    };
 
     // A separate Runtime can only read the shared archive cache. Finish
     // the gateway's cutover under the start lock before reuse or spawn.
@@ -1725,9 +1726,16 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             .spawn()
             .unwrap()
     };
-    // Whose coordinates appear, and whether a helper program has changed since
-    // that one was started.
-    for (its_own, changed) in [(true, false), (true, true), (false, false), (false, true)] {
+    // Whose coordinates appear, whether a helper program has changed since that
+    // one was started, and whether another launch is still deciding about it.
+    for (its_own, changed, deciding) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
         let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
         let data = fixture.data.clone();
         let allow = managed_home_allow_resources();
@@ -1775,10 +1783,12 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
         // It writes its coordinates only after Home has looked for them once.
         let (home, path) = (data.clone(), coords_path.clone());
         let written = tokio::spawn(async move {
-            while !home.join("identity/device.key").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            if !deciding {
+                while !home.join("identity/device.key").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
             let (_key, did) = elastos_identity::load_or_create_did(&home).unwrap();
             let policy = serde_json::json!({
                 "allow": allow,
@@ -1800,9 +1810,20 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             std::fs::write(&partial, serde_json::to_vec(&coords).unwrap()).unwrap();
             std::fs::rename(partial, path).unwrap();
         });
-        let found =
-            ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home", None).await;
-        written.abort();
+        let other_launch = deciding.then(|| acquire_managed_runtime_start_lock(&data).unwrap());
+        let launch = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home", None);
+        tokio::pin!(launch);
+        if let Some(other_launch) = other_launch {
+            assert!(matches!(other_launch, ManagedRuntimeStart::Owner(_)));
+            written.await.unwrap();
+            let early = tokio::time::timeout(Duration::from_secs(2), &mut launch).await;
+            assert!(early.is_err(), "it did not wait for the other launch");
+            assert!(child.child.try_wait().unwrap().is_none());
+            drop(other_launch);
+        } else {
+            tokio::spawn(written);
+        }
+        let found = launch.await;
         match (its_own, changed) {
             (_, false) => assert_eq!(found.unwrap().pid, pid),
             // It is ended, and Home goes on to start a new one. This Home has

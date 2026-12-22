@@ -531,6 +531,7 @@ test("A launch returns its result to the caller", async () => {
     createHomeAuthorityCheck: () => () => true,
     showV2App: () => {},
     HOME_CLI_SHELL_ID: "home-cli",
+    UNLISTED_WINDOW_TARGETS: new Set(),
     AbortSignal,
     shellState: { currentSummary: { targets: [{ target: "browser", role: "app", attach_kind: "iframe" }] } },
   });
