@@ -8290,6 +8290,44 @@ pub(crate) mod tests {
         encode_bridge_capability_token(&token)
     }
 
+    /// A one-time grant made for Alice's app. The same app cannot use it for
+    /// Bob, an agent, or nobody, and trying does not use it up.
+    #[tokio::test]
+    async fn a_grant_for_one_person_is_refused_for_anyone_else() {
+        let provider = Arc::new(CapturingProvider::default());
+        let mut alice = bridge_context();
+        crate::provider_claims::replace_builtin(&alice.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
+        alice.manifest_capabilities = any_action(vec![uri.to_string()]);
+        alice.principal_did = Some("did:key:alice".into());
+        let token = alice.capability_manager.grant_for_principal_did(
+            &alice.capsule_id,
+            alice.principal_did.clone(),
+            ResourceId::new(uri),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        let read = serde_json::json!({
+            "uri": uri, "operation": "read", "body": {"path": uri},
+            "token": encode_bridge_capability_token(&token),
+        });
+        for other in [None, Some("did:key:bob"), Some("did:key:an-agent")] {
+            let mut caller = alice.clone();
+            caller.principal_did = other.map(str::to_string);
+            let refused = authorize_and_dispatch_resource_invoke(&read, &caller).await;
+            assert_eq!(refused["code"], "capability_denied", "{other:?}: {refused}");
+        }
+        assert!(provider.requests().await.is_empty());
+        let answered = authorize_and_dispatch_resource_invoke(&read, &alice).await;
+        assert_eq!(answered["result"]["status"], "ok", "{answered}");
+        let again = authorize_and_dispatch_resource_invoke(&read, &alice).await;
+        assert_eq!(again["code"], "capability_denied", "{again}");
+        assert_eq!(provider.requests().await.len(), 1);
+    }
+
     fn once_read_token(ctx: &BridgeContext, resource: &str) -> (CapabilityToken, String) {
         let token = ctx.capability_manager.grant(
             &ctx.capsule_id,
