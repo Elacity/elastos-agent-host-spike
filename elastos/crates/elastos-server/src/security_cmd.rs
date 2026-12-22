@@ -649,6 +649,8 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 rotated: Vec::new(),
                 not_rotated: Vec::new(),
             };
+            // A damaged record does not stop an emergency; the end of this command says so.
+            let announced = record_key_rotation(data_dir, &done, true);
             let mut failure = None;
             for (name, dir) in keys {
                 match rotate(&dir).await {
@@ -664,10 +666,10 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                     }
                 }
             }
+            let recorded = announced.and(record_key_rotation(data_dir, &done, false));
             if done.rotated.is_empty() {
                 return Err(failure.expect("one key is always tried")).context(FAILED);
             }
-            let recorded = record_key_rotation(data_dir, &done);
             if let Some(error) = failure {
                 let record = match recorded {
                     Ok(true) => "This is in Home's audit record.",

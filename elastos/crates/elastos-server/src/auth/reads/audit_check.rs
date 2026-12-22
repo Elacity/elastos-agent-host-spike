@@ -9,9 +9,15 @@ use std::path::Path;
 
 use super::super::*;
 
-const TRIES: usize = 5;
+#[cfg(unix)]
 const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-const STILL_SAVING: &str = "Home is saving new records right now. Run this check again.";
+/// Far above a sign-in file with all its kept records.
+#[cfg(unix)]
+const PART_LIMIT: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
+const NOT_READABLE: &str = "The audit record cannot be read. Check the owner of its files, and that no link or other kind of file is in their place.";
+const MARK_CHANGED: &str =
+    "The signed end mark of the audit record was changed, or another key signed it.";
 
 /// The kept part of the record, after every check passed.
 pub struct HomeAuditRecord {
@@ -26,20 +32,22 @@ pub struct HomeAuditRecord {
 
 /// Check the record saved in `data_dir`.
 pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
-    anyhow::ensure!(
-        cfg!(unix),
-        "This computer's system cannot check the audit record."
-    );
     let (mark, state) = read_saved(data_dir)?;
     let Some(state) = state else {
-        let Some(mark) = mark else {
-            anyhow::bail!("This Home has no audit record yet. Home writes the first record when its owner is set up.");
-        };
-        anyhow::bail!(
-            "The audit record is gone. Its signed end mark says that it reached record {}.",
-            mark.checkpoint.head_sequence
+        anyhow::ensure!(
+            mark.is_none(),
+            "The audit record is gone, but its signed end mark is still there."
         );
+        anyhow::bail!("This Home has no audit record yet. Home writes the first record when its owner is set up.");
     };
+    if !matches!(
+        observe_runtime_device_key_file_identity(data_dir),
+        Ok(Some(_))
+    ) {
+        anyhow::bail!(
+            "This Home's device key cannot be read, so its audit record cannot be checked."
+        );
+    }
     if verify_audit_chain(data_dir, &state).is_err() {
         anyhow::bail!(what_is_wrong(&state));
     }
@@ -52,6 +60,7 @@ pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
     let Some(mark) = mark else {
         anyhow::bail!("The signed end mark of the audit record is missing. Without it, a removed newest record cannot be noticed.");
     };
+    anyhow::ensure!(mark_holds(&mark, &chain.signer_did), MARK_CHANGED);
     if checkpoint.head_sequence < mark.checkpoint.head_sequence {
         anyhow::bail!(
             "The newest records are missing. The record ends at {}, and its signed end mark says {}. An older copy was put back.",
@@ -104,73 +113,103 @@ pub(crate) fn has_saved_state(data_dir: &Path) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// The end mark, not yet checked, and the sign-in file with the record.
 type Saved = (Option<AuditChainActivationV2>, Option<AuthState>);
 
-/// The end mark is read first. A record read after it is never behind it,
-/// also when Home saves a new one in between.
+#[cfg(not(unix))]
+fn read_saved(_data_dir: &Path) -> anyhow::Result<Saved> {
+    anyhow::bail!("This computer's system cannot check the audit record.")
+}
+
+/// Both files are read from one opened folder, so nothing put in their place can
+/// lead the check to another record. The end mark is read first. A record read
+/// after it is never behind it, also when Home saves a new one in between.
+#[cfg(unix)]
 fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
-    let mut waited = false;
-    for _ in 0..TRIES {
-        let marked = observe_audit_chain_activation_file_identity(data_dir);
-        let mark = match marked {
-            Ok(None) => None,
-            _ => {
-                if !matches!(
-                    observe_runtime_device_key_file_identity(data_dir),
-                    Ok(Some(_))
-                ) {
-                    anyhow::bail!("This Home's device key cannot be read, so its audit record cannot be checked.");
-                }
-                let mark = load_audit_chain_activation_unlocked(data_dir);
-                Some(mark.ok().flatten().ok_or_else(|| {
-                    anyhow!("The signed end mark of the audit record was changed, or another key signed it.")
-                })?)
-            }
-        };
-        match read_auth_state_bytes(data_dir) {
-            Ok(None) => return Ok((mark, None)),
-            Ok(Some(_)) if mark.is_none() && !waited => {
-                waited = true;
-                wait_for_home(data_dir)?;
-            }
-            Ok(Some((bytes, _))) => {
-                let state = parse_auth_state(data_dir, &bytes).map_err(|_| {
-                    anyhow!("The audit record cannot be read. Its file was changed or damaged.")
-                })?;
-                return Ok((mark, Some(state)));
-            }
-            Err(error) if error.is::<AuthStateReadRace>() => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(_) => anyhow::bail!(
-                "The audit record cannot be read. Check the owner and type of its file."
-            ),
-        }
+    let folder = match crate::audit_record::open(data_dir, AUTH_STATE_ROOT) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((None, None)),
+        folder => folder.map_err(|_| anyhow!(NOT_READABLE))?,
+    };
+    let read = || -> anyhow::Result<_> {
+        let mark = read_part(&folder, AUDIT_CHAIN_REQUIRED_FILE)?;
+        Ok((mark, read_part(&folder, AUTH_STATE_FILE)?))
+    };
+    let (mut mark, mut state) = read()?;
+    if mark.is_none() && state.is_some() {
+        wait_for_home(&folder)?;
+        (mark, state) = read()?;
     }
-    anyhow::bail!(STILL_SAVING)
+    let mark = mark.map(|bytes| serde_json::from_slice(&bytes));
+    let mark = mark.transpose().map_err(|_| anyhow!(MARK_CHANGED))?;
+    let state = state.map(|bytes| parse_auth_state(data_dir, &bytes));
+    let state = state.transpose().map_err(|_| {
+        anyhow!("The audit record cannot be read. Its file was changed or damaged.")
+    })?;
+    Ok((mark, state))
+}
+
+/// One ordinary file of the opened folder, or nothing when it is not there.
+#[cfg(unix)]
+fn open_part(folder: &File, name: &str) -> std::io::Result<Option<File>> {
+    use nix::fcntl::{openat, OFlag};
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file: File = match openat(folder, name, flags, nix::sys::stat::Mode::empty()) {
+        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        file => file?.into(),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+fn read_part(folder: &File, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let read = || -> std::io::Result<Option<Vec<u8>>> {
+        let Some(file) = open_part(folder, name)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(PART_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > PART_LIMIT {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        Ok(Some(bytes))
+    };
+    read().map_err(|_| anyhow!(NOT_READABLE))
 }
 
 /// Home holds this lock while it saves a record and then its end mark. A Home that
 /// never saved an end mark has no lock file, and there is nothing to wait for.
-fn wait_for_home(data_dir: &Path) -> anyhow::Result<()> {
-    let path = audit_chain_activation_lock_path(data_dir)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // Neither a link nor a pipe in its place can lead this open away or hold it.
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let lock = options.open(path).and_then(|file| {
-        if !file.metadata()?.is_file() {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        FileLock::exclusive_within(file, SAVE_WAIT)
-    });
-    match lock {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+#[cfg(unix)]
+fn wait_for_home(folder: &File) -> anyhow::Result<()> {
+    let name = format!("{AUDIT_CHAIN_REQUIRED_FILE}.lock");
+    let Some(file) = open_part(folder, &name).map_err(|_| anyhow!(NOT_READABLE))? else {
+        return Ok(());
+    };
+    match FileLock::exclusive_within(file, SAVE_WAIT) {
         Ok(lock) => Ok(lock.release()?),
-        Err(error) if error.kind() == ErrorKind::WouldBlock => anyhow::bail!(STILL_SAVING),
-        Err(_) => anyhow::bail!("The audit record cannot be read. Check the owner of its files."),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+            anyhow::bail!("Home is saving new records right now. Run this check again.")
+        }
+        Err(_) => anyhow::bail!(NOT_READABLE),
     }
+}
+
+/// The end mark is signed by the key that signed the record, which the record's
+/// own check has already compared with this Home's device key.
+fn mark_holds(mark: &AuditChainActivationV2, signer: &str) -> bool {
+    mark.schema == AUDIT_CHAIN_ACTIVATION_SCHEMA
+        && mark.signer_did == signer
+        && audit_chain_activation_payload(mark.activated_at, &mark.checkpoint).is_ok_and(|bytes| {
+            crate::crypto::verify_domain_separated_signature(
+                signer,
+                AUDIT_CHAIN_ACTIVATION_DOMAIN,
+                &bytes,
+                &mark.signature,
+            )
+            .is_ok()
+        })
 }
 
 /// Why the record was refused. The refusal does not depend on this text.

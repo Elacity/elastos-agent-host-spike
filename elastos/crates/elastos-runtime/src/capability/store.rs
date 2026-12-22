@@ -290,6 +290,10 @@ impl CapabilityStore {
     /// The epoch saved in the store folder `path`, when the next start can load
     /// everything there. It reads only; a folder that is not there counts as new.
     pub fn check_saved(path: &Path) -> io::Result<u64> {
+        if let Err(e) = directory(path) {
+            let new = e.kind() == io::ErrorKind::NotFound;
+            return if new { Ok(0) } else { Err(e) };
+        }
         read_saved(path).map(|(epoch, _)| epoch)
     }
 

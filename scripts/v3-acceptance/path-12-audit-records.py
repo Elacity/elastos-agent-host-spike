@@ -161,7 +161,8 @@ def rotation(home):
     assert all(path.read_bytes() != key for path, key in keys.items()), "a key was not rotated"
     assert epochs() == {key: number + 1 for key, number in before.items()}, \
         "a revocation number on disk did not go up by one"
-    assert accepted(home, "after the rotation")[1] == last + 1, "the rotation did not add exactly one record"
+    assert accepted(home, "after the rotation")[1] == last + 2, \
+        "the rotation did not add its start and its outcome to the record"
     runtime = Runtime(home)
     program = runtime.session("client")
     old = runtime.use(program, permission)

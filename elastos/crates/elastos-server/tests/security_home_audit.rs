@@ -76,15 +76,19 @@ impl Home {
         self.state().with_file_name("audit-chain-required.json")
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_elastos"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_elastos"));
+        command
             .args(args)
             .env_clear()
             .env("HOME", self.dir.path())
             .env("XDG_DATA_HOME", self.dir.path())
-            .current_dir(self.dir.path())
-            .output()
-            .unwrap()
+            .current_dir(self.dir.path());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn accepted(&self) -> String {
@@ -227,7 +231,7 @@ fn an_older_copy_or_a_missing_part_is_refused() {
     fs::write(home.state(), &older).unwrap();
     home.refused("The record ends at 2, and its signed end mark says 3.");
     fs::remove_file(home.state()).unwrap();
-    home.refused("The audit record is gone. Its signed end mark says that it reached record 3.");
+    home.refused("The audit record is gone, but its signed end mark is still there.");
     fs::write(home.state(), &newest).unwrap();
 
     // Home saves the record first and its end mark second.
@@ -285,10 +289,13 @@ fn a_key_rotation_adds_one_signed_record() {
     assert_eq!(fs::read(app.join("capability_store/epoch")).unwrap(), b"1");
     assert!(text.contains("Added to this Home's audit record."));
     let text = home.accepted();
-    assert!(text.contains("Records:      1 to 2"), "{text}");
+    assert!(text.contains("Records:      1 to 3"), "{text}");
     assert!(text.contains("runtime.signing_key.rotated"), "{text}");
     let state: Value = serde_json::from_slice(&fs::read(home.state()).unwrap()).unwrap();
-    let detail = state["audit"][1]["reason"].as_str().unwrap();
+    // One line before the first key changes, and one with the outcome.
+    assert_eq!(state["audit"][1]["result"], "started");
+    assert_eq!(state["audit"][2]["result"], "ok");
+    let detail = state["audit"][2]["reason"].as_str().unwrap();
     let detail: Value = serde_json::from_str(detail).unwrap();
     assert_eq!(detail["reason"], "lost laptop: 📄");
     // A record that cannot take the new line makes the command fail.
@@ -324,7 +331,7 @@ fn a_rotation_that_cannot_reach_every_key_changes_none() {
     assert!(error.contains("Key rotation failed."), "{error}");
     assert!(error.contains("Invalid capability epoch"), "{error}");
     assert!(keys() == before);
-    assert!(home.accepted().contains("Records:      1 to 2"));
+    assert!(home.accepted().contains("Records:      1 to 3"));
     // So is a revocation list that the next start could not read, of either Runtime.
     fs::write(app.join("capability_store/epoch"), "1").unwrap();
     let before = keys();
@@ -377,9 +384,9 @@ fn an_incomplete_rotation_names_each_key_and_is_recorded() {
     assert_ne!(fs::read(home.data.join("signing_key")).ok(), key);
     assert_eq!(fs::read(app.join("signing_key")).unwrap(), [7; 32]);
     let state: Value = serde_json::from_slice(&fs::read(home.state()).unwrap()).unwrap();
-    assert_eq!(state["audit"][1]["result"], "incomplete");
+    assert_eq!(state["audit"][2]["result"], "incomplete");
     let detail: Value =
-        serde_json::from_str(state["audit"][1]["reason"].as_str().unwrap()).unwrap();
+        serde_json::from_str(state["audit"][2]["reason"].as_str().unwrap()).unwrap();
     assert_eq!(detail["rotated"], json!(["Home"]));
     assert_eq!(detail["not_rotated"], json!(["apps"]));
     // The same command finishes the work.
@@ -387,7 +394,33 @@ fn an_incomplete_rotation_names_each_key_and_is_recorded() {
     let (done, _, error) = home.rotate();
     assert!(done, "{error}");
     assert_ne!(fs::read(app.join("signing_key")).unwrap(), [7; 32]);
-    assert!(home.accepted().contains("Records:      1 to 3"));
+    assert!(home.accepted().contains("Records:      1 to 5"));
+}
+
+#[test]
+fn an_interrupted_rotation_is_in_the_record() {
+    let home = Home::with_events(1);
+    home.with_app_runtime();
+    // A revocation that still has to be saved needs the folder that this test holds.
+    let store = home.data.join("capability_store");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join("pending_revocations"), "aa".repeat(16)).unwrap();
+    let held = fs::File::open(&store).unwrap();
+    held.lock().unwrap();
+    let mut child = home.command(&["emergency", "rotate"]).spawn().unwrap();
+    let last = || -> Value {
+        let state: Value = serde_json::from_slice(&fs::read(home.state()).unwrap()).unwrap();
+        state["audit"].as_array().unwrap().last().unwrap()["result"].clone()
+    };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while last() != "started" && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(last(), "started");
+    assert_eq!(fs::read(home.data.join("signing_key")).unwrap(), [8; 32]);
+    assert!(home.accepted().contains("Records:      1 to 2"));
 }
 
 #[test]
@@ -435,4 +468,61 @@ fn a_link_or_pipe_in_place_of_the_lock_is_refused_at_once() {
     fs::remove_file(&lock).unwrap();
     nix::unistd::mkfifo(&lock, nix::sys::stat::Mode::S_IRWXU).unwrap();
     home.refused("The audit record cannot be read.");
+}
+
+#[test]
+fn a_link_or_pipe_in_place_of_a_part_is_refused_at_once() {
+    let home = Home::with_events(2);
+    let unreadable = "The audit record cannot be read.";
+    for part in [home.state(), home.mark()] {
+        let kept = home.dir.path().join("kept");
+        fs::rename(&part, &kept).unwrap();
+        // The link leads to the true file, and is refused all the same.
+        std::os::unix::fs::symlink(&kept, &part).unwrap();
+        home.refused(unreadable);
+        fs::remove_file(&part).unwrap();
+        nix::unistd::mkfifo(&part, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        home.refused(unreadable);
+        fs::remove_file(&part).unwrap();
+        fs::rename(&kept, &part).unwrap();
+        home.accepted();
+    }
+    for folder in ["ElastOS", "ElastOS/System", "ElastOS/System/Auth"] {
+        let (folder, kept) = (home.data.join(folder), home.dir.path().join("kept"));
+        fs::rename(&folder, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &folder).unwrap();
+        home.refused(unreadable);
+        fs::remove_file(&folder).unwrap();
+        fs::rename(&kept, &folder).unwrap();
+    }
+    home.accepted();
+}
+
+#[test]
+fn a_link_or_pipe_in_a_store_stops_a_rotation_before_it_starts() {
+    let home = Home::with_events(1);
+    let app = home.with_app_runtime();
+    let elsewhere = home.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let store = app.join("capability_store");
+    let unchanged = || {
+        let (done, out, error) = home.rotate();
+        assert!(!done && out.is_empty());
+        assert!(error.contains("Key rotation failed."), "{error}");
+        assert_eq!(fs::read(home.data.join("signing_key")).unwrap(), [8; 32]);
+        assert_eq!(fs::read(app.join("signing_key")).unwrap(), [7; 32]);
+    };
+    std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
+    unchanged();
+    fs::remove_file(&store).unwrap();
+    fs::create_dir(&store).unwrap();
+    let pending = store.join("pending_revocations");
+    fs::write(elsewhere.join("list"), "").unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("list"), &pending).unwrap();
+    unchanged();
+    fs::remove_file(&pending).unwrap();
+    nix::unistd::mkfifo(&pending, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    unchanged();
+    fs::remove_file(&pending).unwrap();
+    assert!(home.rotate().0);
 }

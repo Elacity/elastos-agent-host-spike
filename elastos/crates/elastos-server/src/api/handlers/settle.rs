@@ -26,6 +26,9 @@ const PENDING_REVOCATIONS: &str = "pending_revocations";
 /// start makes to apply the list.
 const PENDING_CAP: usize = 256;
 
+/// Room for a list of [`PENDING_CAP`] ids several times over.
+const PENDING_BYTES: u64 = 64 * 1024;
+
 /// Every read and replacement of a pending list in this process is made
 /// under this lock, so two ends that add at once both stay in the list.
 static PENDING_LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -43,8 +46,21 @@ fn pending_list_path(data_dir: &Path) -> PathBuf {
 /// empty. A list that cannot be read, or has a line that is not a token id,
 /// is an error: it is never taken as empty.
 fn read_pending_list(path: &Path) -> anyhow::Result<Vec<TokenId>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    use std::io::Read as _;
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let text = match options.read(true).open(path) {
+        Ok(file) => {
+            anyhow::ensure!(file.metadata()?.is_file(), "not a regular file");
+            let mut text = String::new();
+            file.take(PENDING_BYTES + 1).read_to_string(&mut text)?;
+            anyhow::ensure!(text.len() as u64 <= PENDING_BYTES, "too long");
+            text
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };

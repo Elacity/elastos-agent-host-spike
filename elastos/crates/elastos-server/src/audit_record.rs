@@ -141,7 +141,7 @@ fn require(ok: bool, message: &'static str) -> Result<(), AuditRecordError> {
 
 // Open one component at a time so a directory swap cannot redirect the read.
 #[cfg(unix)]
-fn open(root: &Path, name: &str) -> std::io::Result<File> {
+pub(crate) fn open(root: &Path, name: &str) -> std::io::Result<File> {
     use nix::fcntl::{openat, OFlag};
     let mut file = File::open(root)?;
     let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;

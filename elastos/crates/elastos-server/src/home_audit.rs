@@ -20,9 +20,15 @@ pub struct KeyRotation<'a> {
     pub not_rotated: Vec<&'static str>,
 }
 
-/// Add the rotation to the audit record. A Home that has no record yet has no
-/// owner either: nothing is added, and the answer is false.
-pub fn record_key_rotation(data_dir: &Path, rotation: &KeyRotation) -> anyhow::Result<bool> {
+/// Add a line about the rotation to the audit record: one before the first key
+/// changes, and one with the outcome. A start without an outcome means that the
+/// rotation was interrupted. A Home that has no record yet has no owner either:
+/// nothing is added, and the answer is false.
+pub fn record_key_rotation(
+    data_dir: &Path,
+    rotation: &KeyRotation,
+    started: bool,
+) -> anyhow::Result<bool> {
     if !crate::auth::reads::has_saved_state(data_dir)? {
         return Ok(false);
     }
@@ -38,10 +44,11 @@ pub fn record_key_rotation(data_dir: &Path, rotation: &KeyRotation) -> anyhow::R
         session_id: None,
         challenge_id: None,
         capsule_id: None,
-        result: if rotation.not_rotated.is_empty() {
-            "ok"
-        } else {
-            "incomplete"
+        result: match rotation {
+            _ if started => "started",
+            done if done.not_rotated.is_empty() => "ok",
+            done if done.rotated.is_empty() => "failed",
+            _ => "incomplete",
         }
         .to_string(),
         reason: serde_json::to_string(rotation)?,

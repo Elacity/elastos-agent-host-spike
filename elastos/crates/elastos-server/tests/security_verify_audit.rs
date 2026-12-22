@@ -335,7 +335,8 @@ fn verify_audit_rejects_missing_surface_and_open_findings() {
     fail(&fx.verify(), "Missing Open Findings section");
 }
 
-/// Run `sign-review` in a terminal and give `answer` when it asks: (ended well, screen).
+/// Run `sign-review` from a script in a terminal, as a person may, and give `answer`
+/// when it asks: (ended well, screen).
 #[cfg(unix)]
 fn sign_in_terminal(fx: &Fixture, draft: &Path, key: &Path, answer: &str) -> (bool, String) {
     use std::io::{Read, Write};
@@ -354,13 +355,43 @@ fn sign_in_terminal(fx: &Fixture, draft: &Path, key: &Path, answer: &str) -> (bo
         assert_eq!(made, 0);
         (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
     };
-    let mut command = sign_command(fx, draft, key);
+    let program = sign_command(fx, draft, key);
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "\"$0\" \"$@\"; exit $?"])
+        .arg(program.get_program())
+        .args(program.get_args());
+    for (name, value) in program.get_envs() {
+        command.env(name, value.unwrap());
+    }
+    // SAFETY: both calls are async-signal-safe. They give the script a session whose
+    // terminal is its own, so a command that leaves the foreground cannot read it.
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     command
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave);
     let mut child = command.spawn().unwrap();
     drop(command);
+    // A command that waits for ever is ended with its session.
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let script = child.id() as i32;
+    let watch = std::thread::spawn(move || {
+        if stopped.recv_timeout(std::time::Duration::from_secs(30))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            // SAFETY: the script is not waited for before this thread ends.
+            unsafe { libc::kill(script, libc::SIGKILL) };
+        }
+    });
     let (mut screen, mut chunk, mut asked) = (Vec::new(), [0; 1024], false);
     // The terminal ends with 0 bytes on macOS and with an error on Linux.
     while let Ok(count @ 1..) = master.read(&mut chunk) {
@@ -370,6 +401,8 @@ fn sign_in_terminal(fx: &Fixture, draft: &Path, key: &Path, answer: &str) -> (bo
             writeln!(master, "{answer}").unwrap();
         }
     }
+    drop(stop);
+    watch.join().unwrap();
     let ended = child.wait().unwrap().success();
     (ended, String::from_utf8_lossy(&screen).into_owned())
 }

@@ -93,7 +93,7 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "security")
         && matches!(
             argv.get(1).map(String::as_str),
-            Some("unlock" | "wrap-keys")
+            Some("unlock" | "wrap-keys" | "sign-review")
         )
     {
         return std::io::stdin().is_terminal();
