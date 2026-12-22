@@ -211,6 +211,24 @@ pub(crate) fn recovery_instruction(binary: &Path) -> Option<String> {
     }
 }
 
+/// Whether the update open beside `binary` is this Home's. Another Home can use
+/// that program's folder. A record that cannot be read may be ours, so it counts.
+pub(crate) fn has_own_pending_recovery(data_dir: &Path, binary: &Path) -> bool {
+    let Some(parent) = binary.parent() else {
+        return false;
+    };
+    match read_journal_file(&parent.join(JOURNAL)) {
+        Ok(None) => false,
+        Ok(Some(journal)) => {
+            fs::canonicalize(data_dir).is_ok_and(|data| data == journal.data_dir)
+                && binary
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy() == journal.binary_basename)
+        }
+        Err(_) => true,
+    }
+}
+
 /// Put that instruction first in an error that leaves an update pending.
 pub(crate) fn explain_recovery(binary: &Path, error: anyhow::Error) -> anyhow::Error {
     match recovery_instruction(binary) {

@@ -571,12 +571,12 @@ fn source_binary(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
 /// names and what the next `elastos update` finishes. This command works where
 /// the trusted source points. The controller's receipt can name another place,
 /// and is all there is while the sources are replaced.
-fn pending_binaries(data_dir: &Path) -> impl Iterator<Item = PathBuf> {
+fn pending_binaries(data_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let retained = crate::update_controller::installed_writer_binary(data_dir);
     [source_binary(data_dir), retained]
         .into_iter()
         .filter_map(|found| found.ok().flatten())
-        .filter(|binary| InstallTransaction::has_pending_recovery(binary))
+        .filter(|binary| crate::install_transaction::has_own_pending_recovery(data_dir, binary))
 }
 
 /// Restore an interrupted offline installation before opening release transport.

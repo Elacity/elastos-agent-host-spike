@@ -5429,75 +5429,96 @@ async fn a_failed_update_command_says_how_to_go_on_without_a_fitting_receipt() {
 
 /// The folder that the trusted source names now leads to another copy of the
 /// program. Only the updater's receipt still names the place of the open update.
-/// The sentence for it names a command, and that command finishes it.
+/// The sentence for it names a command, and that command finishes it, also when
+/// another Home has an update of its own open beside the other copy.
 #[tokio::test]
 async fn the_named_command_finishes_an_update_that_only_the_receipt_can_find() {
     use crate::install_transaction::{JournalFault::NotSaved, JOURNAL_FAULTS};
     let heavy = crate::test_support::enter_heavy_test().await;
-    let RestartScenario {
-        fixture,
-        mut owner,
-        request,
-        fetch,
-        ..
-    } = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
-    owner.controller.stop_child().await.unwrap();
-    fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
-    let other = fixture.data.join("other-bin/installed-runtime");
-    fs::create_dir(other.parent().unwrap()).unwrap();
-    fs::set_permissions(other.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::copy(&fixture.binary, &other).unwrap();
-    let link = fixture.data.join("bin-link");
-    symlink(fixture.binary.parent().unwrap(), &link).unwrap();
-    let mut sources = load_trusted_sources(&fixture.data).unwrap();
-    sources.sources[0].install_path = link.join("installed-runtime").to_str().unwrap().into();
-    crate::sources::save_trusted_sources(&fixture.data, &sources).unwrap();
-    let update = || {
-        crate::update::run_update_for_data_dir(
-            &fixture.data,
-            &fetch,
-            None,
-            false,
-            Some(request.head_cid.clone()),
-            "0.7.0",
-            true,
-            false,
-            false,
-        )
-    };
-    JOURNAL_FAULTS.with(|slot| {
-        *slot.borrow_mut() = vec![("committing", 0, NotSaved), ("recovering", 0, NotSaved)]
-    });
-    update().await.unwrap_err();
-    JOURNAL_FAULTS.with(|slot| slot.borrow_mut().clear());
-    let sentence = recovery_instruction(&fixture.binary).unwrap();
-    // It stopped before it wrote a source of its own.
-    let kept = load_trusted_sources(&fixture.data).unwrap();
-    assert_eq!(
-        kept.sources[0].install_path,
-        sources.sources[0].install_path
-    );
+    for foreign in [false, true] {
+        let RestartScenario {
+            fixture,
+            mut owner,
+            request,
+            fetch,
+            ..
+        } = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+        owner.controller.stop_child().await.unwrap();
+        fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
+        let other = fixture.data.join("other-bin/installed-runtime");
+        fs::create_dir(other.parent().unwrap()).unwrap();
+        fs::set_permissions(other.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&fixture.binary, &other).unwrap();
+        let link = fixture.data.join("bin-link");
+        symlink(fixture.binary.parent().unwrap(), &link).unwrap();
+        let mut sources = load_trusted_sources(&fixture.data).unwrap();
+        sources.sources[0].install_path = link.join("installed-runtime").to_str().unwrap().into();
+        crate::sources::save_trusted_sources(&fixture.data, &sources).unwrap();
+        let update = || {
+            crate::update::run_update_for_data_dir(
+                &fixture.data,
+                &fetch,
+                None,
+                false,
+                Some(request.head_cid.clone()),
+                "0.7.0",
+                true,
+                false,
+                false,
+            )
+        };
+        JOURNAL_FAULTS.with(|slot| {
+            *slot.borrow_mut() = vec![("committing", 0, NotSaved), ("recovering", 0, NotSaved)]
+        });
+        update().await.unwrap_err();
+        JOURNAL_FAULTS.with(|slot| slot.borrow_mut().clear());
+        let sentence = recovery_instruction(&fixture.binary).unwrap();
+        // It stopped before it wrote a source of its own.
+        let kept = load_trusted_sources(&fixture.data).unwrap();
+        assert_eq!(
+            kept.sources[0].install_path,
+            sources.sources[0].install_path
+        );
 
-    fs::remove_file(&link).unwrap();
-    symlink(other.parent().unwrap(), &link).unwrap();
-    assert_eq!(recovery_instruction(&other), None);
-    assert_eq!(
-        installed_writer_binary(&fixture.data).unwrap(),
-        Some(fixture.binary.clone())
-    );
-    // A failure of the next command still finds the update and says the same.
-    JOURNAL_FAULTS.with(|slot| *slot.borrow_mut() = vec![("recovering", 0, NotSaved)]);
-    let terminal = format!("{:?}", update().await.unwrap_err());
-    JOURNAL_FAULTS.with(|slot| slot.borrow_mut().clear());
-    assert!(terminal.starts_with(&sentence), "{terminal}");
+        fs::remove_file(&link).unwrap();
+        symlink(other.parent().unwrap(), &link).unwrap();
+        let journal = other.with_file_name(".elastos.update-journal.json");
+        if foreign {
+            let own = fixture
+                .binary
+                .with_file_name(".elastos.update-journal.json");
+            let mut record: Value = serde_json::from_slice(&fs::read(own).unwrap()).unwrap();
+            record["data_dir"] = json!(fixture.data.join("another-home"));
+            record["restart"] = Value::Null;
+            fixture.file(&journal, &serde_json::to_vec(&record).unwrap(), 0o600);
+        }
+        assert_eq!(recovery_instruction(&other).is_some(), foreign);
+        let theirs = fs::read(&journal).ok();
+        assert_eq!(
+            installed_writer_binary(&fixture.data).unwrap(),
+            Some(fixture.binary.clone())
+        );
+        // A failure of the next command still finds the update and says the same.
+        JOURNAL_FAULTS.with(|slot| *slot.borrow_mut() = vec![("recovering", 0, NotSaved)]);
+        let terminal = format!("{:?}", update().await.unwrap_err());
+        JOURNAL_FAULTS.with(|slot| slot.borrow_mut().clear());
+        assert!(terminal.starts_with(&sentence), "{terminal}");
 
-    follow_instruction(&fixture, &fetch, &request.head_cid, &sentence)
-        .await
-        .unwrap();
-    for binary in [&fixture.binary, &other] {
-        assert_eq!(recovery_instruction(binary), None);
+        if foreign {
+            crate::update::recover_pending_installation(&fixture.data).unwrap();
+            // Ours is finished. The other Home's update stays, so nothing is
+            // installed beside it, and its instruction is not ours to give.
+            let refused = format!("{:?}", update().await.unwrap_err());
+            assert!(!refused.contains("Run `elastos"), "{refused}");
+        } else {
+            follow_instruction(&fixture, &fetch, &request.head_cid, &sentence)
+                .await
+                .unwrap();
+        }
+        assert_eq!(recovery_instruction(&fixture.binary), None);
+        assert_eq!(fs::read(&journal).ok(), theirs);
+        assert_no_recovery_files(&fixture);
     }
-    assert_no_recovery_files(&fixture);
 }
 
 /// The new Home ended after its release was decided, and no write is saved any
