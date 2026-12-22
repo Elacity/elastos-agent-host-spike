@@ -99,12 +99,22 @@ with Case("SEC-CON-1") as case:
     with case.check("SEC-CON-1") as proven:
         installed = {}
         home = case.home().install(edit=lambda new: add_engine(new, installed))
-        box.plant_manifest(home.data)
+        undo = box.plant_manifest(home.data)
         engine, provider = installed["engine_sha256"], box.sha256(home.data / "bin/model-provider")
         owner = Owner(home)
         try:
             owner.start()
             home.enrol()
+            # The provider's manifest was changed after signing, so the provider does not start.
+            try:
+                owner.open_assistant()
+            except AssertionError as refused:
+                assert "is not offered the local model" in str(refused), refused
+            else:
+                raise AssertionError("Home offers the model although its provider's manifest was changed")
+            home.stop()
+            undo()
+            owner.start()
             owner.open_assistant()
             seen = [box.answer(owner, engine, provider)]
             # The second start also asks the model provider for timings, as the installed journey in CI does.

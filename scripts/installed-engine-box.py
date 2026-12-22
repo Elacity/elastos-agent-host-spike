@@ -983,14 +983,24 @@ def add_engine(data, archive, model, unpinned=False):
 
 def plant_manifest(data):
     """After signing, someone with access to the Home folder changes the model provider's
-    manifest. The Runtime must keep to its own signed copy: with this one no engine could work."""
+    manifest. Home must refuse to start that provider. Returns how to undo the change."""
     planted = json.loads((ROOT / "capsules/model-provider/capsule.json").read_text())
     planted["permissions"]["confinement"] = {"rights": [], "engine_rights": []}
     folder = data / "capsules" / PROVIDER
     folder.mkdir(exist_ok=True)
     folder.chmod(0o755)
-    (folder / "capsule.json").unlink(missing_ok=True)
-    (folder / "capsule.json").write_text(json.dumps(planted))
+    path = folder / "capsule.json"
+    before = path.read_bytes() if path.is_file() else None
+    path.unlink(missing_ok=True)
+    path.write_text(json.dumps(planted))
+
+    def undo():
+        path.unlink()
+        if before is None:
+            folder.rmdir()
+        else:
+            path.write_bytes(before)
+    return undo
 
 
 def stage(arguments, home, data):
@@ -1039,7 +1049,6 @@ def stage(arguments, home, data):
     bundle_cid = records.stage_bundle_helper(built) if built.is_file() else None
     signer["sign_install"](home, data, runtime, lambda _: environment, freeze_installed=True, bundle_cid_bin=bundle_cid)
     version = helper["run"]([str(runtime), "--version"], environment, home).decode().strip().removeprefix("elastos ")
-    plant_manifest(data)
     private_port = 'carrier_bind_addr = "127.0.0.1:0"\n'
     (data / "config.toml").write_text(private_port)
     tail = data.relative_to(home)
