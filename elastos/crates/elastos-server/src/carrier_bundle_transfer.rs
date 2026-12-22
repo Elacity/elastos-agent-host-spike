@@ -548,6 +548,22 @@ async fn idle_io<T>(future: impl std::future::Future<Output = std::io::Result<T>
         .map_err(Into::into)
 }
 
+// Replay only signed notices whose app is still in the bounded publication index.
+pub(super) fn restore(home: &Path) -> Vec<super::CapsuleAnnouncementV1> {
+    use crate::marketplace_capsule_discovery::*;
+    let Ok(store) = PublishedCapsuleStore::load(home) else {
+        return vec![];
+    };
+    let read = |id: String| {
+        let path = home.join(format!("marketplace-published/{id}.notice"));
+        let file = open_local(&path, LocalOpen::Pinned).ok()?;
+        let bytes = read_limited(file, 65536, "announcement").ok()?;
+        let n: CapsuleAnnouncementV1 = serde_json::from_slice(&bytes).ok()?;
+        (n.payload.bundle_cid == id && verify_capsule_announcement(&n).is_ok()).then_some(n)
+    };
+    store.cids.into_iter().filter_map(read).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::write_published_fixture;

@@ -186,7 +186,7 @@ pub(crate) fn validate_store(_: &Store) -> anyhow::Result<()> {
 #[rustfmt::skip]
 pub(crate) fn with_store<T>(_: &Path, _: bool, _: impl FnOnce(&mut Store) -> anyhow::Result<(T, bool)>) -> anyhow::Result<T> { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "provider install custody is unsupported").into()) }
 #[rustfmt::skip]
-fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
+pub(crate) fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
     let authority = surface.authority.as_ref().context("provider authority missing")?;
     let scheme = surface.provider_scheme()?;
     anyhow::ensure!(authority.capabilities.iter().map(|c| c.operations.len()).sum::<usize>() <= MAX_OPERATIONS,
