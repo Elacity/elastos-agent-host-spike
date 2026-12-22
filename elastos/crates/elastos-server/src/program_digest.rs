@@ -128,7 +128,10 @@ fn with_programs<R>(run: impl FnOnce(&Mutex<Kept>) -> R) -> R {
 
 /// The SHA-256 and size of an open program file, for launch checks only.
 pub(crate) fn launch_digest(file: &mut File) -> anyhow::Result<(String, u64)> {
+    #[cfg(not(test))]
     let trusted = keeps_change_times(file);
+    #[cfg(test)]
+    let trusted = tests::trusted(file);
     with_programs(|kept| digest_with(kept, file, SystemTime::now(), trusted))
 }
 
@@ -187,6 +190,17 @@ pub(crate) mod tests {
     thread_local! {
         pub(super) static FULL_READS: Cell<usize> = const { Cell::new(0) };
         static PROGRAMS: Mutex<Kept> = const { Mutex::new(Kept(Vec::new())) };
+        static RELIED_ON: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Take this thread's file system as one that keeps change times. A test
+    /// machine may keep its temporary files on one that is not on the list.
+    pub(crate) fn rely_on_this_file_system() {
+        RELIED_ON.with(|relied| relied.set(true));
+    }
+
+    pub(super) fn trusted(file: &File) -> bool {
+        RELIED_ON.with(Cell::get) || keeps_change_times(file)
     }
 
     pub(super) fn with_programs<R>(run: impl FnOnce(&Mutex<Kept>) -> R) -> R {
@@ -274,6 +288,15 @@ pub(crate) mod tests {
         let opened = std::fs::Permissions::from_mode(0o666);
         std::fs::set_permissions(program.path(), opened).unwrap();
         assert_eq!(program.check(true), (sha(FIRST), true));
+    }
+
+    #[test]
+    fn a_file_system_that_is_not_on_the_list_is_not_relied_on() {
+        #[cfg(target_os = "linux")]
+        let unlisted = "/proc/self/status";
+        #[cfg(not(target_os = "linux"))]
+        let unlisted = "/dev/null";
+        assert!(!keeps_change_times(&File::open(unlisted).unwrap()));
     }
 
     #[test]
