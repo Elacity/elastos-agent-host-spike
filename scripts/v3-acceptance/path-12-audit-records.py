@@ -223,6 +223,16 @@ def reviewed(home):
     assert "Not covered: messages between Homes." in text, "the review does not say what it leaves out"
 
 
+def changed_review(home):
+    """One changed byte anywhere in the signed review is refused."""
+    signed = REVIEW.read_bytes()
+    copy = home.folder / "changed-review.json"
+    for place in range(0, len(signed), max(1, len(signed) // 12)):
+        copy.write_bytes(signed[:place] + bytes([signed[place] ^ 1]) + signed[place + 1:])
+        code, _, _ = home.command("security", "verify-audit", copy, "--repo", ROOT, "--custodian", REVIEWER)
+        assert code != 0, f"the signed review with another byte at {place} is accepted"
+
+
 with Case("SEC-AUD") as case:
     with case.check("SEC-AUD") as proven:
         home = case.home().install()
@@ -260,4 +270,5 @@ with Case("SEC-AUD") as case:
                                "exist yet: the review reports and one person's signature are missing")
         assert REVIEWER, "the signed review is there, but this test does not say whose key signed it: set REVIEWER"
         reviewed(home)
+        changed_review(home)
         proven("a real Home's signed audit record and the signed review verify; every change is refused")

@@ -943,20 +943,34 @@ mod tests {
             fs::write(dir.path().join("SECURITY.md"), text).unwrap();
             check(dir.path(), &record).err().map(|e| e.0)
         };
-        for finding in [
-            "### New name\n**Severity:** Critical\n**Status:** Open",
-            "### Other\n**Severity:** hIgH",
-            "- [HIGH] Another finding",
-            "### Name (Critical)",
-            "### Critical: new issue",
-            "~~~\n## Resolved Findings\n~~~\n### Still open\nSeverity: High",
-            "### Another\nSeverity = HIGH",
-            "### Another\nSeverity: unknown",
-            "- Issue 5: Severity: High",
-            "| New | Critical | Open |",
-            "### Low\nSeverity: Low\n### New\n**Severity**: **High**",
+        let serious = "A Critical or High finding is open";
+        let (unclear, untitled) = (
+            "An open finding has no clear severity",
+            "An open finding has no heading",
+        );
+        for (finding, refusal) in [
+            (
+                "### New name\n**Severity:** Critical\n**Status:** Open",
+                serious,
+            ),
+            ("### Other\n**Severity:** hIgH", serious),
+            ("- [HIGH] Another finding", untitled),
+            ("### Name (Critical)", unclear),
+            ("### Critical: new issue", unclear),
+            (
+                "~~~\n## Resolved Findings\n~~~\n### Still open\nSeverity: High",
+                unclear,
+            ),
+            ("### Another\nSeverity = HIGH", unclear),
+            ("### Another\nSeverity: unknown", unclear),
+            ("- Issue 5: Severity: High", untitled),
+            ("| New | Critical | Open |", "A required fix is still open"),
+            (
+                "### Low\nSeverity: Low\n### New\n**Severity**: **High**",
+                unclear,
+            ),
         ] {
-            assert!(verify(finding).is_some(), "{finding}");
+            assert_eq!(verify(finding), Some(refusal), "{finding}");
         }
         assert_eq!(verify("```md\nSeverity: High\n```"), None);
         assert_eq!(verify("~~~"), Some("Unclosed code block in SECURITY.md"));
@@ -1003,6 +1017,10 @@ mod tests {
 
     #[test]
     fn auditmed_annotated_open_severity() {
+        let (dir, mut record) = setup();
+        let low = json!({"id":"Slow requests","severity":"Low","status":"AcceptedFollowUp",
+            "regression_test":null,"tracking_issue":"#5","security":true,"changed_code":false});
+        record["findings"].as_array_mut().unwrap().push(low);
         for (finding, allowed) in [
             ("### Issue (High, open)", false),
             ("- Issue [**cRiTiCaL**: pending]", false),
@@ -1034,10 +1052,20 @@ mod tests {
             ("Issue: severity: LowRisk", false),
             ("Issue: prioritySeverity: High", true),
         ] {
-            let urgent = finding
-                .lines()
-                .any(|line| is_urgent(&squeezed(line).to_ascii_lowercase()));
-            assert_eq!(urgent, !allowed, "{finding}");
+            // The words stand under an accepted Low entry, so only they can refuse.
+            let words = finding.trim_start_matches("### ");
+            let severity = if words.starts_with("**Severity:**") {
+                ""
+            } else {
+                "**Severity:** Low\n"
+            };
+            let text = format!("## Open Findings\n### Slow requests\n{severity}{words}");
+            fs::write(dir.path().join("SECURITY.md"), text).unwrap();
+            assert_eq!(
+                check(dir.path(), &record).err().map(|e| e.0),
+                (!allowed).then_some("A required fix is still open"),
+                "{finding}"
+            );
         }
     }
 
