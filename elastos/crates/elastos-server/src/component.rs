@@ -159,18 +159,10 @@ pub(crate) async fn read_v2_frame_for_home(
 pub const V2_FRAME_ANSWER_MAX: usize = elastos_compute::providers::bus2_ui::MAX_ANSWER_BYTES;
 
 /// JSON nodes for one principal's resident. No grant id and no image bytes.
-pub async fn v2_frame_answer(
-    provider: &elastos_compute::providers::HostState,
-    principal: &str,
-    app: &str,
+pub fn v2_frame_answer(
+    frame: &elastos_compute::providers::bus2_ui::Frame,
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let frame = provider.read_v2_frame(Some(principal), app).unwrap_or(
-        elastos_compute::providers::bus2_ui::Frame {
-            revision: 0,
-            nodes: Vec::new(),
-        },
-    );
-    let bytes = elastos_compute::providers::bus2_ui::encode_frame(&frame);
+    let bytes = elastos_compute::providers::bus2_ui::encode_frame(frame);
     if bytes.len() > V2_FRAME_ANSWER_MAX {
         return Err("frame answer is over the bound");
     }
@@ -522,15 +514,13 @@ mod tests {
             }],
         );
         let host_state = provider.host_state();
-        let answer = v2_frame_answer(host_state.as_ref(), "owner", handle.id.as_str())
-            .await
-            .unwrap();
+        let frame = host_state.read_v2_frame(Some("owner"), handle.id.as_str());
+        let answer = v2_frame_answer(&frame.unwrap()).unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!(answer["nodes"][0]["disabled"], false);
         host_state.revoke_grant(&handle.id, "write");
-        let answer = v2_frame_answer(host_state.as_ref(), "owner", handle.id.as_str())
-            .await
-            .unwrap();
+        let frame = host_state.read_v2_frame(Some("owner"), handle.id.as_str());
+        let answer = v2_frame_answer(&frame.unwrap()).unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!(answer["nodes"][0]["disabled"], true);
     }

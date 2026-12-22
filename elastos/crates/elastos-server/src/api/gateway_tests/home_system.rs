@@ -14433,6 +14433,23 @@ async fn test_home_browser_state_defaults_preserve_protected_plaintext_and_refus
 }
 
 #[cfg(unix)]
+pub(in crate::api) async fn launch_documents_with_runtime(
+    url: &str,
+) -> (StatusCode, serde_json::Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    write_frame_coords(dir.path(), url, "fixture");
+    home_test_post_json(
+        &app,
+        "/api/apps/home/launch",
+        &granted_home_app_token(dir.path()),
+        "http://localhost:61180",
+        json!({"target":"documents"}),
+    )
+    .await
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_home_launch_starts_system_capsule_and_reports_runtime() {
     let dir = tempfile::tempdir().unwrap();
@@ -20317,6 +20334,7 @@ impl DocumentOpen<'_> {
 async fn document_launch_gateway_to_resident_case(http: bool) {
     use elastos_compute::{providers::ComponentProvider, ComputeProvider};
     use elastos_runtime::signature::{hash_content, sign_capsule};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -20499,10 +20517,28 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             secret: "document-fixture".into(),
             shells: Default::default(),
         });
+    // Hold only the first successful HTTP reply, after the real handler has
+    // registered the resident. Health, attach and refusals stay immediate.
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let replies = accepted.clone();
     let server = Router::new()
+        .route("/api/capsules", post(crate::api::routes::launch_capsule))
+        .layer(axum::middleware::map_response(
+            move |response: axum::response::Response| {
+                let replies = replies.clone();
+                async move {
+                    if http
+                        && response.status().is_success()
+                        && replies.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                    }
+                    response
+                }
+            },
+        ))
         .route("/api/health", get(crate::api::routes::health))
         .merge(attach)
-        .route("/api/capsules", post(crate::api::routes::launch_capsule))
         .layer(Extension(runtime.clone()))
         .layer(Extension(audit))
         .layer(Extension(Some(child_data_dir)));
@@ -20859,6 +20895,8 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             assert_ne!(delivered, requested, "{requested}");
         }
         let id = if http {
+            let before = accepted.load(Ordering::SeqCst);
+            let start = std::time::Instant::now();
             let query = selected.map_or_else(|| json!({}), |uri| json!({"uri":uri}));
             let response = app
                 .clone()
@@ -20884,6 +20922,10 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             .unwrap();
             assert_eq!(status, StatusCode::OK, "{requested} {body}");
             assert_eq!(body["launch_status"], "launched", "{requested} {body}");
+            assert_eq!(accepted.load(Ordering::SeqCst), before + 1);
+            if before == 0 {
+                assert!(start.elapsed() > Duration::from_secs(5));
+            }
             assert_eq!(body["attach_kind"], "component");
             assert_eq!(body["capsule_id"], "documents");
             assert_eq!(body["route"], "");

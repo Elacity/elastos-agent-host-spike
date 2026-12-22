@@ -506,14 +506,14 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
-        "home_launch",
+        "launch_home_app",
         "issue_home_projection_launch_token_with_context",
         1,
         mark("home-own", "target app launch", "Home page", "The Home page mints the target app's projection token"),
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
-        "home_launch",
+        "launch_home_app",
         "require_carried_home_launch_token",
         1,
         mark("home-own", "freshly minted launch token", "Home page", "The Home page checks the launch token it just minted"),

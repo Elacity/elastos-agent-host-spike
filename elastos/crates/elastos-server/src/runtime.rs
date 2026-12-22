@@ -91,27 +91,26 @@ struct Opening {
     ending: bool,
 }
 
-/// A launch's hold on its app. It takes the answer or it leaves. When the last
-/// one leaves an app that nobody was shown, the app ends, ready or not.
+tokio::task_local! {
+    /// The app that the launch running this start is counted for.
+    static HELD: Arc<StdMutex<Option<String>>>;
+}
+
+/// A launch and its hold on the app it started or joined. It takes the answer
+/// or it leaves. When the last one leaves an app that nobody was shown, the
+/// app ends, ready or not.
 pub(crate) struct Launch {
     runtime: Arc<Runtime>,
-    id: String,
-    /// `None` for an app that was compiled before its launch was answered.
-    answer: Option<StartAnswer>,
+    held: Arc<StdMutex<Option<String>>>,
 }
 
 impl Drop for Launch {
     fn drop(&mut self) {
-        let mut openings = self.runtime.openings.lock().expect("openings");
-        let Some(opening) = openings.get_mut(&self.id) else {
+        let held = self.held.lock().expect("held app").take();
+        let Some(id) = held.filter(|id| self.runtime.leave_opening(id)) else {
             return;
         };
-        opening.waiting = opening.waiting.saturating_sub(1);
-        if opening.waiting > 0 || opening.shown || opening.ending {
-            return;
-        }
-        opening.ending = true;
-        let (runtime, id) = (self.runtime.clone(), std::mem::take(&mut self.id));
+        let runtime = self.runtime.clone();
         tokio::spawn(async move {
             let why = "nobody waited for it to open";
             let _ = runtime.stop_capsule_with_reason(&id, why).await;
@@ -120,14 +119,37 @@ impl Drop for Launch {
 }
 
 impl Launch {
+    /// Runs a start or a join for this launch. The app is held from the moment
+    /// it is counted, so a request that goes away at any await leaves it. A
+    /// start is too large to pass by value: it would fill a thread's stack.
+    pub(crate) async fn of<T>(
+        runtime: &Arc<Runtime>,
+        start: std::pin::Pin<Box<impl std::future::Future<Output = T>>>,
+    ) -> (T, Self) {
+        let launch = Self {
+            runtime: runtime.clone(),
+            held: Arc::default(),
+        };
+        let started = HELD.scope(launch.held.clone(), start).await;
+        (started, launch)
+    }
+
     /// Waits until the app is ready to run, and returns the status to tell. An
     /// app in a process of its own compiles there, after its launch let go of
     /// every lock; the worker's own deadline bounds that. A start that failed,
     /// or was stopped before that, is an error with its cause, and its entry
     /// is taken off the list. An agent's end needs its launch lock, so the
     /// caller holds none.
-    pub(crate) async fn opened(mut self) -> std::result::Result<&'static str, String> {
-        let Some(answer) = self.answer.as_mut() else {
+    pub(crate) async fn opened(self) -> std::result::Result<&'static str, String> {
+        let held = self.held.lock().expect("held app").clone();
+        let answer = held.and_then(|id| {
+            // The entry stays while this launch is counted.
+            let openings = self.runtime.openings.lock().expect("openings");
+            let answer = openings.get(&id)?.answer.clone();
+            Some((id, answer))
+        });
+        // An app that was compiled before its launch was answered.
+        let Some((id, mut answer)) = answer else {
             return Ok(CAPSULE_STARTING);
         };
         let answer = match answer.wait_for(Option::is_some).await {
@@ -135,13 +157,11 @@ impl Launch {
             Err(_) => Err("its start was lost".into()),
         };
         // Nothing is awaited between the answer and this mark.
-        if let Some(opening) = (self.runtime.openings.lock().expect("openings")).get_mut(&self.id) {
-            opening.shown = true;
-        }
+        self.runtime.show_opening(&id);
         let Err(cause) = answer else {
             return Ok(CAPSULE_RUNNING);
         };
-        self.runtime.running_capsules.write().await.remove(&self.id);
+        self.runtime.running_capsules.write().await.remove(&id);
         Err(format!("the app did not start: {cause}"))
     }
 }
@@ -5343,7 +5363,10 @@ impl Runtime {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
             if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
-                if let Some(handle) = info.handle.clone() {
+                // Joined before a selector is delivered, so that one press
+                // never reaches two apps.
+                let joined = info.handle.clone().filter(|_| self.join_opening(&info.id));
+                if let Some(handle) = joined {
                     let open_fresh = if let Some((principal, message)) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
                             ElastosError::Compute("missing component provider".into())
@@ -5362,7 +5385,7 @@ impl Runtime {
                     } else {
                         false
                     };
-                    if !open_fresh && self.join_opening(&info.id) {
+                    if !open_fresh {
                         return Ok((handle, Signer::Reused(info.status)));
                     }
                 }
@@ -6528,6 +6551,8 @@ impl Runtime {
                     ending: false,
                 };
                 openings.insert(id.0.clone(), opening);
+                drop(openings);
+                self.hold_opening(&id.0);
             }
             self.watch_activation(
                 id.clone(),
@@ -6920,15 +6945,35 @@ impl Runtime {
         });
     }
 
-    /// The hold of a launch on the app it started, or joined with
-    /// [`Runtime::join_opening`]. Both have counted it already.
-    pub(crate) fn launch(self: &Arc<Self>, id: &str) -> Launch {
-        let openings = self.openings.lock().expect("openings");
-        Launch {
-            runtime: self.clone(),
-            id: id.to_owned(),
-            answer: openings.get(id).map(|opening| opening.answer.clone()),
+    /// Gives a counted app to the launch that runs this start.
+    fn hold_opening(&self, id: &str) {
+        let held = HELD.try_with(|held| held.lock().expect("held app").replace(id.to_owned()));
+        if let Ok(Some(before)) = held {
+            // It joined an app that had to be replaced.
+            self.leave_opening(&before);
         }
+    }
+
+    /// Takes one launch off an app. True when that decides that the app ends.
+    fn leave_opening(&self, id: &str) -> bool {
+        let mut openings = self.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(id) else {
+            return false;
+        };
+        opening.waiting = opening.waiting.saturating_sub(1);
+        let ends = opening.waiting == 0 && !opening.shown && !opening.ending;
+        opening.ending |= ends;
+        ends
+    }
+
+    /// Marks an app as shown to a person. False when it is ending.
+    pub(crate) fn show_opening(&self, id: &str) -> bool {
+        let mut openings = self.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(id) else {
+            return true;
+        };
+        opening.shown |= !opening.ending;
+        !opening.ending
     }
 
     pub(crate) fn opening_is_ending(&self, id: &str) -> bool {
@@ -6948,6 +6993,8 @@ impl Runtime {
             return false;
         }
         opening.waiting += 1;
+        drop(openings);
+        self.hold_opening(id);
         true
     }
 
@@ -13599,6 +13646,50 @@ pub(crate) mod tests {
             .stop_capsule_by_id(healthy.id.as_str())
             .await
             .unwrap();
+    }
+
+    /// Document A is open. The person asks for B and goes away while B waits
+    /// for its turn. A stays as it is, and B is never registered.
+    #[tokio::test]
+    async fn a_cancelled_document_does_not_close_the_open_one() {
+        let principal = "person:local:resident";
+        let (runtime, component, first, _temp) =
+            start_v2_home(v2_home_bytes("stay"), "documents", false).await;
+        wait_v2_status(&runtime, first.id.as_str(), true).await;
+        let runtime = Arc::new(runtime);
+        let mut second = component
+            .load_admitted(v2_home_bytes("stay"), first.manifest.clone())
+            .await
+            .unwrap();
+        component
+            .set_launch_document(&second.id, "localhost://documents/next.md".into())
+            .await
+            .unwrap();
+        let turn = runtime.documents_resident_turn(&second, Some(principal));
+        let turn = turn.expect("Documents has a turn").lock_owned().await;
+        let second_id = second.id.0.clone();
+        let start = runtime.start_loaded(
+            component,
+            &mut second,
+            Vec::new(),
+            Some(principal.to_string()),
+            None,
+            LaunchMode::Detached,
+        );
+        let mut request = Box::pin(Launch::of(&runtime, Box::pin(start)));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(request.as_mut(), cx).is_pending())
+        });
+        assert!(waits.await, "B waits for the turn");
+        drop(request);
+        drop(turn);
+        let turn = runtime.documents_resident_turn(&first, Some(principal));
+        drop(turn.unwrap().lock_owned().await);
+        assert!(runtime.get_capsule(&second_id).await.is_none());
+        let open = runtime.get_capsule(first.id.as_str()).await.unwrap();
+        assert_eq!(open.status, CAPSULE_RUNNING);
+        assert!(!runtime.activation_is_stopping(first.id.as_str()));
+        runtime.stop_capsule_by_id(first.id.as_str()).await.unwrap();
     }
 
     /// A file open that is replacing resident A holds the Documents turn.

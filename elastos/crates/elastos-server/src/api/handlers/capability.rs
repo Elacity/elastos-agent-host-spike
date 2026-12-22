@@ -2779,13 +2779,9 @@ mod tests {
         );
         assert!(open.pull(1).is_none());
         assert!(matches!(open.trailer(), Some(Err(_))));
-        let answer = crate::component::v2_frame_answer(
-            guests.host_state().as_ref(),
-            "owner",
-            handle.id.as_str(),
-        )
-        .await
-        .unwrap();
+        let host = guests.host_state();
+        let frame = host.read_v2_frame(Some("owner"), handle.id.as_str());
+        let answer = crate::component::v2_frame_answer(&frame.unwrap()).unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!(answer["nodes"][0]["empty"], true);
         assert!(guests
