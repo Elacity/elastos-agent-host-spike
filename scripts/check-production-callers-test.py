@@ -273,6 +273,21 @@ class CallersTest(unittest.TestCase):
             gone = f"unreachable-fn {island} imagined"
             self.allow(left, gone)
             self.assertIn(f"`{gone}` {new}", self.check("--base", "HEAD")[1])
+        with self.subTest("a function that the file did not have on the base"):
+            added = f"unreachable-fn {island} added"
+            self.write(island, "pub fn feature() {}\npub fn guest_only() {}\npub fn added() {}\n")
+            self.allow(left, added)
+            code, out = self.check("--base", "HEAD")
+            self.assertEqual(code, 1)
+            self.assertIn(f"`{added}` {new}", out)
+            self.assertNotIn(f"`{left}` {new}", out)
+            self.write(island, "pub fn feature() {}\npub fn guest_only() {}\n")
+        for malformed in ("unreachable-fn", f"unreachable-fn {island}", ""):
+            with self.subTest("a malformed line", line=malformed):
+                self.allow(left, malformed)
+                code, out = self.check("--base", "HEAD")
+                self.assertEqual(code, 1)
+                self.assertIn(f"`{malformed}` {new}", out)
         with self.subTest("another rule for the same file"):
             quiet = f"allow-dead-code {island} guest_only"
             self.write(island, "pub fn feature() {}\n#[allow(dead_code)]\npub fn guest_only() {}\n")
