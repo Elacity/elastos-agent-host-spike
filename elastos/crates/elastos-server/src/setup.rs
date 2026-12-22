@@ -6686,7 +6686,8 @@ impl std::fmt::Display for InputsChanged {
         write!(
             formatter,
             "the inputs of {} changed during the check",
-            self.0
+            // On a developer's source Home this name comes from the address.
+            self.0.escape_debug()
         )
     }
 }
