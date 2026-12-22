@@ -203,14 +203,35 @@ def logged(path):
             raise
 
 
-def wait_page(child, seconds=180):
+def page_owners():
+    rows = subprocess.run(["lsof", "-nP", f"-iTCP:{PORT}", "-sTCP:LISTEN", "-Fp"], capture_output=True, text=True).stdout
+    return {int(pid) for pid in re.findall(r"^p(\d+)$", rows, re.M)}
+
+
+def page_closed(home):
+    """No program of this install serves a page any more. A stranger's page is a clash, not our fault."""
+    commands = {pid: command for pid, _, command in tree()}
+    ours = {pid for pid in page_owners() if belongs(pid, commands.get(pid, ""), home)}
+    assert not ours, f"the page is still open: {ours}"
+    assert not listening(), f"port {PORT} belongs to another program: {page_owners()}"
+
+
+def page_belongs_to(pid):
+    """A virtual machine on this computer can hand its own Home's port to it. Never read a stranger's page."""
+    assert page_owners() == {pid}, f"port {PORT} also belongs to another program: {page_owners()}, not only {pid}"
+
+
+def wait_page(child, binary, seconds=180):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         assert child.poll() is None, f"Home exited with {child.returncode} before it answered"
         try:
             with urllib.request.urlopen(URL, timeout=120) as page:
                 assert page.status == 200
-                return page.read()
+                body = page.read()
+            strangers = page_owners() - set(home_children(binary))
+            assert not strangers, f"port {PORT} also belongs to another program: {strangers}"
+            return body
         except urllib.error.HTTPError as error:
             raise AssertionError(f"Home answered {error.code}: {error.read(500)!r}") from None
         except OSError:
@@ -319,7 +340,7 @@ def refuses(witness, binary, data, home, expected, may_read=True, host="0", seco
         log.seek(0)
         output = log.read().decode(errors="replace")
     assert status == 1 and (output == expected + "\n" if exact else expected in output), (status, output)
-    assert not listening(), "a refused start left the page open"
+    page_closed(home)
     assert "Home: http" not in output
     after = key.lstat() if os.path.lexists(key) else None
     assert (before and (before.st_ino, before.st_size, before.st_mtime_ns)) == \
@@ -336,6 +357,7 @@ def ask_pages(witness, data, pid, managed):
     """Ask as Home's own page does. Every page has one expected answer."""
     answers, reached = {}, set()
     for method, path, ordinary, separate in PAGES:
+        page_belongs_to(pid)
         before = collections.Counter(witness.opens()[pid])
         request = urllib.request.Request(
             f"http://localhost:{PORT}{path}", method=method,
@@ -347,13 +369,16 @@ def ask_pages(witness, data, pid, managed):
                 status, body = reply.status, reply.read(4000)
         except urllib.error.HTTPError as error:
             status, body = error.code, error.read(4000)
-        assert status == (separate if managed else ordinary), (path, status, body)
+        if status != (separate if managed else ordinary):
+            page_belongs_to(pid)
+            raise AssertionError((path, status, body))
         assert not managed or ordinary == separate or body == REFUSED, (path, body)
         answers[path] = body
         if any(p.endswith("/device.key") for p in keys(collections.Counter(witness.opens()[pid]) - before, data)):
             reached.add(path)
     assert answers["/healthz"] == b"OK" and b"<html" in answers["/home/"].lower(), answers
     assert json.loads(answers["/api/auth/passkey/status"])["registered"] is False, answers
+    page_belongs_to(pid)
     assert reached == (set() if managed else NEEDS_KEY), reached
 
 
@@ -361,13 +386,11 @@ def managed_start(witness, binary, data, home):
     args, env = witness.start([str(binary), "home", "--browser", "--no-open"], environment(home))
     with logged(home / "managed.log") as log, process(
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
-        page = wait_page(child)
+        page = wait_page(child, binary)
         assert b"<html" in page.lower()
         pair = home_children(binary)
         (runtime_pid, home_pid), = [(parent, pid) for pid, parent in pair.items() if parent in pair]
-        owner = subprocess.run(["lsof", "-nP", "-a", "-p", str(home_pid), f"-iTCP:{PORT}", "-sTCP:LISTEN", "-t"],
-                               capture_output=True, text=True).stdout.split()
-        assert owner == [str(home_pid)], f"the page belongs to {owner}, not Home {home_pid}"
+        page_belongs_to(home_pid)
         helper_runs("object-provider", data, home_pid)
         helper_runs("localhost-provider", data, runtime_pid)
         known = {fixture["sha"](p) for p in (data / "bin").iterdir()}
@@ -404,7 +427,8 @@ def gives_up_on_a_kept_lock(witness, binary, data, home):
             output = (home / "kept-lock.log").read_text(errors="replace")
             assert status == 1 and "could not finish checking local files in time" in output, status
             # The lock is still taken here, so only the end of Runtime frees the install.
-            assert not listening() and not home_children(binary)
+            assert not home_children(binary)
+            page_closed(home)
             nothing_left(home)
     print(f"a lock kept by another program: Runtime stopped after {took:.0f} seconds")
 
@@ -442,7 +466,7 @@ with tempfile.TemporaryDirectory(dir=root) as work:
     args, env = witness.start(start, dict(environment(home), ELASTOS_UPDATE_CONTROLLER_HOST="1"))
     with logged(home / "unmanaged.log") as log, process(
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
-        wait_page(child)
+        wait_page(child, binary)
         (only, _), = home_children(binary).items()
         ask_pages(witness, data, only, managed=False)
         assert any(p.endswith("/identity/device.key") for p in witness.opens()[only])
@@ -472,20 +496,20 @@ with tempfile.TemporaryDirectory(dir=root) as work:
         os.kill(runtime_pid, signal.SIGTERM)
         gone([runtime_pid, home_pid])
         nothing_left(home)
-    assert not listening()
+    page_closed(home)
     # Home cannot outlive the process that holds its keys.
     with managed(witness, binary, data, home) as (runtime_pid, home_pid):
         os.kill(runtime_pid, signal.SIGKILL)
         gone([home_pid])
         nothing_left(home)
-    assert not listening()
+    page_closed(home)
 
     # The other direction: without Home, Runtime has nothing left to serve.
     with managed(witness, binary, data, home) as (runtime_pid, home_pid):
         os.kill(home_pid, signal.SIGKILL)
         gone([runtime_pid, home_pid])
         nothing_left(home)
-    assert not listening()
+    page_closed(home)
 
     gives_up_on_a_kept_lock(witness, binary, data, home)
     with managed(witness, binary, data, home) as (runtime_pid, home_pid):
