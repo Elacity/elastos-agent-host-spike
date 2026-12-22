@@ -152,6 +152,7 @@ fn signed_closure_with_paths(
                 "platforms": { (detect_platform()): {
                     "release_path": "archive-tool-bin.tar.gz",
                     "extract_path": "pkg/ipfs",
+                    "install_path": "bin/archive-tool",
                     "checksum": checksum.clone(),
                     "size": archive.len(),
                     "cid": cid.clone()
@@ -7751,6 +7752,71 @@ pub(crate) fn plant_release_tree(
         archive,
     )
     .unwrap();
+}
+
+/// A program a provider starts is held to the file its signed archive names.
+/// Nothing beside the program speaks for it, in this Home or in another folder.
+#[tokio::test]
+async fn a_host_tool_takes_its_fingerprint_from_the_signed_archive() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let archive = pack_manifest(
+        &archive_tool_manifest(),
+        &[("ipfs", b"signed program"), ("notes", b"signed notes")],
+    );
+    let (home, admission, served) = signed_closure_with_paths(
+        &[],
+        &[],
+        &[],
+        Some([71; 32]),
+        &[],
+        &[],
+        ClosureExtras {
+            archive_tool: Some(&archive),
+            ..ClosureExtras::default()
+        },
+    );
+    let components: ComponentsManifest =
+        serde_json::from_slice(&fs::read(home.data.join("components.json")).unwrap()).unwrap();
+    transport::FILES
+        .scope(
+            served,
+            ensure_component_capsule_metadata(
+                &home.data,
+                "archive-tool",
+                &components.external["archive-tool"],
+                &detect_platform(),
+                &admission,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    let install = |root: &Path, bytes: &[u8]| {
+        let path = root.join("bin/archive-tool");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let check = |path: &Path| {
+        super::checked_host_tool(&home.data, "archive-tool", path)
+            .with_home_data_dir(&home.data)
+            .verify_at_spawn()
+    };
+    let installed = install(&home.data, b"signed program");
+    check(&installed).unwrap();
+    // Another file of the same archive is not the program.
+    for bytes in [&b"signed notes"[..], b"other program"] {
+        assert!(check(&install(&home.data, bytes)).is_err());
+    }
+    // A folder elsewhere with receipts that agree with its own program.
+    let other = tempfile::tempdir().unwrap();
+    let folder = other.path().join("capsules/archive-tool");
+    copy_dir_recursive(&home.data.join("capsules/archive-tool"), &folder).unwrap();
+    let digest = format!("{:x}\n", sha2::Sha256::digest(b"other program"));
+    fs::write(folder.join(".elastos-executable-sha256"), digest).unwrap();
+    assert!(check(&install(other.path(), b"other program")).is_err());
+    check(&install(other.path(), b"signed program")).unwrap();
 }
 
 /// An explicit CID below the first dependency level is refused before that

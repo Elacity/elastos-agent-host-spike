@@ -5871,7 +5871,11 @@ impl Runtime {
         let release = crate::setup::installed_launch_release_pins(data_dir)
             .map_err(bundle_admission::stage_release_refusal)?;
         #[cfg(not(unix))]
-        let release: Option<Arc<ReleasePins>> = None;
+        let release: Option<Arc<ReleasePins>> = {
+            // This host cannot check a release, so a Home that has one refuses.
+            bundle_admission::non_unix_installed_release_blocks_stage(data_dir)?;
+            None
+        };
         // One start spends one budget over its whole closure. Every listed
         // entry, a file or a folder, and the file bytes come off what the
         // next bundle may take.

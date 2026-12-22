@@ -6,6 +6,17 @@
 //! by an unknown one, or a dependency is removed, and the same command must
 //! refuse, name the reason and start or store nothing.
 //!
+//! This is the quick test. It does not show:
+//!
+//! - a person installing an app through Home and opening it from the launcher,
+//!   the owner's approval with a passkey, or a Bus v2 app. The fixtures are Bus
+//!   v1 programs, because `run --bundle` ends with its program. Path 2 of the
+//!   v3 table (`scripts/v3-acceptance`) covers those on the release build.
+//! - Home's own decision to start the second Runtime process. The test starts
+//!   that process itself, with the environment Home gives it.
+//! - setup and its downloads: the media test lays out what setup writes.
+//! - updates, agents, the supervisor VM, Browser or sharing.
+//!
 //! `cargo test` builds `elastos` with this package's test-only features on. To
 //! test the program as it ships, build it alone and name it from the repo root:
 //!
@@ -203,6 +214,19 @@ impl Home {
         format!("#!/bin/sh\necho \"{label} $*\" >> '{}'\n", report.display()).into_bytes()
     }
 
+    /// A stand-in kubo: it records every call, answers `init` with a
+    /// configuration, and keeps running as the daemon.
+    fn recording_kubo(&self, label: &str) -> Vec<u8> {
+        let mut program = self.recording_program(label);
+        program.extend_from_slice(
+            b"case \"$1\" in\n\
+              init) mkdir -p \"$IPFS_PATH\" && echo '{}' > \"$IPFS_PATH/config\" ;;\n\
+              daemon) exec sleep 60 ;;\n\
+              esac\n",
+        );
+        program
+    }
+
     /// Install one capsule folder as setup does, and return its signed row.
     fn install(&mut self, name: &'static str, files: &Files, executable: Option<&str>) -> Value {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -263,22 +287,32 @@ impl Home {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let source = ["capsules", "elastos/capsules"]
             .map(|folder| repo.join(folder).join(name).join("capsule.json"));
-        let manifest = source.iter().find_map(|path| fs::read(path).ok()).unwrap();
-        let metadata = self.install(name, &Files::from([("capsule.json", manifest)]), None);
+        // media-provider ships as a program alone.
+        let manifest = source.iter().find_map(|path| fs::read(path).ok());
+        assert!(manifest.is_some() || name == "media-provider");
+        let metadata = manifest
+            .map(|manifest| self.install(name, &Files::from([("capsule.json", manifest)]), None));
         let program = provider_program(name);
         write(&self.data.join("bin").join(name), &program, 0o755);
-        json!({
+        let mut runtime = json!({"role": "provider", "substrate": "native",
+            "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider",
+            "provides": provides});
+        if name == "media-provider" {
+            runtime["runtime_only"] = json!(true);
+        }
+        let mut row = json!({
             "install_path": format!("bin/{name}"),
-            "provider_runtime": {"role": "provider", "substrate": "native",
-                "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider",
-                "provides": provides},
+            "provider_runtime": runtime,
             "platforms": {(platform): {
                 "release_path": name, "install_path": format!("bin/{name}"),
                 "checksum": format!("sha256:{}", hex_sha(&program)),
                 "size": program.len(), "cid": raw_cid(&program)}},
-            "capsule_metadata": {"install_path": format!("capsules/{name}"),
-                "platforms": {"*": metadata}},
-        })
+        });
+        if let Some(metadata) = metadata {
+            row["capsule_metadata"] = json!({"install_path": format!("capsules/{name}"),
+                "platforms": {"*": metadata}});
+        }
+        row
     }
 
     fn install_release(&mut self, providers: &[(&'static str, &str)]) {
@@ -298,9 +332,9 @@ impl Home {
 
         // kubo has the shape of the shipped row: one program out of a signed
         // archive, whose whole tree is also the capsule folder `kubo`.
-        // It records that it ran. The test needs no real kubo: what matters is
-        // which file the shipped provider executes.
-        let kubo = self.recording_program("signed kubo");
+        // The test needs no real kubo: what matters is which file the shipped
+        // provider executes, up to and including the daemon.
+        let kubo = self.recording_kubo("signed kubo");
         let kubo = kubo.as_slice();
         let metadata = self.install("kubo", &content("kubo", "ipfs", kubo, &[]), Some("ipfs"));
         write(&self.data.join("bin/kubo"), kubo, 0o755);
@@ -315,21 +349,8 @@ impl Home {
         );
 
         // The provider this source builds. It looks for kubo and starts it.
-        let provider = provider_program("ipfs-provider");
-        write(&self.data.join("bin/ipfs-provider"), &provider, 0o755);
-        external.insert(
-            "ipfs-provider".into(),
-            json!({
-                "provider_runtime": {"role": "provider", "substrate": "native",
-                    "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider",
-                    "provides": "elastos://ipfs/*"},
-                "platforms": {(&platform): {
-                    "release_path": "ipfs-provider", "install_path": "bin/ipfs-provider",
-                    "checksum": format!("sha256:{}", hex_sha(&provider)),
-                    "size": provider.len(), "cid": raw_cid(&provider),
-                }}
-            }),
-        );
+        let row = self.install_provider("ipfs-provider", "elastos://ipfs/*", &platform);
+        external.insert("ipfs-provider".into(), row);
         for (name, provides) in providers {
             let row = self.install_provider(name, provides, &platform);
             external.insert((*name).into(), row);
@@ -477,8 +498,9 @@ impl Home {
             .join(format!("{}.sig.json", self.cids[name]))
     }
 
-    fn spawn(&self, args: &[String]) -> Run {
-        let mut child = Command::new(&self.program)
+    fn command(&self, args: &[String]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
             .args(args)
             .env_clear()
             .env("HOME", self.root())
@@ -489,9 +511,15 @@ impl Home {
             .env("ELASTOS_IPFS_KUBO_PATH", self.root().join("planted-kubo"))
             .current_dir(self.root())
             .stdin(Stdio::null())
+            .process_group(0);
+        command
+    }
+
+    fn spawn(&self, args: &[String]) -> Run {
+        let mut child = self
+            .command(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -814,12 +842,119 @@ fn an_approved_publishers_app_is_held_to_the_same_checks() {
         "stage, a trusted key outside the release",
         &["bundle_not_release_row"],
     );
+    // An approval covers apps. A provider stays with the release.
+    let provider = home.root().join("offered-provider");
+    let manifest = fs::read(home.data.join("capsules/ipfs-provider/capsule.json")).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    manifest["name"] = json!("guest-provider");
+    let entrypoint = manifest["entrypoint"].as_str().unwrap().to_owned();
+    write(
+        &provider.join("capsule.json"),
+        manifest.to_string().as_bytes(),
+        0o600,
+    );
+    write(&provider.join(entrypoint), b"guest provider", 0o700);
+    let cid = elastos_server::stage_cmd::bundle_cid(&provider).unwrap();
+    refused(
+        stage(&(provider, cid), &maker),
+        "stage, a provider outside the release",
+        &["bundle_not_release_row"],
+    );
     write(&config, before.as_bytes(), 0o600);
     refused(
         run(),
         "run, approval withdrawn",
         &["bundle_signature_not_accepted"],
     );
+}
+
+/// The launch request a client sends to a running Home.
+#[test]
+fn an_http_launch_is_held_to_the_same_checks() {
+    let home = Home::with_providers(&CHILD_PROVIDERS[..1]);
+    let folder = home.data.join("capsules/member");
+    // A Home starts a release app it holds as installed.
+    let signature = home.root().join("member.sig.json");
+    let signed = home.signature(&home.cids["member"], &home.publisher);
+    write(&signature, &signed, 0o600);
+    let (ok, text) = home
+        .spawn(&args([
+            "stage-bundle",
+            folder.to_str().unwrap(),
+            "--signature",
+            signature.to_str().unwrap(),
+        ]))
+        .finish(|| false);
+    assert!(ok, "the signed member did not stage:\n{text}");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut serve = home.spawn(&args(["serve", "--addr", &format!("127.0.0.1:{port}")]));
+    let coords = home.data.join("runtime-coords.json");
+    let client = tokio::runtime::Runtime::new().unwrap();
+    let launch = || {
+        client.block_on(async {
+            use elastos_server::runtime_control::{attach_to_runtime, read_runtime_coords};
+            let coords = read_runtime_coords(&coords).await.unwrap();
+            let token = attach_to_runtime(&coords).await.unwrap().shell_token;
+            let answer = elastos_server::tls_provider::reqwest_client()
+                .post(format!("{}/api/capsules", coords.api_url))
+                .bearer_auth(token)
+                .json(&json!({"path": folder}))
+                .send()
+                .await
+                .unwrap();
+            let ok = answer.status().is_success();
+            (ok, answer.text().await.unwrap())
+        })
+    };
+    let ready = || {
+        client.block_on(async {
+            use elastos_server::runtime_control::{attach_to_runtime, read_runtime_coords};
+            match read_runtime_coords(&coords).await {
+                Some(coords) => attach_to_runtime(&coords).await.is_ok(),
+                None => false,
+            }
+        })
+    };
+    let deadline = Instant::now() + LIMIT;
+    while !ready() {
+        assert!(
+            serve.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "Home did not open"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let (ok, text) = launch();
+    assert!(ok && text.contains("member"), "it did not launch: {text}");
+    with_change(&folder.join("app.component.wasm"), flip, || {
+        refused(launch(), "launch, changed byte", &["bundle_cid_mismatch"]);
+    });
+    let cid = home.cids["member"].clone();
+    with_change(
+        &home.slot_signature("member"),
+        |path| write(path, &home.signature(&cid, &home.stranger), 0o600),
+        || {
+            refused(
+                launch(),
+                "launch, unknown publisher",
+                &["bundle_signature_not_accepted"],
+            );
+        },
+    );
+    with_change(&home.data.join("capsules/dep"), remove, || {
+        refused(
+            launch(),
+            "launch, missing dependency",
+            &["(requirement dep)"],
+        );
+    });
+    let (ok, text) = launch();
+    assert!(ok, "it did not recover: {text}");
+    serve.stop();
 }
 
 /// A page served from its installed folder: the control is its own bytes over
@@ -898,20 +1033,32 @@ fn a_page_is_refused_before_it_is_served() {
 #[test]
 fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
     let home = Home::new();
-    let planted = home.recording_program("planted kubo");
+    let planted = home.recording_kubo("planted kubo");
     write(&home.root().join("planted-kubo"), &planted, 0o755);
     let report = home.report();
     let kubo_ran = || fs::read_to_string(&report).unwrap_or_default();
     let run = || {
         let _ = fs::remove_file(&report);
         home.spawn(&args(["run", "ipfs-provider"]))
-            .finish(|| !kubo_ran().is_empty())
+            .finish(|| kubo_ran().contains("kubo daemon"))
     };
     let (ok, text) = run();
     assert!(ok, "the signed provider did not start its kubo:\n{text}");
     let ran = kubo_ran();
+    let _ = fs::remove_file(&report);
+    let copy = home.root().join("elsewhere/bin/ipfs-provider");
+    write(&copy, &provider_program("ipfs-provider"), 0o755);
+    refused(
+        home.spawn(&args(["run", copy.to_str().unwrap()]))
+            .finish(|| !kubo_ran().is_empty()),
+        "run <provider path> outside this Home",
+        &["provider path"],
+    );
+    assert_eq!(kubo_ran(), "", "a provider outside this Home ran");
     assert!(
-        ran.starts_with("signed kubo init") && !ran.contains("planted"),
+        ran.starts_with("signed kubo init")
+            && ran.contains("signed kubo daemon")
+            && !ran.contains("planted"),
         "the provider ran another kubo: {ran}\n{text}"
     );
 
@@ -970,6 +1117,96 @@ fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
     }
     let (ok, text) = run();
     assert!(ok, "the restored provider did not start:\n{text}");
+}
+
+/// `media-provider` starts the two media tools setup imported. Setup writes down
+/// what they hash to; a changed tool or a missing record refuses the provider.
+#[test]
+fn a_media_provider_starts_only_with_the_tools_setup_imported() {
+    let home = Home::with_providers(&[CHILD_PROVIDERS[0], ("media-provider", "media")]);
+    let config = home.data.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    write(
+        &config,
+        format!("protected_content = true\n{text}").as_bytes(),
+        0o600,
+    );
+    // What `elastos setup` leaves behind. Setup itself asks the release source
+    // first, which this Home has not.
+    let root = home.data.join("protected-content/media-provider");
+    let mut record = json!({"schema": "elastos.protected-content.media-tool-pins/v1"});
+    for tool in ["ffmpeg", "ffprobe"] {
+        let program = home.recording_program(tool);
+        write(&root.join("tools").join(tool), &program, 0o500);
+        record[tool] = json!(hex_sha(&program));
+    }
+    fs::create_dir_all(root.join("staging")).unwrap();
+    for folder in ["..", ".", "tools", "staging"] {
+        fs::set_permissions(root.join(folder), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let record = record.to_string();
+    write(&root.join("tools.sha256.json"), record.as_bytes(), 0o600);
+    let imported = json!({
+        "schema": "elastos.protected-content.media-provider-config/v1",
+        "ffmpeg_path": root.join("tools/ffmpeg"), "ffprobe_path": root.join("tools/ffprobe"),
+        "staging_root": root.join("staging"), "output_profile": "browser_fmp4_h264_v1",
+        "timeout_ms": 1000, "max_stdio_bytes": 1024, "max_input_bytes": 1024,
+        "max_output_part_bytes": 1024, "max_duration_secs": 1, "max_source_width": 1,
+        "max_source_height": 1, "max_source_fps": 1, "max_segment_count": 1,
+        "max_total_output_bytes": 1024,
+    });
+    write(
+        &root.join("config.json"),
+        imported.to_string().as_bytes(),
+        0o600,
+    );
+    let started = "media-provider capsule from verified install";
+    let start = || {
+        let log = home.root().join("media.log");
+        let output = fs::File::create(&log).unwrap();
+        let mut process = Run {
+            child: home
+                .command(&args(["serve", "--addr", "127.0.0.1:0"]))
+                .stdout(output.try_clone().unwrap())
+                .stderr(output)
+                .spawn()
+                .unwrap(),
+            stopped: false,
+            stdout: None,
+            stderr: None,
+        };
+        let read = || fs::read_to_string(&log).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while !read().contains(started) && !read().contains("Skipping media-provider") {
+            assert!(
+                process.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "Home decided nothing about media-provider:\n{}",
+                read()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        process.stop();
+        read()
+    };
+
+    let text = start();
+    assert!(text.contains(started), "it did not start:\n{text}");
+    for (path, change) in [
+        (root.join("tools/ffmpeg"), flip as fn(&Path)),
+        (root.join("tools/ffprobe"), flip),
+        (root.join("tools.sha256.json"), remove),
+    ] {
+        with_change(&path, change, || {
+            let text = start();
+            assert!(
+                !text.contains(started) && text.contains("Skipping media-provider"),
+                "it started with a changed {}:\n{text}",
+                path.display()
+            );
+        });
+    }
+    let text = start();
+    assert!(text.contains(started), "it did not recover:\n{text}");
 }
 
 /// The Runtime that runs apps is a child of Home with its own data folder. It

@@ -1470,14 +1470,21 @@ pub(crate) fn checked_host_tool(
             path,
             Some((&release, &manifest, &source.publisher_dids)),
         )?;
-        // The archive's executable receipt lies in the folder admitted above.
-        verify_installed_component_with_entry(name, path, &entry)?;
-        let checksum = if entry.platform_info.extract_path.is_none() {
-            entry.checksum
-        } else {
-            let folder = entry.install_root.join("capsules").join(name);
-            let receipt = fs::read_to_string(folder.join(CACHED_EXECUTABLE_SHA_FILE))?;
-            format!("sha256:{}", receipt.trim())
+        // The fingerprint comes from the release or from its signed archive.
+        // No receipt beside the program is read, wherever the program lies.
+        let checksum = match entry.platform_info.extract_path.as_deref() {
+            None => entry.checksum,
+            Some(member) => {
+                let pins = launch_pins_from_release(&release, &manifest, &source.publisher_dids)?;
+                let store = crate::runtime_control::managed_native_capsule_owner(data_dir, name)
+                    .filter(|_| !data_dir.join("capsules").join(name).exists())
+                    .unwrap_or(data_dir);
+                let digest = futures_lite::future::block_on(
+                    crate::release_closure::Session::new(store, None)
+                        .member_sha256(&pins.resolve(name, true)?, Path::new(member)),
+                )?;
+                format!("sha256:{digest}")
+            }
         };
         CheckedExecutable::pinned(path, &checksum).map_err(anyhow::Error::msg)
     };

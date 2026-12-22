@@ -2286,9 +2286,12 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let launch = "installed_launch_release_pins(data_dir)";
     assert_eq!(closure.matches(launch).count(), 1);
     assert!(closure.find(launch) < closure.find(reading));
-    assert!(
-        !closure.contains("non_unix_installed_release_blocks"),
-        "a by-CID start adds no non-Unix release refusal"
+    assert_eq!(
+        closure
+            .matches("bundle_admission::non_unix_installed_release_blocks_stage(data_dir)?")
+            .count(),
+        1,
+        "a host that cannot check a release refuses a Home that has one"
     );
     assert!(closure.contains("let view = (&*trust, &revocations);"));
     assert!(closure.contains("let ctx = (view, release.as_deref());"));

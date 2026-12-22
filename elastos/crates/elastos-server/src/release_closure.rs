@@ -437,6 +437,43 @@ impl<'a> Session<'a> {
         Ok(bytes)
     }
 
+    /// What one file of a signed archive hashes to, from one read of the
+    /// archive that matched its signed checksum. `member` names it in full.
+    #[cfg(unix)]
+    pub(crate) async fn member_sha256(
+        &self,
+        row: &AdmittedRow,
+        member: &Path,
+    ) -> anyhow::Result<String> {
+        use sha2::Digest as _;
+        use std::io::Read as _;
+        const MAX_MEMBER_BYTES: u64 = 512 << 20;
+        let bytes = self.read_archive(row).await?;
+        let mut found = None;
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let path = entry.path()?.into_owned();
+            if path.strip_prefix(".").unwrap_or(&path) != member {
+                continue;
+            }
+            anyhow::ensure!(
+                entry.header().entry_type().is_file() && found.is_none(),
+                "signed archive names {} twice or not as a file",
+                member.display()
+            );
+            let mut hasher = sha2::Sha256::new();
+            let read = std::io::copy(&mut entry.take(MAX_MEMBER_BYTES + 1), &mut hasher)?;
+            anyhow::ensure!(
+                read <= MAX_MEMBER_BYTES,
+                "{} is too large",
+                member.display()
+            );
+            found = Some(hex::encode(hasher.finalize()));
+        }
+        found.ok_or_else(|| anyhow::anyhow!("signed archive lacks {}", member.display()))
+    }
+
     pub(crate) fn publish(
         self,
         pins: Option<&crate::capsule_record::ReleasePins>,

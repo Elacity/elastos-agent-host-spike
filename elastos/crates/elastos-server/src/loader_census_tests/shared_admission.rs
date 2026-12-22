@@ -420,10 +420,9 @@ fn provider_program_starts() -> Vec<(&'static str, &'static str, usize, &'static
     let companion = "pinned by PROVIDER_HOST_TOOLS at the provider's start";
     let system = "operating-system tool; process query or stop";
     let browser = "admit_browser_host_programs before the adapter and each launch";
-    // OPEN: the import is checked against the signed archive at setup. The
-    // release signs no digest for the two extracted files, so their start
-    // checks only that they are private regular files.
-    let open = "OPEN: checked when setup imports them, not at each start";
+    // The release signs the archive, not the two files in it. Setup writes
+    // down what they hash to when it imports them from that archive.
+    let imported = "pinned by imported_media_tool at the provider's start";
     vec![
         (
             "browser-engine-adapter/src/supervisor.rs",
@@ -465,8 +464,18 @@ fn provider_program_starts() -> Vec<(&'static str, &'static str, usize, &'static
             1,
             companion,
         ),
-        ("media-provider/src/lib.rs", "run_ffprobe_observed", 1, open),
-        ("media-provider/src/lib.rs", "run_ffmpeg_observed", 1, open),
+        (
+            "media-provider/src/lib.rs",
+            "run_ffprobe_observed",
+            1,
+            imported,
+        ),
+        (
+            "media-provider/src/lib.rs",
+            "run_ffmpeg_observed",
+            1,
+            imported,
+        ),
         ("tunnel-provider/src/main.rs", "start", 1, companion),
     ]
 }
@@ -518,11 +527,18 @@ fn provider_programs_start_only_listed_programs() {
         found, listed,
         "a provider program starts something this list does not name"
     );
-    let open = provider_program_starts()
+    // No start is left unchecked: every reason names one of the known gates.
+    let gates = [
+        "pinned by PROVIDER_HOST_TOOLS",
+        "pinned by imported_media_tool",
+        "admit_browser_host_programs",
+        "operating-system tool",
+    ];
+    let open: Vec<_> = provider_program_starts()
         .into_iter()
-        .filter(|(.., checked)| checked.starts_with("OPEN"))
-        .count();
-    assert_eq!(open, 2, "the open starts are exactly the two media tools");
+        .filter(|(.., checked)| !gates.iter().any(|gate| checked.starts_with(gate)))
+        .collect();
+    assert!(open.is_empty(), "starts with no check: {open:?}");
 }
 
 /// The gates that check what a provider program starts stay on their paths.
@@ -541,6 +557,11 @@ fn provider_started_programs_keep_their_gates() {
             "checked_host_tool(",
         ),
         (
+            "elastos-server/src/binaries.rs",
+            "with_host_tools",
+            "imported_media_tool(",
+        ),
+        (
             "elastos-server/src/setup.rs",
             "checked_host_tool",
             "admit_installed_native_component(",
@@ -548,7 +569,7 @@ fn provider_started_programs_keep_their_gates() {
         (
             "elastos-server/src/setup.rs",
             "checked_host_tool",
-            "verify_installed_component_with_entry(",
+            "member_sha256(",
         ),
         (
             "elastos-server/src/server_infra.rs",

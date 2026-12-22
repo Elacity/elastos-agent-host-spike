@@ -1774,6 +1774,8 @@ pub(crate) async fn start_approved_provider_bundle_within(
         .ok_or(ProviderBundleKindMismatch)?
     };
     #[cfg(not(unix))]
+    bundle_admission::non_unix_installed_release_blocks_stage(data_dir)?;
+    #[cfg(not(unix))]
     let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
     if admitted.kind != BundleKind::Provider {
         return Err(ProviderBundleKindMismatch.into());
