@@ -6272,7 +6272,7 @@ async fn an_archive_app_runs_its_signed_part_and_refuses_a_wrong_one() {
             "other record",
             Some(&helper),
             Some(b"{}".as_slice()),
-            Some("bundle_record_unparsed: record refused in record.json"),
+            Some("the app has its signed record inside; remove record.json and sign again"),
         ),
         (
             "changed",
