@@ -86,7 +86,7 @@ pub const CAPSULE_FAILED: &str = "failed";
 /// The cause of an activation whose guest's `run` returned success.
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
-    "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
+    "Apps with interface pins or elastos:bus@2.0.0 run as Home residents. Start this app with POST /api/capsules.";
 /// A capsule whose signed manifest names a paid item (`access`) does not
 /// start: nothing yet checks that the holder owns the item before the
 /// entrypoint compiles (P2-8 slice P8-c). Until that check exists the start
@@ -248,7 +248,7 @@ fn selector_delivery_can_reopen(err: &ElastosError) -> bool {
 
 fn single_v2_app(manifest: &CapsuleManifest) -> bool {
     manifest.is_component_capsule()
-        && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        && manifest.uses_bounded_bus()
         && manifest.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single)
         && manifest.agent.is_none()
 }
@@ -4847,6 +4847,9 @@ impl Runtime {
                 "WASM capsule must use runtime_abi=\"elastos.component/v1\"".into(),
             ));
         }
+        if serve_wasm.is_some() && manifest.uses_bounded_bus() {
+            return Err(ElastosError::InvalidManifest(BOUNDED_V2_REFUSAL.into()));
+        }
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
             self.walk_folder_start(
                 path,
@@ -4878,8 +4881,7 @@ impl Runtime {
                     .filter(|_| {
                         manifest.is_component_capsule()
                             && manifest.agent.is_none()
-                            && manifest.bus_contract.as_deref()
-                                == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+                            && manifest.uses_bounded_bus()
                             && selector.valid_for(&manifest.name)
                     })
                     .ok_or_else(|| {
@@ -4889,19 +4891,13 @@ impl Runtime {
                 (None, Some((principal.principal_str(), message)))
             }
         };
-        if document_uri.is_some()
-            && (manifest.name != "documents"
-                || manifest.bus_contract.as_deref()
-                    != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT))
+        if document_uri.is_some() && (manifest.name != "documents" || !manifest.uses_bounded_bus())
         {
             return Err(ElastosError::InvalidManifest(
                 "document launch requires the Documents Bus v2 capsule".into(),
             ));
         }
-        if document_uri.is_none()
-            && manifest.name == "documents"
-            && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if document_uri.is_none() && manifest.name == "documents" && manifest.uses_bounded_bus() {
             return Err(ElastosError::InvalidManifest(
                 DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into(),
             ));
@@ -5220,8 +5216,7 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
-        if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if handle.manifest.uses_bounded_bus() {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
                 .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
@@ -5705,9 +5700,7 @@ impl Runtime {
         // returns, and a bounded start by CID gives a resident no lifecycle.
         // So it is refused here, by name, before anything is loaded: asked for
         // by its own CID or as the core under a page alike.
-        let resident = |it: &VerifiedBundle| {
-            it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        };
+        let resident = |it: &VerifiedBundle| it.manifest().uses_bounded_bus();
         if resident(&starts) {
             return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
         }
@@ -5808,9 +5801,9 @@ impl Runtime {
             return Err(BundleRefusal::ResidentNameReserved);
         }
         let bus_contract = starts.bus_contract();
-        if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+        if !starts.manifest().uses_bounded_bus() {
             return Err(BundleRefusal::NotAComponent(format!(
-                "a resident bundle start requires {}, got {:?}",
+                "a resident bundle start requires interface pins or {}, got {:?}",
                 elastos_common::ELASTOS_BUS_V2_CONTRACT,
                 bus_contract
             )));
@@ -6119,10 +6112,7 @@ impl Runtime {
         handle: &CapsuleHandle,
         principal: Option<&str>,
     ) -> Option<LaunchTurn> {
-        if handle.manifest.name != "documents"
-            || handle.manifest.bus_contract.as_deref()
-                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if handle.manifest.name != "documents" || !handle.manifest.uses_bounded_bus() {
             return None;
         }
         let principal = principal?;
@@ -6136,10 +6126,7 @@ impl Runtime {
         handle: &CapsuleHandle,
         principal: Option<&str>,
     ) -> Result<()> {
-        if handle.manifest.name != "documents"
-            || handle.manifest.bus_contract.as_deref()
-                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if handle.manifest.name != "documents" || !handle.manifest.uses_bounded_bus() {
             return Ok(());
         }
         let Some(component) = &self.component_provider else {
@@ -6275,8 +6262,7 @@ impl Runtime {
         }
         // A v2 component stays up. A folder start uses this detached path,
         // with the same admission, grants, and limits as a v1 start.
-        let v2_resident = handle.manifest.bus_contract.as_deref()
-            == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let v2_resident = handle.manifest.uses_bounded_bus();
         let detached_component = if (mode == LaunchMode::Detached || v2_resident)
             && handle.manifest.is_component_capsule()
         {

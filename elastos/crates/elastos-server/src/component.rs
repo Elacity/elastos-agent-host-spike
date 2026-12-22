@@ -987,6 +987,31 @@ mod tests {
     /// present is denied.
     #[tokio::test(flavor = "multi_thread")]
     async fn v2_guest_presents_then_a_revoked_grant_denies_the_next_present() {
+        presents_until_the_grant_is_revoked(false).await;
+    }
+
+    /// The pinned UI stores the same frame and checks the same grants.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pinned_guest_presents_then_a_revoked_grant_denies_the_next_present() {
+        presents_until_the_grant_is_revoked(true).await;
+    }
+
+    /// The journey guest under the names of the pinned packages. The pinned
+    /// UI has no table, card or status badge.
+    fn pinned_journey(wat: &str) -> String {
+        let start = wat.find("    (type $table-record").unwrap();
+        let end = wat.find("    (type $block-record").unwrap();
+        let extra = r#"
+      (case "table" $table) (case "card" $card) (case "status-badge" $badge)"#;
+        assert!(wat.contains(extra));
+        format!("{}{}", &wat[..start], &wat[end..])
+            .replace(extra, "")
+            .replace("elastos:bus/ui@2.0.0", "elastos:ui/ui@0.2.0")
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0")
+    }
+
+    async fn presents_until_the_grant_is_revoked(pinned: bool) {
         use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
         use elastos_common::AuthorityBound;
         use elastos_compute::providers::bus2_ui::Block;
@@ -1113,16 +1138,28 @@ mod tests {
             }));
         }
 
-        let bytes = wat::parse_str(include_str!(
-            "../../../tests/fixtures/components/v2-journey.wat"
-        ))
-        .expect("v2-journey.wat parses");
+        let journey = include_str!("../../../tests/fixtures/components/v2-journey.wat");
+        let journey = if pinned {
+            pinned_journey(journey)
+        } else {
+            journey.to_string()
+        };
+        let bytes = wat::parse_str(journey).expect("v2-journey.wat parses");
         let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        if pinned {
+            manifest.bus_contract = None;
+            manifest.wit_world_sha256 = None;
+            for id in ["elastos:core@0.1", "elastos:ui@0.2"] {
+                let digest = elastos_common::wit_interface_sha256(id).unwrap();
+                manifest.wit_interfaces.insert(id.to_string(), digest);
+            }
+        } else {
+            manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        }
         let handle = provider
             .load_admitted(bytes, manifest)
             .await

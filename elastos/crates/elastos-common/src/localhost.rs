@@ -190,6 +190,13 @@ pub fn parse_localhost_uri(uri: &str) -> Option<(&str, &str)> {
     parse_localhost_path(rest)
 }
 
+/// Whether `uri` names one object in a WebSpace: a path below
+/// `localhost://WebSpaces/` with no empty, `.` or `..` part.
+pub fn is_webspace_object(uri: &str) -> bool {
+    matches!(parse_localhost_uri(uri), Some(("WebSpaces", path))
+        if path.split('/').all(|part| !matches!(part.trim(), "" | "." | "..")))
+}
+
 pub fn parse_localhost_path(path: &str) -> Option<(&str, &str)> {
     let trimmed = path.trim().trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() {

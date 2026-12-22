@@ -611,15 +611,34 @@ fn row_5_component_linker() {
             }
         }
     }
-    assert_eq!(calls.len(), 2, "linker call count changed: {calls:?}");
-    assert!(calls[0].contains(&parts(&["ProductCapsuleV1::", "add_to_linker"])));
-    assert!(calls[1].contains(&parts(&["ProductCapsuleV2::", "add_to_linker"])));
+    // The pinned interfaces first, then the two Bus worlds and messaging.
+    let linked = [
+        parts(&["bus::$module::", "add_to_", "linker_instance::<"]),
+        parts(&["elastos::ui::ui::", "add_to_", "linker::<"]),
+        parts(&["messaging::types::", "add_to_", "linker::<"]),
+        parts(&["messaging::inbox::", "add_to_", "linker::<"]),
+        parts(&["ProductCapsuleV1::", "add_to_", "linker::<"]),
+        parts(&["v2::ProductCapsuleV2::", "add_to_", "linker::<"]),
+        parts(&["v2_messaging::MessagingHost::", "add_to_", "linker::<"]),
+    ];
+    assert_eq!(
+        calls.len(),
+        linked.len(),
+        "linker call count changed: {calls:?}"
+    );
+    for (call, expected) in calls.iter().zip(&linked) {
+        let code = call.splitn(3, ':').nth(2).unwrap();
+        assert!(
+            code.starts_with(expected.as_str()),
+            "{call} is not {expected}"
+        );
+    }
     assert!(
         wrappers.is_empty(),
         "host function wrappers changed: {wrappers:?}"
     );
     println!(
-        "component host Rust files={}; linked WASI interfaces=0; linked Bus worlds={}; host wrappers={}",
+        "component host Rust files={}; linked WASI interfaces=0; linked host interfaces={}; host wrappers={}",
         paths.len(), calls.len(), wrappers.len()
     );
 }

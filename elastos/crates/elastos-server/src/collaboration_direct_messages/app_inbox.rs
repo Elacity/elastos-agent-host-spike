@@ -16,7 +16,7 @@ use super::*;
 use crate::did_route_resolver::{
     DidRouteBinding, DidRouteResolver, RuntimeDidRouteResolver, CONTACT_STORE_UNAVAILABLE,
 };
-use elastos_common::localhost::parse_localhost_uri;
+use elastos_common::localhost::is_webspace_object;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -53,11 +53,20 @@ const UNAVAILABLE: Refusal = ("unavailable", "messages are not available on this
 const TOO_LARGE: Refusal = ("payload_too_large", "the message is over a size limit");
 const BAD_ATTACHMENT: Refusal = ("rejected", "an attachment is not a WebSpace reference");
 
-#[derive(Deserialize)]
-struct AppMessage {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AppMessage {
     to: String,
     body: String,
-    attachments: Vec<String>,
+    pub(crate) attachments: Vec<String>,
+}
+
+/// What an app can ask of its person's messages.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AppCall {
+    Send(AppMessage),
+    NextEvent {},
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,11 +165,6 @@ fn refused((code, message): Refusal) -> Value {
     json!({"status": "error", "code": code, "message": message})
 }
 
-fn is_webspace_ref(uri: &str) -> bool {
-    matches!(parse_localhost_uri(uri), Some(("WebSpaces", path))
-        if path.split('/').all(|part| !matches!(part.trim(), "" | "." | "..")))
-}
-
 fn check_content(body: &str, attachments: &[String]) -> Result<(), Refusal> {
     if body.len() > MAX_BODY_BYTES
         || attachments.len() > MAX_ATTACHMENTS
@@ -168,7 +172,7 @@ fn check_content(body: &str, attachments: &[String]) -> Result<(), Refusal> {
     {
         return Err(TOO_LARGE);
     }
-    if !attachments.iter().all(|uri| is_webspace_ref(uri)) {
+    if !attachments.iter().all(|uri| is_webspace_object(uri)) {
         return Err(BAD_ATTACHMENT);
     }
     Ok(())
@@ -198,14 +202,12 @@ pub(crate) async fn invoke_for_app(
     registry: &ProviderRegistry,
     principal_id: Option<&str>,
     app: &str,
-    operation: &str,
-    message: &Value,
+    call: &AppCall,
     stopped: impl Fn() -> bool,
 ) -> Value {
-    let op = match operation {
-        "send" => APP_SEND_OP,
-        "next_event" => APP_NEXT_EVENT_OP,
-        _ => return refused(UNAVAILABLE),
+    let (op, message) = match call {
+        AppCall::Send(message) => (APP_SEND_OP, json!(message)),
+        AppCall::NextEvent {} => (APP_NEXT_EVENT_OP, Value::Null),
     };
     let request = json!({"op": op, "principal_id": principal_id, "app": app, "message": message});
     let deadline = tokio::time::Instant::now() + NEXT_EVENT_WAIT;
@@ -508,16 +510,15 @@ mod tests {
         // The queue answers the person's own apps, and only them.
         let registry = &direct.inner.registry;
         let owner = Some(b.store.principal_id());
-        let none = Value::Null;
-        let event = invoke_for_app(registry, owner, "reader", "next_event", &none, || false).await;
+        let next = AppCall::NextEvent {};
+        let event = invoke_for_app(registry, owner, "reader", &next, || false).await;
         assert_eq!(event["data"]["from"], alice);
         assert_eq!(event["data"]["body"], "hi");
         for principal in [None, Some("someone-else")] {
-            let other =
-                invoke_for_app(registry, principal, "reader", "next_event", &none, || false).await;
+            let other = invoke_for_app(registry, principal, "reader", &next, || false).await;
             assert_eq!(other["code"], "unavailable");
         }
-        let stopped = invoke_for_app(registry, owner, "reader", "next_event", &none, || true).await;
+        let stopped = invoke_for_app(registry, owner, "reader", &next, || true).await;
         assert_eq!(stopped["code"], "stopped");
 
         let now = now_ts();
@@ -526,8 +527,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(direct.receive_app_message(good, device), refusal);
-        let to_removed = json!({"to": alice, "body": "hi", "attachments": []});
-        let sent = invoke_for_app(registry, owner, "writer", "send", &to_removed, || false).await;
+        let to_removed = AppCall::Send(AppMessage {
+            to: alice.to_string(),
+            body: "hi".to_string(),
+            attachments: vec![],
+        });
+        let sent = invoke_for_app(registry, owner, "writer", &to_removed, || false).await;
         assert_eq!(sent["message"], NOT_VERIFIED.1);
     }
 

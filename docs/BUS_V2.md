@@ -73,8 +73,12 @@ The running app that sent a message, and no other app, gets a `delivered` event
 once the recipient's Home holds the message, and a `read` event once one of the
 recipient's apps took it. `read` does not mean that the person saw the message,
 and no screen may say so because of it. The app needs its own `next_event` grant
-for both. A `read` event is believed only from the recipient's verified device. It is sent once: it
-is lost when the sender's Home cannot be reached at that moment.
+for both. A `read` event is believed only from the recipient's verified device.
+It is sent once: it is lost when the sender's Home cannot be reached at that
+moment.
+
+An app attaches only what it may read itself. The recipient gets the reference,
+and no file or right comes with it.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch

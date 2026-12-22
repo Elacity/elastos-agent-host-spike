@@ -399,9 +399,14 @@ def hosted_model(home, allowed, other):
 
 
 # An app that sends a message to a person and waits for the next one. The test types one command at a time into it.
-MESSAGE_APP = r'''wit_bindgen::generate!({ path: "wit", world: "message-app", generate_all });
-use elastos::bus::types::{BusError, Event};
-use elastos::bus::ui::{Block, Button, Span};
+MESSAGE_APP = r'''wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2", "wit/messaging-0.1"],
+    inline: "package test:chat; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:messaging/inbox@0.1.0; }",
+    world: "test:chat/app",
+    generate_all,
+});
+use elastos::core::types::{BusError, Event};
+use elastos::ui::ui::{present, Block, Button, Span};
 use elastos::messaging::inbox::{next_event, send};
 use elastos::messaging::types::{InboxEvent, MessagingError};
 struct Capsule;
@@ -421,7 +426,7 @@ async fn answer(command: &str) -> String {
     let mut words = command.splitn(3, '|');
     match (words.next(), words.next(), words.next()) {
         (Some("ask"), Some(verb), _) => {
-            let asked = elastos::bus::capabilities::request(
+            let asked = elastos::core::capabilities::request(
                 format!("elastos://messaging/inbox/{verb}"), vec!["message".to_string()], "messages".to_string()).await;
             match asked { Ok(_) => "granted".to_string(), Err(error) => format!("ask refused|{error:?}") }
         }
@@ -439,12 +444,12 @@ async fn answer(command: &str) -> String {
     }
 }
 async fn show(text: String) -> Result<(), BusError> {
-    elastos::bus::ui::present(vec![
+    present(vec![
         Block::Paragraph(vec![Span::Plain(text)]),
         Block::Composer(Button { action: "command".to_string(), label: vec![Span::Plain("Command".to_string())], grant: None }),
     ]).await
 }
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
+impl exports::elastos::core::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let mut count = 0_u32;
         show("#0 ready".to_string()).await?;
@@ -464,9 +469,6 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
 }
 export!(Capsule);
 '''
-MESSAGE_WORLD = """package elastos:bus@2.0.0;
-world message-app { include product-capsule-v2; import elastos:messaging/inbox@0.1.0; }
-"""
 INBOX = "elastos://messaging/inbox/"
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes find each other on this machine only
 STRANGER = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"  # a valid key that belongs to no contact
@@ -568,11 +570,13 @@ def message_app(home, name="people-chat"):
     home.run("capsule", "init", name)
     project = home.folder / name
     (project / "src/lib.rs").write_text(MESSAGE_APP)
-    (project / "wit/message-app.wit").write_text(MESSAGE_WORLD)
-    package = project / "wit/deps/elastos-messaging-0.1.0"
-    package.mkdir(parents=True)
-    shutil.copyfile(ROOT / "elastos/wit/packages/messaging-0.1/package.wit", package / "package.wit")
-    edit_manifest(project, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")])
+    pins = {}
+    for package in ("core@0.1", "ui@0.2", "messaging@0.1"):
+        name = package.replace("@", "-")
+        (project / "wit" / name).mkdir()
+        wit = shutil.copyfile(ROOT / "elastos/wit/packages" / name / "package.wit", project / "wit" / name / "package.wit")
+        pins[f"elastos:{package}"] = sha(wit)
+    edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")])
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -615,27 +619,18 @@ def opens_a_connection(program):
     return program + wasm(10, wasm_name("wasi:sockets/tcp@0.2.0") + b"\x03\x01")
 
 
-def small_modular_program(*interfaces):
-    """The smallest app that uses these interfaces and has the start function's interface."""
-    imports = [wasm(10, wasm_name(name) + b"\x05\x00") for name in interfaces]
-    start = wasm(5, b"\x01\x00") + wasm(11, wasm_name("elastos:core/lifecycle@0.1.0") + b"\x05" + bytes([len(interfaces)]) + b"\x00")
-    return b"\0asm\x0d\0\1\0" + wasm(7, b"\x42\x00") + b"".join(imports) + start
-
-
 def messaging_must_be_pinned(home, bundle):
-    """An app that lists its interfaces one by one may use messaging only when messaging is on its list."""
-    inbox = "elastos:messaging/inbox@0.1.0"
-    program = small_modular_program("elastos:core/runtime@0.1.0", inbox)
-    pins = {f"elastos:{name}": sha(ROOT / f"elastos/wit/packages/{name.replace('@', '-')}/package.wit")
-            for name in ("core@0.1", "messaging@0.1")}
-    modular = {"bus_contract": None, "wit_world_sha256": None}
-    install(home, variant(bundle, "pinned-chat", program, wit_interfaces=pins, **modular), "pinned-chat")
+    """The same program, whose manifest does not list the messaging interface."""
+    pins = json.loads((bundle / "capsule.json").read_text())["wit_interfaces"]
     del pins["elastos:messaging@0.1"]
-    loose = variant(bundle, "unpinned-chat", program, wit_interfaces=pins, **modular)
-    _, signature = home.sign(loose)
+    loose = variant(bundle, "unpinned-chat", wit_interfaces=pins)
+    signed, signature = home.sign(loose)
+    if signed["signer_did"] not in home.trusted:
+        home.trust_publisher(signed, "unpinned-chat")
     home.refused(loose, signature, "bundle_not_a_component")
     _, why = home.stage(loose, signature)
-    assert f'component import "{inbox}" is not allowed' in why, f"refused, but not because of messaging: {why}"
+    assert re.search(r'component import "elastos:messaging/\w+@0\.1\.0" is not allowed', why), \
+        f"refused, but not because of messaging: {why}"
 
 
 def messages_to_people(case):
@@ -653,14 +648,26 @@ def messages_to_people(case):
     assert "wasi:sockets/tcp@0.2.0" in str(launched), f"refused, but not because of the connection: {launched}"
 
     sender = Messenger(alice, install(alice, bundle))
-    receiver = Messenger(bob, install(bob, bundle))
+    program = install(bob, bundle)
     reply = sender.type(f"send|{bob_did}|too early")
     assert reply.startswith("refused|no-capability|"), f"the app sent a message before the owner allowed it: {reply}"
+    assert sender.type("ask|send") == "granted", "the owner allowed sending, but the app did not get it"
+
+    # Bob's app is closed when Alice sends. He opens it afterwards.
+    early = "while you were away " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{early}")
+    assert reply.startswith("sent|"), f"a message to Bob, whose app is closed, was not sent: {reply}"
+    early_id = reply[5:]
+    receiver = Messenger(bob, program)
     reply = receiver.type("next")
     assert reply.startswith("refused|no-capability|"), f"the app read messages before the owner allowed it: {reply}"
-    assert sender.type("ask|send") == "granted", "the owner allowed sending, but the app did not get it"
     for messenger in (sender, receiver):
         assert messenger.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
+
+    got = receiver.type("next")
+    assert got == f"received|{early_id}|{alice_did}|{early}", f"Bob's app did not get the message sent while it was closed: {got}"
+    heard = [sender.type("next"), sender.type("next")]
+    assert heard == [f"delivered|{early_id}", f"read|{early_id}"], f"Alice's app was not told what became of it: {heard}"
 
     # Bob's app is already waiting when Alice's app sends.
     receiver.start("next")
@@ -698,7 +705,7 @@ def messages_to_people(case):
     assert reply.startswith("refused|rejected|"), f"a removed person could still send: {reply}"
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
-    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered and read; every name that "
+    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered and taken, also when that app was closed at first; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so is one that opens its own connection")
 
