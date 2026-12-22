@@ -29,7 +29,8 @@ macro_rules! export_app {
                 async fn run(events: wit_bindgen::StreamReader<BusEvent>) -> Result<(), BusError> {
                     let mut app = super::ElastosExportedApp::default();
                     let mut home = Home { grants: Vec::new() };
-                    let ended = $crate::run(&mut app, &mut home, &mut Incoming(events));
+                    let mut events = Incoming(events);
+                    let ended = $crate::run(&mut app, &mut home, &mut events);
                     ended.await.map_err(to_bus_error)
                 }
             }
@@ -94,9 +95,12 @@ macro_rules! export_app {
                     // A grant this run did not ask for is a file the person
                     // handed over, or none at all. Home knows which.
                     let held = self.grants.iter().find(|(id, _)| id == grant);
-                    let resource = held.map_or($crate::SHARED_FILE, |(_, resource)| resource);
+                    let resource = match held {
+                        Some((_, resource)) => resource.clone(),
+                        None => $crate::SHARED_FILE.into(),
+                    };
                     let request = InvokeRequest {
-                        resource: resource.into(),
+                        resource,
                         operation: "read".into(),
                         grant: Some(grant.into()),
                         params: format!(r#"{{"max_bytes":{max_bytes}}}"#).into_bytes(),
