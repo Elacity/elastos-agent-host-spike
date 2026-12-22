@@ -14,16 +14,17 @@ use std::sync::Arc;
 
 pub use component::app_bus::{AppPort, HomeJob, HomeReply, WorkerBus};
 pub use component::worker::{
-    run_v1, run_v1_app, run_v2_app, run_v2_guest, WorkerStop, LINKED_INTERFACES,
+    compile_app, run_v1, run_v1_app, run_v2_app, run_v2_guest, AppCode, WorkerStop,
+    LINKED_INTERFACES,
 };
 #[cfg(feature = "test-hooks")]
 pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, DriverCause, HostState, LaunchRead,
-    ResidentActivation, WorkerJob, WorkerLauncher, WorkerStart, COMPONENT_MAX_BYTES, SEALED_BRIDGE,
-    STOPPED_BEFORE_RUN, STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
+    ActivationOrder, ActivationOutcome, AppPreparer, ComponentProvider, DriverCause, HostState,
+    LaunchRead, ResidentActivation, WorkerJob, WorkerLauncher, WorkerStart, COMPONENT_MAX_BYTES,
+    SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };
 
 /// Synchronous request/response bridge from a Component into the Runtime Bus.

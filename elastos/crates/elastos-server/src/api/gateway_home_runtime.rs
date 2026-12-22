@@ -389,6 +389,11 @@ async fn launch_home_app(
         }
     });
 
+    if capsule_id.is_some() {
+        // An app that was updated, or opened too early, is ready next time.
+        prepare_home_apps(&state.data_dir, &context);
+    }
+
     Ok(Json(HomeLaunchResponse {
         expires_at,
         target: target_summary.target,
@@ -955,6 +960,61 @@ where
         request["launch_selector"] = serde_json::json!(selector);
     }
     send(request).await
+}
+
+/// Has the running app Runtime prepare this Home's apps: first those in the
+/// person's own bar, then the ones they opened last, then the rest. It runs
+/// beside the request, and a failure only means that an app compiles when it
+/// is opened.
+pub(super) fn prepare_home_apps(data_dir: &FsPath, context: &HomeLaunchTokenContext) {
+    let (data_dir, context) = (data_dir.to_path_buf(), context.clone());
+    tokio::spawn(async move {
+        let folders = data_dir.clone();
+        let paths = tokio::task::spawn_blocking(move || app_folders(&folders, &context));
+        let sent = async { send_prepare(&data_dir, paths.await?).await };
+        if let Err(err) = sent.await {
+            tracing::debug!(%err, "apps were not prepared");
+        }
+    });
+}
+
+fn app_folders(data_dir: &FsPath, context: &HomeLaunchTokenContext) -> Vec<PathBuf> {
+    let state = super::gateway_home_system::home_browser_state(data_dir, context);
+    let state = state.unwrap_or_default();
+    let bar = state
+        .layout
+        .as_ref()
+        .and_then(|layout| layout.get("taskbar"));
+    let bar = bar.and_then(|bar| bar.as_array()).into_iter().flatten();
+    let bar = bar.filter_map(|target| target.as_str().map(str::to_owned));
+    let apps = home_launch_targets(data_dir)
+        .into_iter()
+        .map(|app| app.target);
+    let mut seen = std::collections::HashSet::new();
+    let ordered = bar.chain(state.recent_targets.iter().cloned()).chain(apps);
+    ordered
+        .filter(|target| seen.insert(target.clone()))
+        .filter_map(|target| {
+            let folder = resolve_capsule_dir(data_dir, &target)?;
+            let manifest = crate::api::capsule_inventory::load_capsule_manifest(&folder, &target)?;
+            let app = manifest.is_component_capsule() && manifest.role.is_shell_launchable();
+            app.then_some(folder)
+        })
+        .collect()
+}
+
+async fn send_prepare(data_dir: &FsPath, paths: Vec<PathBuf>) -> anyhow::Result<()> {
+    let coords = load_live_runtime_coords(data_dir).await;
+    let coords = coords.ok_or_else(|| anyhow::anyhow!("runtime_unavailable"))?;
+    let client = home_launch_client()?;
+    let token = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
+    let url = format!("{}/api/capsules/prepare", coords.api_url);
+    let request = client
+        .post(url)
+        .header(AUTHORIZATION, format!("Bearer {token}"));
+    let answer = request.json(&serde_json::json!({ "paths": paths })).send();
+    answer.await?.error_for_status()?;
+    Ok(())
 }
 
 async fn send_runtime_capsule_launch(

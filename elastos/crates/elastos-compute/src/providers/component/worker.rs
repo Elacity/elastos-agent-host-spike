@@ -4,7 +4,10 @@ use super::{
     ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
     V2RunControl, V2_FUEL_SLICE,
 };
-use elastos_common::worker_load::Outcome;
+use elastos_common::worker_load::{
+    app::{pack, unpack},
+    MadeFor, Outcome,
+};
 use elastos_common::ElastosError;
 use std::io;
 use std::sync::{
@@ -154,32 +157,32 @@ fn app_state(stop: &WorkerStop, port: &Arc<AppPort>) -> ComponentState {
 
 /// One Bus v1 app with the whole bus linked. Home answers each call.
 pub fn run_v1_app(
-    bytes: Vec<u8>,
+    code: AppCode,
     stop: &WorkerStop,
     port: &Arc<AppPort>,
     ready: impl FnOnce(),
 ) -> io::Result<Outcome> {
     let mut state = app_state(stop, port);
     state.fuel = v1_fuel();
-    run_with_state(bytes, stop, ready, state)
+    run_with_state(code, stop, ready, state)
 }
 
 /// One Bus v2 app with the whole bus linked. Home answers each call.
 pub fn run_v2_app(
-    bytes: Vec<u8>,
+    code: AppCode,
     stop: &WorkerStop,
     port: &Arc<AppPort>,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Outcome> {
     let state = app_state(stop, port);
     let events = port.events().ok_or(io::ErrorKind::InvalidInput)?;
-    run_v2(bytes, stop, ready, state, Some(events))
+    run_v2(code, stop, ready, state, Some(events))
 }
 
 pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Result<Outcome> {
     let mut state = sealed_state(stop);
     state.fuel = v1_fuel();
-    run_with_state(bytes, stop, ready, state)
+    run_with_state(AppCode::Component(bytes), stop, ready, state)
 }
 
 /// Only the epoch test executable uses these limits. Its spin cannot end on fuel.
@@ -192,25 +195,18 @@ pub fn run_v1_epoch_test(
     let mut state = sealed_state(stop);
     state.fuel = u64::MAX;
     state.run_deadline = std::time::Duration::from_millis(200);
-    run_with_state(bytes, stop, ready, state)
+    run_with_state(AppCode::Component(bytes), stop, ready, state)
 }
 
 fn run_with_state(
-    bytes: Vec<u8>,
+    code: AppCode,
     stop: &WorkerStop,
     ready: impl FnOnce(),
     state: ComponentState,
 ) -> io::Result<Outcome> {
-    let (engine, component) = match guest_bytes(&bytes, false)? {
-        GuestBytes::Compiled(engine, component) => (engine, component),
-        GuestBytes::Rejected => {
-            if exports_lifecycle(&bytes, true, "elastos:bus/lifecycle@2.0.0")? {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            return Ok(Outcome::Trapped);
-        }
+    let GuestBytes::Compiled(engine, component) = code.load(false)? else {
+        return Ok(Outcome::Trapped);
     };
-    drop(bytes);
     // The other bus's lifecycle export is a protocol mismatch. The process
     // exits without an Ended record. Any other failed start still sends Ended.
     if component
@@ -252,11 +248,12 @@ pub fn run_v2_guest(
     stop: &WorkerStop,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Outcome> {
-    run_v2(bytes, stop, ready, sealed_state(stop), None)
+    let code = AppCode::Component(bytes);
+    run_v2(code, stop, ready, sealed_state(stop), None)
 }
 
 fn run_v2(
-    bytes: Vec<u8>,
+    code: AppCode,
     stop: &WorkerStop,
     ready: impl FnOnce() -> io::Result<()>,
     state: ComponentState,
@@ -266,7 +263,7 @@ fn run_v2(
     let fuel_slice = V2_FUEL_SLICE;
     #[cfg(feature = "test-hooks")]
     let (prove_stop_grace, fuel_slice, pause_ms) = {
-        let marked = |tag: &[u8]| bytes.windows(tag.len()).any(|window| window == tag);
+        let marked = |tag: &[u8]| code.bytes().windows(tag.len()).any(|window| window == tag);
         // Pace only the two spins. At 250 ms per yield the 30 ticks outlast
         // both Home observation windows. At 5 ms the guest keeps spinning
         // through the 200 ms grace. Both retain the test fuel and tick caps.
@@ -279,16 +276,9 @@ fn run_v2(
         };
         (marked(STOP_GRACE_MARKER), slice, pause)
     };
-    let (engine, component) = match guest_bytes(&bytes, true)? {
-        GuestBytes::Compiled(engine, component) => (engine, component),
-        GuestBytes::Rejected => {
-            if exports_lifecycle(&bytes, false, "elastos:bus/lifecycle@1.0.0")? {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            return Ok(Outcome::Trapped);
-        }
+    let GuestBytes::Compiled(engine, component) = code.load(true)? else {
+        return Ok(Outcome::Trapped);
     };
-    drop(bytes);
     // The other bus's lifecycle export is a protocol mismatch. The process
     // exits without an Ended record. Any other failed start still sends Ended.
     if component
@@ -445,6 +435,91 @@ std::thread_local! {
 enum GuestBytes {
     Compiled(Engine, Component),
     Rejected,
+}
+
+/// What a worker is given to run.
+pub enum AppCode {
+    /// A component to compile here. No app of a Home comes this way: Home's
+    /// Run for an app is refused without a compiled program.
+    Component(Vec<u8>),
+    /// A program that a worker of its own compiled from the app that Home
+    /// names here, together with what that worker said it is.
+    Compiled(Vec<u8>, MadeFor),
+}
+
+impl AppCode {
+    #[cfg(feature = "test-hooks")]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Component(bytes) | Self::Compiled(bytes, _) => bytes,
+        }
+    }
+
+    fn load(self, v2: bool) -> io::Result<GuestBytes> {
+        match self {
+            Self::Component(bytes) => component_for(&bytes, v2),
+            Self::Compiled(message, app) => load_compiled(message, &app, v2),
+        }
+    }
+}
+
+/// Compiles bytes for the bus that Home named. Bytes that only the other bus
+/// takes are a mismatch, which ends the process without an Ended record.
+fn component_for(bytes: &[u8], v2: bool) -> io::Result<GuestBytes> {
+    let guest = guest_bytes(bytes, v2)?;
+    let other = match v2 {
+        true => "elastos:bus/lifecycle@1.0.0",
+        false => "elastos:bus/lifecycle@2.0.0",
+    };
+    if matches!(guest, GuestBytes::Rejected) && exports_lifecycle(bytes, !v2, other)? {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(guest)
+}
+
+/// Names the engine and every setting that compiled code depends on. The same
+/// worker program on the same machine gives the same name.
+fn engine_name(engine: &Engine) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    engine.precompile_compatibility_hash().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Compiles an app for a worker of its own to run, and says what it was made
+/// from. `None` when no compiler takes these bytes.
+pub fn compile_app(bytes: &[u8], v2: bool) -> io::Result<Option<Vec<u8>>> {
+    let GuestBytes::Compiled(engine, component) = component_for(bytes, v2)? else {
+        return Ok(None);
+    };
+    let app = elastos_module_record::content_sha256(bytes);
+    let made = MadeFor {
+        app: app.iter().map(|byte| format!("{byte:02x}")).collect(),
+        engine: engine_name(&engine),
+    };
+    let code = component.serialize().map_err(io::Error::other)?;
+    pack(&made, &code).map(Some).map_err(io::Error::other)
+}
+
+/// Loads a compiled program, and only the one Home asked for: made from this
+/// app, by this engine with these settings. Its bytes are the ones Home noted
+/// when the compiling worker handed them over; custody has checked that.
+fn load_compiled(message: Vec<u8>, app: &MadeFor, v2: bool) -> io::Result<GuestBytes> {
+    let (made, code): (MadeFor, _) =
+        unpack(message).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    let engine = resolve_engine(v2).map_err(io::Error::other)?;
+    if made != *app || made.engine != engine_name(&engine) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: `deserialize` runs machine code, so the bytes must come from
+    // `serialize` of this engine. Home got them over a pipe of its own from a
+    // worker with this very program file, and the checks above and in custody
+    // hold them to that worker's answer. An app that takes over its compiler
+    // could still answer with code of its own. That code is only ever loaded
+    // here, in the confined worker of the same app, where it can do what the
+    // app could do by taking over a compiler in this process.
+    let component = unsafe { Component::deserialize(&engine, &code) }.map_err(io::Error::other)?;
+    Ok(GuestBytes::Compiled(engine, component))
 }
 
 fn resolve_engine(v2: bool) -> elastos_common::Result<Engine> {

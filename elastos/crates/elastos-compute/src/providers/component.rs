@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use elastos_common::worker_load::Outcome;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc as thread_mpsc;
@@ -365,6 +365,20 @@ pub type WorkerLauncher = Arc<
         + Send
         + Sync,
 >;
+
+/// Compiled programs that wait in memory for the apps a person will open.
+pub trait AppPreparer: Send + Sync {
+    /// Compiles this folder's app in a worker of its own and keeps the program,
+    /// if there is room. Nothing to do when it is kept already.
+    fn prepare(
+        self: Arc<Self>,
+        folder: PathBuf,
+        app: Vec<u8>,
+        manifest: CapsuleManifest,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send>>;
+    /// Drops the programs of every folder for which this is false.
+    fn keep(&self, folder: &dyn Fn(&Path) -> bool);
+}
 
 /// Only a test build may run an app inside the calling process. A program
 /// people install has no such path: with no worker, the load is refused.
@@ -1039,6 +1053,9 @@ pub struct ComponentProvider {
     compile_slot: Arc<Semaphore>,
     /// Every load goes to a process from here once it is set.
     worker_launcher: OnceLock<WorkerLauncher>,
+    preparer: OnceLock<Arc<dyn AppPreparer>>,
+    /// Launches that wait for the compiler or use it.
+    launching: watch::Sender<usize>,
     /// Test only: holds the next compile job just after its worker has taken
     /// the compile slot, so a test can act while a compile is in progress.
     #[cfg(test)]
@@ -1068,6 +1085,22 @@ impl TestingOpenRead {
     }
 }
 
+/// One launch that needs the compiler. Preparing waits for it.
+struct Launching(watch::Sender<usize>);
+
+impl Launching {
+    fn new(launches: watch::Sender<usize>) -> Self {
+        launches.send_modify(|count| *count += 1);
+        Self(launches)
+    }
+}
+
+impl Drop for Launching {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 impl ComponentProvider {
     /// Every app gets its own process, started by `launcher`. This is the only
     /// provider a program people install can build.
@@ -1075,6 +1108,45 @@ impl ComponentProvider {
         let provider = Self::with_host_state(Arc::default());
         let _ = provider.worker_launcher.set(launcher);
         provider
+    }
+
+    /// Prepares apps with the same workers.
+    pub fn preparing(self, preparer: Arc<dyn AppPreparer>) -> Self {
+        let _ = self.preparer.set(preparer);
+        self
+    }
+
+    /// Prepares one app. It waits while a launch needs the compiler, and one
+    /// that comes meanwhile takes it: the half-made program is given up.
+    pub async fn prepare(
+        &self,
+        folder: &Path,
+        app: Vec<u8>,
+        manifest: CapsuleManifest,
+    ) -> std::result::Result<(), String> {
+        let Some(preparer) = self.preparer.get() else {
+            return Ok(());
+        };
+        let mut launching = self.launching.subscribe();
+        loop {
+            let _ = launching.wait_for(|launches| *launches == 0).await;
+            let permit = self.compile_slot.clone().acquire_owned().await;
+            let _permit = permit.map_err(|err| err.to_string())?;
+            tokio::select! {
+                biased;
+                _ = launching.wait_for(|launches| *launches > 0) => {}
+                made = preparer.clone().prepare(folder.into(), app.clone(), manifest.clone()) => {
+                    return made;
+                }
+            }
+        }
+    }
+
+    /// Drops the prepared programs of every folder for which this is false.
+    pub fn keep_prepared(&self, folder: &dyn Fn(&Path) -> bool) {
+        if let Some(preparer) = self.preparer.get() {
+            preparer.keep(folder);
+        }
     }
 
     /// Runs apps inside the calling process. Test builds only, so a product
@@ -1103,6 +1175,8 @@ impl ComponentProvider {
             // starting competing compiler jobs.
             compile_slot: Arc::new(Semaphore::new(1)),
             worker_launcher: OnceLock::new(),
+            preparer: OnceLock::new(),
+            launching: watch::Sender::new(0),
             #[cfg(test)]
             worker_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-fixtures"))]
@@ -2102,12 +2176,14 @@ impl ComponentProvider {
         let endings = self.endings.clone();
         let instances = self.instances.clone();
         let slot = self.compile_slot.clone();
+        let launching = self.launching.clone();
         tokio::spawn(async move {
             let Ok((order, reply, bus)) = claim.await else {
                 stop.host.close_guest(&id);
                 return;
             };
             let run = async {
+                let waits = Launching::new(launching);
                 let permit = tokio::select! {
                     biased;
                     _ = &mut control => return Ok(Outcome::Stopped),
@@ -2115,7 +2191,9 @@ impl ComponentProvider {
                 };
                 let (ready, started) = oneshot::channel();
                 let driver = tokio::spawn(launch(ready, control, order.clone(), bus));
-                if started.await.is_ok() {
+                let started = started.await;
+                drop(waits);
+                if started.is_ok() {
                     let mut entries = instances.write().await;
                     let live = stop.send.lock().unwrap_or_else(|err| err.into_inner());
                     if let Some(entry) = entries

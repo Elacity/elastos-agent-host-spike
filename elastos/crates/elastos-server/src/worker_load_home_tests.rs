@@ -2,13 +2,24 @@ use super::*;
 use serde_json::{json, Value};
 use tokio::io::{duplex, DuplexStream};
 
+async fn exchange_work<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: T,
+    exit: Exit,
+    bytes: Vec<u8>,
+    resident: Option<Resident>,
+    done: oneshot::Sender<Completion>,
+    kill: impl Fn(&mut T) + Send,
+) {
+    exchange(io, exit, bytes, resident.into(), done, kill).await
+}
+
 async fn exchange_load(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     exit: Exit,
     bytes: Vec<u8>,
 ) -> Result<Loaded> {
     let (done, rx) = oneshot::channel();
-    tokio::spawn(super::exchange_load(
+    tokio::spawn(exchange_work(
         io,
         exit,
         bytes,
@@ -376,7 +387,7 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
     run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
     let (done, result) = oneshot::channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit.clone(),
         bytes,
@@ -405,7 +416,7 @@ async fn resident_stop_during_load_is_a_start_error() -> Result<()> {
     let (io, mut peer) = duplex(4096);
     let (sender, exit) = watch::channel(None);
     let (done, result) = oneshot::channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit,
         vec![42],
@@ -512,7 +523,7 @@ async fn resident_escalation_before_guest_ready_is_a_start_error() -> Result<()>
         let (sender, exit) = watch::channel(None);
         let (done, result) = oneshot::channel();
         let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-        let owner = tokio::spawn(super::exchange_load(
+        let owner = tokio::spawn(exchange_work(
             io,
             exit,
             vec![42],
@@ -565,7 +576,7 @@ async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
                 run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
                 run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
             }
-            let task = tokio::spawn(super::exchange_load(
+            let task = tokio::spawn(exchange_work(
                 io,
                 exit,
                 vec![42],
@@ -616,7 +627,7 @@ async fn resident_guest_ready_after_home_stop_counts_as_running() -> Result<()> 
                 run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
             }
             let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-            let task = tokio::spawn(super::exchange_load(
+            let task = tokio::spawn(exchange_work(
                 io,
                 exit,
                 vec![42],
@@ -668,7 +679,7 @@ async fn finish_during_stop(outcome: Option<Outcome>, status: i32) -> Completion
     let (done, result) = oneshot::channel();
     let json = crate::runtime::tests::component_manifest_json("app");
     let (run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
-    let task = tokio::spawn(super::exchange_load(
+    let task = tokio::spawn(exchange_work(
         tokio::io::join(output, input),
         exit,
         vec![42],
@@ -742,7 +753,7 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         let (run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
         let order = run.order.clone();
         let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(super::exchange_load(
+        let task = tokio::spawn(exchange_work(
             io,
             exit,
             vec![42],
@@ -938,7 +949,7 @@ async fn buffered_limit(force: bool, word: i32) -> Result<()> {
     let (sender, exit) = watch::channel(None);
     let (done, result) = oneshot::channel();
     let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit,
         vec![42],
@@ -1005,7 +1016,7 @@ async fn unvalidated_limited_end_is_a_failure_not_a_stop() -> Result<()> {
         let json = crate::runtime::tests::component_manifest_json("app");
         let (run, started, _control) = request(json.as_bytes(), TestStop::Cooperate)?;
         let order = run.order.clone();
-        let task = tokio::spawn(super::exchange_load(
+        let task = tokio::spawn(exchange_work(
             io,
             exit,
             vec![42],
@@ -1073,7 +1084,7 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
                 run.stop = stop;
                 run.order = order;
                 let (done, result) = oneshot::channel();
-                super::exchange_load(io, exit, vec![42], Some(run), done, |_| {
+                exchange_work(io, exit, vec![42], Some(run), done, |_| {
                     panic!("forced stop")
                 })
                 .await;
@@ -1206,7 +1217,7 @@ async fn late_stop_flush_accepts_a_cooperative_end_at_grace() -> Result<()> {
     let (sender, exit) = watch::channel(None);
     let (done, result) = oneshot::channel();
     let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit,
         vec![42],
@@ -1257,7 +1268,7 @@ async fn broken_stop_write_keeps_limited_provenance() -> Result<()> {
     let (sender, exit) = watch::channel(None);
     let (done, mut result) = oneshot::channel();
     let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit,
         vec![42],
@@ -1317,7 +1328,7 @@ async fn stalled_stop_write_keeps_limited_at_grace() -> Result<()> {
     let (sender, exit) = watch::channel(None);
     let (done, mut result) = oneshot::channel();
     let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit,
         vec![42],
@@ -1362,7 +1373,7 @@ async fn clean_status_at_grace_keeps_the_guest_end() -> Result<()> {
     let (sender, exit) = watch::channel(None);
     let (done, result) = oneshot::channel();
     let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit,
         vec![42],
@@ -1399,7 +1410,7 @@ async fn clean_status_at_grace_without_ended_stays_unconfirmed() -> Result<()> {
     let (sender, exit) = watch::channel(None);
     let (done, result) = oneshot::channel();
     let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
-    let owner = tokio::spawn(super::exchange_load(
+    let owner = tokio::spawn(exchange_work(
         io,
         exit,
         vec![42],
@@ -1441,14 +1452,9 @@ async fn test_owners_lose_or_stall_the_worker() -> Result<()> {
         let (run, start, control) = request(json.as_bytes(), mode)?;
         let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
         let bytes = vec![42];
-        let task = tokio::spawn(super::exchange_load(
-            io,
-            exit,
-            bytes,
-            Some(run),
-            done,
-            move |_| signal.send(()).unwrap(),
-        ));
+        let task = tokio::spawn(exchange_work(io, exit, bytes, Some(run), done, move |_| {
+            signal.send(()).unwrap()
+        }));
         let ack = ack(receive(&mut peer).await);
         let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
         peer.write_all(&frame(ack)).await?;

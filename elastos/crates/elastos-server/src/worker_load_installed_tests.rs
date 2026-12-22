@@ -1,6 +1,6 @@
 //! The installed, signed worker as a whole Home finds, checks and runs it.
 use crate::runtime::{tests, Launch, Runtime};
-use crate::worker_load_home::{self, admit, launcher};
+use crate::worker_load_home::{self, admit};
 use elastos_common::CapsuleManifest;
 use elastos_compute::providers::{ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START};
 use elastos_compute::{ComputeProvider, ResidentLifecycle};
@@ -113,7 +113,7 @@ async fn installed(
     let folder = signed_app(&data, "load-app", v2, &bytes, None);
     install_worker(&data, worker);
     crate::setup::record_install_cid(&data, &folder, &folder);
-    let provider = ComponentProvider::in_workers(launcher(data.clone()));
+    let provider = worker_load_home::app_provider(&data);
     (runtime_of(&data, provider).await, home, folder)
 }
 
@@ -308,7 +308,7 @@ async fn a_worker_swapped_between_admission_and_start_does_not_run() {
 async fn a_bus_v1_app_reads_through_its_own_process() {
     let (_runtime, home, _) = installed(false, tests::quiet_component(), worker_binary()).await;
     let data = home.path().canonicalize().unwrap();
-    let provider = ComponentProvider::in_workers(launcher(data));
+    let provider = worker_load_home::app_provider(&data);
     let kinds = Arc::new(Mutex::new(Vec::new()));
     let seen = kinds.clone();
     provider.set_bus_hostcall(Arc::new(move |line, _, principal| {
@@ -509,11 +509,12 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
                         mode: if kill { LoseWorker } else { Cooperate },
                         run_sent: Some(sent),
                         bus: Some(bus),
+                        made: None,
+                        start_by: None,
                     };
-                    let executable = admit(&path).expect("installed worker");
-                    worker_load_home::resident_result(
-                        worker_load_home::spawn(&path, &executable, bytes, Some(request)).await,
-                    )
+                    let worker = worker_load_home::pinned_worker(&path).expect("installed worker");
+                    let run = worker_load_home::run_app(&path, &worker, bytes, request, None);
+                    worker_load_home::resident_result(run.await)
                 },
             )
             .await?;
@@ -533,11 +534,15 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
             stopped?;
             let error = result.err().unwrap().to_string();
             assert!(error.contains(STOPPED_BEFORE_RUN));
-            assert_eq!(take_worker_transfers().len(), 1);
+            // One worker compiled the app, and one was to run it.
+            assert_eq!(take_worker_transfers().len(), 2);
         } else {
             let mut activation = start.await?;
             let live = new_children(&before, 1);
-            assert_eq!(take_worker_transfers(), live);
+            // The worker that compiled the app is gone. This one runs it.
+            let transfers = take_worker_transfers();
+            assert_eq!(transfers.len(), 2);
+            assert_eq!(transfers[1..], live);
             assert_eq!(provider.status(&handle).await?, CapsuleStatus::Running);
             let result = provider.stop_resident(&handle).await;
             let end = activation.ended().await;
@@ -558,7 +563,8 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
             }
         }
         let word = if kill { libc::SIGKILL } else { 0 };
-        assert_eq!(worker_load_home::take_evidence().0, [word]);
+        // The worker that compiled the app ended cleanly before.
+        assert_eq!(worker_load_home::take_evidence().0, [0, word]);
         assert_eq!(children(), before);
         assert!(provider.status(&handle).await.is_err());
     }
@@ -701,6 +707,196 @@ async fn an_app_that_cannot_be_compiled_is_not_launched() {
     assert!(error.contains("the app did not start"), "{error}");
     assert!(error.contains("could not be compiled"), "{error}");
     assert!(runtime.list_capsules().await.is_empty());
+}
+
+/// A Home with its workers, whose prepared programs a test can reach.
+async fn workers() -> (
+    tempfile::TempDir,
+    Arc<worker_load_home::Workers>,
+    ComponentProvider,
+) {
+    let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let workers = Arc::new(worker_load_home::Workers::new(&data));
+    let provider = workers.clone().provider();
+    (home, workers, provider)
+}
+
+fn app_manifest(name: &str) -> CapsuleManifest {
+    let mut manifest: CapsuleManifest =
+        serde_json::from_str(&tests::component_manifest_json(name)).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    manifest
+}
+
+/// The same app with other bytes: a component may carry a note of any text.
+fn other_guest() -> Vec<u8> {
+    let mut bytes = parked_guest();
+    bytes.extend([0, 5, 4, b'n', b'o', b't', b'e']);
+    bytes
+}
+
+async fn open(provider: &ComponentProvider, app: Vec<u8>) -> elastos_common::Result<()> {
+    let app = provider.load_admitted(app, app_manifest("opened")).await?;
+    provider.start(&app).await?;
+    provider.stop(&app).await
+}
+
+/// A prepared program is used, and only as the program Home noted for the app
+/// it was made from. A changed one and another app's are refused before they
+/// are loaded, and the next press compiles the app again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_program_made_from_an_app_opens_it() {
+    let (_home, workers, provider) = workers().await;
+    let prepare = |folder: &'static str, app| {
+        provider.prepare(Path::new(folder), app, app_manifest("prepared"))
+    };
+    prepare("a", parked_guest()).await.unwrap();
+    prepare("b", other_guest()).await.unwrap();
+    let kept: Vec<_> = workers.kept.lock().unwrap().clone();
+    let (a, b) = (kept[0].1.clone(), kept[1].1.clone());
+    assert_ne!(a.app.app, b.app.app);
+    assert_eq!(a.app.engine, b.app.engine);
+    open(&provider, parked_guest()).await.unwrap();
+    assert_eq!(workers.kept.lock().unwrap().len(), 2, "both still wait");
+
+    let mut swapped = (*a).clone();
+    *swapped.program.last_mut().unwrap() ^= 1;
+    let mut anothers = (*b).clone();
+    anothers.app = a.app.clone();
+    let mut engine = (*a).clone();
+    engine.app.engine = "0".repeat(16);
+    for wrong in [swapped, anothers, engine] {
+        *workers.kept.lock().unwrap() = vec![("a".into(), Arc::new(wrong))];
+        open(&provider, parked_guest()).await.unwrap_err();
+        assert!(workers.kept.lock().unwrap().is_empty());
+        open(&provider, parked_guest()).await.unwrap();
+    }
+}
+
+/// The worker that compiles an app dies in the middle. The app says so, and
+/// the next press opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_whose_compiler_died_opens_at_the_next_press() {
+    let name = "worker_load_installed_tests::an_app_whose_compiler_died_opens_at_the_next_press";
+    if !crate::binaries::run_isolated(name) {
+        return;
+    }
+    let (_home, _workers, provider) = workers().await;
+    let provider = Arc::new(provider);
+    let before = children();
+    let opening = tokio::spawn({
+        let provider = provider.clone();
+        async move { open(&provider, parked_guest()).await }
+    });
+    let compiler = loop {
+        if let Some(compiler) = children().difference(&before).next() {
+            break *compiler;
+        }
+    };
+    assert_eq!(unsafe { libc::kill(compiler as i32, libc::SIGKILL) }, 0);
+    let error = opening.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("compiles this app stopped"), "{error}");
+    open(&provider, parked_guest()).await.unwrap();
+    assert_eq!(children(), before);
+}
+
+/// Prepared programs go when their app is removed or withdrawn, or when it is
+/// not in the next list any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_program_goes_with_its_app() {
+    let (_, home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let workers = Arc::new(worker_load_home::Workers::new(&data));
+    let runtime = Arc::new(runtime_of(&data, workers.clone().provider()).await);
+    let count = |wanted: usize| {
+        let workers = workers.clone();
+        async move {
+            let reached = async {
+                while workers.kept.lock().unwrap().len() != wanted {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            let within = std::time::Duration::from_secs(30);
+            tokio::time::timeout(within, reached).await.unwrap();
+        }
+    };
+    runtime.prepare_apps(vec![folder.clone()]);
+    count(1).await;
+    runtime.prepare_apps(Vec::new());
+    assert!(workers.kept.lock().unwrap().is_empty(), "at once");
+    runtime.prepare_apps(vec![folder.clone()]);
+    count(1).await;
+    fs::remove_file(folder.join("capsule.json")).unwrap();
+    count(0).await;
+}
+
+/// Preparing gives the compiler up to a person's press, and goes on after it.
+#[tokio::test]
+async fn a_press_goes_before_preparing() {
+    use elastos_compute::providers::AppPreparer;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    #[derive(Default)]
+    struct Slow {
+        begun: AtomicUsize,
+        given_up: AtomicUsize,
+        go: tokio::sync::Notify,
+    }
+    struct Work(Arc<Slow>, bool);
+    impl Drop for Work {
+        fn drop(&mut self) {
+            self.0.given_up.fetch_add(usize::from(!self.1), SeqCst);
+        }
+    }
+    impl AppPreparer for Slow {
+        fn prepare(
+            self: Arc<Self>,
+            _: PathBuf,
+            _: Vec<u8>,
+            _: CapsuleManifest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        {
+            Box::pin(async move {
+                self.begun.fetch_add(1, SeqCst);
+                let mut work = Work(self.clone(), false);
+                self.go.notified().await;
+                work.1 = true;
+                Ok(())
+            })
+        }
+        fn keep(&self, _: &dyn Fn(&Path) -> bool) {}
+    }
+    let slow = Arc::new(Slow::default());
+    let told = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Arc::new(workers_that_wait(told.clone(), true).preparing(slow.clone()));
+    let preparing = tokio::spawn({
+        let provider = provider.clone();
+        async move {
+            let manifest = app_manifest("prepared");
+            provider.prepare(Path::new("a"), Vec::new(), manifest).await
+        }
+    });
+    let reach = |count: usize, slow: Arc<Slow>| async move {
+        while slow.begun.load(SeqCst) < count {
+            tokio::task::yield_now().await;
+        }
+    };
+    reach(1, slow.clone()).await;
+    let opening = tokio::spawn({
+        let provider = provider.clone();
+        async move { open(&provider, parked_guest()).await }
+    });
+    while slow.given_up.load(SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(slow.begun.load(SeqCst), 1, "it waits for the press");
+    told.add_permits(1);
+    opening.await.unwrap().unwrap();
+    reach(2, slow.clone()).await;
+    slow.go.notify_one();
+    preparing.await.unwrap().unwrap();
+    assert_eq!(slow.given_up.load(SeqCst), 1);
 }
 
 /// Workers whose compiler takes no app. Each says so once `told` lets it.

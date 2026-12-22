@@ -819,6 +819,23 @@ pub async fn launch_capsule(
     }
 }
 
+/// The folders of the apps a person may open, the likeliest first.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareRequest {
+    paths: Vec<std::path::PathBuf>,
+}
+
+/// Prepares apps ahead of a press. It starts none and grants nothing.
+pub async fn prepare_capsules(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Json(mut request): Json<PrepareRequest>,
+) -> StatusCode {
+    request.paths.truncate(64);
+    runtime.prepare_apps(request.paths);
+    StatusCode::ACCEPTED
+}
+
 /// What a launch says of an app that was already there. If that one was still
 /// starting, this launch has waited for it.
 fn joined_status(opened: &'static str, then: String) -> String {

@@ -1,9 +1,11 @@
 use super::{wire_error, Custody, PipeReader, FRAME_TIME};
 use elastos_common::worker_load::{
     app::{is_app_frame, next_frame, Assembly},
-    read_frame, Event, Loaded,
+    read_frame, Event, Loaded, MadeFor,
 };
-use elastos_compute::providers::{run_v1_app, run_v2_app, run_v2_guest, AppPort, WorkerStop};
+use elastos_compute::providers::{
+    run_v1_app, run_v2_app, run_v2_guest, AppCode, AppPort, WorkerStop,
+};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -90,19 +92,21 @@ fn send_message(output: &Mutex<impl Write>, message: &[u8]) {
 pub(super) fn run(
     custody: Custody,
     bus: u64,
-    start: Option<Vec<u8>>,
+    start: Option<(MadeFor, Vec<u8>)>,
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
     let bytes = custody.bytes;
     let loaded = Arc::new(custody.loaded);
     let stop = Arc::new(WorkerStop::default());
     let output = Arc::new(Mutex::new(output));
-    let port = start
-        .map(|start| {
+    let app = start
+        .map(|(app, start)| {
             let output = output.clone();
             AppPort::new(start, move |message| send_message(&output, &message))
+                .map(|port| (app, port))
         })
         .transpose()?;
+    let port = app.as_ref().map(|(_, port)| port.clone());
     let control = Control {
         loaded: loaded.clone(),
         chunks: custody.next_index,
@@ -147,17 +151,19 @@ pub(super) fn run(
             std::process::exit(1);
         }
     };
-    let outcome = match (bus, &port) {
+    let outcome = match (bus, app) {
         (1, None) => {
             let mut ready = ready;
             crate::run_v1(bytes, &stop, || ready_or_exit(&mut ready))?
         }
-        (1, Some(port)) => {
+        (1, Some((app, port))) => {
             let mut ready = ready;
-            run_v1_app(bytes, &stop, port, || ready_or_exit(&mut ready))?
+            run_v1_app(AppCode::Compiled(bytes, app), &stop, &port, || {
+                ready_or_exit(&mut ready)
+            })?
         }
         (2, None) => run_v2_guest(bytes, &stop, ready)?,
-        (2, Some(port)) => run_v2_app(bytes, &stop, port, ready)?,
+        (2, Some((app, port))) => run_v2_app(AppCode::Compiled(bytes, app), &stop, &port, ready)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
     send(end_seq, Event::Ended(outcome))

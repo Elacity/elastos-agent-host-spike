@@ -1,5 +1,5 @@
 //! Real guests, with the two ends joined by channels instead of a process.
-use super::super::worker::{run_v1_app, run_v2_app, WorkerStop, GUEST_ERROR};
+use super::super::worker::{run_v1_app, run_v2_app, AppCode, WorkerStop, GUEST_ERROR};
 use super::*;
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -22,12 +22,12 @@ async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
         move || {
             GUEST_ERROR.set(None);
             let end = if v2 {
-                run_v2_app(bytes, &stop, &port, || {
+                run_v2_app(AppCode::Component(bytes), &stop, &port, || {
                     let _ = ready.send(());
                     Ok(())
                 })
             } else {
-                run_v1_app(bytes, &stop, &port, || {
+                run_v1_app(AppCode::Component(bytes), &stop, &port, || {
                     let _ = ready.send(());
                 })
             };

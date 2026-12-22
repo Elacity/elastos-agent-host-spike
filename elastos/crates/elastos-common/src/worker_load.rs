@@ -14,7 +14,10 @@ pub mod app;
 
 pub const MAX_FRAME_BODY: usize = 64 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
+/// The largest app.
 pub const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+/// The largest load. A compiled app is larger than its bytes.
+pub const MAX_COMPILED_BYTES: u64 = app::MAX_MESSAGE as u64;
 pub const MAX_ENCODED_CHUNK: usize = MAX_CHUNK_BYTES.div_ceil(3) * 4;
 pub const MAX_METADATA_BYTES: usize = 1024;
 const MAX_DEPTH: usize = 32;
@@ -167,9 +170,10 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     let fields = value.as_object().ok_or(WireError::Field("record"))?;
     let op = string(fields, "op")?;
     let specific: &[&str] = match op {
-        "load" => &["index", "chunk", "admitted"],
+        "load" => &["index", "chunk", "admitted", "compiled"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
-        "run" => &["digest", "bus", "calls"],
+        "compile" => &["digest", "bus"],
+        "run" => &["digest", "bus", "calls", "app", "engine"],
         "ended" => &["digest", "outcome"],
         _ => return Err(WireError::Field("op")),
     };
@@ -195,7 +199,14 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
         return Err(WireError::Field("seq"));
     }
     let total = number(fields, "total")?;
-    if !(1..=MAX_TOTAL_BYTES).contains(&total) {
+    // A load beyond an app's own limit says that it is a compiled program.
+    let program = op != "load" || fields.get("compiled") == Some(&Value::Bool(true));
+    let limit = if program {
+        MAX_COMPILED_BYTES
+    } else {
+        MAX_TOTAL_BYTES
+    };
+    if !(1..=limit).contains(&total) {
         return Err(WireError::Field("total"));
     }
 
@@ -233,6 +244,19 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
                     let calls = matches!(fields.get("calls"), None | Some(Value::Bool(true)));
                     if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) || !calls {
                         return Err(WireError::Field("run"));
+                    }
+                    // Both or neither, and only for an app that has calls.
+                    let app = fields.contains_key("app");
+                    if app != fields.contains_key("engine")
+                        || (app && !fields.contains_key("calls"))
+                    {
+                        return Err(WireError::Field("run"));
+                    }
+                }
+                "compile" => {
+                    let bus = number(fields, "bus")?;
+                    if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) {
+                        return Err(WireError::Field("compile"));
                     }
                 }
                 "stop" if !(3..=total + 2).contains(&seq) => return Err(WireError::Field("stop")),
@@ -340,8 +364,30 @@ impl Load {
         if let Some(admitted) = &self.admitted {
             record["admitted"] = serde_json::json!({"digest": hex::encode(admitted.digest)});
         }
+        if self.total > MAX_TOTAL_BYTES {
+            record["compiled"] = true.into();
+        }
         write_frame(output, &serde_json::to_vec(&record)?)
     }
+}
+
+/// Which app a compiled program was made from, and by which engine with which
+/// settings. It goes with the program, and Home says it again in Run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MadeFor {
+    /// The SHA-256 of the app's own bytes.
+    pub app: String,
+    pub engine: String,
+}
+
+/// What Home asks of a worker that holds a load.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Order {
+    /// Compile the loaded app, answer with the program and end.
+    Compile { bus: u64 },
+    /// Run what was loaded. With calls it is a compiled program, made for this.
+    Run { bus: u64, app: Option<MadeFor> },
 }
 
 impl Loaded {
@@ -389,6 +435,47 @@ impl Loaded {
         Ok((number(&fields, "bus")?, fields.contains_key("calls")))
     }
 
+    /// Home's one order for this load.
+    pub fn order(&self, body: &[u8], chunks: u64) -> Result<Order, WireError> {
+        let order = self.read_order(body, chunks)?;
+        // Only a compiled program may be larger than the largest app.
+        let program = matches!(order, Order::Run { app: Some(_), .. });
+        if self.total > MAX_TOTAL_BYTES && !program {
+            return Err(WireError::Field("total"));
+        }
+        Ok(order)
+    }
+
+    fn read_order(&self, body: &[u8], chunks: u64) -> Result<Order, WireError> {
+        if let Ok(fields) = record(body, "compile") {
+            self.check(&fields, chunks.saturating_add(1))?;
+            let bus = number(&fields, "bus")?;
+            return Ok(Order::Compile { bus });
+        }
+        let (bus, calls) = self.run_mode(body, chunks)?;
+        let fields = record(body, "run")?;
+        let app = match (fields.get("app"), calls) {
+            (Some(_), _) => Some(MadeFor {
+                app: string(&fields, "app")?.to_owned(),
+                engine: string(&fields, "engine")?.to_owned(),
+            }),
+            // An app's own worker does not compile.
+            (None, true) => return Err(WireError::Field("app")),
+            (None, false) => None,
+        };
+        Ok(Order::Run { bus, app })
+    }
+
+    /// The worker's answer that no compiler takes this app.
+    pub fn check_rejected(&self, body: &[u8]) -> Result<(), WireError> {
+        let fields = record(body, "ended")?;
+        self.check(&fields, 2)?;
+        if string(&fields, "outcome")? != "trapped" {
+            return Err(WireError::Field("outcome"));
+        }
+        Ok(())
+    }
+
     pub fn check_stop(&self, body: &[u8], chunks: u64) -> Result<(), WireError> {
         self.check(&record(body, "stop")?, chunks.saturating_add(2))
     }
@@ -403,6 +490,29 @@ impl Loaded {
         self.write_run_mode(output, chunks, manifest, false)
     }
 
+    /// Home's order to compile the app it loaded.
+    pub fn write_compile(
+        &self,
+        output: &mut impl Write,
+        chunks: u64,
+        manifest: &crate::CapsuleManifest,
+    ) -> Result<(), WireError> {
+        let mut order = self.control("compile", chunks + 1);
+        order["bus"] = run_bus_of(manifest, true)?.into();
+        write_frame(output, &serde_json::to_vec(&order)?)
+    }
+
+    /// Runs the compiled program that was loaded, for the app it was made for.
+    pub fn write_app_run(
+        self,
+        output: &mut impl Write,
+        chunks: u64,
+        manifest: &crate::CapsuleManifest,
+        made: &MadeFor,
+    ) -> Result<HomeRun, WireError> {
+        self.write_order(output, chunks, manifest, true, Some(made))
+    }
+
     /// `calls` tells the worker to link the whole bus and send its calls here.
     pub fn write_run_mode(
         self,
@@ -411,20 +521,28 @@ impl Loaded {
         manifest: &crate::CapsuleManifest,
         calls: bool,
     ) -> Result<HomeRun, WireError> {
+        self.write_order(output, chunks, manifest, calls, None)
+    }
+
+    fn write_order(
+        self,
+        output: &mut impl Write,
+        chunks: u64,
+        manifest: &crate::CapsuleManifest,
+        calls: bool,
+        made: Option<&MadeFor>,
+    ) -> Result<HomeRun, WireError> {
         if !(1..=MAX_TOTAL_BYTES).contains(&chunks) {
             return Err(WireError::Field("chunks"));
         }
         let mut run = self.control("run", chunks + 1);
-        run["bus"] = match manifest.bus_contract.as_deref() {
-            Some(crate::ELASTOS_BUS_V1_CONTRACT) => 1.into(),
-            Some(crate::ELASTOS_BUS_V2_CONTRACT) => 2.into(),
-            // An app that pins its interfaces. Home's first message names them,
-            // so it can only run with calls.
-            None if calls && manifest.is_modular_bus() => 2.into(),
-            _ => return Err(WireError::Field("bus")),
-        };
+        run["bus"] = run_bus_of(manifest, calls)?.into();
         if calls {
             run["calls"] = true.into();
+        }
+        if let Some(made) = made {
+            run["app"] = made.app.as_str().into();
+            run["engine"] = made.engine.as_str().into();
         }
         write_frame(output, &serde_json::to_vec(&run)?)?;
         Ok(HomeRun {
@@ -446,6 +564,17 @@ impl Loaded {
             body["outcome"] = serde_json::to_value(outcome)?;
         }
         write_frame(out, &serde_json::to_vec(&body)?)
+    }
+}
+
+fn run_bus_of(manifest: &crate::CapsuleManifest, calls: bool) -> Result<u64, WireError> {
+    match manifest.bus_contract.as_deref() {
+        Some(crate::ELASTOS_BUS_V1_CONTRACT) => Ok(1),
+        Some(crate::ELASTOS_BUS_V2_CONTRACT) => Ok(2),
+        // An app that pins its interfaces. Home's first message names them,
+        // so it can only run with calls.
+        None if calls && manifest.is_modular_bus() => Ok(2),
+        _ => Err(WireError::Field("bus")),
     }
 }
 
@@ -1137,5 +1266,50 @@ mod tests {
         let mut padded = body;
         padded.extend(std::iter::repeat_n(b' ', MAX_METADATA_BYTES));
         assert!(matches!(screen_body(&padded), Err(WireError::Oversize)));
+    }
+
+    #[test]
+    fn an_app_runs_only_from_a_program_that_names_its_app() {
+        let manifest = v2_manifest_for_orders();
+        let made = MadeFor {
+            app: "a".repeat(64),
+            engine: "0123456789abcdef".into(),
+        };
+        let order = |write: &dyn Fn(&mut Vec<u8>)| {
+            let mut frames = Vec::new();
+            write(&mut frames);
+            let body = read_frame(&mut frames.as_slice()).unwrap().unwrap();
+            (ack().order(&body, 1), body)
+        };
+        let (compile, _) = order(&|out| ack().write_compile(out, 1, &manifest).unwrap());
+        assert_eq!(compile.unwrap(), Order::Compile { bus: 2 });
+        let (run, body) = order(&|out| {
+            ack().write_app_run(out, 1, &manifest, &made).unwrap();
+        });
+        let app = Some(made);
+        assert_eq!(run.unwrap(), Order::Run { bus: 2, app });
+        for gone in [&["app"][..], &["engine"], &["app", "engine"], &["calls"]] {
+            let mut record: Value = serde_json::from_slice(&body).unwrap();
+            for key in gone {
+                record.as_object_mut().unwrap().remove(*key);
+            }
+            let body = serde_json::to_vec(&record).unwrap();
+            assert!(ack().order(&body, 1).is_err(), "without {gone:?}");
+        }
+        // A program may be larger than the largest app. An app may not.
+        let large = || Loaded {
+            total: MAX_TOTAL_BYTES + 1,
+            ..ack()
+        };
+        let mut frames = Vec::new();
+        large().write_compile(&mut frames, 1, &manifest).unwrap();
+        let body = read_frame(&mut frames.as_slice()).unwrap().unwrap();
+        assert!(large().order(&body, 1).is_err());
+    }
+
+    fn v2_manifest_for_orders() -> crate::CapsuleManifest {
+        let mut manifest = v1_manifest();
+        manifest.bus_contract = Some(crate::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest
     }
 }

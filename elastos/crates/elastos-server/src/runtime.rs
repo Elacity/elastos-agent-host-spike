@@ -357,6 +357,14 @@ fn selector_delivery_can_reopen(err: &ElastosError) -> bool {
     }
 }
 
+/// Whether a notice withdraws this bundle. Unreadable notices count as one: a
+/// launch would be refused for them too.
+fn withdrawn(data_dir: &Path, cid: &str) -> bool {
+    bundle_admission::store_revocations(data_dir).map_or(true, |notices| {
+        notices.keys().any(|(_, named)| named == cid)
+    })
+}
+
 fn single_v2_app(manifest: &CapsuleManifest) -> bool {
     manifest.is_component_capsule()
         && manifest.uses_bounded_bus()
@@ -819,6 +827,8 @@ pub struct Runtime {
     running_capsules: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
     /// The starts of listed activations, for [`Launch`].
     openings: StdMutex<HashMap<String, Opening>>,
+    /// The one task that prepares apps ahead of a person's press.
+    preparing: StdMutex<Option<tokio::task::AbortHandle>>,
     /// Agent starts share this gate so a replay cannot pass between grant
     /// consumption and registration of its running session. The activation's
     /// end holds the same mutex: it puts the start tuple on the one stop
@@ -2743,6 +2753,7 @@ impl Runtime {
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             openings: StdMutex::default(),
+            preparing: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             plan_book: new_plan_book(),
@@ -2784,6 +2795,7 @@ impl Runtime {
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             openings: StdMutex::default(),
+            preparing: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
             plan_book: new_plan_book(),
@@ -5464,6 +5476,65 @@ impl Runtime {
         unstarted.0 = None;
 
         Ok((handle, signer))
+    }
+
+    /// Compiles these folders' apps ahead of a press, in this order and one at
+    /// a time, while no launch needs the compiler. Programs of other folders
+    /// are dropped at once, and so is one whose app is removed or withdrawn
+    /// later. A program gives an app no right: a launch checks the app as ever,
+    /// and only then looks for a program made from the bytes it checked.
+    pub(crate) fn prepare_apps(self: &Arc<Self>, folders: Vec<PathBuf>) {
+        let Some(component) = self.component_provider.clone() else {
+            return;
+        };
+        component.keep_prepared(&|folder| folders.iter().any(|listed| listed == folder));
+        let runtime = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let mut ready = Vec::new();
+            for folder in folders {
+                let Some(runtime) = runtime.upgrade() else {
+                    return;
+                };
+                match runtime.prepare_app(&component, &folder).await {
+                    Ok(Some((cid, data))) => ready.push((folder, cid, data)),
+                    Ok(None) => {}
+                    Err(why) => tracing::debug!(folder = %folder.display(), %why, "not prepared"),
+                }
+            }
+            while runtime.strong_count() > 0 && !ready.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                ready.retain(|(folder, cid, data)| {
+                    folder.join("capsule.json").is_file() && !withdrawn(data, cid)
+                });
+                component.keep_prepared(&|folder| ready.iter().any(|(kept, ..)| kept == folder));
+            }
+        });
+        let before = (self.preparing.lock().expect("preparing")).replace(task.abort_handle());
+        if let Some(before) = before {
+            before.abort();
+        }
+    }
+
+    /// Prepares one installed app. `None` for a folder that has no app with a
+    /// program of this kind, or that this Home reads only when it is opened.
+    async fn prepare_app(
+        &self,
+        component: &ComponentProvider,
+        folder: &Path,
+    ) -> Result<Option<(String, PathBuf)>> {
+        let start = self.walk_folder_start(folder, None, |_| {}, |_| {}).await?;
+        let Some(start) = start else {
+            return Ok(None);
+        };
+        let (cid, Some(data)) = (start.cid.cid_text(), start.data_dir) else {
+            return Ok(None);
+        };
+        if !start.manifest.is_component_capsule() || withdrawn(&data, &cid) {
+            return Ok(None);
+        }
+        let made = component.prepare(folder, start.entrypoint, start.manifest);
+        made.await.map_err(ElastosError::Compute)?;
+        Ok(Some((cid, data)))
     }
 
     /// The dev-only component load: no CID, no closure, maybe no signature.

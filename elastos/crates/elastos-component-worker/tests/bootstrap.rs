@@ -787,10 +787,110 @@ where
     close(channel);
     let mut run = record("run", 2);
     run["bus"] = json!(bus);
-    if case == "app" {
-        run["calls"] = json!(true);
-    }
     write_load(channel, run).await;
+}
+
+/// Loads all of `bytes` and returns the acknowledgement and the next number.
+async fn load_all<C>(channel: &mut C, bytes: &[u8]) -> (serde_json::Value, u64)
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use elastos_common::worker_load::{Admitted, Load, MAX_CHUNK_BYTES};
+    use tokio::io::AsyncWriteExt;
+    let digest = Sha256::digest(bytes).into();
+    let mut seq = 0;
+    for chunk in bytes.chunks(MAX_CHUNK_BYTES) {
+        let mut frame = Vec::new();
+        Load {
+            activation: "bootstrap".into(),
+            generation: 1,
+            seq: seq + 1,
+            index: seq,
+            total: bytes.len() as u64,
+            chunk: chunk.to_vec(),
+            admitted: (seq == 0).then_some(Admitted { digest }),
+        }
+        .write(&mut frame)
+        .unwrap();
+        channel.write_all(&frame).await.unwrap();
+        seq += 1;
+    }
+    channel.flush().await.unwrap();
+    (read_loaded(channel).await, seq + 1)
+}
+
+/// The test app's program, compiled by a confined worker of its own, and what
+/// that worker says it was made from.
+async fn compiled_app() -> (Vec<u8>, serde_json::Value) {
+    use elastos_common::worker_load::app::unpack;
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    let (_data, worker) = confined_worker(Path::new(WORKER)).await;
+    let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
+    let mut channel = worker.into_worker_channel().unwrap();
+    let app = v2_bytes("app");
+    let (mut order, seq) = load_all(&mut channel, &app).await;
+    order["op"] = json!("compile");
+    order["seq"] = json!(seq);
+    order["bus"] = json!(2);
+    write_load(&mut channel, order).await;
+    let program = read_message(&mut channel).await;
+    channel.shutdown().await.unwrap();
+    assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
+    let (made, _): (serde_json::Value, _) = unpack(program.clone()).unwrap();
+    assert_eq!(made["app"], hex::encode(Sha256::digest(&app)));
+    (program, made)
+}
+
+/// Runs the test app from its compiled program, as Home does. Returns the
+/// number of the next order.
+async fn run_app<C>(channel: &mut C, program: &[u8], made: &serde_json::Value) -> u64
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use serde_json::json;
+    let (mut run, seq) = load_all(channel, program).await;
+    run["op"] = json!("run");
+    run["seq"] = json!(seq);
+    run["bus"] = json!(2);
+    run["calls"] = json!(true);
+    run["app"] = made["app"].clone();
+    run["engine"] = made["engine"].clone();
+    write_load(channel, run).await;
+    seq + 1
+}
+
+/// The worker of an app does not compile, and it loads no program but the one
+/// made from the app and by the engine that Home names.
+#[tokio::test]
+async fn an_apps_worker_refuses_anything_but_its_own_program() {
+    use serde_json::json;
+    use tokio::io::AsyncReadExt;
+    let (program, made) = compiled_app().await;
+    let other = json!({"app": "0".repeat(64), "engine": made["engine"]});
+    let engine = json!({"app": made["app"], "engine": "0".repeat(16)});
+    let start = json!({"start": {"principal": "person", "capsule": "app", "session": "live",
+        "device": null, "cid": null, "sealed": false}});
+    for (bytes, made, runs) in [
+        (&program, &made, true),
+        (&program, &other, false),
+        (&program, &engine, false),
+        (&v2_bytes("app"), &made, false),
+    ] {
+        let (_data, worker) = confined_worker(Path::new(WORKER)).await;
+        let mut channel = worker.into_worker_channel().unwrap();
+        run_app(&mut channel, bytes, made).await;
+        send_app(&mut channel, &start).await;
+        if runs {
+            assert_eq!(read_loaded(&mut channel).await["op"], "guest_ready");
+            continue;
+        }
+        let mut left = Vec::new();
+        let read = channel.read_to_end(&mut left);
+        let bound = std::time::Duration::from_secs(7);
+        tokio::time::timeout(bound, read).await.unwrap().unwrap();
+        assert!(left.is_empty(), "the worker went on with {made}");
+    }
 }
 
 async fn send_app(channel: &mut (impl tokio::io::AsyncWrite + Unpin), json: &serde_json::Value) {
@@ -815,7 +915,13 @@ async fn send_app_with(
 }
 
 async fn read_app(channel: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_json::Value {
-    use elastos_common::worker_load::app::{unpack, Assembly};
+    elastos_common::worker_load::app::unpack(read_message(channel).await)
+        .unwrap()
+        .0
+}
+
+async fn read_message(channel: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
+    use elastos_common::worker_load::app::Assembly;
     use tokio::io::AsyncReadExt;
     let mut inbox = Assembly::default();
     loop {
@@ -823,7 +929,7 @@ async fn read_app(channel: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_js
         let mut body = vec![0; size];
         channel.read_exact(&mut body).await.unwrap();
         if let Some(message) = inbox.push(&body).unwrap() {
-            return unpack(message).unwrap().0;
+            return message;
         }
     }
 }
@@ -836,8 +942,9 @@ async fn confined_v2_app_calls_home() {
     let (_data, worker) = confined_worker(Path::new(WORKER)).await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
+    let (program, made) = compiled_app().await;
     let run = async {
-        loaded_then(&mut channel, 2, "app", |_| {}).await;
+        let stop = run_app(&mut channel, &program, &made).await;
         send_app(
             &mut channel,
             &json!({"start": {"principal": "person", "capsule": "app", "session": "live",
@@ -875,7 +982,7 @@ async fn confined_v2_app_calls_home() {
         )
         .await;
         ready["op"] = json!("stop");
-        ready["seq"] = json!(3);
+        ready["seq"] = json!(stop);
         write_load(&mut channel, ready).await;
         let end = read_loaded(&mut channel).await;
         assert_eq!(end["op"], "ended");
@@ -893,6 +1000,7 @@ async fn confined_v2_app_calls_home() {
 #[tokio::test]
 async fn an_app_without_its_start_message_never_runs() {
     use serde_json::json;
+    let (program, made) = compiled_app().await;
     for first in [
         json!({"event": "opened"}),
         json!({"revoked_all": {}}),
@@ -900,7 +1008,7 @@ async fn an_app_without_its_start_message_never_runs() {
     ] {
         let (mut child, input, output) = ready_worker().await;
         let mut channel = tokio::io::join(output, input);
-        loaded_then(&mut channel, 2, "app", |_| {}).await;
+        run_app(&mut channel, &program, &made).await;
         send_app(&mut channel, &first).await;
         let mut left = Vec::new();
         let read = tokio::io::AsyncReadExt::read_to_end(&mut channel, &mut left);

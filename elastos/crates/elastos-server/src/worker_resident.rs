@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::{
     app::{is_app_frame, next_frame, Assembly, MAX_CALLS},
-    body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES,
+    body_length, Event, Loaded, MadeFor, Outcome, MAX_CHUNK_BYTES,
 };
 use elastos_common::CapsuleManifest;
 use elastos_compute::providers::{
@@ -26,6 +26,11 @@ pub(crate) struct Resident {
     pub order: std::sync::Arc<ActivationOrder>,
     /// Home's end of the app's bus. Only a driver test runs without one.
     pub bus: Option<WorkerBus>,
+    /// The app the loaded program was compiled from, and that program's digest.
+    /// An app with a bus always has one.
+    pub made: Option<(MadeFor, [u8; 32])>,
+    /// The end of the time to start, if some of it is used already.
+    pub start_by: Option<Instant>,
     #[cfg(test)]
     pub run_sent: Option<oneshot::Sender<()>>,
 }
@@ -323,10 +328,17 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Outcome> {
     let v2 = request.is_v2();
     let start = Instant::now() + 30 * SECOND;
+    let start = request.start_by.map_or(start, |by| by.min(start));
     let mut frame = Vec::new();
     let chunks = loaded.total.div_ceil(MAX_CHUNK_BYTES as u64);
     let app_calls = request.bus.is_some();
-    let mut run = loaded.write_run_mode(&mut frame, chunks, &request.manifest, app_calls)?;
+    let mut run = match (&request.bus, &request.made) {
+        (Some(_), Some((app, _))) => {
+            loaded.write_app_run(&mut frame, chunks, &request.manifest, app)?
+        }
+        (None, None) => loaded.write_run(&mut frame, chunks, &request.manifest)?,
+        _ => anyhow::bail!("an app runs from its compiled program"),
+    };
     if let Some(bus) = &request.bus {
         append_frames(&mut frame, &bus.start_message()?);
     }
