@@ -2053,24 +2053,29 @@ impl AgentLiveRuns {
 
 /// One agent's start and its end share this turn. Different agents do not.
 /// The owner installed these files as another publisher's app. They do not open
-/// as anybody else's.
+/// as anybody else's. Every admitted member is checked, so a pin keeps the
+/// publisher recorded with the installed version.
 fn refuse_anothers_files(
     dir: &Path,
-    signer: &str,
-    cid: &str,
+    members: &[(String, String)],
 ) -> std::result::Result<(), BundleRefusal> {
-    match crate::app_install::installed_from_another(dir, cid, signer) {
-        Ok(None) => Ok(()),
-        Ok(Some(publisher)) => Err(BundleRefusal::PublisherChanged(
-            bundle_admission::short_key(&publisher),
-        )),
-        Err(error) => {
-            tracing::warn!(%error, "Could not read the installed apps");
-            Err(BundleRefusal::StartFailed(
-                "installed app list unavailable".into(),
-            ))
+    for (cid, signer) in members {
+        match crate::app_install::installed_from_another(dir, cid, signer) {
+            Ok(None) => {}
+            Ok(Some(publisher)) => {
+                return Err(BundleRefusal::PublisherChanged(
+                    bundle_admission::short_key(&publisher),
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not read the installed apps");
+                return Err(BundleRefusal::StartFailed(
+                    "installed app list unavailable".into(),
+                ));
+            }
         }
     }
+    Ok(())
 }
 
 /// The number of the installation this bundle opens, or `None` when no version
@@ -2080,8 +2085,10 @@ fn listed_installation(
     signer: &str,
     name: &str,
     cid: &str,
+    members: &[(String, String)],
 ) -> std::result::Result<Option<u64>, BundleRefusal> {
-    refuse_anothers_files(dir, signer, cid)?;
+    refuse_anothers_files(dir, &[(cid.to_owned(), signer.to_owned())])?;
+    refuse_anothers_files(dir, members)?;
     match crate::app_install::active_app(dir, signer, name) {
         Ok(Some((active, _))) if active != cid => Err(BundleRefusal::NotActiveVersion),
         Ok(active) => Ok(active.map(|(_, number)| number)),
@@ -5406,7 +5413,7 @@ impl Runtime {
         if let (Some(publisher), Some(cid), None) = (&slot_signer, &bundle_cid, &admitted_model) {
             if let Some(dir) = &folder_data_dir {
                 let shared = shared_home_bundle_and_trust_dir(dir);
-                let number = listed_installation(&shared, publisher, &manifest.name, cid)
+                let number = listed_installation(&shared, publisher, &manifest.name, cid, &members)
                     .map_err(|refusal| ElastosError::InvalidManifest(refusal.to_string()))?;
                 listed = Some(number);
             }
@@ -6159,7 +6166,7 @@ impl Runtime {
             })?;
         let listed = active.as_ref().map(|(_, number)| *number);
         let cid = starts.cid().to_string();
-        refuse_anothers_files(&shared_dir, &accepted.signer_did, &cid)?;
+        refuse_anothers_files(&shared_dir, &members)?;
         if active.is_some_and(|(active, _)| active != cid) {
             return Err(BundleRefusal::NotActiveVersion);
         }
@@ -7023,6 +7030,7 @@ impl Runtime {
                     let cause = match &refusal {
                         BundleRefusal::Revoked { .. } => "revoked",
                         BundleRefusal::NotActiveVersion => "not the active version",
+                        BundleRefusal::PublisherChanged(_) => "publisher changed",
                         BundleRefusal::StartFailed(_) => "installed app list unavailable",
                         _ => "revocation store unreadable",
                     };
@@ -7080,7 +7088,7 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        refuse_anothers_files(dir, signer, cid)?;
+        refuse_anothers_files(dir, members)?;
         match crate::app_install::active_app(dir, signer, &handle.manifest.name) {
             Ok(Some((active, number)))
                 if active == *cid && listed.is_none_or(|listed| listed == number) =>

@@ -981,14 +981,39 @@ async fn installed_pins_keep_their_own_publishers_during_staging_and_install() -
         .await
         .unwrap_err();
     assert_eq!(err.downcast_ref(), Some(&changed));
+    // Opening the installed app checks every pin, not only the root.
+    let who = || Some(BridgePrincipal::for_test("person:local:notes"));
+    let opened = rt.start_resident_by_bundle(data, &root, who()).await;
+    assert_eq!(opened.unwrap_err(), changed);
+    let root_slot = crate::bundle_admission::bundle_slot(data, &root.parse()?);
+    let admission = rt
+        .admit_folder_with_signer(&root_slot, Some(&root.parse()?))
+        .await?;
+    let folder = rt.run_admitted_wasm_folder(&root_slot, &admission).await;
+    let folder = folder.unwrap_err().to_string();
+    assert!(
+        folder.contains("bundle_publisher_changed") && folder.contains(helper_key.fingerprint()),
+        "{folder}"
+    );
     // The list still owns the pin when its signature needs repair.
     fs::remove_file(&stored)?;
     refused().await;
     assert!(!stored.exists());
     stage_bundle(&rt, data, &files, &original).await?;
-    let who = || Some(BridgePrincipal::for_test("person:local:notes"));
     let (copy, _) = rt.start_resident_by_bundle(data, &root, who()).await?;
     rt.stop_capsule_by_id(copy.id.as_str()).await?;
+
+    // Swap the pin again, then let its first publisher withdraw it. Opening
+    // still names the publisher change, so the withdrawal keeps its effect.
+    fs::write(&stored, fs::read(&other)?)?;
+    record_revocations(data, &[withdrawal(helper_key.signing_key(), &leaf)])?;
+    assert_eq!(
+        rt.start_resident_by_bundle(data, &root, who())
+            .await
+            .unwrap_err(),
+        changed
+    );
+    fs::write(&stored, &first)?;
 
     // The first publisher's withdrawal still decides, even on an older list.
     record_revocations(data, &[withdrawal(helper_key.signing_key(), &leaf)])?;
@@ -1595,5 +1620,74 @@ async fn assert_agent_plane_stop(restart: bool) -> Result<()> {
     assert_eq!(row.cause.as_deref(), Some("revoked"), "{row:?}");
     assert!(row.ended_at.is_some(), "{row:?}");
     assert!(agent_plane::coords_path(data).is_file());
+    Ok(())
+}
+
+/// A publisher change that lands after the capsule is registered stops it
+/// and names that cause. It does not claim the revocation store is unreadable.
+#[tokio::test]
+async fn a_detached_recheck_names_a_changed_publisher() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, _, other_key, _) = homes(publisher.path(), data).await?;
+    fs::write(
+        data.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    let sig = data.join("signature.json");
+    fs::write(&sig, &old.bundle_signature_json)?;
+    stage_bundle(&rt, data, &publisher.path().join("0.1.0"), &sig).await?;
+    install_or_update_staged_app(&rt, data, &old.bundle_cid).await?;
+    let pause = rt.arm_live_run_await("register");
+    let start = {
+        let rt = rt.clone();
+        let data = data.to_path_buf();
+        let cid = old.bundle_cid.clone();
+        async move {
+            rt.start_resident_by_bundle(
+                &data,
+                &cid,
+                Some(BridgePrincipal::for_test("person:local:notes")),
+            )
+            .await
+        }
+    };
+    let swapped = async {
+        pause.entered.notified().await;
+        let app = list_installed_apps(data)?.remove(0);
+        let removal = Removal {
+            publisher_did: app.publisher_did,
+            app_name: app.app_name,
+            install_number: app.install_number,
+        };
+        begin_removal(data, &removal)?;
+        end_removal(data, &removal)?;
+        let files = publisher.path().join("0.1.0");
+        let other = data.join("other.sig.json");
+        crate::publisher_key::sign_bundle(data, &files, Some(&other))?;
+        stage_bundle(&rt, data, &files, &other).await?;
+        install_or_update_staged_app(&rt, data, &old.bundle_cid).await?;
+        pause.release.notify_one();
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, swapped) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(start, swapped)
+    })
+    .await?;
+    swapped?;
+    assert_eq!(
+        result.unwrap_err(),
+        BundleRefusal::PublisherChanged(other_key.fingerprint().into())
+    );
+    let rows = rt.list_capsules().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].cause.as_deref(), Some("publisher changed"));
+    assert_ne!(
+        rows[0].cause.as_deref(),
+        Some("revocation store unreadable")
+    );
+    assert_eq!(rows[0].status, crate::runtime::CAPSULE_STOPPED);
     Ok(())
 }
