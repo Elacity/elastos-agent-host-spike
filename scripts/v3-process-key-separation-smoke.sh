@@ -225,12 +225,17 @@ def wait_page(child, binary, seconds=180):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         assert child.poll() is None, f"Home exited with {child.returncode} before it answered"
+        owners = page_owners()
+        strangers = owners - set(home_children(binary))
+        assert not strangers, f"port {PORT} also belongs to another program: {strangers}"
+        if not owners:
+            time.sleep(0.2)
+            continue
         try:
             with urllib.request.urlopen(URL, timeout=120) as page:
                 assert page.status == 200
                 body = page.read()
-            strangers = page_owners() - set(home_children(binary))
-            assert not strangers, f"port {PORT} also belongs to another program: {strangers}"
+            assert not page_owners() - set(home_children(binary)), f"port {PORT} also belongs to another program"
             return body
         except urllib.error.HTTPError as error:
             raise AssertionError(f"Home answered {error.code}: {error.read(500)!r}") from None
@@ -483,7 +488,8 @@ with tempfile.TemporaryDirectory(dir=root) as work:
         path = data / name
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not path.exists():
-            path.write_bytes(os.urandom(32))
+            # Signing keys are stored as text, a service key as it is.
+            path.write_text(os.urandom(32).hex())
             path.chmod(0o600)
     os.umask(mask)
     marker = data / "managed-install"

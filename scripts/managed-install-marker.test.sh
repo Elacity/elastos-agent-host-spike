@@ -28,16 +28,20 @@ if installer_mark_managed "$root/unsafe" true; then
     echo "The installer accepted a symlink as a managed marker" >&2
     exit 1
 fi
-DATA_DIR="$root/managed" INSTALL_DIR="$root/no-runtime" INSTALL_ONLY=false finish_install >"$root/completion"
+# The installed program is not on the PATH here, so each step must name its place.
+mkdir "$root/bin"
+printf '#!/bin/sh\n' >"$root/bin/elastos"
+chmod +x "$root/bin/elastos"
+DATA_DIR="$root/managed" INSTALL_DIR="$root/bin" INSTALL_ONLY=false finish_install >"$root/completion"
 # Runtime now starts Home itself, so no system service is named.
-for step in "run: elastos setup" "open Home with: elastos home --browser"; do
+for step in "run: $(display_path "$root/bin/elastos") setup" "open Home with: $(display_path "$root/bin/elastos") home --browser"; do
     if [[ "$(cat "$root/completion")" != *"$step"* ]]; then
         echo "Managed install did not say: $step" >&2
         exit 1
     fi
 done
 # The choice to stay out of the shared room must survive the printed next step.
-DATA_DIR="$root/managed" INSTALL_DIR="$root/no-runtime" INSTALL_ONLY=false ISOLATED=true finish_install >"$root/completion"
+PATH="$root/bin:$PATH" DATA_DIR="$root/managed" INSTALL_DIR="$root/bin" INSTALL_ONLY=false ISOLATED=true finish_install >"$root/completion"
 if [[ "$(cat "$root/completion")" != *"run: elastos setup --isolated"* ]]; then
     echo "Managed install dropped --isolated from the next step" >&2
     exit 1

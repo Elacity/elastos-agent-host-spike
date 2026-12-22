@@ -323,3 +323,29 @@ fn every_place_that_names_a_secret_file_is_listed() {
         .collect();
     assert_eq!(found, expected);
 }
+
+// Part 1 checked the owner on a registry that only a test used. The page
+// server's own sessions have no owner, on an ordinary Home as well. That is
+// right as long as only `elastos serve` reads one: a managed install refuses
+// `serve`. A new reader of a session's owner must come past this test.
+#[test]
+fn only_the_standalone_server_reads_a_session_owner() {
+    let sources = crate::start_census_tests::production_sources();
+    let readers: Vec<_> = sources
+        .iter()
+        .filter(|(_, source)| {
+            source.contains("session.owner.") || source.contains("session.owner)")
+        })
+        .map(|(file, _)| file.as_str())
+        .collect();
+    assert_eq!(readers, ["elastos-server/src/api/handlers/identity.rs"]);
+    let page_server = &sources["elastos-server/src/api/gateway_local_control.rs"];
+    assert!(page_server.contains("SessionRegistry::new("));
+    assert!(!page_server.contains("set_default_owner"));
+    assert!(
+        !page_server.contains("handlers::identity"),
+        "it now serves an owner's page"
+    );
+    let standalone = &sources["elastos-server/src/api/server.rs"];
+    assert!(standalone.contains("identity"));
+}

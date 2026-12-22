@@ -1259,12 +1259,15 @@ finish_install() {
     local runtime_bin="${INSTALL_DIR}/elastos"
     if installer_is_managed "$DATA_DIR"; then
         info "Managed Runtime installed: ${runtime_bin}"
-        local next="elastos setup"
+        # This program, not another one that comes first on the PATH.
+        local command next
+        command="$(runtime_command "$runtime_bin")"
+        next="${command} setup"
         if [[ "${ISOLATED:-false}" == true ]]; then
             next+=" --isolated"
         fi
         info "Next, run: ${next}"
-        info "Then open Home with: elastos home --browser"
+        info "Then open Home with: ${command} home --browser"
         return 0
     fi
     if [[ "$INSTALL_ONLY" == true || "$INSTALL_ONLY" == 1 ]]; then

@@ -14,7 +14,7 @@ const MARKER: &str = "managed-install";
 const RECORD: &str = "identity.json";
 const SCHEMA: &str = "elastos.managed-install/v1";
 const REPAIR: &str =
-    "The managed installation record is not usable. Ask your administrator to run setup again.";
+    "The managed installation record is damaged. Ask your administrator to restore managed-install/identity.json, or to remove it and run the installer again with --managed.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
