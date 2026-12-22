@@ -250,9 +250,9 @@ type WorkerEnd = std::result::Result<Outcome, DriverCause>;
 /// Starts the one process a load was given, and returns after its reap.
 pub type WorkerStart =
     Box<dyn FnOnce(WorkerJob) -> Pin<Box<dyn Future<Output = WorkerEnd> + Send>> + Send>;
-/// Finds and checks the installed worker for one load. `Err` refuses it.
+/// Finds and checks the installed worker for one app. `Err` refuses the load.
 pub type WorkerLauncher = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = std::result::Result<WorkerStart, String>> + Send>>
+    dyn Fn(&[u8]) -> Pin<Box<dyn Future<Output = std::result::Result<WorkerStart, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -1807,8 +1807,10 @@ impl ComponentProvider {
             )));
         }
         if let Some(launcher) = self.worker_launcher.get().cloned() {
-            let start = launcher().await.map_err(|why| {
-                ElastosError::Compute(format!("app_worker_unavailable: this app did not start because the program that runs apps separately is not ready: {why}"))
+            let start = launcher(&bytes).await.map_err(|why| {
+                ElastosError::Compute(format!(
+                    "app_worker_unavailable: this app did not start in a process of its own: {why}"
+                ))
             })?;
             let app = manifest.clone();
             return self

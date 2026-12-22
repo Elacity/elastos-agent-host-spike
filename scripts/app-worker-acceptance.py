@@ -69,8 +69,11 @@ class InstalledHome(unittest.TestCase):
         self.runtime.parent.mkdir(mode=0o700, parents=True)
         shutil.copyfile(BIN / "elastos", self.runtime)
         self.runtime.chmod(0o700)
-        self.assertNotIn(b"injected v2 task panic", self.runtime.read_bytes(),
-                         "this program was built with test features")
+        # One marker per test feature. The worker's limits change with the second.
+        for program in ("elastos", WORKER):
+            for marker in (b"injected v2 task panic", b"elastos-worker-stop-grace"):
+                self.assertNotIn(marker, (BIN / program).read_bytes(),
+                                 f"{program} was built with test features")
         fixture = load("holder-canary-fixture")
         platform = fixture.component_platform()
         self.worker_digest = hashlib.sha256((BIN / WORKER).read_bytes()).hexdigest()
@@ -143,8 +146,28 @@ class InstalledHome(unittest.TestCase):
         self.attach("runtime-coords.json")
 
     def open_home(self):
-        """`elastos home` in a terminal. It starts the child Runtime that runs
-        the apps a person opens, in a data folder of its own."""
+        """Home as a person runs it: the gateway owns the data folder, so
+        `elastos home` starts a child Runtime with a data folder of its own."""
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        log = open(self.home / "gateway.log", "wb")
+        self.addCleanup(log.close)
+        gateway = subprocess.Popen(
+            [str(self.runtime), "gateway", "--addr", f"127.0.0.1:{port}"], env=self.environment(),
+            cwd=self.home, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        self.addCleanup(self.end, gateway)
+
+        def healthy():
+            self.assertIsNone(gateway.poll(), (self.home / "gateway.log").read_text(errors="replace")[-3000:])
+            try:
+                self.api, self.token = f"http://127.0.0.1:{port}", None
+                return self.http("GET", "/healthz")[0] == 200
+            except OSError:
+                return False
+
+        until("the gateway", healthy, 120)
         ours, theirs = pty.openpty()
         self.addCleanup(os.close, ours)
         self.host = subprocess.Popen(
@@ -165,6 +188,9 @@ class InstalledHome(unittest.TestCase):
         threading.Thread(target=drain, daemon=True).start()
         self.attach("home-runtime-coords.json")
         self.addCleanup(self.end_child, self.child)
+        self.assertNotEqual(self.child, self.host.pid)
+        share = self.data.relative_to(self.home)
+        self.child_data = self.data / "managed-runtimes/home/home" / share
 
     @staticmethod
     def end_child(pid):
@@ -191,13 +217,17 @@ class InstalledHome(unittest.TestCase):
         self.token = until("the Runtime", attached, 120)
 
     def end_host(self):
-        if self.host.poll() is None:
-            self.host.send_signal(signal.SIGTERM)
+        self.end(self.host)
+
+    @staticmethod
+    def end(process):
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
             try:
-                self.host.wait(20)
+                process.wait(20)
             except subprocess.TimeoutExpired:
-                os.killpg(self.host.pid, signal.SIGKILL)
-                self.host.wait()
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
 
     def log(self):
         return (self.home / "serve.log").read_text(errors="replace")[-6000:]
@@ -251,8 +281,8 @@ class InstalledHome(unittest.TestCase):
         it was started from. Another provider can start at any time."""
         family = self.family()
         if sys.platform == "linux":
-            installed = str(self.data / "bin" / WORKER)
-            return {pid: command for pid, command in family.items() if command.startswith(installed)}
+            return {pid: command for pid, command in family.items()
+                    if command.startswith(str(self.data)) and command.endswith(f"/bin/{WORKER}")}
         found = {}
         for pid, command in family.items():
             try:
@@ -328,6 +358,7 @@ class InstalledHome(unittest.TestCase):
         # One lost process ends one app. This Home and the other app go on.
         os.kill(pid, signal.SIGKILL)
         until("the lost app", lambda: self.app(first["id"])["status"] == "failed")
+        self.assertEqual(self.app(first["id"])["cause"], "abnormal worker exit")
         self.assertEqual(self.app(second["id"])["status"], "running")
         self.assertEqual(self.http("DELETE", f"/api/capsules/{second['id']}")[0] // 100, 2)
         until("the stopped app", lambda: other not in self.workers())
@@ -343,9 +374,10 @@ class InstalledHome(unittest.TestCase):
         self.host.wait()
         until("the last worker to end", lambda: all(row[0] != last for row in processes()), 10)
 
-    def test_an_app_opened_from_home_runs_in_its_own_process(self):
+    def test_homes_child_runtime_runs_an_app_in_its_own_process(self):
         self.open_home()
-        self.assertNotEqual(self.child, self.host.pid, "Home runs apps in a child Runtime")
+        worker = self.child_data / "bin" / WORKER
+        self.assertEqual(hashlib.sha256(worker.read_bytes()).hexdigest(), self.worker_digest)
         status, opened = self.launch()
         self.assertEqual(status, 200, f"{opened} {self.log()}")
         self.running(opened["id"])
@@ -353,6 +385,11 @@ class InstalledHome(unittest.TestCase):
         pid, = self.workers()
         self.assert_key_free(pid, self.workers()[pid])
         self.assert_no_guest_here()
+        # The child starts its own copy. Without it, no other one is used.
+        worker.unlink()
+        status, reply = self.launch()
+        self.assertGreaterEqual(status, 400, reply)
+        self.assertIn("app_worker_unavailable", json.dumps(reply))
 
     def test_a_missing_or_changed_worker_refuses_the_launch(self):
         self.serve()

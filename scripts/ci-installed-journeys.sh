@@ -71,6 +71,9 @@ with (home / "documents-runtime.private.log").open("wb") as log:
         (evidence / "cleanup.json").write_text(json.dumps(cleanup) + "\n")
         assert cleanup["status"] == "passed", "Documents test process cleanup"
 PYDOCS
+        # The same installed programs, in Homes of their own: every app process
+        # is the key-free worker, and no worker means no app.
+        ELASTOS_ACCEPTANCE_BIN="$DATA/bin" python3 scripts/app-worker-acceptance.py -v
         ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair

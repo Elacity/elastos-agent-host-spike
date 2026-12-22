@@ -16,7 +16,7 @@ use elastos_common::worker_load::{
 };
 use elastos_common::ProviderAuthority;
 use elastos_compute::providers::{
-    ComponentProvider, DriverCause, WorkerJob, WorkerLauncher, WorkerStart,
+    ComponentProvider, DriverCause, WorkerJob, WorkerLauncher, WorkerStart, LINKED_INTERFACES,
 };
 use elastos_runtime::provider::{bridge::WorkerChannel, CheckedExecutable, ProviderBridge};
 use futures_util::future::Either;
@@ -77,9 +77,15 @@ pub fn app_provider(home: &Path) -> ComponentProvider {
 /// checked before the app is accepted, so a missing or changed one refuses the
 /// launch. There is no other way to run an app.
 pub fn launcher(home: PathBuf) -> WorkerLauncher {
-    Arc::new(move || {
+    Arc::new(move |app: &[u8]| {
         let home = home.clone();
+        let missing = crate::component::interface_outside(app, LINKED_INTERFACES);
         Box::pin(async move {
+            if let Some(name) = missing {
+                return Err(format!(
+                    "it needs {name}, which that process does not provide"
+                ));
+            }
             let checked = home.clone();
             let executable = tokio::task::spawn_blocking(move || admit(&checked))
                 .await

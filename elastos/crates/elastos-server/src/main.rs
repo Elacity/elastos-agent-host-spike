@@ -2836,7 +2836,7 @@ fn app_component_provider(data_dir: &std::path::Path) -> ComponentProvider {
     #[cfg(not(unix))]
     {
         let _ = data_dir;
-        ComponentProvider::in_workers(Arc::new(|| {
+        ComponentProvider::in_workers(Arc::new(|_| {
             Box::pin(async { Err("it is not available on this system".into()) })
         }))
     }

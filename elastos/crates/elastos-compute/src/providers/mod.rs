@@ -11,7 +11,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub use component::app_bus::{AppPort, HomeJob, HomeReply, WorkerBus};
-pub use component::worker::{run_v1, run_v1_app, run_v2_app, run_v2_guest, WorkerStop};
+pub use component::worker::{
+    run_v1, run_v1_app, run_v2_app, run_v2_guest, WorkerStop, LINKED_INTERFACES,
+};
 #[cfg(feature = "test-hooks")]
 pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]

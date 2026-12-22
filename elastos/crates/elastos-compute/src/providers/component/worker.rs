@@ -26,6 +26,25 @@ std::thread_local! {
 #[cfg(feature = "test-hooks")]
 pub const STOP_GRACE_MARKER: &[u8] = b"elastos-worker-stop-grace";
 
+/// Every interface the worker gives an app. Home refuses an app that needs
+/// another one, by name: a missing interface must never look like a crash.
+/// Who adds an interface to a linker below adds it here.
+pub const LINKED_INTERFACES: &[&str] = &[
+    "elastos:bus/types@1.0.0",
+    "elastos:bus/runtime@1.0.0",
+    "elastos:bus/identity@1.0.0",
+    "elastos:bus/capabilities@1.0.0",
+    "elastos:bus/providers@1.0.0",
+    "elastos:bus/types@2.0.0",
+    "elastos:bus/runtime@2.0.0",
+    "elastos:bus/identity@2.0.0",
+    "elastos:bus/capabilities@2.0.0",
+    "elastos:bus/providers@2.0.0",
+    "elastos:bus/clock@2.0.0",
+    "elastos:bus/random@2.0.0",
+    "elastos:bus/ui@2.0.0",
+];
+
 struct V2Task {
     abort: tokio::task::AbortHandle,
     // Installed at the Ready decision, before the guest can enter run.
@@ -468,6 +487,37 @@ mod tests {
     use super::super::V2End;
     use super::{cancellation, guest_end};
     use elastos_common::worker_load::Outcome;
+
+    /// The list Home checks is what the two linkers hold, no more.
+    #[test]
+    fn the_listed_interfaces_are_the_linked_ones() {
+        use super::super::{v2::ProductCapsuleV2, ProductCapsuleV1};
+        use super::{HasSelf, Linker};
+        let links = |v2: bool, name: &str| {
+            let engine = super::resolve_engine(v2).unwrap();
+            let mut linker = Linker::new(&engine);
+            if v2 {
+                ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).unwrap();
+            } else {
+                ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).unwrap();
+            }
+            let text = format!(r#"(component (import "{name}" (instance)))"#);
+            let app = super::Component::new(&engine, wat::parse_str(text).unwrap()).unwrap();
+            linker.instantiate_pre(&app).is_ok()
+        };
+        for name in super::LINKED_INTERFACES {
+            assert!(
+                links(name.ends_with("@2.0.0"), name),
+                "{name} is not linked"
+            );
+        }
+        for name in [
+            "elastos:messaging/inbox@0.1.0",
+            "elastos:core/runtime@0.1.0",
+        ] {
+            assert!(!links(true, name), "list {name} in LINKED_INTERFACES");
+        }
+    }
 
     #[test]
     fn only_linux_workers_copy_static_memory() {
