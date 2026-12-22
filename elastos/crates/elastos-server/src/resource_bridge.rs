@@ -858,7 +858,6 @@ async fn answer_message_call(
     ctx: &BridgeContext,
     dispatch: &ResourceInvokeDispatch,
 ) -> serde_json::Value {
-    use crate::collaboration_direct_messages::app_inbox;
     let call = app_message_call(dispatch);
     let Some(call) = call else {
         return serde_json::json!({
@@ -881,6 +880,8 @@ async fn answer_message_call(
             "message": "messages are not available on this system",
         });
     }
+    #[cfg(unix)]
+    use crate::collaboration_direct_messages::app_inbox;
     #[cfg(unix)]
     app_inbox::invoke_for_app(
         &ctx.provider_registry,

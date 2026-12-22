@@ -15,9 +15,9 @@
 //!
 //! An event handed to an app is lent to that launch of it. The app is finished
 //! with it when it asks for the next one. Until then no other launch gets the
-//! event. Every call for an event names the launches that may read now, and an
-//! event that any other launch holds is the next one again. So no news of an
-//! ended app can be missed.
+//! event. Whenever one asks, the inbox looks up which launches may read now,
+//! and an event that any other launch holds is the next one again. So no news
+//! of an ended app can be missed, and none can be old.
 
 use super::*;
 use crate::did_route_resolver::{
@@ -115,7 +115,10 @@ struct SentMessage {
     message_id: String,
     to: String,
     app: String,
+    /// The call that sent it has its answer.
+    answered: bool,
     delivered: bool,
+    read: bool,
 }
 
 /// What waits for one person's apps.
@@ -130,7 +133,8 @@ pub(super) struct AppInbox {
     lent: BTreeMap<String, Loan>,
     loans: u64,
     /// Sender and message ID of the last messages taken in. A sender's Home
-    /// that got no answer may deliver a message again.
+    /// that got no answer may deliver a message again. [`AppInbox::knows`]
+    /// also looks at every message that is still here.
     taken_in: VecDeque<(String, String)>,
 }
 
@@ -167,22 +171,41 @@ impl AppInbox {
 
     /// `reader` can speak only for a message that was sent to them, once.
     fn read(&mut self, reader: &str, message_id: &str) -> bool {
-        self.sent_to(reader, message_id).is_some_and(|index| {
+        let unread =
+            |sent: &SentMessage| sent.message_id == message_id && sent.to == reader && !sent.read;
+        let Some(index) = self.sent.iter().position(unread) else {
+            return false;
+        };
+        self.delivered(message_id);
+        let sent = &mut self.sent[index];
+        sent.read = true;
+        let (app, answered) = (sent.app.clone(), sent.answered);
+        self.notice(&app, "read", message_id);
+        if answered {
+            self.sent.remove(index);
+        }
+        true
+    }
+
+    /// The call that sent the message has ended. A message that was read did
+    /// arrive, whatever became of the answer.
+    fn answered(&mut self, message_id: &str, outcome: Result<(), Refusal>) -> Result<(), Refusal> {
+        if outcome.is_ok() {
             self.delivered(message_id);
-            let sent = self.sent.remove(index).expect("just found");
-            self.notice(&sent.app, "read", message_id);
-            true
-        })
-    }
-
-    fn sent_to(&self, reader: &str, message_id: &str) -> Option<usize> {
-        self.sent
-            .iter()
-            .position(|sent| sent.message_id == message_id && sent.to == reader)
-    }
-
-    fn forget(&mut self, message_id: &str) {
-        self.sent.retain(|sent| sent.message_id != message_id);
+        }
+        let Some(index) = self.sent.iter().position(|s| s.message_id == message_id) else {
+            return outcome;
+        };
+        let sent = &mut self.sent[index];
+        sent.answered = true;
+        let arrived = sent.delivered;
+        if sent.read || !arrived {
+            self.sent.remove(index);
+        }
+        match arrived {
+            true => Ok(()),
+            false => outcome,
+        }
     }
 
     /// Frees what a launch holds that may not read now. The oldest is next.
@@ -201,6 +224,17 @@ impl AppInbox {
                 self.notices.push_front((app, event));
             }
         }
+    }
+
+    /// Whether this message was taken in before.
+    fn knows(&self, from: &str, message_id: &str) -> bool {
+        let held = self.lent.values().map(|loan| &loan.event);
+        let mut here = self.messages.iter().chain(held);
+        here.any(|event| event["from"] == from && event["message_id"] == message_id)
+            || self
+                .taken_in
+                .iter()
+                .any(|(sender, id)| sender == from && id == message_id)
     }
 
     fn is_full(&self) -> bool {
@@ -315,6 +349,19 @@ pub(crate) async fn invoke_for_app(
     ask(registry, asker, call, stopped).await
 }
 
+/// The launches that may read messages now, in this process and in the one
+/// that Home started.
+fn readers() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let mut readers = crate::api::home_door::readers();
+        readers.extend(readers_here().iter().cloned());
+        readers
+    }
+    #[cfg(not(unix))]
+    Vec::new()
+}
+
 /// This launch of an app of this process has ended.
 #[cfg(unix)]
 pub(crate) fn ended_here(launch: &str) {
@@ -354,7 +401,7 @@ pub(crate) async fn ask(
         AppCall::Send(message) => (APP_SEND_OP, json!(message)),
         AppCall::NextEvent(next) => (APP_NEXT_EVENT_OP, json!(next)),
     };
-    let mut request = json!({
+    let request = json!({
         "op": op, "principal_id": asker.person, "app": asker.app, "launch": asker.launch,
         "body": body,
     });
@@ -362,11 +409,6 @@ pub(crate) async fn ask(
     loop {
         if stopped() {
             return refused(("stopped", "this app is stopping"));
-        }
-        if op == APP_NEXT_EVENT_OP {
-            let mut readers = crate::api::home_door::readers();
-            readers.extend(readers_here().iter().cloned());
-            request["readers"] = json!(readers);
         }
         match local_call(registry, op, request.clone()).await {
             Ok(answer) if answer["status"] != "empty" => return answer,
@@ -398,19 +440,19 @@ impl CollaborationDirectMessageService {
         };
         let body = request["body"].clone();
         if request["op"] == APP_NEXT_EVENT_OP {
-            let readers = serde_json::from_value::<Vec<String>>(request["readers"].clone());
-            let (Ok(NextEvent { finished }), Ok(readers)) = (serde_json::from_value(body), readers)
-            else {
+            let Ok(NextEvent { finished }) = serde_json::from_value(body) else {
                 return Ok(refused(("rejected", "the request is not complete")));
             };
-            // The app ended while this call was on its way.
-            if !readers.iter().any(|reader| reader == launch) {
-                return Ok(json!({"status": "empty"}));
-            }
             let (done, next) = {
                 let mut inboxes = self.app_inboxes();
                 let person = context.profile.document().profile_did.clone();
                 let inbox = inboxes.entry(person).or_default();
+                // Looked up while nobody else can lend, so it is never older
+                // than a loan.
+                let readers = readers();
+                if !readers.iter().any(|reader| reader == launch) {
+                    return Ok(json!({"status": "empty"}));
+                }
                 let done = inbox.finish(launch, finished);
                 inbox.free_all_but(&readers);
                 (done, inbox.lend(app, launch))
@@ -467,7 +509,9 @@ impl CollaborationDirectMessageService {
             message_id: message_id.clone(),
             to: message.to.clone(),
             app: app.to_string(),
+            answered: false,
             delivered: false,
+            read: false,
         };
         push_bounded(
             &mut self.app_inboxes().entry(sender.clone()).or_default().sent,
@@ -483,18 +527,14 @@ impl CollaborationDirectMessageService {
         };
         let answer = self.call_home(device_did, APP_DELIVER_OP, &delivery).await;
         let outcome = match &answer {
-            Ok(answer) if answer["status"] == "ok" => Ok(message_id.clone()),
+            Ok(answer) if answer["status"] == "ok" => Ok(()),
             Ok(answer) if answer["code"] == "busy" => Err(INBOX_FULL),
             Ok(_) => Err(NOT_ACCEPTED),
             Err(refusal) => Err(*refusal),
         };
         let mut inboxes = self.app_inboxes();
         let inbox = inboxes.entry(sender).or_default();
-        match outcome {
-            Ok(_) => inbox.delivered(&message_id),
-            Err(_) => inbox.forget(&message_id),
-        }
-        outcome
+        inbox.answered(&message_id, outcome).map(|()| message_id)
     }
 
     /// One call to another person's Home, at the device already verified.
@@ -598,9 +638,7 @@ impl CollaborationDirectMessageService {
         }
         let mut inboxes = self.app_inboxes();
         let inbox = inboxes.entry(delivery.to).or_default();
-        let known =
-            |(from, id): &(String, String)| *from == delivery.from && *id == delivery.message_id;
-        if inbox.taken_in.iter().any(known) {
+        if inbox.knows(&delivery.from, &delivery.message_id) {
             return Ok(());
         }
         if inbox.is_full() {
@@ -710,6 +748,20 @@ mod tests {
         let following = ask(owner, "delivery-1", &done, false).await;
         assert_eq!(following["data"]["message_id"], "n-2");
         assert_eq!(direct.receive_app_message(good.clone(), device), ok);
+        // A call that was made before another launch could read, and arrives
+        // after that launch got its event, takes nothing from it.
+        let early = json!({
+            "op": APP_NEXT_EVENT_OP, "principal_id": owner, "app": "app", "launch": "delivery-0",
+            "body": {},
+        });
+        readers_here().insert("delivery-0".to_string());
+        let held = ask(owner, "delivery-2", &next, false).await;
+        assert_eq!(held["data"]["message_id"], "n-1");
+        let late = local_call(registry, APP_NEXT_EVENT_OP, early)
+            .await
+            .unwrap();
+        assert_eq!(late["data"]["message_id"], "n-3");
+        assert_eq!(ask(owner, "delivery-2", &next, false).await, held);
         // Two launches end. Nobody has to say so to the inbox: what they held
         // comes next, the older message first.
         ended_here("delivery-1");
@@ -754,7 +806,9 @@ mod tests {
                 message_id: message_id.into(),
                 to: to.into(),
                 app: "writer".into(),
+                answered: message_id != "m-2",
                 delivered: false,
+                read: false,
             };
             let mut inboxes = direct.app_inboxes();
             inboxes.entry(bob.into()).or_default().sent.push_back(sent);
@@ -778,6 +832,11 @@ mod tests {
         }
         let mut inboxes = direct.app_inboxes();
         let inbox = inboxes.get_mut(bob).unwrap();
+        // The answer to `send` never came, and the message was read.
+        assert_eq!(inbox.answered("m-2", Err(UNREACHABLE)), Ok(()));
+        assert_eq!(inbox.answered("m-3", Err(UNREACHABLE)), Err(UNREACHABLE));
+        assert_eq!(inbox.answered("m-9", Err(UNREACHABLE)), Err(UNREACHABLE));
+        assert!(inbox.sent.is_empty());
         assert_eq!(inbox.lend("reader", "r"), None);
         let mut had = None;
         let mut next = || {
@@ -823,6 +882,29 @@ mod tests {
             assert!(inbox.finish("second", again["loan"].as_u64()).is_some());
         }
         assert_eq!(inbox.lend("other", "third").unwrap()["message_id"], "m-2");
+    }
+
+    /// However many came after it, a message that is still here is known.
+    #[test]
+    fn a_held_message_is_known_when_it_arrives_again() {
+        let mut inbox = AppInbox::default();
+        for id in ["held", "waiting"] {
+            let message = json!({"kind": "received", "message_id": id, "from": "a"});
+            inbox.messages.push_back(message);
+        }
+        inbox.lend("reader", "first").unwrap();
+        for id in 0..=MAX_NOTICES {
+            push_bounded(&mut inbox.taken_in, ("a".to_string(), id.to_string()));
+        }
+        for (from, id, known) in [
+            ("a", "held", true),
+            ("a", "waiting", true),
+            ("b", "held", false),
+            ("a", "1", true),
+            ("a", "0", false),
+        ] {
+            assert_eq!(inbox.knows(from, id), known, "{from} {id}");
+        }
     }
 
     /// A message that an app holds keeps its place until the app is finished.

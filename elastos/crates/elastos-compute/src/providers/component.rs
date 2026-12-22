@@ -3854,6 +3854,9 @@ impl ComponentState {
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
         }
+        if elastos_common::localhost::has_own_interface(&request.resource) {
+            return Err(V2BusError::Denied(OWN_INTERFACE.into()));
+        }
         if request
             .resource
             .strip_prefix("elastos://")
@@ -6587,13 +6590,17 @@ mod tests {
         ] {
             let grants = state.grants.clone();
             grants.lock().unwrap().hold("held", resource, "message");
-            let v2 = state.provider_invoke_grant(&v2::elastos::bus::types::InvokeRequest {
+            let mut request = v2::elastos::bus::types::InvokeRequest {
                 resource: resource.into(),
                 operation: "send".into(),
                 grant: Some("held".into()),
                 params: b"{}".to_vec(),
-            });
+            };
+            let v2 = state.provider_invoke_grant(&request);
             assert!(matches!(v2, Err(V2BusError::Denied(why)) if why == OWN_INTERFACE));
+            request.operation = "read".into();
+            let read = state.begin_read(&request, false).map(|_| ());
+            assert!(matches!(read, Err(V2BusError::Denied(why)) if why == OWN_INTERFACE));
             let v1 = elastos::bus::providers::Host::invoke(
                 &mut state,
                 elastos::bus::types::InvokeRequest {
