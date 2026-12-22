@@ -148,6 +148,14 @@ def check_page(preview, meta):
     assert meta["loader_verified"] is True
 
 
+def check_build(program, project, built):
+    """What `capsule build --json` said, before the signature adds its record."""
+    bundle = project / "dist/bundle"
+    assert Path(built["bundle_dir"]).samefile(bundle), f"the build names another folder: {built['bundle_dir']}"
+    cid = json.loads(program.run(project, "stage-bundle", bundle))["cid"]
+    assert built["bundle_cid"] == cid, f"the build names another content ID: {built['bundle_cid']}"
+
+
 def preview(program, project, data, built, signed):
     """Start the preview, use the app in it as its page does, and stop it."""
     key = data / "publisher/signing.key"
@@ -204,7 +212,8 @@ def refusals(program, project, other_home):
     """An unsigned app, an app changed after signing, and an app that somebody else signed."""
     signature = project / "dist/bundle.sig.json"
     component = next((project / "dist/bundle").glob("*.component.wasm"))
-    good, bytes_ = signature.read_bytes(), component.read_bytes()
+    built = project / "dist/bundle.built.json"
+    good, bytes_, listed = signature.read_bytes(), component.read_bytes(), built.read_bytes()
     signature.unlink()
     refused(program, project, "bundle_unsigned")
     signature.write_bytes(good)
@@ -220,6 +229,7 @@ def refusals(program, project, other_home):
     refused(program, project, "bundle_signature_not_accepted")
     record.write_bytes(mine)
     signature.write_bytes(good)
+    built.write_bytes(listed)
 
 
 def change(program, project):
@@ -229,6 +239,8 @@ def change(program, project):
     code, _, err = program.command(project, "capsule", "build")
     assert code != 0 and "--replace" in err, f"a second build did not name the option it needs: {one_line(err)}"
     program.run(project, "capsule", "build", "--replace")
+    kept = [path.name for path in (project / "dist").iterdir() if "kept" in path.name]
+    assert not kept, f"an unchanged signed build was not replaced but kept: {kept}"
     refused(program, project, "bundle_signature_names_another_cid")
     program.run(project, "capsule", "sign")
     with Preview(program, project) as shown:
@@ -304,6 +316,7 @@ def main(source, record_missing):
         project = folder / "demo-app"
         program.run(folder, "capsule", "init", "demo-app")
         built = json.loads(program.run(project, "capsule", "build", "--json"))
+        check_build(program, project, built)
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
         preview(program, project, data, built, signed)
         refusals(program, project, folder / "someone-else")
