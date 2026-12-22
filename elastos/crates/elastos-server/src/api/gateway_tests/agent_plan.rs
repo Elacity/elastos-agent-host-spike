@@ -953,6 +953,58 @@ async fn a_plan_its_agent_did_not_sign_is_neither_approved_nor_run() {
     assert_eq!(calls.lock().await.len(), ran, "nothing was sent");
 }
 
+/// An agent that Home does not know is nobody's: a plan in its name is not
+/// approved, also not with a good signature of the key it says it has.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plan_of_an_agent_that_does_not_exist_is_not_approved() {
+    use base64::engine::{general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (state, calls) = agent_plan_dispatch_state(dir).await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(dir);
+    let person = &owner.principal_id;
+    let agent = crate::agents::tests::plant_for_dispatch(dir, person, person);
+    let token = app_token_for_authority(dir, INBOX_CAPSULE_ID, &owner);
+    // What a real agent signs, as the pattern; its own plan is then gone.
+    let known = submit(dir, person, &agent, read_plan(), 1);
+    let known_id = known["request_id"].as_str().unwrap();
+    let known = read_record(dir, known_id);
+    std::fs::remove_file(record_path(dir, known_id)).unwrap();
+    let nobody = "agent:v2:plan-requester";
+    let created = submit(dir, person, nobody, read_plan(), 1);
+    let id = created["request_id"].as_str().unwrap();
+    let mut record = read_record(dir, id);
+    let signed = known["agent_envelope"]["payload_b64"].as_str().unwrap();
+    let mut signed: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(signed).unwrap()).unwrap();
+    signed["requester_id"] = json!(nobody);
+    signed["submitted_at"] = record["created_at"].clone();
+    let envelope = crate::signature_envelope::sign_envelope(
+        &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        signed.to_string().as_bytes(),
+        crate::agent_signing_key::AGENT_PLAN_ENVELOPE_DOMAIN,
+    )
+    .unwrap();
+    record["agent_envelope"] = serde_json::from_slice(&envelope).unwrap();
+    write_record(dir, id, &record);
+    let card = owner_card(&app, &token, id).await;
+    let passkey = step_up_token_for_app_context(
+        dir,
+        INBOX_CAPSULE_ID,
+        &token,
+        "agent_plan.approve",
+        &json!({"request_id": id}),
+    );
+    let body = approve_body(id, &card["request_binding"], Some(&passkey));
+    let (status, body) = post_action(&app, &token, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("not signed by its agent"), "{body}");
+    assert_eq!(read_record(dir, id)["status"], "pending");
+    assert!(calls.lock().await.is_empty(), "nothing was sent");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a15r_cross_person_zero_provider_calls() {
