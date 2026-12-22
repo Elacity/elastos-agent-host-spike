@@ -85,7 +85,7 @@ impl RunningExecutable {
 /// The SHA-256 of every byte. Home does this at every app launch, over more
 /// than 100 MB, so it uses the AWS-LC code it already carries for encrypted
 /// connections. The `sha2` crate gives the same answer, but on ARM it does not
-/// use the processor's SHA-256 instructions and takes about five times as long.
+/// use the processor's SHA-256 instructions.
 fn sha256_of_all(file: &mut impl Read) -> anyhow::Result<String> {
     let sha256 = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
@@ -165,7 +165,7 @@ mod digest_tests {
 
     #[test]
     fn aws_lc_and_sha2_agree_on_every_kind_of_length() {
-        let bytes: Vec<u8> = (0..5_000_003_u32).map(|n| (n * 31 >> 3) as u8).collect();
+        let bytes: Vec<u8> = (0..5_000_003_u32).map(|n| ((n * 31) >> 3) as u8).collect();
         // Nothing, around the padding and the 64-byte block, around the read
         // buffer, and a few megabytes.
         for length in [

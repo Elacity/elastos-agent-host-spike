@@ -20,8 +20,8 @@ function sourceFunction(name, source = hostSource) {
 }
 // The page's own count of openings, as the host declares it.
 function openingCount() {
-  const lines = hostSource.match(/^(?:let v2(?:Openings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
-  assert.equal(lines.length, 3);
+  const lines = hostSource.match(/^(?:let v2(?:Openings|Closings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
+  assert.equal(lines.length, 4);
   return lines.join("\n");
 }
 const hostImports = [...hostSource.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)];

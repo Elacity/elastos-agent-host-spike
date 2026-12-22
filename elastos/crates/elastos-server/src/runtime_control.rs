@@ -263,8 +263,8 @@ fn current_process_child_pids() -> Vec<u32> {
     children
 }
 
-/// Asks macOS itself. Every app launch runs this, and starting `ps` for the
-/// list and once more for each child cost tens of milliseconds.
+/// Asks macOS itself. Every app launch runs this, so it starts no program for
+/// the list and for each child.
 #[cfg(target_os = "macos")]
 fn current_process_child_pids() -> Vec<u32> {
     let mut children: Vec<libc::pid_t> = vec![0; 32];
@@ -290,16 +290,16 @@ fn current_process_child_pids() -> Vec<u32> {
     let mut children: Vec<u32> = children
         .into_iter()
         .filter_map(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
         .collect();
     children.sort_unstable();
     children.dedup();
     children
 }
 
-/// The arguments `pid` was started with, joined as `ps` shows them. `None` for
-/// a process that has ended.
+/// The arguments `pid` was started with. `None` for a process that has ended.
 #[cfg(target_os = "macos")]
-fn process_command_line(pid: u32) -> Option<String> {
+fn process_arguments(pid: u32) -> Option<Vec<String>> {
     let mut query = [
         libc::CTL_KERN,
         libc::KERN_PROCARGS2,
@@ -329,12 +329,9 @@ fn process_command_line(pid: u32) -> Option<String> {
     let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
     let rest = &rest[rest.iter().position(|byte| *byte == 0)?..];
     let rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
-    let arguments: Vec<_> = rest
-        .split(|byte| *byte == 0)
-        .take(count)
-        .map(String::from_utf8_lossy)
-        .collect();
-    Some(arguments.join(" "))
+    let arguments = rest.split(|byte| *byte == 0).take(count);
+    let text = |argument| String::from_utf8_lossy(argument).into_owned();
+    Some(arguments.map(text).collect())
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -382,8 +379,11 @@ fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
 #[cfg(target_os = "macos")]
 fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
     let _ = runtime_kind;
-    process_command_line(pid).is_some_and(|command| {
-        command.contains("elastos") && command.contains(" serve ") && command.contains(" --addr ")
+    // As `managed_runtime_command` starts it: `serve` and `--addr` are
+    // arguments of their own, not words inside another one.
+    process_arguments(pid).is_some_and(|arguments| {
+        let given = |name: &str| arguments.iter().any(|argument| argument == name);
+        given("serve") && given("--addr") && arguments.iter().any(|a| a.contains("elastos"))
     })
 }
 
@@ -2145,10 +2145,11 @@ mod tests {
                 let mut kept = waiting_child(LEFTOVER);
                 let mut helper = waiting_child(&["elastos", "provider", "--addr", "x"]);
                 let mut other = waiting_child(&["something", "serve", "--addr", "x"]);
+                let mut quoting = waiting_child(&["note", "elastos serve --addr x"]);
                 terminate_sibling_managed_runtime_children(RUNTIME_KIND_MANAGED_HOME, kept.id())
                     .unwrap();
                 assert_eq!(leftover.wait().unwrap().signal(), Some(libc::SIGTERM));
-                for child in [&mut kept, &mut helper, &mut other] {
+                for child in [&mut kept, &mut helper, &mut other, &mut quoting] {
                     assert!(child.try_wait().unwrap().is_none());
                     child.kill().unwrap();
                     child.wait().unwrap();
@@ -2179,7 +2180,7 @@ mod tests {
                     let ps = String::from_utf8(ps.stdout).unwrap();
                     let (parent, command) = ps.trim().split_once(' ').unwrap();
                     assert_eq!(parent, std::process::id().to_string());
-                    assert_eq!(process_command_line(*pid).as_deref(), Some(command));
+                    assert_eq!(process_arguments(*pid).unwrap().join(" "), command);
                 }
                 for child in &mut children {
                     child.kill().unwrap();
@@ -2205,25 +2206,25 @@ mod tests {
                     RUNTIME_KIND_MANAGED_HOME
                 ));
                 child.kill().unwrap();
-                while process_command_line(pid).is_some() {
+                while process_arguments(pid).is_some() {
                     std::thread::yield_now();
                 }
                 assert_eq!(current_process_child_pids(), [pid]);
                 terminate_sibling_managed_runtime_children(RUNTIME_KIND_MANAGED_HOME, 0).unwrap();
                 child.wait().unwrap();
-                assert_eq!(process_command_line(pid), None);
+                assert_eq!(process_arguments(pid), None);
 
                 // Ending in the very moment it is read: the whole line or
                 // nothing, never a part of it.
                 for _ in 0..50 {
                     let mut child = waiting_child(LEFTOVER);
                     let pid = child.id();
-                    let whole = process_command_line(pid).unwrap();
+                    let whole = process_arguments(pid).unwrap();
                     let ending = std::thread::spawn(move || {
                         child.kill().unwrap();
                         child.wait().unwrap();
                     });
-                    while let Some(command) = process_command_line(pid) {
+                    while let Some(command) = process_arguments(pid) {
                         assert_eq!(command, whole);
                     }
                     ending.join().unwrap();
