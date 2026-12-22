@@ -4,9 +4,9 @@
   combine.py MAC.json LINUX.json [--perf perf.json]... [--main REF] [--out FILE] [--require-all]
 
 "passes on both" means that a check passed on macOS and on Linux. It is "closed" only when, besides that, the
-commit is one that main itself was at (REF, by default origin/spike/agent-host; run `git fetch` first), the test
-that ran is the one in that commit and still the one main has today, and this runner is main's. So a branch, or a
-test that nobody has merged, can show that a check works but cannot close it.
+commit is main's newest one (REF, by default origin/spike/agent-host; run `git fetch` first) and has this very test
+and this runner. So everything a test uses is what main has today, and a branch, or a test that nobody has merged,
+can show that a check works but cannot close it.
 
 Both results must be for the same commit, built from it, without local changes, and made by the tests that lie
 beside this script: a result of an older test says nothing about what the test asks today.
@@ -14,6 +14,8 @@ beside this script: a result of an older test says nothing about what the test a
 PERF-1 is measured by scripts/perf-gate.py. Give its perf.json of all three systems with --perf; without them it is
 NO RESULT. A measurement counts only for this commit, with this commit's limits and gate ("gate_sha256" in
 perf.json), and the verdict is worked out again from its single readings.
+
+Limit: this guards against mix-ups, not against somebody who writes a false result file.
 """
 import argparse
 import hashlib
@@ -61,6 +63,11 @@ def inspect(path, result):
     if sorted(row["check"] for row in result["rows"]) != sorted(listed) or \
             any(row["path"] != listed[row["check"]] or row["state"] not in ORDER for row in result["rows"]):
         refuse("does not have exactly one row for every check")
+    for row in result["rows"]:
+        own = rf"scripts/v3-acceptance/path-{row['path']:02d}-[^/]+\.py"
+        if row["ran"] not in (True, False) or (row.get("test_file") or row["state"] == "PASS") and \
+                not re.fullmatch(own, row.get("test_file") or ""):
+            refuse(f"says that {row['check']} was tested by {row.get('test_file')}, not by a test of its path")
     passed = sorted(row["check"] for row in result["rows"] if row["state"] == "PASS")
     if passed != result["passed"] or any(row["state"] == "PASS" and not row["ran"] for row in result["rows"]):
         refuse("has a PASS that its own runner did not count")
@@ -90,7 +97,8 @@ def perf(receipts, commit):
         # As the gate judges: the worst reading counts, and for time the median.
         counted = {name: statistics.median(row["values"]) if name == "open" else max(row["values"])
                    for name, row in results.items() if row["values"]}
-        holds = all(0 < counted.get(name, 0) <= limit for name, limit in limits.items())
+        holds = all(0 < counted.get(name, 0) <= limit and min(results[name]["values"]) > 0
+                    for name, limit in limits.items())
         found[machine].append("FAIL" if not holds or receipt["not_running"] else
                               "NO RESULT" if min(len(results[name]["values"]) for name in ("open", "idle")) < 5 else
                               "PASS" if receipt["helper_basis"].startswith("started by Home") else "NOT CONNECTED")
@@ -132,17 +140,13 @@ def main(argv=None):
             if state != "NOT TRIED" or system not in states:
                 old = states.get(system, "NOT TRIED")
                 states[system] = state if old == "NOT TRIED" else min(old, state, key=ORDER.index)
-    history = git("rev-list", "--first-parent", options.main)
-    on_main = history is not None and commit in history.decode().split()
-    # A runner that main does not have can show that a check works, but closes nothing.
-    runner = all(same(options.main, f"scripts/{name}", run.digest(run.HERE.parent / name)) for name in (
+    on_main = (git("rev-parse", "--verify", f"{options.main}^{{commit}}") or b"").decode().strip() == commit
+    runner = all(same(commit, f"scripts/{name}", run.digest(run.HERE.parent / name)) for name in (
         "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-installed-binary-acceptance.sh"))
-    # Whether the test that ran is the one in the commit, and still the one main has today.
-    ours = {row["check"]: all(same(where, row["test_file"], row["test_sha256"]) for where in (commit, options.main))
+    ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"])
             for result in results for row in result["rows"] if row["ran"]}
     seen["PERF-1"] = perf([json.loads(path.read_text()) for path in options.perf], commit)
-    ours["PERF-1"] = all(git("show", f"{commit}:{path}") == git("show", f"{options.main}:{path}") is not None
-                         for path in (GATE, BUDGETS))
+    ours["PERF-1"] = True  # perf() compares it with the commit itself
     rows = []
     for check, states in seen.items():
         states = {system: states.get(system, "NOT TRIED") for system in SYSTEMS.values()}
@@ -154,19 +158,20 @@ def main(argv=None):
                      "closed": state == "PASS" and on_main and runner and ours[check]})
     closed = sorted(row["check"] for row in rows if row["closed"])
     both = sum(row["state"] == "PASS" for row in rows)
-    combined = {"schema": "elastos.v3-acceptance-combined/v2", "commit": commit, "on_main": on_main, "closed": closed,
-                "rows": rows}
+    combined = {"schema": "elastos.v3-acceptance-combined/v2", "commit": commit, "newest_on_main": on_main,
+                "closed": closed, "rows": rows}
     lines = [f"{'check':<10} {'both systems':<15} {'Mac':<14} Linux"]
     lines += [f"{row['check']:<10} "
               f"{'closed' if row['closed'] else 'passes on both' if row['state'] == 'PASS' else row['state']:<15} "
               f"{row['systems']['Mac']:<14} {row['systems']['Linux']}" for row in rows]
     lines.append(f"{len(closed)} of {len(rows)} checks are closed. {both} pass on macOS and on Linux. "
-                 f"Commit {commit[:12]}, {'on' if on_main else 'not on'} {options.main}.")
+                 f"Commit {commit[:12]}, "
+                 f"{'the newest' if on_main else 'not the newest'} of {options.main}.")
     if both > len(closed):
         lines.append("Not closed although it passes: " + (
-            "this commit is not on main." if not on_main else
+            "this is not main's newest commit." if not on_main else
             "this runner is not the one on main." if not runner else
-            "the test that ran is not the one in this commit, or main asks more today."))
+            "the test that ran is not the one in this commit."))
     lines.append(run.WITHOUT_ROW)
     print("\n".join(lines))
     if options.out:
