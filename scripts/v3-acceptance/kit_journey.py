@@ -91,7 +91,7 @@ def in_home(people):
         for kind, action, more, seen in INPUTS:
             asked = dict(app=app, revision=frame["revision"], action=action, **more)
             reply = window.post(routes[kind], asked)
-            assert reply.status == 204, f"{action} was answered with {reply}"
+            assert reply.status == (204 if kind == "press" else 200), f"{action} was answered with {reply}"
             after = window.frame(app, seen)
             assert after["revision"] > frame["revision"], f"{action} brought no new screen"
             # The screen of before is over: the same request again is stale and does nothing.
