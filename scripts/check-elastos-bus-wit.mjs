@@ -112,14 +112,16 @@ function checkAccessProof(runtime, encoder) {
     package elastos:access@0.1.0;
     interface proof {
       record access-proof {
-        item-id: string, holder-did: string, block: u64, session: string,
+        item-id: string, holder: string, block: u64, session: string,
         nonce: list<u8>, expires-at: u64, checked-at: u64, signer-did: string, signature: list<u8>,
       }
       variant access-error { denied(string), invalid(string), unavailable(string), }
+      holder: func() -> string;
       check: async func(nonce: list<u8>) -> result<access-proof, access-error>;
     }
   `;
-  const normalize = (text) => text.trim().replace(/\s+/g, " ");
+  // Whole comment lines explain the interface and are no part of it.
+  const normalize = (text) => text.replace(/^\s*\/\/.*$/gm, "").trim().replace(/\s+/g, " ");
   const checkWit = (text) => assert.equal(normalize(text), normalize(expected), "access proof WIT drift");
   checkWit(wit);
   // Run the negative checks in the normal CI bus-wit step.
