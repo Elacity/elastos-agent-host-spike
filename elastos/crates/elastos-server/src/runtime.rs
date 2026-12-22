@@ -2079,9 +2079,11 @@ fn refuse_anothers_files(
     signer: &str,
     cid: &str,
 ) -> std::result::Result<(), BundleRefusal> {
-    match crate::app_install::belongs_to_another_publisher(dir, cid, signer) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(BundleRefusal::InstalledFromAnotherPublisher),
+    match crate::app_install::installed_from_another(dir, cid, signer) {
+        Ok(None) => Ok(()),
+        Ok(Some(publisher)) => Err(BundleRefusal::PublisherChanged(
+            bundle_admission::short_key(&publisher),
+        )),
         Err(error) => {
             tracing::warn!(%error, "Could not read the installed apps");
             Err(BundleRefusal::StartFailed(
@@ -7279,6 +7281,7 @@ impl Runtime {
         else {
             return Ok(None);
         };
+        refuse_anothers_files(dir, signer, cid)?;
         match crate::app_install::active_app(dir, signer, &handle.manifest.name) {
             Ok(Some((active, number)))
                 if active == *cid && listed.is_none_or(|listed| listed == number) =>

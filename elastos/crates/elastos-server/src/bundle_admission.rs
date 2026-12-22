@@ -142,6 +142,9 @@ pub enum BundleRefusal {
     RequirementMismatch(String),
     /// The very same files are installed as another publisher's app.
     InstalledFromAnotherPublisher,
+    /// The stored files of an app carry another publisher's signature. The text
+    /// is the key of the publisher the app is from.
+    PublisherChanged(String),
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
     /// An app asks for the saved data of another app. The text is the ask.
@@ -212,6 +215,7 @@ impl BundleRefusal {
             BundleRefusal::InstalledFromAnotherPublisher => {
                 "bundle_installed_from_another_publisher"
             }
+            BundleRefusal::PublisherChanged(_) => "bundle_publisher_changed",
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
@@ -287,6 +291,9 @@ impl fmt::Display for BundleRefusal {
                     f,
                     "{code}: These files are installed from another publisher. Remove that app first. Its saved data stays."
                 )
+            }
+            BundleRefusal::PublisherChanged(key) => {
+                write!(f, "{code}: {}", publisher_changed(key))
             }
             BundleRefusal::AsksForAnotherAppsData(resource) => {
                 write!(f, "{code}: {resource:?} is not this app's own folder")
@@ -475,6 +482,45 @@ struct BundleSignatureFile {
 pub struct AcceptedSignature {
     pub signer_did: String,
     pub file: Vec<u8>,
+}
+
+/// What the owner reads when an app's stored files are signed by somebody else.
+/// Removing the app would not help: the other publisher's app has a folder of
+/// its own, and there the saved data looks lost.
+pub(crate) fn publisher_changed(key: &str) -> String {
+    format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")
+}
+
+/// Whether each stored bundle still carries the signature it was checked with.
+/// The caller holds the lock under which signatures are stored.
+pub(crate) fn check_stored_signers(
+    data_dir: &Path,
+    members: &[(String, String)],
+) -> Result<(), BundleRefusal> {
+    for (cid, signer) in members {
+        let id = cid
+            .parse()
+            .map_err(|_| BundleRefusal::CidFormInvalid(cid.clone()))?;
+        let unread = |error: String| BundleRefusal::SignatureUnparsed(error);
+        let file = std::fs::File::open(bundle_signature_path(data_dir, &id))
+            .map_err(|error| unread(error.to_string()))?;
+        let stored: BundleSignatureFile =
+            serde_json::from_reader(file.take(MAX_SIGNATURE_FILE_BYTES))
+                .map_err(|error| unread(error.to_string()))?;
+        if stored.signer_did != *signer {
+            return Err(BundleRefusal::PublisherChanged(short_key(signer)));
+        }
+    }
+    Ok(())
+}
+
+/// The key of a publisher as people compare it.
+pub(crate) fn short_key(publisher_did: &str) -> String {
+    let key = crate::crypto::decode_did_key(publisher_did);
+    key.map_or_else(
+        |_| "unknown".into(),
+        |key| crate::publisher_key::fingerprint(&key),
+    )
 }
 
 /// The CID and verified signer of each member, root first.
