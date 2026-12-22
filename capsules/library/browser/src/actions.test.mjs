@@ -905,7 +905,27 @@ test("Unpublish explains a kept stored copy after refresh for one file and a sel
     },
   });
   await actions.unpublishObject(file);
-  assert.equal(status, "Stopped sharing Road map: 🌙. " + note);
+  assert.equal(status, "Stopped sharing Road map: 🌙. " + note + " Copies others downloaded stay with them.");
   await actions.unpublishSelectedObjects();
-  assert.equal(status, "Stopped sharing 1 item. " + note);
+  assert.equal(status, "Stopped sharing 1 item. " + note + " Copies others downloaded stay with them.");
+});
+
+test("Unpublish keeps individual and mixed results when the folder cannot reload", async () => {
+  const plain = { name: "Road map: 🌙", uri: "localhost://Documents/map", published: true, capabilities: ["unpublish"] };
+  const protectedFile = { ...plain, uri: "localhost://Documents/book" };
+  const note = "Home deleted the stored copy.";
+  let status;
+  let selection;
+  const actions = makeActions({
+    selectedObjects: () => selection,
+    setStatus: text => { status = text; },
+    loadCurrentFolder: async () => { status = "Reloading"; throw new Error("refresh failed"); },
+    providerApi: async (_, { uri }) => uri === plain.uri ? { availability: { note } } : {},
+  });
+  await assert.rejects(actions.unpublishObject(plain), /refresh failed/);
+  assert.equal(status, "Stopped sharing Road map: 🌙. Home deleted the stored copy. Copies others downloaded stay with them.");
+  for (selection of [[plain, protectedFile], [protectedFile, plain]]) {
+    await assert.rejects(actions.unpublishSelectedObjects(), /refresh failed/);
+    assert.equal(status, "Stopped sharing 2 items. Home could not confirm deletion for every item. Copies others downloaded stay with them.");
+  }
 });

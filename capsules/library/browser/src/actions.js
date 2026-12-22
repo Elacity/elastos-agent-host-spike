@@ -435,8 +435,11 @@ export function createLibraryActions({
   async function unpublishObject(object) {
     setStatus(`Stopping sharing ${object.name}...`);
     const result = await providerApi("unpublish", { uri: object.uri, if_revision: object.revision });
-    await loadCurrentFolder();
-    setStatus([`Stopped sharing ${object.name}.`, result?.availability?.note].filter(Boolean).join(" "));
+    await showAfterReload(withCopyResult(`Stopped sharing ${object.name}.`, result?.availability?.note));
+  }
+
+  function withCopyResult(message, note) {
+    return [message, note, "Copies others downloaded stay with them."].filter(Boolean).join(" ");
   }
 
   async function publishObject(object) {
@@ -591,18 +594,15 @@ export function createLibraryActions({
     const list = objects.filter(Boolean);
     if (!list.length) return;
     setStatus(`${label} ${list.length} item${list.length === 1 ? "" : "s"}...`);
-    let note = "";
+    let note;
     for (const object of list) {
       const result = await action(object);
-      if (label === "Stopped sharing" && result?.availability?.note) {
-        note = note && note !== result.availability.note
-          ? "Home kept some stored copies or could not confirm deletion."
-          : result.availability.note;
-      }
+      const next = result?.availability?.note || "";
+      note = note === undefined || note === next ? next : "Home could not confirm deletion for every item.";
     }
     clearSelection(false);
-    await loadCurrentFolder();
-    setStatus([`${label} ${list.length} item${list.length === 1 ? "" : "s"}.`, note].filter(Boolean).join(" "));
+    const message = `${label} ${list.length} item${list.length === 1 ? "" : "s"}.`;
+    await showAfterReload(label === "Stopped sharing" ? withCopyResult(message, note) : message);
   }
 
   async function unpublishSelectedObjects() {

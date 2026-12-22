@@ -327,6 +327,8 @@ enum Request {
     },
     PinStatus {
         cid: String,
+        #[serde(default)]
+        include_indirect: bool,
         #[serde(default, rename = "_runtime_invocation")]
         _runtime_invocation: Option<serde_json::Value>,
     },
@@ -942,7 +944,11 @@ impl IpfsProvider {
             Request::DownloadDirectory { cid, dest } => self.download_directory(&cid, &dest),
             Request::Pin { cid, .. } => self.pin(&cid),
             Request::Unpin { cid, .. } => self.unpin(&cid),
-            Request::PinStatus { cid, .. } => self.pin_status(&cid),
+            Request::PinStatus {
+                cid,
+                include_indirect,
+                ..
+            } => self.check_pin(&cid, include_indirect),
             Request::EnsureStarted { .. } => self.ensure_started(),
             Request::Health => self.health(),
             Request::Status => self.status(),
@@ -1875,6 +1881,10 @@ impl IpfsProvider {
     /// Whether this node pins `cid` recursively. Kubo answers from the local
     /// pin set offline, so the question never fetches the CID.
     fn pin_status(&mut self, cid: &str) -> Response {
+        self.check_pin(cid, false)
+    }
+
+    fn check_pin(&mut self, cid: &str, include_indirect: bool) -> Response {
         // The public store answers from its running daemon and never starts it.
         let ready = if self.public.is_some() {
             if self.public_running() && self.state == KuboState::Ready {
@@ -1891,21 +1901,31 @@ impl IpfsProvider {
         let url = kubo_rpc_url(
             self.api_port,
             "pin/ls",
-            &[("arg", cid), ("type", "recursive"), ("offline", "true")],
+            &[
+                ("arg", cid),
+                ("type", if include_indirect { "all" } else { "recursive" }),
+                ("offline", "true"),
+            ],
         );
         match ureq::post(&url).timeout(HTTP_TIMEOUT).call() {
             Ok(resp) if resp.status() == 200 => {
-                // A pin answer names the pin: one recursive entry under `Keys`.
-                let recursive = resp
-                    .into_string()
+                // Local reads can use a directory's pin. Ownership checks still
+                // require the requested file's own recursive pin.
+                let pinned = resp
+                    .into_json::<serde_json::Value>()
                     .ok()
-                    .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
-                    .and_then(|body| body.get("Keys")?.as_object().cloned())
-                    .is_some_and(|keys| keys.values().any(|pin| pin["Type"] == "recursive"));
-                if recursive {
+                    .is_some_and(|body| {
+                        let kind = body["Keys"][cid]["Type"].as_str().unwrap_or_default();
+                        kind == "recursive"
+                            || (include_indirect
+                                && kind
+                                    .strip_prefix("indirect through ")
+                                    .is_some_and(public_store::valid_cid_arg))
+                    });
+                if pinned {
                     Response::ok(serde_json::json!({ "pinned": true }))
                 } else {
-                    Response::error("pin_status_failed", "Kubo returned no recursive pin")
+                    Response::error("pin_status_failed", "Kubo returned no matching pin")
                 }
             }
             Ok(resp) => Response::error("pin_status_failed", &format!("HTTP {}", resp.status())),
@@ -6226,21 +6246,51 @@ mod tests {
             .map(|i| format!(r#"{{"Ref":"file::chunk{i}","Err":""}}"#))
             .collect::<Vec<_>>()
             .join("\n");
-        for graph in [
+        let chunks = format!(
+            r#"{edge}
+{{"Ref":"file::chunk0","Err":""}}
+{{"Ref":"file::chunk1","Err":""}}"#
+        );
+        let cases = [
             edge.replace(&id, &"b".repeat(32)),
             edge.replace("file", "other"),
             format!("{edge}\n{extra}"),
             format!("{edge:16385}"),
             edge.replace(&id, &id.to_uppercase()),
             format!("{edge}\ninvalid"),
-            edge.clone(),
-        ] {
-            let valid = graph == edge;
+        ];
+        let invalid = cases.iter().map(|graph| (graph, false, false));
+        for (graph, shared, pinned) in invalid.chain([
+            (&edge, false, false),
+            (&chunks, false, false),
+            (&chunks, true, false),
+            (&chunks, false, true),
+        ]) {
+            let graph = graph.to_owned();
+            let multi = graph == chunks;
+            let valid = graph == edge || multi;
+            let keys = match (shared, multi) {
+                (true, _) => "root",
+                (_, true) => "chunk0&arg=chunk1&arg=file&arg=root",
+                _ => "file&arg=root",
+            };
             let server = canned_kubo(move |line| {
                 let body = if line.contains("/refs?") {
                     graph.as_str()
                 } else if line.contains("/pin/rm?arg=root") {
                     r#"{"Pins":["root"]}"#
+                } else if shared {
+                    r#"{"Hash":"root"}"#
+                } else if pinned {
+                    r#"{"Hash":"root"}
+{"Hash":"file","Error":"pinned via other"}
+{"Hash":"chunk0","Error":"pinned via other"}
+{"Hash":"chunk1","Error":"pinned via other"}"#
+                } else if multi {
+                    r#"{"Hash":"root"}
+{"Hash":"file"}
+{"Hash":"chunk0"}
+{"Hash":"chunk1"}"#
                 } else {
                     "{\"Hash\":\"root\"}\n{\"Hash\":\"file\"}"
                 };
@@ -6250,14 +6300,14 @@ mod tests {
             let mut store = bounded_cat_fixture_provider(dir.path(), server.port);
             let answer = store.handle(request(
                 serde_json::json!({"op":"runtime_remove_stored_copy",
-                "root":"root","cid":"file","id":id,"shared":false}),
+                "root":"root","cid":"file","id":id,"shared":shared}),
             ));
             let calls = server.finish();
             if valid {
-                assert_eq!(serde_json::to_value(answer).unwrap()["data"], true);
-                assert!(calls[2]
-                    .0
-                    .starts_with("POST /api/v0/block/rm?arg=file&arg=root "));
+                let result = serde_json::to_value(answer).unwrap();
+                assert_eq!(result["data"], !shared && !pinned);
+                let expected = format!("POST /api/v0/block/rm?arg={keys} ");
+                assert!(calls[2].0.starts_with(&expected));
             } else {
                 assert_eq!(error_code(&answer), "copy_unconfirmed");
                 assert_eq!(calls.len(), 1);
@@ -6266,36 +6316,100 @@ mod tests {
     }
 
     #[test]
+    fn pin_status_accepts_indirect_only_for_local_reads() {
+        use serde_json::{json, to_value};
+        for (key, kind, ok) in [
+            ("file", "indirect through root", true),
+            ("other", "indirect through root", false),
+            ("file", "indirect through ", false),
+            ("file", "indirect through root?x#y", false),
+            ("file", "Indirect through root", false),
+            ("file", "direct", false),
+            ("file", "recursive", true),
+        ] {
+            let body = json!({"Keys":{(key):{"Type":kind}}}).to_string();
+            let server = canned_kubo(move |_| now_answer("200 OK", &body));
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = bounded_cat_fixture_provider(dir.path(), server.port);
+            let ask = json!({"op":"pin_status", "cid":"file", "include_indirect":true});
+            let result = to_value(store.handle(request(ask))).unwrap();
+            let call = &server.finish()[0].0;
+            assert!(call.contains("type=all") && call.contains("offline=true"));
+            if ok {
+                assert_eq!(result["data"]["pinned"], true);
+            } else {
+                assert_eq!(result["code"], "pin_status_failed");
+            }
+        }
+    }
+
+    #[cfg(feature = "kubo-integration")]
+    #[test]
     fn stored_copy_real_repository_preserves_other_pins_then_frees_the_bytes() {
-        let Some(binary) = std::env::var_os("ELASTOS_TEST_KUBO") else {
-            return;
-        };
+        use serde_json::{json, to_value, Value};
+        let binary = std::env::var_os("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO");
         let dir = tempfile::tempdir().unwrap();
         let mut store = cold_fixture_provider(dir.path());
         store.kubo_binary = Some(binary.into());
         let test = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.ensure_kubo().unwrap();
+            let url = kubo_rpc_url(store.api_port, "refs/local", &[]);
+            // Compare raw block keys with the initial isolated repository.
+            let local = || {
+                let reply = ureq::post(&url)
+                    .timeout(Duration::from_secs(5))
+                    .call()
+                    .unwrap();
+                let body = read_whole_content(reply.into_reader(), "refs/local", 16384).unwrap();
+                let rows = serde_json::Deserializer::from_slice(&body).into_iter::<Value>();
+                rows.map(|row| {
+                    let row = row.unwrap();
+                    assert_eq!(row["Err"], "");
+                    row["Ref"].as_str().unwrap().to_owned()
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+            };
+            let initial = local();
+            let payload_blocks = || {
+                fs::read_dir(dir.path().join("ipfs-repo/blocks"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.is_dir())
+                    .flat_map(|path| fs::read_dir(path).unwrap())
+                    .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+                    .filter(|bytes| bytes.windows(64).any(|w| w == [5; 64]))
+                    .count()
+            };
             let bytes = BASE64.encode(vec![5; 300_000]);
             let mut add = |id: &str| {
-                let wire =
-                    serde_json::json!({"op":"add_bytes","data":bytes,"filename":id,"wrap":true});
-                let parsed = parse_request(&wire.to_string());
-                assert!(parsed.is_ok(), "{parsed:?}");
-                let reply = store.handle(parsed.unwrap());
-                let result = serde_json::to_value(reply).unwrap();
+                let wire = json!({"op":"add_bytes","data":bytes,"filename":id,"wrap":true});
+                let result = to_value(store.handle(request(wire))).unwrap();
                 assert_eq!(result["status"], "ok", "{result}");
                 result["data"].clone()
             };
-            let (a, b) = ("a".repeat(32), "b".repeat(32));
-            let (first, second) = (add(&a), add(&b));
+            let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+            let (first, second, third) = (add(&a), add(&b), add(&c));
             let cid = first["cid"].as_str().unwrap();
             assert_eq!(second["cid"], cid);
             assert_ne!(first["stored_root"], second["stored_root"]);
-            for (id, item, deleted) in [(&a, &first, false), (&b, &second, true)] {
+            assert_eq!(local().difference(&initial).count(), 6);
+            assert_eq!(payload_blocks(), 2);
+            let ask = json!({"op":"pin_status","cid":cid,"include_indirect":true});
+            for (id, item, shared, remaining) in [
+                (&a, &first, true, 5),
+                (&b, &second, false, 4),
+                (&c, &third, false, 0),
+            ] {
+                let deleted = remaining == 0;
+                let status = to_value(store.handle(request(ask.clone()))).unwrap();
+                assert_eq!(status["data"]["pinned"], true);
                 let remove = request(serde_json::json!({"op":"runtime_remove_stored_copy",
-                    "root":item["stored_root"], "cid":cid,"id":id,"shared":false}));
+                    "root":item["stored_root"], "cid":cid,"id":id,"shared":shared}));
                 let result = serde_json::to_value(store.handle(remove)).unwrap();
                 assert_eq!(result["data"], deleted, "{result}");
                 assert_eq!(store.local_whole_bytes(cid, 300_000).is_ok(), !deleted);
+                assert_eq!(local().difference(&initial).count(), remaining);
+                assert_eq!(payload_blocks(), if deleted { 0 } else { 2 });
             }
         }));
         stop_fixture_daemon(&mut store);

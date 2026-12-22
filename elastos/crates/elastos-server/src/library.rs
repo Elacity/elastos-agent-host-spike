@@ -3000,10 +3000,42 @@ async fn publish_plain_locked(
         .unwrap_or("object.bin")
         .to_string();
     let size_bytes = bytes.len() as u64;
-    if let Some(record) = read_publish_record_in_context(data_dir, context, &target.uri)
-        .ok()
-        .filter(record_is_published)
-    {
+    let previous = match read_publish_record_in_context(data_dir, context, &target.uri) {
+        Ok(record) => Some(record),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(_) => {
+            return Err(library_refusal(
+                "copy_record_unreadable",
+                "Home could not read the previous publication.",
+            ))
+        }
+    };
+    // Keep pending withdrawals outside the served index before pinning new bytes.
+    if let Some(old) = previous.as_ref().filter(|r| !record_is_published(r)) {
+        if let Some(root) = old
+            .stored_root
+            .as_ref()
+            .filter(|_| old.availability["copy_released"] != true)
+        {
+            let key = hex::encode(Sha256::digest(root.as_bytes()));
+            let owner = context.root();
+            let uri = format!("{owner}/{LIBRARY_RUNTIME_DIR}/Retained/{key}.json");
+            let failed = |_| {
+                library_refusal(
+                    "copy_record_failed",
+                    "Home could not save the previous stored copy record.",
+                )
+            };
+            write_runtime_json_with_root_in_context(data_dir, context, &uri, old)
+                .map_err(failed)?;
+        }
+    }
+    if let Some(record) = previous.filter(record_is_published) {
         if record_is_runtime_custody(&record) {
             return Err(library_unsupported(
                 "protected",
@@ -3679,7 +3711,7 @@ async fn library_unpublish_in_context(
         .unwrap_or_else(|| json!({"status": "local_unpinned"}));
     write_publish_record_in_context(data_dir, context, &record)?;
     if !record_is_runtime_custody(&record) {
-        let note = stored_copy_result(data_dir, &registry, context, &record).await;
+        let note = stored_copy_result(data_dir, &registry, context, &mut record).await;
         record.availability["note"] = json!(note);
         write_publish_record_in_context(data_dir, context, &record)?;
     }
@@ -3712,7 +3744,7 @@ async fn stored_copy_result(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
     context: &LibraryContext<'_>,
-    record: &LibraryPublishRecord,
+    record: &mut LibraryPublishRecord,
 ) -> &'static str {
     const SHARED: &str = "Home kept the stored copy because another item uses it.";
     const UNKNOWN: &str = "Home could not confirm deletion of the stored copy.";
@@ -3725,7 +3757,9 @@ async fn stored_copy_result(
         return if shared { SHARED } else { legacy };
     };
     let cid = &record.cid;
-    match registry.remove_stored_copy(root, cid, id, shared).await {
+    let released = registry.remove_stored_copy(root, cid, id, shared).await;
+    record.availability["copy_released"] = json!(released.is_ok());
+    match released {
         Ok(true) => {
             let content =
                 crate::content::ContentProvider::new(data_dir.to_owned(), Arc::downgrade(registry));
@@ -3737,7 +3771,6 @@ async fn stored_copy_result(
             "Home deleted the stored copy."
         }
         Ok(false) => SHARED,
-        Err(_) if shared => SHARED,
         Err(_) => UNKNOWN,
     }
 }
@@ -3762,7 +3795,7 @@ async fn library_repair_in_context(
     }
     let mut request = json!({
         "op": "repair",
-        "cid": record.stored_root.as_ref().unwrap_or(&record.cid),
+        "cid": record.cid,
         "object_did": target.uri,
         "publisher_did": context.principal_id(),
     });
@@ -3771,11 +3804,20 @@ async fn library_repair_in_context(
         request["availability_policy"] =
             Value::String(crate::content::LOCAL_PIN_AVAILABILITY_POLICY.to_string());
     }
-    let response = registry
-        .send_raw("content", &request)
+    let response = crate::content::LIBRARY_REPAIR_ROOT
+        .scope(
+            record.stored_root.clone(),
+            registry.send_raw("content", &request),
+        )
         .await
         .map_err(|err| anyhow!("content provider unavailable: {err}"))?;
     if response.get("status").and_then(Value::as_str) == Some("error") {
+        if record.stored_root.is_some() {
+            return Err(library_refusal(
+                "copy_repair_failed",
+                "Home could not repair the stored copy.",
+            ));
+        }
         let message = response
             .get("message")
             .and_then(Value::as_str)
@@ -13502,13 +13544,17 @@ pub(crate) mod publish_tests {
             // A real Content call takes time; another request can run meanwhile.
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             if self.down.load(Ordering::SeqCst) {
+                if request["op"] == "pin" {
+                    return Ok(provider_error("pin_failed", "pin failed"));
+                }
                 return Err(ProviderError::Provider("content is down".into()));
             }
             if request["op"] == "runtime_remove_stored_copy" {
                 let (dir, owner, uri) = self.copy_home.lock().unwrap().clone().unwrap();
                 let saved = read_publish_record(&dir, owner, &uri).unwrap();
                 assert!(saved.unpublished_at.is_some());
-                assert!(!cid_is_published_here(&dir, &saved.cid));
+                assert_eq!(request["shared"], cid_is_published_here(&dir, &saved.cid));
+                assert_eq!(request["id"], saved.publication_id.unwrap());
                 return Ok(json!({"status":"ok","data":request["shared"] == false}));
             }
             let cid = match request["op"].as_str() {
@@ -14171,6 +14217,7 @@ pub(crate) mod publish_tests {
         assert_refused(&forged, "invalid_request");
         assert!(home.requests("runtime_remove_stored_copy").is_empty());
         let result = home.call("unpublish", json!({"uri":uri})).await;
+        assert_eq!(result["data"]["availability"]["copy_released"], true);
         let calls = home.requests("runtime_remove_stored_copy");
         assert_eq!(calls.len(), 1, "{result}");
         assert_eq!(calls[0]["cid"], cid);
@@ -14184,7 +14231,107 @@ pub(crate) mod publish_tests {
         assert!(home.path(path).is_file());
         let repair = home.call("repair", json!({"uri":uri})).await;
         assert_eq!(repair["data"]["cid"], cid);
+        let dir = home.dir.path();
+        let retained = home.uri(&format!("{LIBRARY_RUNTIME_DIR}/Retained"));
+        assert!(!rooted_localhost_fs_path(dir, &retained).unwrap().exists());
+        let saved = publish_record_uri(&home.root, &uri);
+        fs::write(rooted_localhost_fs_path(dir, &saved).unwrap(), b"bad").unwrap();
+        assert_refused(&home.publish(path).await, "copy_record_unreadable");
         assert_eq!(home.requests("publish").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_shared_release_and_interrupted_withdrawal_survive_replacement() {
+        for op in ["publish", "repair"] {
+            let home = home("did:key:z6MkPendingCopy").await;
+            let path = "Documents/a.txt";
+            let uri = home.uri(path);
+            let dir = home.dir.path();
+            *home.content.copy_home.lock().unwrap() =
+                Some((dir.to_owned(), home.principal, uri.clone()));
+            for name in [path, "Documents/b.txt"] {
+                home.write(name, b"same").await;
+                assert_eq!(home.publish(name).await["status"], "ok");
+            }
+            let mut old = read_publish_record(dir, home.principal, &uri).unwrap();
+            if op == "publish" {
+                let result = home.call("unpublish", json!({"uri":uri})).await;
+                assert_eq!(
+                    result["data"]["availability"]["note"],
+                    "Home could not confirm deletion of the stored copy."
+                );
+                home.write(path, b"new bytes").await;
+            } else {
+                // Crash just after the withdrawal, before the provider call.
+                old.unpublished_at = Some(now_ts());
+                old.availability = json!({"status":"withdrawn"});
+                write_publish_record(dir, home.principal, &old).unwrap();
+            }
+            let folder = home.uri(&format!("{LIBRARY_RUNTIME_DIR}/Retained"));
+            let blocked = rooted_localhost_fs_path(dir, &folder).unwrap();
+            fs::write(&blocked, b"occupied").unwrap();
+            let refused = home.call(op, json!({"uri":uri})).await;
+            assert_refused(&refused, "copy_record_failed");
+            assert_eq!(home.requests("publish").len(), 2);
+            fs::remove_file(blocked).unwrap();
+            let result = home.call(op, json!({"uri":uri})).await;
+            assert_eq!(result["status"], "ok", "{result}");
+            let current = read_publish_record(dir, home.principal, &uri).unwrap();
+            assert_ne!(current.publication_id, old.publication_id);
+            let key = hex::encode(Sha256::digest(old.stored_root.as_ref().unwrap().as_bytes()));
+            let retained = format!("{folder}/{key}.json");
+            let saved: LibraryPublishRecord =
+                read_runtime_json(dir, home.principal, &retained).unwrap();
+            assert_eq!(saved.stored_root, old.stored_root);
+            assert_eq!(saved.publication_id, old.publication_id);
+            assert_eq!(saved.cid, old.cid);
+            assert!(!record_is_published(&saved));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_repair_pins_the_directory_and_records_the_file() {
+        let mut home = home("did:key:z6MkRepairCopy").await;
+        let path = "Documents/a.txt";
+        let uri = home.uri(path);
+        home.write(path, b"file").await;
+        home.publish(path).await;
+        let dir = home.dir.path();
+        let mut record = read_publish_record(dir, home.principal, &uri).unwrap();
+        record.cid = "QmWeKLs9kQ2rJo6a7EHebGskcFtNtqqpfQ8c6xBFeykx1X".into();
+        let root = "QmQo6rBN4zQxF6CyqhwRWkqsDeQMtmoGxT8muF2Uh1XYGK";
+        record.stored_root = Some(root.into());
+        write_publish_record(dir, home.principal, &record).unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let content =
+            crate::content::ContentProvider::new(dir.to_owned(), Arc::downgrade(&registry));
+        registry
+            .register_sub_provider("ipfs", home.content.clone())
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider("content", Arc::new(content))
+            .await
+            .unwrap();
+        home.registry = registry;
+        home.content.down.store(true, Ordering::SeqCst);
+        let failed = home.call("repair", json!({"uri":uri})).await;
+        assert_refused(&failed, "copy_repair_failed");
+        home.content.down.store(false, Ordering::SeqCst);
+        let result = home.call("repair", json!({"uri":uri})).await;
+        assert_eq!(
+            result["data"]["receipt"]["payload"]["cid"], record.cid,
+            "{result}"
+        );
+        record.stored_root = Some("broken?root#".into());
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        let invalid = home.call("repair", json!({"uri":uri})).await;
+        assert_refused(&invalid, "copy_repair_failed");
+        let pins = home.requests("pin");
+        assert_eq!(pins.len(), 2);
+        assert!(pins.iter().all(|pin| pin["cid"] == root));
     }
 
     #[cfg(unix)]
@@ -14194,6 +14341,10 @@ pub(crate) mod publish_tests {
         let uri = home.uri("Documents/a.txt");
         *home.content.copy_home.lock().unwrap() =
             Some((home.dir.path().to_owned(), home.principal, uri));
+        home.registry
+            .register_sub_provider("ipfs", home.content.clone())
+            .await
+            .unwrap();
         home.write("Documents/a.txt", b"same bytes").await;
         home.write("Pictures/b.txt", b"same bytes").await;
         let a = home.publish("Documents/a.txt").await;
@@ -14217,6 +14368,10 @@ pub(crate) mod publish_tests {
             "b still served"
         );
 
+        let releases = home.requests("runtime_remove_stored_copy");
+        assert_eq!(releases[0]["shared"], true);
+        home.registry.unregister_sub_provider("ipfs").await.unwrap();
+        assert_eq!(first["data"]["availability"]["copy_released"], true);
         let last = home
             .call("unpublish", json!({ "uri": home.uri("Pictures/b.txt") }))
             .await;
