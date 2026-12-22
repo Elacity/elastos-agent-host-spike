@@ -84,3 +84,18 @@ async fn ask_home(action: &str, change: AppChange) -> anyhow::Result<(u16, Value
 async fn ask_home(_: &str, _: AppChange) -> anyhow::Result<(u16, Value)> {
     anyhow::bail!("Installed app storage unsupported")
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_declined_install_prints_the_sentence_home_gives() {
+        let answer = serde_json::json!({
+            "code": "bundle_paid_app_not_installable",
+            "error": "Home cannot install a paid app yet."
+        });
+        assert_eq!(
+            super::finish(403, &answer).unwrap_err().to_string(),
+            "Home declined. Home cannot install a paid app yet."
+        );
+    }
+}

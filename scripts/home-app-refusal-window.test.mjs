@@ -9,6 +9,7 @@ import { requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 // Home's own; only the answer to the launch is a fixture.
 const root = new URL("../capsules/home-gui/browser/", import.meta.url);
 const types = { ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png" };
+const visitors = "Visitors cannot open installed apps on this Home.";
 const advice = "The files of this app now carry another publisher's signature. Get the app again from the publisher with the key ab12-cd34. Your saved data is still there.";
 
 async function serve() {
@@ -43,6 +44,7 @@ test("the window tells the owner how to get an app back, and hides technical cau
   try {
     for (const [answer, expected] of [
       [{ launch_status: "publisher_changed", launch_detail: advice }, advice],
+      [{ launch_status: "closed_to_visitors", launch_detail: visitors }, visitors],
       [{ launch_status: "failed", launch_detail: "runtime launch failed (400): bundle_store_io" },
         "Runtime refused to open this app."],
     ]) {

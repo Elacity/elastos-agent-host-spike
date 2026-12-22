@@ -6182,9 +6182,7 @@ impl Runtime {
         // The install check runs the app, and a paid app runs only for a person
         // who holds its item.
         if root.starts.manifest().access.is_some() {
-            return Err(BundleRefusal::NotAComponent(
-                "Home cannot install a paid app yet".into(),
-            ));
+            return Err(BundleRefusal::PaidAppNotInstallable);
         }
         let (manifest, bytes) = root.starts.into_component();
         // It would be refused at every call. Say so before it is installed.
@@ -9881,8 +9879,12 @@ pub(crate) mod tests {
                 ));
                 anyhow::Ok(answer.err().expect("nothing is installed"))
             };
-            let words = "Guests cannot open installed apps.";
-            assert_eq!(open()?, (StatusCode::FORBIDDEN, words.into()));
+            let (status, answer) = open()?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let answer: serde_json::Value = serde_json::from_str(&answer)?;
+            assert_eq!(answer["code"], "bundle_closed_to_visitors");
+            let words = "Visitors cannot open installed apps on this Home.";
+            assert_eq!(answer["error"], words);
             // On a Home that its owner runs for themselves a guest is let in as usual.
             crate::host_trust::seed_for_test(home, false);
             let words = "Select an active app in Home.";
