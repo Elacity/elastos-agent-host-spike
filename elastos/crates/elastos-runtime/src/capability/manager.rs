@@ -1857,13 +1857,17 @@ mod tests {
         for error in [
             mgr.revoke_all("test").unwrap_err(),
             mgr.store.persist().await.unwrap_err(),
-            mgr.store.revoke_token(TokenId::new()).await.unwrap_err(),
         ] {
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         }
         assert_eq!(mgr.public_key_bytes(), before);
         assert_eq!(mgr.current_epoch(), 0);
         assert!(!path.join("epoch").exists());
+        // Ending one permission needs no such replacement: it is saved and survives a restart.
+        let ended = TokenId::new();
+        mgr.store.revoke_token(ended).await.unwrap();
+        let reopened = CapabilityStore::with_persistence(&path).await.unwrap();
+        assert!(reopened.is_token_revoked(&ended).await);
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
