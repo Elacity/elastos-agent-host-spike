@@ -1,0 +1,57 @@
+# Internal audit protocol
+
+Gemini Carbon (`gemini-carbon`), Codex (`codex`), Grok (`grok`) and DeepSeek (`deepseek`) each start from the same commit, tree and [scope](SCOPE.json). Each family records its own evidence before it sees another verdict. Use [the principles](../../PRINCIPLES.md) to identify the owner of each decision.
+
+In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating the scope digest in `scope_tests`. The digest covers the compact JSON array of sorted path lists in the surface order below. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
+
+| Surface | Decision to verify |
+| --- | --- |
+| admission | Bind the approved identity and signature to the exact bytes loaded, including after restart. Check both decision files named in [the inventory rules](../TRUSTED-CODE.md). |
+| confinement | Trace the worker and provider from the launch decision to the actual process, inherited handles and permitted operations. |
+| embedded-loader | Verify the signed module and its dependencies before execution. Exercise the guest fixture. |
+| enclave-wipe | Check key custody, inheritance, memory protection and cleanup on each exit. |
+| paid-proof | Trace a grant and a refusal from the access request through the proof check to release of the protected content. |
+
+## Checklist for every family and surface
+
+Record the command, expected result, observed result and evidence for each row. Explain any row that does not apply.
+
+1. Trace all callers and sibling entry points to the same authority check.
+2. Exercise debug and release builds on macOS and Linux x86_64, including static musl. Check unsupported targets with warnings as errors.
+3. Run the installed two-process journey and verify both process identities and the observed effect.
+4. Interrupt each pair of writes between commits. Restart and check the durable state.
+5. List lock order and deadlines. Exercise concurrent requests, cancellation and races.
+6. Refuse a call and drop a reply. Check state, cleanup and safe retry in both cases.
+7. Check byte, time and concurrency limits at the limit and one past it. Measure resource use.
+8. Exercise upgrade, downgrade, file replacement and inode reuse. Verify the object actually opened.
+9. Reproduce each defect by a failing assertion on the parent. Remove the fix and show the same test fails again.
+10. Check that the remedy corrects the cause and preserves ordinary use and recovery.
+11. Reconcile grants, revocations and effects with the authority ledger for both users and agents.
+12. Repeat with a populated Home. Check existing data, permissions and user choices.
+13. Compare files actually opened by each confined program with its grant, including startup and failure paths.
+
+## Decisions and disclosure
+
+Keep raw evidence, draft reports and open findings in the [private advisory](https://github.com/elastos/elastos-runtime-ghsa-wgx8-qf6g-cj4h) or its restricted workspace. The human owner decides disputed severity and disclosure timing.
+
+Rate broad loss of control or key exposure Critical, a material unauthorized effect High, a constrained impact Medium and a minor issue Low. Fix every Critical and High finding. Fix every Medium finding that affects security or changed code. Only Low findings and non-security Medium findings in unchanged code qualify for `AcceptedFollowUp`. Each follow-up needs a human decision and a tracking issue. Record a passing regression test for each fix.
+
+All four families submit independent reports. A family that wrote a fix recuses itself from that surface and records the exclusion. At least two other families must each give the fix a PASS on the final tree. All four cover each surface without a fix author.
+
+## Canonical report
+
+After verification, deployment and disclosure approval, archive only cleared reports in `reports/<family>-v3.md`. Use UTF-8 without a BOM, LF endings, one final newline and these headings in order. Hash the exact file bytes with SHA-256 and record the lowercase hex digest and repository path in `SEC-AUD-record.sig.json`. The human custodian reviews the evidence and signs offline.
+
+```markdown
+# SEC-AUD / <family>
+## Candidate
+<model, commit, tree, scope digest, wave, platforms>
+## Independence
+<authorship exclusions and independent reviewers for each fix>
+## Checks
+<surface in scope order, checklist number, command, expected, observed, evidence>
+## Findings
+<ID, surface, severity, disposition, fix and regression test or approved issue>
+## Verdict
+<PASS or HOLD and reason for each reviewed surface, then overall verdict>
+```
