@@ -64,9 +64,9 @@ sorted allow lines match this oracle.
 That test also requires the launched file's sorted non-comment lines to
 equal this oracle, and a removed `(deny network*)` fails at the post-start
 non-comment compare.
-This journey launches the stand-in text: `Launch::Profile` applies the
-generated text, hosted init creates `runs/`, and the local offer's init answers
-`ok` without opening its files.
+`generated_profile_permits_hosted_and_local_descriptor_init` launches the
+stand-in text: `Launch::Profile` applies the generated text, hosted init
+creates `runs/`, and the local offer's init answers `ok`.
 `generated_profile_denies_the_hosted_connect` launches the stand-in text, the
 stand-in counts zero connections, and this is not the Runtime's refusal.
 `standin_launch_uses_the_generated_profile` drops the storage write from the

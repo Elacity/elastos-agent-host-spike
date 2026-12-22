@@ -1189,12 +1189,17 @@ fn model_standin_suite(
         );
         (accepted, settled)
     };
-    // Read after the provider has ended, so that a late start counts too.
+    // Watched for a second after the provider has ended: an engine that it
+    // started last can outlive it and leave the mark later.
     let engine_never_started = |step: &str| {
-        assert!(
-            !started.exists(),
-            "{label} ({step}): the provider must not start the engine file itself"
-        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            assert!(
+                !started.exists(),
+                "{label} ({step}): the provider must not start the engine file itself"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     };
     // Without a profile first: the refusal is the provider's own.
     let mut unconfined = ConfinedProvider::spawn(Command::new(binary));
