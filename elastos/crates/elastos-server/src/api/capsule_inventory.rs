@@ -214,6 +214,80 @@ pub(crate) fn verify_model_catalog(
     Ok(verified)
 }
 
+/// Discover resident programs on a blocking worker. One listing spends at
+/// most 256 directory entries and one shared 64 MiB / 16,384 entry walk.
+/// A listed CID conveys no authority to start it.
+pub(super) fn list_staged_bundles(
+    data: &Path,
+    runtime: &crate::runtime::Runtime,
+) -> Result<Vec<Value>, &'static str> {
+    use crate::bundle_admission as admission;
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data);
+    let capsules = installed_capsules_root(&home);
+    let store = capsules.join(crate::setup::BUNDLE_STORE);
+    let unavailable = "Home could not read the staged bundle store.";
+    for dir in [&capsules, &store] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            _ => return Err(unavailable),
+        }
+    }
+    let mut cids = BTreeMap::new();
+    for (index, entry) in std::fs::read_dir(&store)
+        .map_err(|_| unavailable)?
+        .enumerate()
+    {
+        if index >= 256 {
+            return Err("The staged bundle store exceeds 256 entries.");
+        }
+        let entry = entry.map_err(|_| unavailable)?;
+        if entry.file_type().map_err(|_| unavailable)?.is_dir() {
+            if let Some(cid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<elastos_bundle_identity::LabCid>().ok())
+            {
+                cids.insert(cid.to_string(), cid);
+            }
+        }
+    }
+    let installed = installed_external_component_names(&home)
+        .ok_or("Home could not read installed components.")?;
+    let mut remaining = admission::BUNDLE_WALK_BUDGET;
+    let mut bundles = Vec::new();
+    for (name, cid) in cids {
+        let signature = admission::bundle_signature_path(&home, &cid);
+        let Ok(signer) = tokio::runtime::Handle::current()
+            .block_on(runtime.check_bundle_signature(&signature, &cid))
+        else {
+            continue;
+        };
+        let walked = admission::walk_bundle_slot(&home, &cid, remaining)
+            .map_err(|_| "Home could not verify a staged bundle within the folder limits.")?;
+        remaining = admission::budget_after(remaining, &walked.report);
+        if walked.bundle.cid() != cid
+            || admission::admit_module_record(&walked.bundle, &signer.signer_did).is_err()
+        {
+            continue;
+        }
+        let Ok(app) = admission::admit_bundle_manifest(&walked.bundle) else {
+            continue;
+        };
+        let manifest = &app.manifest;
+        if app.kind == admission::BundleKind::Program
+            && manifest.uses_bounded_bus()
+            && !crate::runtime::reserved_resident_name(&manifest.name)
+            && !installed.contains(&manifest.name)
+            && crate::component::validate_component_imports_for_manifest(&app.component, manifest)
+                .is_ok()
+        {
+            bundles.push(serde_json::json!({"cid":name, "name":manifest.name}));
+        }
+    }
+    Ok(bundles)
+}
+
 pub(crate) fn installed_capsules_root(data_dir: &Path) -> PathBuf {
     data_dir.join("capsules")
 }

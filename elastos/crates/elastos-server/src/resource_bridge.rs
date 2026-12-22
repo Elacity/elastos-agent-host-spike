@@ -5357,7 +5357,7 @@ fn random_hex(bytes_len: usize) -> String {
 
 #[cfg(test)]
 #[path = "../tests/fixtures/ns1_did_guest.rs"]
-mod did_guest;
+pub(crate) mod did_guest;
 
 #[cfg(test)]
 pub(crate) mod tests {

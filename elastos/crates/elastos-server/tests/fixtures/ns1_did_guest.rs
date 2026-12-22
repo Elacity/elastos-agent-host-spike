@@ -26,6 +26,8 @@ pub fn wasm(modular: bool) -> Vec<u8> {
         );
     let source = if modular {
         source
+            // The guest imports its internal shim through a pinned interface name.
+            .replace(r#""host""#, r#""elastos:core/providers@0.1.0""#)
             .replace("elastos:bus/", "elastos:core/")
             .replace("@2.0.0", "@0.1.0")
     } else {

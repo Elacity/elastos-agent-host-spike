@@ -1538,6 +1538,8 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wasm-encoder 0.254.2",
+ "wasmparser 0.254.2",
  "wasmtime",
 ]
 
@@ -1602,6 +1604,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "elastos-module-record"
+version = "2.0.2"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -1765,6 +1778,7 @@ dependencies = [
  "elastos-crosvm",
  "elastos-identity",
  "elastos-model-contract",
+ "elastos-module-record",
  "elastos-namespace",
  "elastos-protected-content-contracts",
  "elastos-protected-content-custody",

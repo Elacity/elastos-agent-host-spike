@@ -1856,6 +1856,10 @@ fn gateway_routes(
             get(super::viewer_gateway::viewer_launch_content),
         )
         .route(
+            "/api/home/launcher",
+            get(super::viewer_gateway::home_launch_resident),
+        )
+        .route(
             "/api/apps/home/launch/resident",
             post(super::viewer_gateway::home_launch_resident),
         )

@@ -1229,7 +1229,7 @@ impl ComponentProvider {
         {
             return Err(refused());
         }
-        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+        if !instance.manifest.uses_bounded_bus() {
             return Err(refused());
         }
         if instance.stop_requested.load(Ordering::Acquire)
@@ -1600,7 +1600,8 @@ impl ComponentProvider {
         .map_err(|_| ElastosError::Compute("Component compiler is unavailable".into()))?;
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
-        let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        let is_v2 = manifest.uses_bounded_bus();
+        let pins = manifest.wit_interfaces.clone();
         let (engine, component) =
             tokio::task::spawn_blocking(move || -> Result<(Engine, Component)> {
                 let _compile_permit = compile_permit;
@@ -1608,6 +1609,11 @@ impl ComponentProvider {
                 if let Some(gate) = worker_gate {
                     gate.hold();
                 }
+                let bytes = if pins.is_empty() {
+                    bytes
+                } else {
+                    Self::link_modular_v2(&bytes, &pins).map_err(ElastosError::InvalidManifest)?
+                };
                 Self::compile_component(&bytes, is_v2)
             })
             .await
@@ -1618,7 +1624,7 @@ impl ComponentProvider {
 
         let mut instances = self.instances.write().await;
         let grants = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
-        if manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if manifest.uses_bounded_bus() {
             self.host_state.register_guest(id.clone(), grants.clone());
         }
         instances.insert(
@@ -2077,18 +2083,111 @@ impl ComponentProvider {
         }
     }
 
+    /// Core 0.1 and UI 0.2 split the Bus v2 ABI into pinned packages. After
+    /// import admission, bind just the outer interface names to the corresponding
+    /// v2 host slots. Keep nested components, code, types and data byte-for-byte.
+    /// Wasmtime checks the resulting interface types at instantiation.
+    fn link_modular_v2(
+        bytes: &[u8],
+        pins: &std::collections::BTreeMap<String, String>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        use wasm_encoder::{Component, ComponentExportSection, ComponentImportSection, RawSection};
+        use wasmparser::{Parser, Payload};
+
+        let mut lifecycle = false;
+        let mut out = Component::new();
+        let mut depth = 0usize;
+        let parse = |err: wasmparser::BinaryReaderError| err.to_string();
+        for payload in Parser::new(0).parse_all(bytes) {
+            let payload = payload.map_err(parse)?;
+            let outer = depth == 0;
+            match &payload {
+                Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+                Payload::End(_) if depth > 0 => depth -= 1,
+                _ => {}
+            }
+            if !outer {
+                continue;
+            }
+            match payload {
+                Payload::Version {
+                    encoding: wasmparser::Encoding::Module,
+                    ..
+                } => {
+                    return Err("component entrypoint must be a WebAssembly component".into());
+                }
+                Payload::ComponentImportSection(section) => {
+                    let mut imports = ComponentImportSection::new();
+                    for item in section {
+                        let item = item.map_err(parse)?;
+                        if !matches!(item.ty, wasmparser::ComponentTypeRef::Instance(_)) {
+                            return Err(format!(
+                                "component import \"{}\" must be an interface instance import",
+                                item.name.name
+                            ));
+                        }
+                        let mut name = wasm_encoder::ComponentExternName::from(item.name);
+                        // The two validated pins name at most eight host slots.
+                        let interface = pins
+                            .keys()
+                            .filter_map(|id| elastos_common::pinned_wit_package(id))
+                            .find_map(|pin| {
+                                let (package, version) = pin.package_name.split_once('@')?;
+                                pin.imports.iter().find(|interface| {
+                                    name.name == format!("{package}/{interface}@{version}")
+                                })
+                            })
+                            .ok_or_else(|| format!("unlisted modular import: {}", name.name))?;
+                        name.name = format!("elastos:bus/{interface}@2.0.0").into();
+                        imports.import(name, item.ty.into());
+                    }
+                    out.section(&imports);
+                }
+                Payload::ComponentExportSection(section) => {
+                    let mut exports = ComponentExportSection::new();
+                    for item in section {
+                        let mut item = item.map_err(parse)?;
+                        if item.name.name == "elastos:core/lifecycle@0.1.0"
+                            && item.kind == wasmparser::ComponentExternalKind::Instance
+                        {
+                            lifecycle = true;
+                            item.name.name = "elastos:bus/lifecycle@2.0.0";
+                        }
+                        exports.export(
+                            item.name,
+                            item.kind.into(),
+                            item.index,
+                            item.ty.map(Into::into),
+                        );
+                    }
+                    out.section(&exports);
+                }
+                _ => {
+                    if let Some((id, range)) = payload.as_section() {
+                        let data = bytes
+                            .get(range)
+                            .ok_or("component section exceeds the entrypoint")?;
+                        out.section(&RawSection { id, data });
+                    }
+                }
+            }
+        }
+        if !lifecycle {
+            return Err("component must export elastos:core/lifecycle@0.1.0".into());
+        }
+        let linked = out.finish();
+        if linked.len() > COMPONENT_MAX_BYTES {
+            return Err(format!(
+                "linked component exceeds {COMPONENT_MAX_BYTES} bytes"
+            ));
+        }
+        Ok(linked)
+    }
+
     fn require_component_manifest(manifest: &CapsuleManifest) -> Result<()> {
         if manifest.validate().is_err() || !Self::is_component_manifest(manifest) {
             return Err(ElastosError::Compute(
                 "ComponentProvider only accepts elastos.component/v1 manifests".into(),
-            ));
-        }
-        // Unit 5 replaces this refusal with modular linking.
-        // Test: provider_refuses_modular_manifest_before_v1_load
-        if manifest.is_modular_bus() {
-            return Err(ElastosError::InvalidManifest(
-                "modular component capsules cannot load: this Runtime does not yet link wit_interfaces"
-                    .into(),
             ));
         }
         Ok(())
@@ -3070,7 +3169,7 @@ fn bridge_failure(err: String) -> elastos::bus::types::BusError {
 /// A v2 guest that is running, stopping, or still has a worker that has not
 /// joined. A stop/start loop cannot pass the cap by leaving the thread up.
 fn v2_slot(item: &ComponentActivation) -> bool {
-    item.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+    item.manifest.uses_bounded_bus()
         && (item.starting
             || item.join.is_some()
             || matches!(
@@ -3152,9 +3251,7 @@ impl ResidentLifecycle for ComponentProvider {
             .get(&handle.id)
             .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
             .manifest
-            .bus_contract
-            .as_deref()
-            == Some(ELASTOS_BUS_V2_CONTRACT);
+            .uses_bounded_bus();
         if is_v2 {
             return self.start_v2_resident(handle).await;
         }
@@ -3286,7 +3383,7 @@ impl ComputeProvider for ComponentProvider {
     /// caller uses [`ComponentProvider::start_resident`] and waits for the end.
     async fn start(&self, handle: &CapsuleHandle) -> Result<()> {
         let mut resident = self.start_resident(handle).await?;
-        if resident.handle.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if resident.handle.manifest.uses_bounded_bus() {
             return Ok(());
         }
         match resident.ended().await {
@@ -3311,7 +3408,7 @@ impl ComputeProvider for ComponentProvider {
             return Ok(());
         };
         let id = handle.id.clone();
-        let v2 = instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        let v2 = instance.manifest.uses_bounded_bus();
         if !v2 && instance.status == CapsuleStatus::Running {
             // A resident v1 activation is ended by its own epoch callback; the
             // worker removes the entry when the run ends.
@@ -5768,6 +5865,107 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
+    #[test]
+    fn ns1_modular_link_bounds_the_component_after_binding() {
+        use wasm_encoder::Encode;
+        let mut pins = std::collections::BTreeMap::new();
+        for name in ["elastos:core@0.1", "elastos:ui@0.2"] {
+            pins.insert(
+                name.to_owned(),
+                elastos_common::wit_interface_sha256(name).unwrap(),
+            );
+        }
+        let bytes = wat::parse_str(
+            r#"(component
+            (import "elastos:ui/ui@0.2.0" (instance))
+            (instance $life) (export "elastos:core/lifecycle@0.1.0" (instance $life)))"#,
+        )
+        .unwrap();
+        let initial = ComponentProvider::link_modular_v2(&bytes, &pins)
+            .unwrap()
+            .len();
+        for extra in [0, 1] {
+            let mut padded = bytes.clone();
+            padded.push(0);
+            // Section id, four-byte LEB payload length and empty name take six bytes.
+            wasm_encoder::CustomSection {
+                name: "".into(),
+                data: vec![0; COMPONENT_MAX_BYTES + extra - initial - 6].into(),
+            }
+            .encode(&mut padded);
+            let linked = ComponentProvider::link_modular_v2(&padded, &pins);
+            if extra == 0 {
+                assert_eq!(linked.unwrap().len(), COMPONENT_MAX_BYTES);
+            } else {
+                assert_eq!(
+                    linked.unwrap_err(),
+                    format!("linked component exceeds {COMPONENT_MAX_BYTES} bytes")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_modular_resident_uses_v2_and_preserves_the_signed_manifest() {
+        let provider = ComponentProvider::new();
+        let (_, mut manifest) = component_fixture();
+        let core = "elastos:core@0.1";
+        manifest.bus_contract = None;
+        manifest.wit_world_sha256 = None;
+        manifest.wit_interfaces.insert(
+            core.into(),
+            elastos_common::wit_interface_sha256(core).unwrap(),
+        );
+        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0");
+        for (source, reason) in [
+            (
+                "(module)".to_owned(),
+                "component entrypoint must be a WebAssembly component",
+            ),
+            (
+                r#"(component (import "elastos:core/types@0.1.0" (func)))"#.to_owned(),
+                "component import \"elastos:core/types@0.1.0\" must be an interface instance import",
+            ),
+            (
+                guest.replace("elastos:core/types@0.1.0", "elastos:ui/ui@0.2.0"),
+                "unlisted modular import: elastos:ui/ui@0.2.0",
+            ),
+            (
+                guest.replace(
+                    "elastos:core/lifecycle@0.1.0",
+                    "elastos:bus/lifecycle@2.0.0",
+                ),
+                "component must export elastos:core/lifecycle@0.1.0",
+            ),
+        ] {
+            let err = provider
+                .load_admitted(wat::parse_str(source).unwrap(), manifest.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ElastosError::InvalidManifest(ref why) if why == reason),
+                "{err}"
+            );
+            assert!(provider.instances.read().await.is_empty());
+        }
+        let handle = provider
+            .load_admitted(wat::parse_str(guest).unwrap(), manifest.clone())
+            .await
+            .unwrap();
+        assert_eq!(handle.manifest.wit_interfaces, manifest.wit_interfaces);
+        assert_eq!(handle.manifest.bus_contract, None);
+        let mut resident = provider.start_resident(&handle).await.unwrap();
+        provider.stop(&handle).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), resident.ended())
+                .await
+                .unwrap(),
+            ActivationOutcome::Stopped
+        );
+    }
+
     /// Direct provider loads skip the server import check. A modular
     /// manifest with a Bus v1 binary must fail closed here, not run as v1.
     #[tokio::test]
@@ -5783,8 +5981,7 @@ mod tests {
         manifest.validate().unwrap();
         assert!(manifest.is_modular_bus());
         let bytes = std::fs::read(path.join(&manifest.entrypoint)).unwrap();
-        let expected =
-            "modular component capsules cannot load: this Runtime does not yet link wit_interfaces";
+        let expected = "unlisted modular import: elastos:bus/types@1.0.0";
 
         let err = provider
             .load_admitted(bytes.clone(), manifest.clone())

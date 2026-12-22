@@ -1450,6 +1450,30 @@ async fn stop_collected_agent_rows(
         .into_response()
 }
 
+/// Shell-only inventory. The owner grant and the full closure are checked
+/// afresh by resident_launch, even if a client retained an old listing.
+pub(crate) async fn home_launcher(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, &'static str)> {
+    let data = data_dir.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Home storage is unavailable.",
+    ))?;
+    let bundles = tokio::task::spawn_blocking(move || {
+        super::capsule_inventory::list_staged_bundles(&data, &runtime)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Home could not read staged bundles.",
+        )
+    })?
+    .map_err(|reason| (StatusCode::CONFLICT, reason))?;
+    Ok(Json(serde_json::json!({"bundles": bundles})))
+}
+
 /// A resident launch carries only a canonical CID; the signed grant owns identity.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

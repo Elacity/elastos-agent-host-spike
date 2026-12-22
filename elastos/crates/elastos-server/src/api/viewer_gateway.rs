@@ -997,33 +997,45 @@ pub struct HomeLaunchContentRequest {
     cid: String,
 }
 
-/// Start one staged resident for the human Home owner.
+/// List staged residents or start one for the human Home owner.
 pub async fn home_launch_resident(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(request): Json<HomeLaunchContentRequest>,
+    method: axum::http::Method,
+    input: Result<Json<HomeLaunchContentRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let context = match super::gateway::home_resident_owner_context(&state.data_dir, &headers) {
         Ok(context) => context,
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
-    if request
-        .cid
-        .parse::<elastos_bundle_identity::LabCid>()
-        .is_err()
-    {
-        return (StatusCode::BAD_REQUEST, "cid_form_invalid").into_response();
-    }
-    let grant = match super::gateway::issue_home_resident_launch_token(
-        &state.data_dir,
-        &request.cid,
-        &context,
-    ) {
-        Ok(grant) => grant,
-        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+    let launch = if method == axum::http::Method::POST {
+        let request = match input {
+            Ok(Json(request)) => request,
+            Err(error) => return error.into_response(),
+        };
+        if request
+            .cid
+            .parse::<elastos_bundle_identity::LabCid>()
+            .is_err()
+        {
+            return (StatusCode::BAD_REQUEST, "cid_form_invalid").into_response();
+        }
+        let grant = match super::gateway::issue_home_resident_launch_token(
+            &state.data_dir,
+            &request.cid,
+            &context,
+        ) {
+            Ok(grant) => grant,
+            Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+        };
+        Some((request.cid, grant))
+    } else {
+        None
     };
     let result = async {
-        crate::runtime_control::ensure_runtime_for_home(&state.data_dir).await?;
+        if launch.is_some() {
+            crate::runtime_control::ensure_runtime_for_home(&state.data_dir).await?;
+        }
         let coords = load_live_runtime_coords(&state.data_dir)
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
@@ -1034,13 +1046,14 @@ pub async fn home_launch_resident(
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;
-        let answer = client
-            .post(format!("{}/api/launch/resident", coords.api_url))
-            .bearer_auth(shell)
-            .header("x-elastos-home-token", grant)
-            .json(&json!({"cid": request.cid}))
-            .send()
-            .await?;
+        let call = match launch {
+            Some((cid, grant)) => client
+                .post(format!("{}/api/launch/resident", coords.api_url))
+                .header("x-elastos-home-token", grant)
+                .json(&json!({"cid":cid})),
+            None => client.get(format!("{}/api/home/launcher", coords.api_url)),
+        };
+        let answer = call.bearer_auth(shell).send().await?;
         let status = answer.status();
         let content_type = answer.headers().get("content-type").cloned();
         let bytes = answer.bytes().await?;

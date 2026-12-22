@@ -808,6 +808,8 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wasm-encoder",
+ "wasmparser",
  "wasmtime",
 ]
 

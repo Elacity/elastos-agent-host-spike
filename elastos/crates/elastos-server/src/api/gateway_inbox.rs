@@ -523,20 +523,76 @@ fn own_rest<'a>(resource: &'a str, root: &str) -> Option<&'a str> {
     Some(rest)
 }
 
+// Files require an exact owner root. Services follow the same resource
+// checks at display and decision time, including read-only Wallet status.
+enum AgentAsk<'a> {
+    File(&'a str),
+    Service,
+}
+
+fn agent_ask_location<'a>(
+    agent: &OwnedAgent,
+    ask: &'a RuntimeCapabilityPendingRequest,
+) -> Result<AgentAsk<'a>, &'static str> {
+    use crate::bundle_admission::{ask_is_canonical, ask_matches_runtime_resource};
+    use crate::provider_resource::{request_target, RequestTarget, WALLET_STATUS_RESOURCE};
+    use elastos_common::localhost::{
+        canonicalize_resource_uri, is_localhost_root_name, parse_local_service_uri,
+    };
+    if let Some(path) = own_rest(&ask.resource, &agent.root) {
+        return Ok(AgentAsk::File(path));
+    }
+    let uri = canonicalize_resource_uri(&ask.resource);
+    if uri
+        .strip_prefix("localhost://")
+        .and_then(|s| s.split('/').next())
+        .is_some_and(is_localhost_root_name)
+    {
+        return Err("a path outside the agent's own folder is not pending");
+    }
+    let invalid_alias = uri.strip_prefix("elastos://").is_some_and(|rest| {
+        let name = rest.split('/').next().unwrap_or_default();
+        name.bytes().any(|b| b.is_ascii_uppercase())
+            || name.contains(['[', ']'])
+            || is_localhost_root_name(name)
+            || rest.contains(['?', '#'])
+            || rest.split('/').any(|part| part == "..")
+    });
+    if invalid_alias
+        || !ask_is_canonical(&uri)
+        || (uri.starts_with("localhost://") && parse_local_service_uri(&uri).is_none())
+    {
+        return Err("A service request with an invalid address cannot be approved.");
+    }
+    if ask_matches_runtime_resource(&uri) {
+        return Err("A service reserved for Runtime cannot be approved in Inbox.");
+    }
+    match request_target(&uri) {
+        RequestTarget::Other => Ok(AgentAsk::Service),
+        RequestTarget::Wallet if uri == WALLET_STATUS_RESOURCE && ask.action == "read" => {
+            Ok(AgentAsk::Service)
+        }
+        RequestTarget::Wallet => Err("Only read access to Wallet status can be granted here. Open Wallet for other requests."),
+        RequestTarget::Launch => Err("A launch request cannot be approved in Inbox."),
+        RequestTarget::BrowserInternet => Err("Browser Internet access cannot be approved in Inbox."),
+    }
+}
+
 fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Option<String> {
     let word = match ask.action.as_str() {
-        "read" | "write" => ask.action.as_str(),
+        "read" | "write" | "execute" => ask.action.as_str(),
         _ => "use",
     };
-    let place = if ask.resource.starts_with("localhost://") {
-        match own_rest(&ask.resource, &agent.root)?.rsplit_once('/') {
+    let own = agent_ask_location(agent, ask).ok()?;
+    let place = if let AgentAsk::File(path) = own {
+        match path.rsplit_once('/') {
             Some((dir, _)) if !dir.is_empty() => format!("{dir} in its own folder"),
             _ => "its own folder".to_string(),
         }
     } else {
         ask.resource.clone()
     };
-    let who = if ask.resource.starts_with("elastos://") {
+    let who = if matches!(own, AgentAsk::Service) {
         format!("{} ({})", agent.name, agent.id)
     } else {
         agent.name.clone()
@@ -1468,11 +1524,11 @@ async fn answer_agent_ask(
         let _ = decide_capability(&coords, request_id, false).await;
         return Err(error);
     }
-    if ask.resource.starts_with("localhost://") && own_rest(&ask.resource, &agent.root).is_none() {
+    if let Err(reason) = agent_ask_location(agent, ask) {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
         decide_capability(&coords, request_id, false).await?;
-        anyhow::bail!("a path outside the agent's own folder is not pending");
+        anyhow::bail!("{reason}");
     }
     // One answer at a time, so two approvals of one ask mint one grant.
     #[cfg(test)]
@@ -1942,6 +1998,76 @@ mod tests {
         assert_eq!(map.get(plane).map(String::as_str), Some("keep"));
         drop(map);
         shell_cache().lock().unwrap().remove(plane);
+    }
+
+    #[test]
+    fn ns1_inbox_distinguishes_local_services_from_agent_files() {
+        for (uri, action) in [
+            ("elastos://chain/meta/networks", "read"),
+            ("elastos://sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "read"),
+            ("elastos://wallet/meta/status", "read"),
+            ("localhost://wallet/meta/status", "read"),
+            ("localhost://model/runs/myRunId", "read"),
+            ("localhost://model/runs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "read"),
+            ("localhost://model/offers", "read"),
+            ("localhost://did/get_did", "execute"),
+            ("localhost://inspect/submit_agent_plan", "write"),
+            ("localhost://did/*", "execute"),
+            ("elastos://did/get_did", "execute"),
+        ] {
+            let body = ask_sentence(&agent("owner-a"), &ask(uri, action)).unwrap();
+            assert!(body.starts_with("Notes (agent-1) asks to "), "{body}");
+            assert!(body.ends_with(&format!("requests {action} access to {uri}.")));
+        }
+        for uri in [
+            "elastos://DID/get_did",
+            "elastos://[::1]/x",
+            "elastos://DiD/get_did",
+            "elastos://UsersAI/other",
+            "elastos://chain/foo/../bar",
+            "elastos://model/offers?x",
+            "elastos://model/offers#x",
+            "localhost://DID/get_did",
+            "localhost://DiD/get_did",
+            "localhost://UsersAI/else",
+            "localhost://usersAI/name",
+            "localhost://users/name",
+            "localhost://*/x",
+            "localhost://did/?x",
+            "localhost://did/get_did#x",
+            "localhost://did//x",
+            "localhost://did/./x",
+            "localhost://did/../x",
+            "localhost://did/",
+            "localhost://[::1]/x",
+            "localhost://net/resolve",
+            "localhost://exit/open_stream",
+            "localhost://wallet/accounts",
+            "localhost://launch/content/*",
+            "localhost://browser/internet",
+            "localhost://did/*/x",
+            "localhost://chain/x",
+        ] {
+            assert_eq!(
+                ask_sentence(&agent("owner-a"), &ask(uri, "read")),
+                None,
+                "{uri}"
+            );
+        }
+        for (uri, reason) in [
+            ("localhost://wallet/meta/status", "Only read access to Wallet status can be granted here. Open Wallet for other requests."),
+            ("elastos://launch/content/*", "A launch request cannot be approved in Inbox."),
+            ("localhost://browser/internet", "Browser Internet access cannot be approved in Inbox."),
+            ("localhost://net/resolve", "A service reserved for Runtime cannot be approved in Inbox."),
+            ("localhost://did/../x", "A service request with an invalid address cannot be approved."),
+            ("localhost://UsersAI/else", "a path outside the agent's own folder is not pending"),
+        ] {
+            assert_eq!(agent_ask_location(&agent("owner-a"), &ask(uri, "write")).err(), Some(reason), "{uri}");
+        }
+        let file = "localhost://UsersAI/notes/Plans: July 🌞.txt";
+        assert!(ask_sentence(&agent("owner-a"), &ask(file, "read"))
+            .unwrap()
+            .contains(file));
     }
 
     #[test]

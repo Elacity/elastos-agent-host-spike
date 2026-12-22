@@ -2,6 +2,7 @@
 use super::*;
 use crate::bundle_admission::tests::{did, key, signed};
 use crate::bundle_start_tests::{v2_manifest, v2_present_text_component};
+use crate::resource_bridge::did_guest;
 use crate::runtime::Runtime;
 use elastos_compute::providers::ComponentProvider;
 use elastos_runtime::capability::pending::PendingRequestStore;
@@ -10,16 +11,47 @@ use elastos_runtime::primitives::{audit::AuditLog, metrics::MetricsManager};
 use elastos_runtime::session::SessionRegistry;
 use elastos_storage::providers::LocalFSProvider;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
 const CHILD: &str = "api::gateway::gateway_tests::resident_launch::resident_route_child";
 
+// The guest can complete only if its approved call reaches this named operation.
+struct DidFixture;
+
+#[async_trait::async_trait]
+impl Provider for DidFixture {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider(
+            "Expected a Bus provider call".into(),
+        ))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["localhost"]
+    }
+
+    fn name(&self) -> &'static str {
+        "did-fixture"
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        if request["op"] != "get_did" {
+            return Err(ProviderError::Provider("Expected get_did".into()));
+        }
+        Ok(json!({"status":"ok","data":{"did":"did:example:fixture"}}))
+    }
+}
+
 struct ChildHome(Child);
 impl Drop for ChildHome {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(self.0.id() as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
         let _ = self.0.wait();
     }
 }
@@ -56,12 +88,21 @@ async fn resident_route_child() {
         Arc::new(MetricsManager::new()),
     ));
     let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+    let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    registry
+        .register_sub_provider("did", Arc::new(DidFixture))
+        .await
+        .unwrap();
+    runtime
+        .set_provider_registry(registry, manager.clone(), pending.clone(), child.clone())
+        .await;
     let app = crate::api::server::build_router(crate::api::server::ServerConfig {
         runtime,
         session_registry: sessions,
         capability_manager: manager,
         capability_store: store,
-        pending_store: Arc::new(PendingRequestStore::new(audit.clone())),
+        pending_store: pending,
         audit_log: Some(audit),
         namespace_store: None,
         provider_registry: None,
@@ -233,8 +274,16 @@ async fn post_gateway(
     (status, text)
 }
 
-#[tokio::test]
-async fn resident_owner_cid_route_two_process_journey_and_refusals() {
+#[path = "../../../tests/fixtures/ns1_signed_guest.rs"]
+mod signed_guest;
+
+async fn resident_home() -> (
+    tempfile::TempDir,
+    super::TestPasskeyAuthority,
+    ChildHome,
+    crate::runtime_control::RuntimeCoords,
+    Runtime,
+) {
     let root = tempfile::tempdir().unwrap();
     let owner = passkey_authority(root.path());
     approve(root.path(), false);
@@ -244,9 +293,10 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     )
     .unwrap();
     let signer = load_existing_gateway_runtime_did(root.path()).unwrap();
-    let _child = ChildHome(
+    let child = ChildHome(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", CHILD, "--nocapture"])
+            .process_group(0)
             .env("ELASTOS_RESIDENT_ROUTE_FIXTURE", root.path())
             .env(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, root.path())
             .env(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, &signer)
@@ -282,6 +332,173 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
         )
         .await
         .unwrap();
+    (root, owner, child, coords, stager)
+}
+
+#[tokio::test]
+async fn ns1_home_launcher_runs_staged_signed_guest_through_did() {
+    let (root, owner, _child, coords, stager) = resident_home().await;
+    let source = tempfile::tempdir().unwrap();
+    let publisher = key(139);
+    signed_guest::write(
+        source.path(),
+        &publisher,
+        &did(&publisher.verifying_key()),
+        false,
+    );
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    let signature = root.path().join("guest.sig.json");
+    std::fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    crate::stage_cmd::stage_bundle(&stager, root.path(), source.path(), &signature)
+        .await
+        .unwrap();
+
+    let app = gateway_router(test_state(root.path()));
+    let list = |token: &str| {
+        app.clone().oneshot(
+            printed_owner_request(token)
+                .method("GET")
+                .uri("/api/home/launcher")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let refused = list("invalid").await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(refused.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"home_page_only");
+    let response = list(&owner.home_token).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let inventory: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        inventory,
+        json!({"bundles":[{"cid":cid,"name":"did-guest"}]})
+    );
+    let (status, body) = post_gateway(
+        &app,
+        "/api/apps/home/launch/resident",
+        Some(&owner.home_token),
+        inventory["bundles"][0]["cid"].as_str().unwrap(),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let launched: Value = serde_json::from_str(&body).unwrap();
+    let id = launched["session_id"].as_str().unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let shell =
+        gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
+            .await
+            .unwrap();
+    // Each HTTP request has 2 s inside the 20 s test deadline and 30 s guest approval window.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut granted = false;
+        loop {
+            let (route, rows) = if granted {
+                ("capsules", "capsules")
+            } else {
+                ("capability/pending", "requests")
+            };
+            let body: Value = client
+                .get(format!("{}/api/{route}", coords.api_url))
+                .bearer_auth(&shell)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(row) = body[rows]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["session_id"] == id)
+            {
+                if !granted {
+                    assert_eq!(row["resource"], "localhost://did/get_did");
+                    assert_eq!(row["action"], "execute");
+                    let answer: Value = client
+                        .post(format!("{}/api/capability/grant", coords.api_url))
+                        .bearer_auth(&shell)
+                        .json(&json!({"request_id":row["request_id"],"duration":"session"}))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    assert_eq!(answer["success"], true, "{answer}");
+                    granted = true;
+                } else if !row["cause"].is_null() {
+                    // The guest returns only after checking the invoke status, audit, bytes and trailer.
+                    assert_eq!(row["cause"], "completed", "{row}");
+                    assert_eq!(row["status"], "stopped");
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("guest did not finish its DID call");
+
+    approve(root.path(), false);
+    let response = list(&owner.home_token).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"bundles":[]})
+    );
+    approve(root.path(), true);
+    let store = root.path().join("capsules/by-cid");
+    let slot = store.join(&cid);
+    let saved = root.path().join("saved-slot");
+    std::fs::rename(&slot, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &slot).unwrap();
+    let response = list(&owner.home_token).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"bundles":[]})
+    );
+    let count = std::fs::read_dir(&store).unwrap().count();
+    for n in count..256 {
+        std::fs::write(store.join(format!("other-{n}")), []).unwrap();
+    }
+    assert_eq!(
+        list(&owner.home_token).await.unwrap().status(),
+        StatusCode::OK
+    );
+    std::fs::write(store.join("other-256"), []).unwrap();
+    let response = list(&owner.home_token).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"The staged bundle store exceeds 256 entries.");
+}
+
+#[tokio::test]
+async fn resident_owner_cid_route_two_process_journey_and_refusals() {
+    let (root, owner, _child, coords, stager) = resident_home().await;
     let cid = stage(&stager, root.path(), "owner-resident", true).await;
     let app = gateway_router(test_state(root.path()));
     // The front door rejects frame provenance before the JSON extractor.

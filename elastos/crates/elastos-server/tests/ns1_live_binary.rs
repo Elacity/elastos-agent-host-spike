@@ -174,15 +174,11 @@ async fn ns1_inspect_uri_reaches_the_registered_provider() {
     assert_eq!(reply["data"]["capsules"][0]["id"], "provider:inspect");
 }
 
-#[tokio::test]
-async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
-    let home = tempfile::tempdir().unwrap();
-    let storage = home.path().join("storage");
-    let data_dir = data_dir_for(home.path());
-    std::fs::create_dir_all(&storage).unwrap();
-    std::fs::create_dir_all(&data_dir).unwrap();
-    install_localhost_provider_fixture(&data_dir);
-
+async fn serve(
+    home: &Path,
+    storage: &Path,
+    data_dir: &Path,
+) -> (ChildGuard, reqwest::Client, String, String, String) {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -196,9 +192,9 @@ async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
                 &format!("127.0.0.1:{port}"),
                 "--storage-path",
             ])
-            .arg(&storage)
-            .env("HOME", home.path())
-            .env("XDG_DATA_HOME", home.path())
+            .arg(storage)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home)
             .env("ELASTOS_QUIET_RUNTIME_NOTICES", "1")
             .process_group(0)
             .stdin(Stdio::null())
@@ -214,6 +210,19 @@ async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
         .unwrap();
     let shell = attach(&client, &api, &secret, "shell").await;
     let capsule = attach(&client, &api, &secret, "client").await;
+    (guard, client, api, shell, capsule)
+}
+
+#[tokio::test]
+async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
+    let home = tempfile::tempdir().unwrap();
+    let storage = home.path().join("storage");
+    let data_dir = data_dir_for(home.path());
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    install_localhost_provider_fixture(&data_dir);
+
+    let (_guard, client, api, shell, capsule) = serve(home.path(), &storage, &data_dir).await;
 
     let cap = grant(&client, &api, &capsule, &shell, "localhost://inspect/*").await;
     let r = client
@@ -350,14 +359,15 @@ async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
 
 #[path = "fixtures/ns1_did_guest.rs"]
 mod did_guest;
+#[path = "fixtures/ns1_signed_guest.rs"]
+mod signed_guest;
 
-#[test]
-fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
+#[tokio::test]
+async fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
     use ed25519_dalek::{Signer, SigningKey};
     use elastos_server::stage_cmd::bundle_cid;
     use sha2::{Digest, Sha256};
     use std::fs;
-    use wasm_encoder::Encode;
 
     let home = tempfile::tempdir().unwrap();
     let data = data_dir_for(home.path());
@@ -378,17 +388,6 @@ fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
         ),
     )
     .unwrap();
-    let manifest = json!({
-        "schema":"elastos.capsule/v1", "name":"did-guest", "version":"0.1.0",
-        "role":"app", "type":"wasm", "runtime_abi":"elastos.component/v1",
-        "execution":"component", "projections":["cli"], "entrypoint":"guest.wasm",
-        "wit_interfaces":{
-            "elastos:core@0.1":elastos_common::wit_interface_sha256("elastos:core@0.1").unwrap(),
-            "elastos:ui@0.2":elastos_common::wit_interface_sha256("elastos:ui@0.2").unwrap()
-        },
-        "asks":[{"resource":"localhost://did/*","actions":["execute"]}]
-    });
-    fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
     let sign = |domain: &[u8], payload: &[u8]| {
         let digest = Sha256::new()
             .chain_update(domain)
@@ -396,26 +395,11 @@ fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
             .chain_update(payload);
         hex::encode(key.sign(&digest.finalize()).to_bytes())
     };
-    let wasm = did_guest::wasm(true);
-    let record = json!({
-        "creator_did":did, "dependencies":[], "module_sha256":hex::encode(Sha256::digest(&wasm)),
-        "name":"did-guest", "schema":"elastos.module.v1"
-    });
-    let signature = sign(b"elastos.module.v1", &serde_json::to_vec(&record).unwrap());
-    let write_module = |signature: &str| {
-        let mut bytes = wasm.clone();
-        let mut signed = record.clone();
-        signed["signature"] = json!(signature);
-        bytes.push(0);
-        wasm_encoder::CustomSection {
-            name: "elastos.module.v1".into(),
-            data: serde_json::to_vec(&signed).unwrap().into(),
-        }
-        .encode(&mut bytes);
-        fs::write(folder.join("guest.wasm"), bytes).unwrap();
+    let write_module = |tamper| {
+        signed_guest::write(&folder, &key, &did, tamper);
         bundle_cid(&folder).unwrap()
     };
-    let cid = write_module(&signature);
+    let cid = write_module(false);
     let envelope = home.path().join("guest.sig.json");
     let sign_bundle = |name: &str| {
         fs::write(
@@ -467,7 +451,7 @@ fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
     );
     assert!(slots.join(format!("{cid}.sig.json")).is_file());
 
-    let changed = write_module(&"00".repeat(64));
+    let changed = write_module(true);
     assert_ne!(changed, cid);
     sign_bundle(&changed);
     let (ok, error) = stage();
@@ -479,5 +463,45 @@ fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
     );
     assert!(!slots.join(&changed).exists());
     assert!(!slots.join(format!("{changed}.sig.json")).exists());
-    assert_eq!(write_module(&signature), cid);
+    assert_eq!(write_module(false), cid);
+
+    // Keep the same Home and trust the same fixture key in the serving process.
+    install_localhost_provider_fixture(&data);
+    fs::write(
+        data.join("config.toml"),
+        format!(
+            "dev_mode = true\ntrusted_keys = [\"{}\"]\n",
+            hex::encode(public)
+        ),
+    )
+    .unwrap();
+    let (_guard, client, api, shell, client_token) =
+        serve(home.path(), &data.join("storage"), &data).await;
+    let launcher = format!("{api}/api/home/launcher");
+    let refused = client
+        .get(&launcher)
+        .bearer_auth(client_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.text().await.unwrap(),
+        "This endpoint requires shell privileges"
+    );
+    let inventory: Value = client
+        .get(&launcher)
+        .bearer_auth(shell)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        inventory,
+        json!({"bundles":[{"cid":cid, "name":"did-guest"}]})
+    );
 }

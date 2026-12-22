@@ -1559,6 +1559,7 @@ pub(super) fn require_gateway_launch_for(
     if matches!(
         path,
         "/api/apps/home/launch"
+            | "/api/home/launcher"
             | "/api/home/launch/content"
             | "/api/apps/home/launch/open"
             | "/api/apps/home/launch/resident"

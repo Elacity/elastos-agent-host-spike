@@ -220,6 +220,7 @@ pub(super) async fn gateway_admission(
         let reason = if matches!(
             path,
             "/api/apps/home/launch"
+                | "/api/home/launcher"
                 | "/api/home/launch/content"
                 | "/api/apps/home/launch/open"
                 | "/api/apps/home/launch/resident"
@@ -377,6 +378,7 @@ pub(super) async fn gateway_admission(
                 if matches!(
                     path,
                     "/api/apps/home/launch"
+                        | "/api/home/launcher"
                         | "/api/home/launch/content"
                         | "/api/apps/home/launch/open"
                         | "/api/apps/home/launch/resident"
