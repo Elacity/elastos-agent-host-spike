@@ -66,7 +66,10 @@ order. Runtime owns device selection.
 The Runtime names the sender: the person the app was launched for. It sends only
 to an accepted contact, at the one device that contact's signed Profile
 authorizes, and the receiving Home applies the same rule to the sender. Anything
-else is `rejected`. A Home queues up to 64 messages per person in memory, and one
+else is `rejected`. When the recipient's Home gives no answer in time, nobody knows
+whether the message arrived. `send` then answers `timeout` with the message ID as
+its text, and a later `delivered` or `read` event with that ID says that it did. An
+app should show such a message as unconfirmed, not as failed. A Home queues up to 64 messages per person in memory, and one
 of that person's apps holding a `next_event` grant takes each one; a restart
 of Home drops them.
 

@@ -13,6 +13,10 @@
 //! it. A `read` notice is sent once, so one that cannot reach the sender's
 //! Home is lost.
 //!
+//! A send that gets no answer in time is no failure: the message may have
+//! arrived. The app hears `timeout` with the message ID, and the notices that
+//! follow name it.
+//!
 //! An event handed to an app is lent to that launch of it. The app is finished
 //! with it when it asks for the next one. Until then no other launch gets the
 //! event. Whenever one asks, the inbox looks up which launches may read now,
@@ -25,7 +29,6 @@ use crate::did_route_resolver::{
 };
 use elastos_common::localhost::is_webspace_object;
 use serde_json::{json, Value};
-#[cfg(unix)]
 use std::time::Duration;
 
 pub(super) const APP_DELIVER_OP: &str = "app_deliver";
@@ -42,7 +45,10 @@ const MAX_QUEUED: usize = 64;
 /// Sent messages whose `read` is still open, and waiting notices, for one
 /// person. The oldest gives way: a notice never stops a message.
 const MAX_NOTICES: usize = 256;
-/// Connect plus reply is 7 s, inside the worker's 10 s `send` deadline.
+/// For a whole `send`, however many addresses it tries. It lies inside the
+/// 9 s that Home's child waits and the worker's 10 s. The delivery itself may
+/// go on, and its result is then a notice.
+const SEND_WAIT: Duration = Duration::from_millis(7_500);
 const CONNECT_TIMEOUT_MS: u64 = 2_000;
 const REPLY_WAIT_MS: u64 = 5_000;
 /// Inside the worker's 30 s `next-event` deadline.
@@ -59,6 +65,9 @@ const NOT_VERIFIED: Refusal = (
 const NOT_ACCEPTED: Refusal = ("rejected", "the recipient did not accept this message");
 const INBOX_FULL: Refusal = ("busy", "the recipient's inbox is full");
 const UNREACHABLE: Refusal = ("unreachable", "the recipient's Home could not be reached");
+/// Nobody knows whether the message arrived. The app gets its ID instead of
+/// these words.
+const NO_ANSWER: Refusal = ("timeout", "the recipient's Home gave no answer in time");
 const UNAVAILABLE: Refusal = ("unavailable", "messages are not available on this Home");
 const TOO_LARGE: Refusal = ("payload_too_large", "the message is over a size limit");
 const BAD_ATTACHMENT: Refusal = ("rejected", "an attachment is not a WebSpace reference");
@@ -188,7 +197,8 @@ impl AppInbox {
     }
 
     /// The call that sent the message has ended. A message that was read did
-    /// arrive, whatever became of the answer.
+    /// arrive, whatever became of the answer. Without an answer the message
+    /// stays noted, because it can still be read.
     fn answered(&mut self, message_id: &str, outcome: Result<(), Refusal>) -> Result<(), Refusal> {
         if outcome.is_ok() {
             self.delivered(message_id);
@@ -199,7 +209,7 @@ impl AppInbox {
         let sent = &mut self.sent[index];
         sent.answered = true;
         let arrived = sent.delivered;
-        if sent.read || !arrived {
+        if sent.read || (!arrived && outcome != Err(NO_ANSWER)) {
             self.sent.remove(index);
         }
         match arrived {
@@ -250,6 +260,17 @@ impl AppInbox {
             .then(|| self.lent.remove(launch))
             .flatten()
             .map(|loan| loan.event)
+            .inspect(|event| self.note_taken_in(event))
+    }
+
+    /// The message was known while it was here. From now on this is what
+    /// remembers it.
+    fn note_taken_in(&mut self, event: &Value) {
+        if let (Some(from), Some(id)) = (event["from"].as_str(), event["message_id"].as_str()) {
+            let message = (from.to_string(), id.to_string());
+            self.taken_in.retain(|known| *known != message);
+            push_bounded(&mut self.taken_in, message);
+        }
     }
 
     /// The event that `launch` holds, or else the next one, which it then
@@ -470,7 +491,7 @@ impl CollaborationDirectMessageService {
         };
         Ok(match self.send_app_message(&context, app, message).await {
             Ok(message_id) => json!({"status": "ok", "data": {"message_id": message_id}}),
-            Err(refusal) => refused(refusal),
+            Err(refusal) => refusal,
         })
     }
 
@@ -499,10 +520,10 @@ impl CollaborationDirectMessageService {
         context: &DirectContext,
         app: &str,
         message: AppMessage,
-    ) -> Result<String, Refusal> {
-        check_content(&message.body, &message.attachments)?;
-        let device_did = verified_device(context, &message.to)?;
-        let message_id = random_hex().map_err(|_| UNAVAILABLE)?;
+    ) -> Result<String, Value> {
+        check_content(&message.body, &message.attachments).map_err(refused)?;
+        let device_did = verified_device(context, &message.to).map_err(refused)?;
+        let message_id = random_hex().map_err(|_| refused(UNAVAILABLE))?;
         let sender = context.profile.document().profile_did.clone();
         // Noted before the call: the read notice can overtake the answer.
         let sent = SentMessage {
@@ -525,16 +546,47 @@ impl CollaborationDirectMessageService {
             body: message.body,
             attachments: message.attachments,
         };
-        let answer = self.call_home(device_did, APP_DELIVER_OP, &delivery).await;
-        let outcome = match &answer {
-            Ok(answer) if answer["status"] == "ok" => Ok(()),
-            Ok(answer) if answer["code"] == "busy" => Err(INBOX_FULL),
-            Ok(_) => Err(NOT_ACCEPTED),
-            Err(refusal) => Err(*refusal),
+        let service = self.clone();
+        let call = async move {
+            service
+                .call_home(device_did, APP_DELIVER_OP, &delivery)
+                .await
         };
-        let mut inboxes = self.app_inboxes();
-        let inbox = inboxes.entry(sender).or_default();
-        inbox.answered(&message_id, outcome).map(|()| message_id)
+        self.outcome_of_send(sender, message_id, call, SEND_WAIT)
+            .await
+    }
+
+    /// Waits at most `wait` for what became of a message. The call goes on
+    /// after that, and what it brings reaches the app as a notice.
+    async fn outcome_of_send(
+        &self,
+        sender: String,
+        message_id: String,
+        call: impl std::future::Future<Output = Result<Value, Refusal>> + Send + 'static,
+        wait: Duration,
+    ) -> Result<String, Value> {
+        let (service, id) = (self.clone(), message_id.clone());
+        let sending = tokio::spawn(async move {
+            let outcome = match call.await {
+                Ok(answer) if answer["status"] == "ok" => Ok(()),
+                Ok(answer) if answer["code"] == "busy" => Err(INBOX_FULL),
+                Ok(_) => Err(NOT_ACCEPTED),
+                Err(refusal) => Err(refusal),
+            };
+            let mut inboxes = service.app_inboxes();
+            inboxes.entry(sender).or_default().answered(&id, outcome)
+        });
+        let outcome = match tokio::time::timeout(wait, sending).await {
+            Ok(Ok(outcome)) => outcome,
+            _ => Err(NO_ANSWER),
+        };
+        match outcome {
+            Ok(()) => Ok(message_id),
+            Err(NO_ANSWER) => Err(json!({
+                "status": "error", "code": NO_ANSWER.0, "message": message_id,
+            })),
+            Err(refusal) => Err(refused(refusal)),
+        }
     }
 
     /// One call to another person's Home, at the device already verified.
@@ -564,7 +616,12 @@ impl CollaborationDirectMessageService {
             .await
             .map_err(|error| {
                 tracing::debug!(%error, op, "a call for an app message failed");
-                UNREACHABLE
+                match error {
+                    // The call broke off on its way or at the other Home.
+                    ProviderError::Io(_) | ProviderError::Provider(_) => NO_ANSWER,
+                    // `Unavailable` comes before anything was sent.
+                    _ => UNREACHABLE,
+                }
             })
     }
 
@@ -740,35 +797,33 @@ mod tests {
         // The event is lent. No other launch gets it, and the same one gets
         // it again until it says that it has it.
         assert_eq!(ask(owner, "delivery-1", &next, false).await, event);
-        let other = ask(owner, "delivery-2", &next, false).await;
-        assert_eq!(other["data"]["message_id"], "n-1");
-        let done = AppCall::NextEvent(NextEvent {
-            finished: event["data"]["loan"].as_u64(),
-        });
-        let following = ask(owner, "delivery-1", &done, false).await;
-        assert_eq!(following["data"]["message_id"], "n-2");
-        assert_eq!(direct.receive_app_message(good.clone(), device), ok);
-        // A call that was made before another launch could read, and arrives
-        // after that launch got its event, takes nothing from it.
+        // This call is made before another launch may read, and arrives after
+        // that launch got its event. It takes nothing from it.
         let early = json!({
             "op": APP_NEXT_EVENT_OP, "principal_id": owner, "app": "app", "launch": "delivery-0",
             "body": {},
         });
         readers_here().insert("delivery-0".to_string());
-        let held = ask(owner, "delivery-2", &next, false).await;
-        assert_eq!(held["data"]["message_id"], "n-1");
+        let other = ask(owner, "delivery-2", &next, false).await;
+        assert_eq!(other["data"]["message_id"], "n-1");
         let late = local_call(registry, APP_NEXT_EVENT_OP, early)
             .await
             .unwrap();
-        assert_eq!(late["data"]["message_id"], "n-3");
-        assert_eq!(ask(owner, "delivery-2", &next, false).await, held);
+        assert_eq!(late["data"]["message_id"], "n-2");
+        assert_eq!(ask(owner, "delivery-2", &next, false).await, other);
+        let done = AppCall::NextEvent(NextEvent {
+            finished: event["data"]["loan"].as_u64(),
+        });
+        let following = ask(owner, "delivery-1", &done, false).await;
+        assert_eq!(following["data"]["message_id"], "n-3");
+        assert_eq!(direct.receive_app_message(good.clone(), device), ok);
         // Two launches end. Nobody has to say so to the inbox: what they held
         // comes next, the older message first.
         ended_here("delivery-1");
         ended_here("delivery-2");
         let stopped = ask(owner, "delivery-1", &next, true).await;
         assert_eq!(stopped["code"], "stopped");
-        for (launch, id) in [("delivery-3", "n-1"), ("delivery-4", "n-2")] {
+        for (launch, id) in [("delivery-3", "n-1"), ("delivery-4", "n-3")] {
             let event = ask(owner, launch, &next, false).await;
             assert_eq!(event["data"]["message_id"], id);
         }
@@ -884,6 +939,75 @@ mod tests {
         assert_eq!(inbox.lend("other", "third").unwrap()["message_id"], "m-2");
     }
 
+    /// Only a call that never left is a failure. One that got no answer in
+    /// time says so with the message's ID, and a later answer or a later
+    /// `read` tells the app under that ID that the message arrived.
+    #[tokio::test]
+    async fn a_send_without_an_answer_is_not_called_a_failure() {
+        let (_root, a, _b) = crate::did_route_resolver::tests::contacts::crossed_pair().await;
+        let direct = a.service.direct_message_service();
+        let wait = Duration::from_millis(100);
+        let sent = |id: &str| {
+            let sent = SentMessage {
+                message_id: id.into(),
+                to: "bob".into(),
+                app: "writer".into(),
+                answered: false,
+                delivered: false,
+                read: false,
+            };
+            let mut inboxes = direct.app_inboxes();
+            inboxes
+                .entry("alice".into())
+                .or_default()
+                .sent
+                .push_back(sent);
+        };
+        let outcome = async |id: &str, after: u64, answer: Result<Value, Refusal>| {
+            sent(id);
+            let call = async move {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                answer
+            };
+            direct
+                .outcome_of_send("alice".into(), id.into(), call, wait)
+                .await
+        };
+        let ok = || Ok(json!({"status": "ok"}));
+        let unknown = |id: &str| Err(json!({"status": "error", "code": "timeout", "message": id}));
+        assert_eq!(outcome("quick", 0, ok()).await, Ok("quick".into()));
+        let refusal = outcome("away", 0, Err(UNREACHABLE)).await;
+        assert_eq!(refusal, Err(refused(UNREACHABLE)));
+        assert_eq!(outcome("cut", 0, Err(NO_ANSWER)).await, unknown("cut"));
+        assert_eq!(outcome("slow", 400, ok()).await, unknown("slow"));
+        let heard = || -> Vec<String> {
+            let inboxes = direct.app_inboxes();
+            let notices = inboxes["alice"].notices.iter();
+            notices
+                .map(|(_, e)| format!("{} {}", e["kind"], e["message_id"]).replace('"', ""))
+                .collect()
+        };
+        assert_eq!(heard(), ["delivered quick"]);
+        assert!(direct
+            .app_inboxes()
+            .get_mut("alice")
+            .unwrap()
+            .read("bob", "cut"));
+        for _ in 0..500 {
+            if heard().len() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let all = [
+            "delivered quick",
+            "delivered cut",
+            "read cut",
+            "delivered slow",
+        ];
+        assert_eq!(heard(), all);
+    }
+
     /// However many came after it, a message that is still here is known.
     #[test]
     fn a_held_message_is_known_when_it_arrives_again() {
@@ -905,6 +1029,12 @@ mod tests {
         ] {
             assert_eq!(inbox.knows(from, id), known, "{from} {id}");
         }
+        // It stays known after the app is finished with it.
+        let loan = inbox.lend("reader", "first").unwrap()["loan"].as_u64();
+        assert_eq!(inbox.finish("first", loan).unwrap()["message_id"], "held");
+        assert!(inbox.lent.is_empty());
+        assert!(inbox.knows("a", "held"));
+        assert_eq!(inbox.taken_in.len(), MAX_NOTICES);
     }
 
     /// A message that an app holds keeps its place until the app is finished.

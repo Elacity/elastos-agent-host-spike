@@ -65,7 +65,7 @@ type V2MessagingError = v2_messaging::elastos::messaging::types::MessagingError;
 type V2InboxEvent = v2_messaging::elastos::messaging::types::InboxEvent;
 
 /// Nested deadlines for `elastos:messaging/inbox@0.1.0` hostcalls:
-/// - `send`: outer 10 s > inner peer route connect (2 s) + reply wait (5 s).
+/// - `send`: outer 10 s > 9 s at Home's door > 7.5 s for the whole delivery.
 /// - `next-event`: outer 30 s > inner inbox park (25 s).
 const V2_MESSAGING_SEND_DEADLINE: Duration = Duration::from_secs(10);
 const V2_MESSAGING_NEXT_EVENT_DEADLINE: Duration = Duration::from_secs(30);
