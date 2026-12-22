@@ -270,15 +270,25 @@ capsule capability token. Runtime owns admission for this trusted provider
 class. Manifests and audit output must show this boundary. The envelope does
 not grant capsule authority.
 
-### I/O bridge line reads are not bounded while reading
+### Incomplete frames in the test-only I/O bridge
 
-**Files:** `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`
-**Status:** Open
+<!-- Keep the original title for audit_record::closed until this item is resolved.
+I/O bridge line reads are not bounded while reading
+-->
 
-The I/O bridge rejects complete lines above 1 MiB, but its line readers
-allocate before that check. Size checks after reading do not bound memory use
-or an incomplete frame's lifetime. Add bounds while reading, with oversized
-and slow-frame tests.
+**Files:** `elastos/crates/elastos-runtime/src/handler/io_bridge.rs`, `elastos/crates/elastos-server/src/resource_bridge.rs`
+**Status:** Partial
+
+Both readers enforce a 1 MiB limit before dispatch. The test-only standard
+input reader allows one extra byte for the newline. It can wait indefinitely
+if the sender leaves a partial request open.
+
+The microVM socket counts the newline in the limit and reads at most one
+extra byte to detect overflow. A guest can wait between requests. Once the
+first byte arrives, the guest has 10 seconds to finish the frame. The bridge
+refuses oversized, timed-out or unterminated frames and closes the socket.
+The bridge accepts one connection per VM launch. Restart the VM to restore
+provider access.
 
 ### Contact requests by DID
 
@@ -318,8 +328,8 @@ still handle complete objects.
 **Status:** Fixed (2026-03-28)
 
 The I/O bridge rejects complete request lines above 1 MiB before parsing. The
-old `carrier_bridge.rs` has been removed. This resolved parse-size check does
-not close the read-time framing gap above.
+old `carrier_bridge.rs` has been removed. The open finding above covers the
+deadline for incomplete frames in the test-only reader.
 
 ### Carrier and operator peer reads
 

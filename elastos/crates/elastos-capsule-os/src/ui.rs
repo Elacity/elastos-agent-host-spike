@@ -284,7 +284,12 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
         Block::Picture { .. } if std::mem::replace(&mut counts.picture, true) => {
             Err("a document has at most one picture".to_string())
         }
-        Block::Image { grant, alt } | Block::Picture { grant, alt } => {
+        // As in Home: only the words a person reads count.
+        Block::Picture { grant, .. } if grant.is_empty() => {
+            Err("a picture names a file the app has read".to_string())
+        }
+        Block::Picture { alt, .. } => text(alt, counts),
+        Block::Image { grant, alt } => {
             if grant.is_empty() {
                 return Err("a control names a grant".to_string());
             }
@@ -397,6 +402,14 @@ impl Document {
 
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    /// The grant of the picture on this screen.
+    pub(crate) fn picture_grant(&self) -> Option<&str> {
+        self.blocks.iter().find_map(|block| match block {
+            Block::Picture { grant, .. } => Some(grant.as_str()),
+            _ => None,
+        })
     }
 }
 
@@ -556,7 +569,7 @@ mod tests {
 
     #[test]
     fn a_screen_has_one_picture_from_a_small_picture_file() {
-        let small = include_bytes!("../../elastos-frame-rules/tests/pictures/small.png");
+        let small = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x18\0\0\0\x1e\x08\x02\0\0\0crc.\0\0\0\0IENDcrc.";
         // Bytes after the picture's end change its length and nothing else.
         let png = |size| [&small[..], &vec![0; size - small.len()]].concat();
         assert!(fits_as_picture(&png(MAX_PICTURE_BYTES)));
@@ -567,6 +580,15 @@ mod tests {
         assert!(doc.picture("", "nothing").is_err());
         doc.picture("shared-file:1", "one").unwrap();
         assert!(doc.picture("shared-file:2", "two").is_err());
+        // Home counts the same words, so what fits here fits there.
+        let mut full = Document::new();
+        full.picture("shared-file:1", "Photo").unwrap();
+        let words = MAX_DOCUMENT_BYTES - "Photo".len();
+        for start in (0..words).step_by(1000) {
+            full.paragraph(&"w".repeat(1000.min(words - start)))
+                .unwrap();
+        }
+        assert!(full.paragraph("w").is_err());
         for block in &doc.blocks {
             let items = vec![Item::Blocks(vec![block.clone()])];
             fail(Block::List {

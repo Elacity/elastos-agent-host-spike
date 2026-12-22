@@ -1,6 +1,90 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertJourneyEqual, publicJourneyFailure } from "./ci-installed-home-failure.mjs";
+import { EventEmitter } from "node:events";
+import * as journey from "./ci-installed-home-failure.mjs";
+
+const { assertJourneyEqual, checkModelAvailability, observeModelRequests, publicJourneyFailure, showModelDetail } = journey;
+
+test("model row, detail and Get waits identify the exact step and stop on unavailable models", async () => {
+  const stage = "model_package_admission";
+  for (const check of ["model_row_click", "model_detail", "get_visible", "get"]) {
+    assert.deepEqual(publicJourneyFailure({ name: "TimeoutError" }, stage, check),
+      { failure_stage: stage, failure: "timeout", failure_check: check });
+  }
+  for (const text of ["Models are unavailable. Check your connection and trusted catalog, then retry.",
+    "No verified model is available. Ask your administrator to configure a trusted catalog.",
+    "Models are not available right now."]) {
+    assert.throws(() => checkModelAvailability(text), error => {
+      assert.deepEqual(publicJourneyFailure(error, stage, "model_detail"),
+        { failure_stage: stage, failure: "model_unavailable", failure_check: "model_detail" });
+      return true;
+    });
+  }
+  const checks = [];
+  const row = {
+    first() { return this; }, or() { return this; }, isVisible: async () => false,
+    waitFor: async options => assert.equal(options.timeout, 30000),
+    click: async options => assert(options.timeout > 0 && options.timeout <= 30000),
+    evaluate: async (read, arg, options) => {
+      assert.equal(options.timeout, 60000);
+      return read({ parentElement: { innerText: "Models are unavailable. Check your connection and trusted catalog, then retry." } });
+    },
+  };
+  await assert.rejects(showModelDetail({ locator: () => row, getByText: () => row }, "fixture", name => checks.push(name)),
+    { message: "Marketplace cannot show the selected model." });
+  assert.deepEqual(checks, ["model_row_click", "model_detail"]);
+  checks.length = 0;
+  await assert.rejects(showModelDetail({ locator: () => row, getByText: () => ({ isVisible: async () => true }) },
+    "fixture", name => checks.push(name)), { message: "Marketplace cannot show the selected model." });
+  assert.deepEqual(checks, ["model_row_click"]);
+  for (const text of ["", "The download stopped before it finished. Retry.", "Available on this device. Model service unavailable."]) {
+    checkModelAvailability(text);
+  }
+});
+
+test("overlapping Marketplace reads report separate elapsed times without request data", t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const page = new EventEmitter(), lines = [];
+  assert.equal(typeof observeModelRequests, "function");
+  let check = "open_marketplace";
+  const stop = observeModelRequests(page, () => check, line => lines.push(line));
+  const request = (route, app = "marketplace") => ({
+    url: () => `https://home.invalid/api/capsules/${route}`,
+    frame: () => ({ url: () => `https://home.invalid/apps/${app}/#home_token=private` }),
+  });
+  const catalog = request("catalog"), interfaces = request("interfaces"), get = request("interfaces/invoke");
+  for (const other of [request("catalog", "assistant"), request("private"), request("private?#/api/capsules/catalog"),
+    request("Catalog"), request("CATALOG"), request("catalogList"), request("catalogs"), request(""), request("."), request(".."),
+    request("catalog", "Marketplace"), request("catalog", "marketplaces"), { url: () => "invalid" },
+    { ...request("catalog"), serviceWorker: () => ({}) }]) {
+    page.emit("request", other);
+    page.emit("requestfinished", other);
+  }
+  const open = { ...request("catalog"), url: () => "http://[::1]/api/capsules/catalog?value=private#private" };
+  page.emit("request", open);
+  page.emit("requestfinished", open);
+  check = "model_row_click";
+  page.emit("request", catalog);
+  now = 5;
+  page.emit("request", interfaces);
+  now = 25;
+  page.emit("requestfinished", interfaces);
+  now = 35000;
+  page.emit("requestfailed", catalog);
+  check = "get";
+  page.emit("request", get);
+  now += 100;
+  page.emit("requestfinished", get);
+  stop();
+  assert.deepEqual(page.eventNames(), []);
+  assert.deepEqual(lines, [
+    "Marketplace phase=open request=catalog result=finished elapsed_ms=0",
+    "Marketplace phase=detail request=interfaces result=finished elapsed_ms=20",
+    "Marketplace phase=detail request=catalog result=failed elapsed_ms=35000",
+    "Marketplace phase=get request=invoke result=finished elapsed_ms=100",
+  ]);
+});
 
 test("Stop failures name the exact assertion and bounded observed values", () => {
   for (const [check, actual, expected] of [

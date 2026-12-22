@@ -1002,12 +1002,17 @@ function paintComposer(doc, block, { root, drafts }) {
 
 const mediaTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const maxMediaEncoded = 16 * 1024;
+// Home holds the read of a shown picture for up to 900 ms, once, and answers
+// any second try at once. So a watched read may take this much longer.
+const pictureHoldMs = 1000;
 function paintMedia(doc, block, read) {
   const alt = typeof block.alt === "string" ? block.alt : "";
-  const { mime, bytes } = block;
+  const { mime, bytes, size } = block;
+  const [width, height] = Array.isArray(size) ? size : [];
   if (!read.app || !mediaTypes.has(mime) || typeof bytes !== "string"
     || !bytes.length || bytes.length > maxMediaEncoded || bytes.length % 4 !== 0
-    || !/^[A-Za-z0-9+/]+={0,2}$/.test(bytes) || /\s/.test(bytes)) {
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(bytes) || /\s/.test(bytes)
+    || !(Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0)) {
     const place = box(doc.createElement("p"));
     place.textContent = alt;
     return place;
@@ -1015,9 +1020,17 @@ function paintMedia(doc, block, read) {
   const surface = box(doc.createElement("iframe"));
   surface.title = alt || "App media";
   surface.setAttribute("sandbox", "");
-  // Only fixed MIME strings and base64 enter this Home-owned document.
+  surface.setAttribute("scrolling", "no");
+  // The place has the picture's own shape. It is never wider than the screen
+  // or the picture, nor higher than most of the screen, so nothing scrolls.
+  surface.style.width = `min(100%, ${width}px, calc(70vh * ${width} / ${height}))`;
+  surface.style.aspectRatio = `${width} / ${height}`;
+  // Only fixed MIME strings and base64 enter this Home-owned document. Home's
+  // rules for its pages allow no styles here, so the picture fills its place
+  // by plain attributes.
   surface.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:">`
-    + `<img alt="" src="data:${mime};base64,${bytes}">`;
+    + `<body topmargin="0" leftmargin="0" marginwidth="0" marginheight="0">`
+    + `<img alt="" width="100%" align="top" src="data:${mime};base64,${bytes}">`;
   return surface;
 }
 
@@ -1278,7 +1291,40 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           }
         }
       : undefined;
+  // A sent text or a changed choice shows its answer at once, as a press does.
+  // A refusal for an older screen brings the newer one; the caller still sees it.
+  const refreshing = (send) =>
+    typeof send === "function"
+      ? async (payload) => {
+          try {
+            const answer = await send(payload);
+            repoll();
+            return answer;
+          } catch (error) {
+            if (error && error.status === 409) repoll();
+            throw error;
+          }
+        }
+      : send;
+  const submit = refreshing(options.submit);
+  const change = refreshing(options.change);
+  const answerPicker = refreshing(options.picker);
+  // Looking through folders is not an answer, so the app's screen stays.
+  const picker = typeof options.picker === "function"
+    ? (payload) => (payload.choice?.kind === "browse" ? options.picker : answerPicker)(payload)
+    : options.picker;
+  // A window that nobody sees holds no picture: it asks for it again when it
+  // is shown, and Home then says whether the right to it still stands.
+  let bare = null;
+  let hides = 0;
+  const conceal = () => {
+    hides += 1;
+    watch = null;
+    if (bare) bare();
+    bare = null;
+  };
   const tick = async () => {
+    if (hidden()) conceal();
     if (hidden() || busy) return;
     busy = true;
     const controller = typeof AbortController === "undefined" ? null : new AbortController();
@@ -1295,6 +1341,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     }
     const authorized =
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
+    const asked = hides;
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined, after)),
@@ -1302,7 +1349,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
             reject(new Error("deadline"));
-          }, deadlineMs);
+          }, deadlineMs + (after === undefined ? 0 : pictureHoldMs));
         }),
       ]);
       failures = 0;
@@ -1310,17 +1357,38 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       if (current !== app || root.dataset?.frameEpoch !== epoch) return;
       if (typeof authorized === "function" && !authorized()) {
         if (after !== undefined) paintFrame(root, unavailableFrame);
+        bare = null;
         watch = null;
         return;
       }
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change, options.picker);
+      const paint = (shown) =>
+        paintFrame(root, shown, options.readImage, handlePress, authorized, submit, change, picker);
+      const picture = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes);
+      const without = () => paint({ ...frame, nodes: frame.nodes.map((node) =>
+        node?.kind === "media-surface" ? { ...node, mime: null, bytes: null, size: null } : node) });
+      // An answer from before the window was hidden is too old for a picture.
+      const old = picture && (hidden() || hides !== asked);
+      if (old) {
+        without();
+        again = true;
+      } else {
+        paint(frame);
+      }
+      bare = picture && !old
+        ? () => { if (String(root.dataset?.app || "") === app && root.dataset?.frameEpoch === epoch) without(); }
+        : null;
       if (retryCurrent && !retryCurrent()) setStatus("");
-      watch = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes)
-        && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;
-    } catch {
+      watch = bare && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;
+    } catch (error) {
       failures += 1;
-      if ((after !== undefined || failures >= 2) && root.dataset?.frameEpoch === epoch) {
+      const refused = error?.status === 401 || error?.status === 403;
+      if ((refused || failures >= 2) && root.dataset?.frameEpoch === epoch) {
         paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
+        bare = null;
+      } else if (after !== undefined) {
+        // One lost answer does not take the app away, but a picture does not
+        // stay without one: ask again at once.
+        again = true;
       }
       watch = null;
     } finally {
@@ -1339,7 +1407,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const poll = schedulePoll(tick, intervalMs);
   if (typeof document !== "undefined" && typeof options.hidden !== "function") {
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) tick();
+      if (document.hidden) conceal();
+      else repoll();
     });
   }
   return poll;

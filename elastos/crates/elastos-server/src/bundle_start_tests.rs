@@ -1913,16 +1913,22 @@ async fn modular_record_in_an_older_slot_is_checked_again() {
 }
 
 #[cfg(unix)]
-fn signed_record_folder(home: &Home, key: &SigningKey, record: &str) -> PathBuf {
+fn signed_record_folder<'a>(
+    home: &Home,
+    key: &SigningKey,
+    record: impl Into<Option<&'a String>>,
+) -> PathBuf {
     use elastos_runtime::signature::{hash_content, sign_capsule};
     use wasm_encoder::Encode;
     let mut bytes = quiet_component();
-    bytes.push(0);
-    wasm_encoder::CustomSection {
-        name: elastos_module_record::SCHEMA.into(),
-        data: record.as_bytes().into(),
+    if let Some(record) = record.into() {
+        bytes.push(0);
+        wasm_encoder::CustomSection {
+            name: elastos_module_record::SCHEMA.into(),
+            data: record.as_bytes().into(),
+        }
+        .encode(&mut bytes);
     }
-    .encode(&mut bytes);
     let mut app = serde_json::from_str(&manifest("recorded")).unwrap();
     sign_capsule(key, &mut app, &hash_content(&bytes)).unwrap();
     home.bundle("recorded", &serde_json::to_string(&app).unwrap(), &bytes)
@@ -1943,11 +1949,19 @@ async fn installed_folder_rechecks_walked_module_records_before_load() {
     bad["signature"] = "00".repeat(64).into();
     let bad = bad.to_string();
     let oversize = "x".repeat(elastos_module_record::MAX_RECORD_BYTES + 1);
+    let twice = crate::bundle_admission::RECORD_TWICE;
     for (embedded, sidecar, cause) in [
-        (&bad, &good, "bad signature in elastos.module.v1"),
-        (&good, &bad, "bad signature in record.json"),
-        (&oversize, &good, "oversize record in elastos.module.v1"),
-        (&good, &oversize, "oversize record in record.json"),
+        (Some(&bad), &good, "bad signature in elastos.module.v1"),
+        (Some(&good), &bad, twice),
+        (Some(&good), &good, twice),
+        (
+            Some(&oversize),
+            &good,
+            "oversize record in elastos.module.v1",
+        ),
+        (Some(&good), &oversize, twice),
+        (None, &bad, "bad signature in record.json"),
+        (None, &oversize, "oversize record in record.json"),
     ] {
         let folder = signed_record_folder(&home, &publisher, embedded);
         let file = folder.join("record.json");
@@ -1974,7 +1988,11 @@ async fn installed_folder_rechecks_walked_module_records_before_load() {
                 &folder,
                 vec![],
                 |_| {},
-                |_| fs::write(&file, &good).unwrap(),
+                // The folder is right after this, but the walk was before it.
+                |_| match embedded {
+                    Some(_) => fs::remove_file(&file).unwrap(),
+                    None => fs::write(&file, &good).unwrap(),
+                },
             )
             .await;
         assert!(
@@ -1996,7 +2014,7 @@ async fn installed_folder_rechecks_walked_module_records_before_load() {
     assert!(home.runtime.list_capsules().await.is_empty());
     home.trust(&[&publisher]).await;
     let folder = signed_record_folder(&home, &publisher, &good);
-    fs::write(folder.join("record.json"), &good).unwrap();
+    fs::remove_file(folder.join("record.json")).unwrap();
     crate::setup::write_install_cid(home.dir.path(), &folder, &folder).unwrap();
     home.runtime.run_local(&folder, vec![]).await.unwrap();
 }

@@ -25,7 +25,7 @@ use sha2::Digest;
 
 use crate::agents::Refused;
 use crate::auth::{AgentHostPackage, PrincipalKind};
-use crate::bundle_admission::BUNDLE_WALK_BUDGET;
+use crate::bundle_admission::{AppFiles, BUNDLE_WALK_BUDGET};
 
 /// The refusal a child Runtime gives.
 pub(crate) const NOT_THE_HOME: &str =
@@ -85,6 +85,7 @@ pub(crate) struct AdmissionContext {
     bundle_cid: String,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
+    files: AppFiles,
     manifest_bytes: Vec<u8>,
     /// Model-token ceiling from the signed manifest this launch walked.
     /// Absent was recorded as 0. The running guest cannot replace it.
@@ -121,14 +122,16 @@ impl AdmissionContext {
         self.model_token_ceiling
     }
 
-    /// The exact manifest, entrypoint, manifest bytes, and verified agent DID
-    /// admission walked. The loader compiles these and reads neither back from
-    /// the folder. `actor_did` is set only by `admit_launch` after
-    /// `verify_agent_signing_key` opens the sealed key and matches the recorded DID.
-    pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>, AdmittedActor) {
+    /// The exact manifest and entrypoint bytes admission walked, the app's part
+    /// files, the manifest's bytes, and the verified agent identity. The loader
+    /// reads none of them back from the folder. `actor_did` is set only by
+    /// `admit_launch` after `verify_agent_signing_key` opens the sealed key and
+    /// matches the recorded DID.
+    pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, AppFiles, Vec<u8>, AdmittedActor) {
         (
             self.manifest,
             self.entrypoint,
+            self.files,
             self.manifest_bytes,
             AdmittedActor(self.actor, self.actor_did),
         )
@@ -157,6 +160,7 @@ impl AdmissionContext {
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
             manifest_bytes: manifest.into_bytes(),
             entrypoint: Vec::new(),
+            files: Vec::new(),
             model_token_ceiling: 0,
         }
     }
@@ -194,6 +198,7 @@ pub(crate) struct WalkedLaunch {
     pub(crate) bundle_cid: String,
     pub(crate) manifest: CapsuleManifest,
     pub(crate) entrypoint: Vec<u8>,
+    files: AppFiles,
     manifest_bytes: Vec<u8>,
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     directory: std::path::PathBuf,
@@ -245,6 +250,7 @@ pub(crate) fn walk_launch(capsule_dir: &Path) -> anyhow::Result<WalkedLaunch> {
         bundle_cid: bundle.cid().to_string(),
         manifest,
         entrypoint,
+        files: crate::bundle_admission::app_files(&bundle),
         manifest_bytes: manifest_bytes.to_vec(),
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         directory: capsule_dir.to_owned(),
@@ -288,6 +294,7 @@ pub(crate) fn admit_launch(
         bundle_cid,
         manifest,
         entrypoint,
+        files,
         manifest_bytes,
         ..
     } = walked;
@@ -335,6 +342,7 @@ pub(crate) fn admit_launch(
         bundle_cid,
         manifest,
         entrypoint,
+        files,
         manifest_bytes,
         model_token_ceiling,
     }))
@@ -1088,6 +1096,7 @@ pub(crate) mod tests {
                 manifest_bytes,
                 manifest,
                 entrypoint,
+                files: Vec::new(),
                 model_token_ceiling: 0,
             }
         }

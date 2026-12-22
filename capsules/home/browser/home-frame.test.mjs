@@ -756,6 +756,44 @@ test("a 409 revision refusal shows status and immediately repolls, and already-p
   }
 });
 
+test("a sent text and a changed choice read the new screen at once, also after a 409", async () => {
+  for (const kind of ["submit", "change"]) {
+    const panel = root();
+    panel.dataset.app = "notes";
+    let reads = 0;
+    let send;
+    const refusals = [null, 409, 503];
+    const timer = startHomeFrame(panel, async () => ({ revision: (reads += 1), nodes: [
+      { kind: "composer", action: "note", spans: [], disabled: false },
+      { kind: "toggle", action: "alerts", spans: [], checked: false, disabled: false },
+    ] }), 60_000, {
+      [kind]: async () => {
+        const status = refusals.shift();
+        if (status) throw Object.assign(new Error("refused"), { status });
+      },
+    });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    try {
+      await settle();
+      const [form, toggle] = panel.children[1].children;
+      send = kind === "submit"
+        ? () => form.onsubmit({ preventDefault() {} })
+        : () => {
+            const control = toggle.children[0].children.at(-1);
+            control.checked = !control.checked;
+            return control.onchange();
+          };
+      for (const wanted of [2, 3, 3]) {
+        await send();
+        await settle();
+        assert.equal(reads, wanted, `${kind}: ${reads} reads, not ${wanted}`);
+      }
+    } finally {
+      clearInterval(timer);
+    }
+  }
+});
+
 test("focus stays on the pressed action across in-place repaints", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";
@@ -1410,6 +1448,28 @@ for (const outcome of ["cancel", "escape", "select", "stale"]) {
   });
 }
 
+test("a shared file reads the new screen at once, and looking through folders does not", async () => {
+  const { panel, find } = widgets();
+  let reads = 0;
+  const timer = startHomeFrame(panel, async () => ({ revision: 7 * (reads += 1), nodes: [
+    { kind: "file-picker-intent", spans: label("Attach a file"), action: "attach", disabled: false }] }), 60_000, {
+    picker: async (body) => body.choice.kind === "browse"
+      ? { entries: [{ name: "one.txt", uri: "one.txt", directory: false }], next: null } : { answered: true },
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  try {
+    await settle();
+    await find((node) => node["aria-haspopup"] === "dialog").onclick();
+    await settle();
+    assert.equal(reads, 1);
+    find((node) => node.textContent === "one.txt").onclick();
+    await settle();
+    assert.equal(reads, 2);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
 test("Home keeps the picker open for retry or cancel when the capability store is full", async () => {
   for (const next of ["retry", "cancel"]) {
     const w = widgets();
@@ -1699,7 +1759,7 @@ const pixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8
 test("a live media surface uses a sandbox and clears on revoke or stop", () => {
   const panel = root();
   panel.dataset.app = "media-app";
-  const media = { kind: "media-surface", alt: "<script>guest text</script>", mime: "image/png", bytes: pixelPng };
+  const media = { kind: "media-surface", alt: "<script>guest text</script>", mime: "image/png", bytes: pixelPng, size: [1, 1] };
   const show = () => paintFrame(panel, { revision: 1, nodes: [media] });
   show();
   const surface = panel.children[1].children[0];
@@ -1707,8 +1767,10 @@ test("a live media surface uses a sandbox and clears on revoke or stop", () => {
   assert.equal(surface.sandbox, "");
   assert.ok(surface.srcdoc.includes("data:image/png;base64," + pixelPng));
   assert.equal(surface.title, media.alt);
+  assert.equal(surface.style.aspectRatio, "1 / 1");
+  assert.match(surface.style.width, /^min\(100%, 1px, /);
   assert.ok(!surface.srcdoc.includes(media.alt));
-  paintFrame(panel, { revision: 1, nodes: [{ ...media, mime: null, bytes: null }] });
+  paintFrame(panel, { revision: 1, nodes: [{ ...media, mime: null, bytes: null, size: null }] });
   assert.equal(panel.children[1].children[0].tag, "p");
   show();
   paintFrame(panel, { revision: 0, nodes: [] });
@@ -1722,22 +1784,98 @@ test("Home draws no surface for invalid media type, bytes or size", () => {
     { mime: "image/svg+xml", bytes: "AAAA" },
     { mime: "image/png", bytes: 'AAAA" onclick="bad' },
     { mime: "image/png", bytes: "AAAA".repeat(4097) },
+    { mime: "image/png", bytes: pixelPng, size: null },
+    { mime: "image/png", bytes: pixelPng, size: [0, 1] },
+    { mime: "image/png", bytes: pixelPng, size: [1, "1px; x"] },
   ]) {
-    paintFrame(panel, { revision: 1, nodes: [{ kind: "media-surface", alt: "Unavailable", ...bad }] });
+    paintFrame(panel, { revision: 1, nodes: [{ kind: "media-surface", alt: "Unavailable", size: [1, 1], ...bad }] });
     assert.equal(panel.children[1].children[0].tag, "p");
     assert.equal(panel.children[1].children[0].srcdoc, undefined);
+  }
+});
+
+test("one lost answer keeps the app and asks again at once; a second or a refusal clears it", async () => {
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] };
+  const lost = new Error("deadline");
+  const refused = Object.assign(new Error("signed out"), { status: 403 });
+  for (const [answers, asked, left] of [
+    [[lost, "again"], [undefined, 7, undefined], 1], [[lost, lost], [undefined, 7, undefined], 0], [[refused], [undefined, 7], 0],
+  ]) {
+    const panel = root();
+    panel.dataset.app = "media-app";
+    const ready = [];
+    const seen = [];
+    startHomeFrame(panel, async (_signal, after) => {
+      seen.push(after);
+      const answer = seen.length === 1 ? "first" : answers.shift();
+      if (answer instanceof Error) throw answer;
+      return { revision: 7, nodes: [media] };
+    }, 2000, { watchMedia: true, setInterval: () => 0, clearTimeout: () => {},
+      setTimeout: (callback, delay) => { if (delay === 0) ready.push(callback); } });
+    await new Promise(setImmediate);
+    await ready.shift()();
+    await new Promise(setImmediate);
+    assert.deepEqual(seen, asked);
+    assert.equal(panel.children[1].children.length, left);
+  }
+});
+
+test("a hidden window holds no picture and shows it again only after a fresh answer", async () => {
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] };
+  const panel = root();
+  panel.dataset.app = "media-app";
+  const listeners = [];
+  const before = globalThis.document;
+  const page = { hidden: false, addEventListener: (_name, listener) => listeners.push(listener) };
+  globalThis.document = page;
+  const see = async (seen) => {
+    page.hidden = !seen;
+    for (const listener of listeners) listener();
+    await new Promise(setImmediate);
+  };
+  try {
+    const waiting = [];
+    startHomeFrame(panel, () => new Promise((resolve) => waiting.push(resolve)), 2000, {
+      watchMedia: true, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {} });
+    const answer = async (nodes) => {
+      waiting.shift()({ revision: 7, nodes });
+      await new Promise(setImmediate);
+    };
+    const shown = () => panel.children[1].children[0].tag;
+    await answer([media]);
+    assert.equal(shown(), "iframe");
+    await see(false);
+    assert.equal(shown(), "p", "the hidden window lets go of the picture");
+    await see(true);
+    assert.equal(shown(), "p", "the picture waits for an answer");
+    assert.equal(waiting.length, 1);
+    await answer([media]);
+    assert.equal(shown(), "iframe");
+    // Hidden and shown again while Home answers: that answer is from before.
+    await see(false);
+    await see(true);
+    await see(false);
+    await see(true);
+    await answer([media]);
+    assert.equal(shown(), "p", "an answer from before the window was hidden brings no picture");
+    assert.equal(waiting.length, 1);
+    await answer([{ ...media, mime: null, bytes: null, size: null }]);
+    assert.equal(shown(), "p");
+  } finally {
+    if (before === undefined) delete globalThis.document;
+    else globalThis.document = before;
   }
 });
 
 test("while media is visible Home watches the revision and clears without waiting for the interval", async () => {
   const panel = root();
   panel.dataset.app = "media-app";
-  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng };
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] };
   const ready = [];
   const asked = [];
   startHomeFrame(panel, async (_signal, after) => {
     asked.push(after);
-    return { revision: 7, nodes: [after === undefined ? media : { ...media, mime: null, bytes: null }] };
+    return { revision: 7, nodes: [after === undefined ? media : { ...media, mime: null, bytes: null, size: null }] };
   }, 2000, {
     watchMedia: true,
     setInterval: () => 0,

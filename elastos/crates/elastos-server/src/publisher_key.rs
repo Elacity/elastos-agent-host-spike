@@ -713,6 +713,9 @@ pub fn sign_bundle(
     let cid = match record {
         RecordStep::Write(record) => {
             write_module_record(folder, &record).map_err(SignBundleError::Io)?;
+            // The next build may take this file away too.
+            crate::build_list::add(&normalized(folder)?, MODULE_RECORD_FILE, &record)
+                .map_err(SignBundleError::Io)?;
             bundle_cid(folder).map_err(SignBundleError::Walk)?
         }
         RecordStep::Keep | RecordStep::Inside => walked.cid().to_string(),
@@ -772,19 +775,41 @@ fn module_record(
     bundle: &CheckedBundle,
     key: &PublisherKey,
 ) -> Result<RecordStep, SignBundleError> {
+    let (step, is_app) = record_step(bundle, key)?;
+    if is_app {
+        // Home's own question about the app and every part in it, so nobody
+        // signs what Home then refuses.
+        crate::bundle_admission::admit_module_record(bundle, key.did())
+            .map_err(|refusal| SignBundleError::Record(refusal.to_string()))?;
+    }
+    Ok(step)
+}
+
+/// The step, and whether the bundle is an app with its program.
+fn record_step(
+    bundle: &CheckedBundle,
+    key: &PublisherKey,
+) -> Result<(RecordStep, bool), SignBundleError> {
     use elastos_module_record as record;
     let Some(manifest) = bundle
         .entry("capsule.json")
         .and_then(|bytes| crate::bundle_admission::ordinary_manifest(bytes).ok())
         .filter(|manifest| manifest.is_component_capsule())
     else {
-        return Ok(RecordStep::Keep);
+        return Ok((RecordStep::Keep, false));
     };
-    let Some(module) = bundle.entry(&manifest.entrypoint) else {
-        return Ok(RecordStep::Keep);
-    };
-    if record_is_inside(module, bundle.entry(MODULE_RECORD_FILE), key.did())? {
-        return Ok(RecordStep::Inside);
+    let module = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
+        SignBundleError::Record(format!(
+            "the app's program {} is missing; build the app again",
+            manifest.entrypoint
+        ))
+    })?;
+    if record_is_inside(
+        module,
+        bundle.entry(MODULE_RECORD_FILE).is_some(),
+        key.did(),
+    )? {
+        return Ok((RecordStep::Inside, true));
     }
     if let Some(existing) = bundle.entry(MODULE_RECORD_FILE) {
         let verified = record::verify_module_record(existing, module, &[], &[key.did()]);
@@ -794,7 +819,7 @@ fn module_record(
                 "{MODULE_RECORD_FILE} in the bundle does not verify for this publisher key: {why}"
             )));
         }
-        return Ok(RecordStep::Keep);
+        return Ok((RecordStep::Keep, true));
     }
     let made = |error: record::ModuleRecordError| {
         let why = error.text();
@@ -805,23 +830,17 @@ fn module_record(
     let (signature, did) = domain_separated_sign(key.signing_key(), record::DOMAIN, &payload);
     let module_sha256 = record::encode_lower_hex(&record::content_sha256(module));
     record::canonical_record_bytes(&manifest.name, &did, &module_sha256, &[], &signature)
-        .map(RecordStep::Write)
+        .map(|record| (RecordStep::Write(record), true))
         .map_err(made)
 }
 
 /// Whether `module` carries its own record. Home takes that record out before
 /// it hashes the module, so a `record.json` over the whole file would make it
-/// refuse the app. The record inside must be this key's, and a `record.json`
-/// beside it must be the same bytes. The parts it pins are Home's to check:
+/// refuse the app. The record inside must be this key's, and the only one: no
+/// `record.json` may lie beside it. The parts it pins are checked after this, by Home's rule:
 /// `DependencyListMismatch` comes only after creator, signature and hash hold.
-fn record_is_inside(
-    module: &[u8],
-    sidecar: Option<&[u8]>,
-    did: &str,
-) -> Result<bool, SignBundleError> {
-    use elastos_module_record::{
-        module_record_sections, split_module_record, verify_signed_wasm, ModuleRecordError,
-    };
+fn record_is_inside(module: &[u8], beside: bool, did: &str) -> Result<bool, SignBundleError> {
+    use elastos_module_record::{module_record_sections, verify_signed_wasm, ModuleRecordError};
     let refused = |error: ModuleRecordError| {
         let why = error.text();
         SignBundleError::Record(format!(
@@ -835,11 +854,9 @@ fn record_is_inside(
         Ok(_) | Err(ModuleRecordError::DependencyListMismatch) => {}
         Err(error) => return Err(refused(error)),
     }
-    let (_, inside) = split_module_record(module).map_err(refused)?;
-    if sidecar.is_some_and(|sidecar| sidecar != inside) {
-        return Err(SignBundleError::Record(format!(
-            "{MODULE_RECORD_FILE} differs from the signed record inside the app"
-        )));
+    if beside {
+        let why = crate::bundle_admission::RECORD_TWICE;
+        return Err(SignBundleError::Record(why.to_string()));
     }
     Ok(true)
 }
@@ -1636,30 +1653,89 @@ mod tests {
         let out = work.path().join("app.sig.json");
         let sign = || sign_bundle(data.path(), &folder, Some(&out));
 
+        let real_part = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 0)
+            (func (export "run") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
         let part = record::ModuleDependency {
             name: "part",
-            bytes: b"part",
+            bytes: &real_part,
         };
         let (plain, inside) = signed_app(data.path(), &[]);
-        for app in [&plain, &signed_app(data.path(), &[part]).0] {
+        let with_part = signed_app(data.path(), &[part]).0;
+        let empty = record::ModuleDependency {
+            name: "part",
+            bytes: b"\0asm\x01\0\0\0",
+        };
+        let with_empty = signed_app(data.path(), &[empty]).0;
+        let part_file = folder.join("modules/part.wasm");
+        fs::create_dir(folder.join("modules")).unwrap();
+        for (app, brings) in [(&with_part, true), (&plain, false)] {
             fs::write(&entry, app).unwrap();
+            match brings {
+                true => fs::write(&part_file, part.bytes).unwrap(),
+                false => fs::remove_dir_all(folder.join("modules")).unwrap(),
+            }
             let signed = sign().unwrap();
             assert!(signed.record_inside);
             assert!(!beside.exists());
             assert_eq!(signed.cid, bundle_cid(&folder).unwrap());
         }
-
-        // The same bytes beside the app stay. Any other record stops signing.
+        // The app's parts are what its record names, or nothing is signed.
+        fs::remove_file(&out).unwrap();
+        for (app, file, why) in [
+            (&with_part, None, "is missing"),
+            (
+                &with_part,
+                Some(&b"\0asm\x01\0\0\0\0\x02\x01x"[..]),
+                "was changed",
+            ),
+            (
+                &with_empty,
+                Some(empty.bytes),
+                "is not a file an app can load",
+            ),
+            (&plain, Some(part.bytes), "\"part\""),
+            (&bare, Some(part.bytes), "\"part\""),
+        ] {
+            fs::write(&entry, app).unwrap();
+            if let Some(file) = file {
+                fs::create_dir_all(folder.join("modules")).unwrap();
+                fs::write(&part_file, file).unwrap();
+            }
+            let said = sign().unwrap_err().to_string();
+            assert!(said.contains(why), "{said}");
+            assert!(!out.exists() && !beside.exists());
+        }
+        fs::remove_dir_all(folder.join("modules")).unwrap();
+        fs::remove_file(&entry).unwrap();
+        let said = sign().unwrap_err().to_string();
+        assert!(said.contains(&parsed.entrypoint) && said.contains("is missing"));
+        assert!(!out.exists() && !beside.exists());
         fs::write(&entry, &plain).unwrap();
-        fs::write(&beside, &inside).unwrap();
-        assert!(sign().unwrap().record_inside);
-        fs::write(&beside, b"{}").unwrap();
+        sign().unwrap();
+
+        // A record beside the app stops signing, also one with the same bytes.
+        fs::write(&entry, &plain).unwrap();
         fs::remove_file(&out).unwrap();
         let refusal = |why: &str| {
             assert_eq!(sign().unwrap_err().to_string(), why);
             assert!(!out.exists());
         };
-        refusal("record.json differs from the signed record inside the app");
+        for record in [&inside[..], b"{}"] {
+            fs::write(&beside, record).unwrap();
+            refusal(crate::bundle_admission::RECORD_TWICE);
+        }
+        // Admission says the same, whoever signed the folder's CID.
+        fs::write(&beside, &inside).unwrap();
+        let walked = crate::stage_cmd::staged_bundle(&folder).unwrap();
+        let did = open_publisher_key(data.path()).unwrap().did().to_string();
+        let refused = crate::bundle_admission::admit_module_record(&walked, &did).unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains(crate::bundle_admission::RECORD_TWICE));
         fs::remove_file(&beside).unwrap();
         let mut edited = plain.clone();
         edited.extend([0, 2, 1, b'x']);

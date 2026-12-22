@@ -108,7 +108,7 @@ run_case ok "root help exposes identity" "identity" "$ELASTOS_BIN" --help
 run_case ok "home help" "" "$ELASTOS_BIN" home --help
 run_case ok "identity help" "" "$ELASTOS_BIN" identity --help
 run_case ok "identity nickname help" "" "$ELASTOS_BIN" identity nickname --help
-for word in init build sign dev; do
+for word in init build renew sign dev; do
   run_case ok "capsule help exposes $word" "^  $word  " "$ELASTOS_BIN" capsule --help
   run_case ok "capsule $word help" "Usage: elastos capsule $word" "$ELASTOS_BIN" capsule "$word" --help
 done

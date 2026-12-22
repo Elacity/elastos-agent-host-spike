@@ -16,6 +16,7 @@ pub mod auth;
 pub(crate) mod auth_state_files;
 pub mod binaries;
 pub mod browser_app_hosts;
+pub mod build_list;
 pub mod bundle_admission;
 pub(crate) mod bundle_revocation;
 #[cfg(test)]
@@ -76,6 +77,7 @@ mod start_census_tests;
 pub use component::{
     validate_component_imports, validate_component_imports_for_contract, ALLOWED_BUS_IMPORTS,
 };
+pub mod app_library;
 pub mod content;
 pub mod crypto;
 pub(crate) mod custody_consent;

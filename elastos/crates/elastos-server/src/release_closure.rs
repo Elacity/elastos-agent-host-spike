@@ -573,7 +573,7 @@ pub(crate) struct VerifiedArchiveComponent {
     pub(crate) manifest: elastos_common::CapsuleManifest,
     pub(crate) manifest_bytes: Vec<u8>,
     pub(crate) entrypoint: Vec<u8>,
-    /// Files of the parts folder, by bundle path.
+    /// Files of the parts folder and `record.json`, by bundle path.
     pub(crate) parts: Vec<(String, Vec<u8>)>,
     pub(crate) remaining_closure_budget: Budget,
     pub(crate) cid: String,
@@ -782,7 +782,7 @@ pub(crate) fn verify_installed_archive_component(
             <= limit,
         "archive_launch_entrypoint_over_budget"
     );
-    // The app's parts load with it. Their pins are checked at admission.
+    // The app's parts load with it, and a record.json is checked with it.
     let mut wanted = Vec::new();
     let mut parts_left = elastos_module_record::MAX_DEPENDENCIES_BYTES as u64;
     for (name, (len, hash)) in &expected {
@@ -792,7 +792,12 @@ pub(crate) fn verify_installed_archive_component(
                 .checked_sub(*len)
                 .context("archive_launch_parts_over_budget")?;
         }
-        if part || *name == manifest.entrypoint {
+        let record = name == bundle_admission::MODULE_RECORD_FILE;
+        ensure!(
+            !record || *len <= elastos_module_record::MAX_RECORD_BYTES as u64,
+            "archive_launch_record_over_budget"
+        );
+        if part || record || *name == manifest.entrypoint {
             let offset = offsets
                 .get(name)
                 .context("archive_launch_entrypoint_missing")?;

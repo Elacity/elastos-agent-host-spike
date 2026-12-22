@@ -198,6 +198,9 @@ const MAX_MEDIA_BYTES: usize = elastos_frame_rules::MAX_PICTURE_BYTES;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Media {
     mime: &'static str,
+    /// Width and height from the file's framing. The page needs them to give
+    /// the picture a place that fits.
+    size: (u32, u32),
     bytes: std::sync::Arc<str>,
 }
 
@@ -247,6 +250,8 @@ pub struct GrantBook {
     /// grant itself spells out the person's folder and the file's name, so
     /// the guest never gets it. Kept after a revoke, which names it once more.
     picked: Vec<(String, String)>,
+    /// A shared file made room for another grant. See [`GrantBook::take_let_go`].
+    let_go: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +267,17 @@ struct HeldGrant {
     picked: bool,
     uses_left: Option<u32>,
     expires_at_ms: Option<u64>,
+}
+
+const SHARED_NAME: &str = "shared-file:";
+
+/// A new name for a shared file. It says nothing about the file.
+pub(super) fn shared_name() -> String {
+    format!("{SHARED_NAME}{}", uuid::Uuid::new_v4())
+}
+
+fn is_shared_name(grant: &str) -> bool {
+    grant.starts_with(SHARED_NAME)
 }
 
 /// Unix wall time in milliseconds.
@@ -311,6 +327,7 @@ impl GrantBook {
         }
         if self.grants.len() == MAX_HELD_GRANTS {
             let old = self.grants.remove(0);
+            self.let_go |= old.picked;
             if self.dropped.len() == elastos_frame_rules::MAX_REVOKED {
                 self.dropped.remove(0);
             }
@@ -336,7 +353,17 @@ impl GrantBook {
                 grant.picked = true;
             }
             self.picked.push((name.to_string(), token.to_string()));
+            // Names of files that made room, long enough to tell the guest.
+            if self.picked.len() > 2 * MAX_HELD_GRANTS {
+                self.picked.remove(0);
+            }
         }
+    }
+
+    /// Whether a shared file made room since the last call. Its right has to
+    /// end in the Runtime too.
+    pub(super) fn take_let_go(&mut self) -> bool {
+        std::mem::take(&mut self.let_go)
     }
 
     /// The Runtime's token for a grant the guest named.
@@ -377,9 +404,12 @@ impl GrantBook {
                     MediaRead::TooLarge
                 } else if is_image(bytes) && !elastos_frame_rules::picture_measures_ok(bytes) {
                     MediaRead::TooWide
-                } else if let Some(mime) = media_type(bytes) {
+                } else if let (Some(mime), Some(size)) =
+                    (media_type(bytes), elastos_frame_rules::picture_size(bytes))
+                {
                     MediaRead::Ready(Media {
                         mime,
+                        size,
                         bytes: encode_b64(bytes).into(),
                     })
                 } else {
@@ -842,8 +872,9 @@ fn check_block(
                 ));
             }
             count_text(&alt, counts)?;
+            // Only the words a person reads count, here and in the app library.
+            // The file's own name can be long, and the app does not know it.
             let held = media_grant(&grant, book, now_ms)?;
-            count_text(&held.resource, counts)?;
             let media = match held.media.as_ref() {
                 Some(MediaRead::Ready(media)) => media.clone(),
                 Some(MediaRead::TooLarge) => {
@@ -877,7 +908,8 @@ fn check_block(
         Block::Image { grant, alt, .. } => {
             count_text(&alt, counts)?;
             let resource = image_grant(&grant, book, now_ms)?;
-            count_text(&resource, counts)?;
+            let shared = book.is_picked(&grant);
+            count_text(if shared { &grant } else { &resource }, counts)?;
             Ok(Block::Image {
                 grant,
                 alt,
@@ -1332,15 +1364,17 @@ fn encode_block(block: &Block) -> Value {
             "kind": "media-surface", "alt": alt,
             "mime": media.as_ref().map(|media| media.mime),
             "bytes": media.as_ref().map(|media| media.bytes.as_ref()),
+            "size": media.as_ref().map(|media| [media.size.0, media.size.1]),
         }),
         Block::Image {
+            grant,
             resource,
             alt,
             empty,
-            ..
         } => json!({
             "kind": "image",
-            "resource": resource,
+            // A shared file is counted and sent under the app's name for it.
+            "resource": if is_shared_name(grant) { grant } else { resource },
             "alt": alt,
             "empty": empty,
         }),
@@ -1570,7 +1604,7 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
             (named && take_text(label, caps) && take_text(state, caps)).then(|| value.clone())
         }
         "rule" if object.len() == 1 => Some(json!({ "kind": "rule" })),
-        "media-surface" if depth == 1 && object.len() == 4 => {
+        "media-surface" if depth == 1 && object.len() == 5 => {
             if std::mem::replace(&mut caps.media, true) {
                 return None;
             }
@@ -1578,15 +1612,21 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
             if !take_text(alt, caps) {
                 return None;
             }
-            match (object.get("mime")?, object.get("bytes")?) {
-                (Value::Null, Value::Null) => {}
-                (Value::String(mime), Value::String(encoded)) => {
+            match (
+                object.get("mime")?,
+                object.get("bytes")?,
+                object.get("size")?,
+            ) {
+                (Value::Null, Value::Null, Value::Null) => {}
+                (Value::String(mime), Value::String(encoded), size) => {
                     if encoded.len() > MAX_MEDIA_BYTES / 3 * 4 {
                         return None;
                     }
                     let bytes = decode_b64(encoded)?;
+                    let (width, height) = elastos_frame_rules::picture_size(&bytes)?;
                     if media_type(&bytes)? != mime
                         || !elastos_frame_rules::picture_measures_ok(&bytes)
+                        || *size != json!([width, height])
                     {
                         return None;
                     }

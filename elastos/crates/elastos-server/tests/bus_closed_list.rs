@@ -689,7 +689,7 @@ fn layer_1_interfaces_and_operations_closed() {
     // `inputs` returns the admitted bundle bytes: root, dependencies, and
     // trusted creators. `instantiate` takes one child-module name, its bytes,
     // and an input. The closed inventory names `inputs` and `instantiate`.
-    // The host returns unavailable until module loading is enabled. This row
+    // The host answers only for an app whose signed parts it admitted. This row
     // records that interface.
     let mut messaging = messaging_interfaces(&messaging_wit()).expect("messaging WIT");
     let messaging_imports: BTreeSet<_> = messaging.keys().cloned().collect();
