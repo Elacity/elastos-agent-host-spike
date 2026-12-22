@@ -846,6 +846,7 @@ async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
         publisher_did: app.publisher_did,
         app_name: app.app_name,
         install_number: app.install_number,
+        ..Default::default()
     };
     begin_removal(data, &removal)?;
     end_removal(data, &removal)?;

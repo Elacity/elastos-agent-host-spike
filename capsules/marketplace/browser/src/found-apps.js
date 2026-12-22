@@ -48,6 +48,7 @@ const REFUSALS = {
   provider_pin_mismatch: "This app is not what its publisher announced. It was not installed.",
   publisher_mismatch: "Someone else signed this app. It was not installed.",
   resident_name_reserved: "This app uses the name of an app that belongs to Home. It was not installed.",
+  installed_from_another_publisher: "This app is installed from another publisher. Remove that one first. Its saved data stays.",
   install_store_full: "This Home has no room for another app. Remove one first.",
   app_cannot_open: "This app cannot open on this Home. It was not installed.",
 };

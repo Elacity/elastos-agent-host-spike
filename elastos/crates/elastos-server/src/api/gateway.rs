@@ -2778,6 +2778,14 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
             "publisher_did":did, "app_name":name, "active_cid":cid, "active_version":"0.0.1",
             "approved_asks":[], "previous_cid":null, "pending_update":null, "updated_at":1}))
     };
+    // The very same files, installed as the app of somebody else.
+    let mut anothers = listed("notes".into())?;
+    anothers.publisher_did = crate::publisher_key::open_publisher_key(b)?.did().into();
+    crate::app_install::list_app_for_test(b, anothers)?;
+    let taken = call(&buyer, "/install", published.clone(), 400).await?;
+    assert_eq!(taken["code"], "installed_from_another_publisher");
+    assert!(!b.join("capsules/by-cid").exists());
+    fs::remove_file(&ledger)?;
     for i in 0..128 {
         crate::app_install::list_app_for_test(b, listed(format!("app-{i}"))?)?;
     }

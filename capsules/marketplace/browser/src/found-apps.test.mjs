@@ -59,6 +59,7 @@ test("every answer has a plain sentence, and a refusal never looks like success"
   assert.match(helped.message, /Approve its helper in Inbox/);
   for (const [status, body, words] of [
     [400, { code: "announcement_manifest_mismatch" }, /not what its publisher announced/],
+    [400, { code: "installed_from_another_publisher" }, /from another publisher\. Remove that one first\./],
     [400, { code: "something_new" }, /may be offline/],
     [403, {}, /Only the owner/],
   ]) {
