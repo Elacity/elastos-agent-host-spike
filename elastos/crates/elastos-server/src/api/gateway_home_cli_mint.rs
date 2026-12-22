@@ -1546,21 +1546,23 @@ pub async fn request_and_wait_for_exported_home_cli_grant(
 
 /// A grant for one change to Home's apps, once the owner approved it.
 #[cfg(unix)]
-pub async fn request_app_change_grant(
-    api_url: &str,
-    change: &AppChange,
-) -> Result<String, CliMintWaitError> {
+pub async fn request_app_change_grant(api_url: &str, change: &AppChange) -> anyhow::Result<String> {
     let mut stderr = std::io::stderr();
     let (change, none) = (Some(change), |_| async {});
-    request_and_wait(
+    let answer = request_and_wait(
         api_url,
         change,
         WAIT_POLL,
         CLIENT_TIMEOUT,
         &mut stderr,
         none,
-    )
-    .await
+    );
+    answer.await.map_err(|error| match error.kind {
+        WaitKind::Cancelled | WaitKind::Refused => {
+            anyhow::anyhow!("The owner declined this in Home. Nothing changed.")
+        }
+        _ => error.into(),
+    })
 }
 
 pub fn write_cli_launch_token_command(

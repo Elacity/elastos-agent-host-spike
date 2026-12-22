@@ -559,13 +559,19 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
         .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
         .await
         .unwrap();
+    let number = list_installed_apps(data)?[0].install_number;
     assert!(rt
-        .stop_installed_app("did:key:other", "notes-app")
+        .stop_installed_app("did:key:other", "notes-app", number)
+        .await?
+        .is_empty());
+    // A removal of an earlier installation leaves this copy alone.
+    assert!(rt
+        .stop_installed_app(did, "notes-app", number - 1)
         .await?
         .is_empty());
     assert!(caps.can_still_validate(&token).await);
     assert_eq!(
-        rt.stop_installed_app(did, "notes-app").await?,
+        rt.stop_installed_app(did, "notes-app", number).await?,
         [id.as_str()]
     );
     let row = rt.get_capsule(&id).await.unwrap();
@@ -792,17 +798,15 @@ async fn a_removal_deletes_only_what_it_was_approved_for() -> Result<()> {
 
     // Asked to delete, then installed again: the new copy keeps its note.
     let first = current()?;
-    let app = begin_removal(data, &first, Some(&user))?;
+    begin_removal(data, &first, Some(&user))?;
     reinstall().await?;
     assert_eq!(finish_removal(data, &first)?, SavedState::Kept);
-    undo_removal(data, &first, app.clone())?;
     assert!(own.exists() && list_installed_apps(data)?.len() == 1);
     // And removed again with its data kept: the first one still is stale.
     let second = current()?;
     assert_ne!(first.install_number, second.install_number);
     begin_removal(data, &second, None)?;
     assert_eq!(finish_removal(data, &first)?, SavedState::Kept);
-    undo_removal(data, &first, app)?;
     assert!(own.exists() && list_installed_apps(data)?.is_empty());
     assert_eq!(finish_removal(data, &second)?, SavedState::Kept);
     assert!(unfinished_removals(data)?.is_empty());
@@ -812,10 +816,27 @@ async fn a_removal_deletes_only_what_it_was_approved_for() -> Result<()> {
     let stale = begin_removal(data, &second, Some(&user)).unwrap_err();
     assert_eq!(stale.to_string(), APPS_CHANGED);
 
-    // Home stops right after the removal was written down. The next start ends
-    // it, and a second start finds nothing left to do.
+    // Home stops right after the removal was written down. While something may
+    // still run, or Home cannot tell whose folder it is, nothing is deleted and
+    // the removal stays open. The app is not listed again.
     begin_removal(data, &current()?, Some(&user))?;
-    assert!(own.exists() && unfinished_removals(data)?.len() == 1);
+    let open = || -> Result<bool> {
+        Ok(own.exists()
+            && unfinished_removals(data)?.len() == 1
+            && list_installed_apps(data)?.is_empty())
+    };
+    assert!(open()?);
+    let coords = crate::runtime_control::home_runtime_coord_path(data);
+    let components = data.join("components.json");
+    let inventory = fs::read(&components)?;
+    for unclear in [&coords, &components] {
+        fs::write(unclear, b"{")?;
+        crate::api::gateway::finish_left_removals(data).await?;
+        assert!(open()?, "{}", unclear.display());
+        let _ = fs::remove_file(&coords);
+        fs::write(&components, &inventory)?;
+    }
+    // The next start ends it, and a second one finds nothing left to do.
     for _ in 0..2 {
         crate::api::gateway::finish_left_removals(data).await?;
         assert!(!own.exists() && unfinished_removals(data)?.is_empty());

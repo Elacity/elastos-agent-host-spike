@@ -158,6 +158,7 @@ pub(crate) async fn enforce_revocations(
 pub(crate) struct StopAppRequest {
     pub(crate) publisher_did: String,
     pub(crate) app_name: String,
+    pub(crate) install_number: u64,
 }
 
 /// Home stops every running copy of an app it is removing.
@@ -166,7 +167,7 @@ pub(crate) async fn stop_app(
     Json(app): Json<StopAppRequest>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
     runtime
-        .stop_installed_app(&app.publisher_did, &app.app_name)
+        .stop_installed_app(&app.publisher_did, &app.app_name, app.install_number)
         .await
         .map(Json)
         .map_err(|error| {

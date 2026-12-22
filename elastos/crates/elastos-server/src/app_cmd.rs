@@ -58,6 +58,9 @@ fn finish(status: u16, answer: &Value) -> anyhow::Result<()> {
             .as_str()
             .unwrap_or("Check the approval in Home.")
     );
+    if let Some(message) = answer["message"].as_str() {
+        eprintln!("{message}");
+    }
     println!("{answer}");
     Ok(())
 }

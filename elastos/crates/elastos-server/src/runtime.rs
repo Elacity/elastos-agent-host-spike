@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
@@ -522,9 +522,10 @@ enum LaunchMode {
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
     /// The activation's stop owns these identities until the watcher ends it.
-    /// The last field says whether Home listed the app as installed when this
-    /// start was admitted. A folder start is not checked against the list.
-    DetachedBundle(BundleMembers, Option<PathBuf>, Option<bool>),
+    /// The last field is the installation Home listed when this start was
+    /// admitted, or `None` for a bundle it did not list. A folder start has no
+    /// such field, because it is not checked against the list.
+    DetachedBundle(BundleMembers, Option<PathBuf>, Option<Option<u64>>),
 }
 
 impl LaunchMode {
@@ -1404,6 +1405,9 @@ struct StopCalls {
 /// The first commit's cause stays. A ticket that is dropped or fails is withdrawn.
 struct ActivationStop {
     members: BundleMembers,
+    /// The installation this copy runs from. A removal stops only copies of the
+    /// installation it takes away, and none that was installed after it.
+    install_number: OnceLock<u64>,
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     order: Arc<elastos_compute::providers::ActivationOrder>,
@@ -1424,6 +1428,7 @@ impl ActivationStop {
     fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
             members: Arc::default(),
+            install_number: OnceLock::new(),
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
             calls: StdMutex::new(StopCalls {
                 cause: None,
@@ -5984,13 +5989,13 @@ impl Runtime {
         // its active version, so an update the owner declined or has not
         // approved, or an older version, stays closed. A bundle that was
         // staged and never installed is the developer path, and it still opens.
-        let active = crate::app_install::active_version(&shared_dir, &accepted.signer_did, name)
+        let active = crate::app_install::active_app(&shared_dir, &accepted.signer_did, name)
             .map_err(|error| {
                 tracing::warn!(%error, "Could not read the installed apps");
                 BundleRefusal::StartFailed("installed app list unavailable".into())
             })?;
-        let listed = active.is_some();
-        if active.is_some_and(|active| active != starts.cid().to_string()) {
+        let listed = active.as_ref().map(|(_, number)| *number);
+        if active.is_some_and(|(active, _)| active != starts.cid().to_string()) {
             return Err(BundleRefusal::NotActiveVersion);
         }
         let bus_contract = starts.bus_contract();
@@ -6148,12 +6153,15 @@ impl Runtime {
         self.stop_and_settle(ids, "revoked").await
     }
 
-    /// Stop every running version of one publisher's app, for every person,
-    /// and end the rights each one held.
+    /// Stop every running copy of one installation of a publisher's app, for
+    /// every person, and end the rights each one held. Copies from before it
+    /// stop too, also those opened by CID while the app was not installed. A
+    /// copy of a later installation goes on running.
     pub async fn stop_installed_app(
         &self,
         publisher_did: &str,
         app_name: &str,
+        install_number: u64,
     ) -> anyhow::Result<Vec<String>> {
         let mut ids: Vec<_> = {
             let capsules = self.running_capsules.read().await;
@@ -6166,10 +6174,13 @@ impl Runtime {
                 .filter(|row| row.name == app_name)
                 .filter(|row| row.ended_at.is_none() || !row.authority_settled)
                 .filter(|row| {
-                    stops
-                        .get(&row.id)
-                        .and_then(|stop| stop.members.first())
-                        .is_some_and(|(_, signer)| signer == publisher_did)
+                    stops.get(&row.id).is_some_and(|stop| {
+                        let from = stop.install_number.get();
+                        stop.members
+                            .first()
+                            .is_some_and(|(_, signer)| signer == publisher_did)
+                            && from.is_none_or(|from| *from <= install_number)
+                    })
                 })
                 .map(|row| row.id.clone())
                 .collect()
@@ -6760,8 +6771,12 @@ impl Runtime {
                     let guard = turn.lock().await;
                     // Loading took time. An update or a removal in between
                     // decides, so an old version cannot close the new one.
-                    self.recheck_active_version(handle, &members, data_dir.as_deref(), listed)
+                    let number = self
+                        .recheck_active_app(handle, &members, data_dir.as_deref(), listed)
                         .map_err(StartFailure::Bundle)?;
+                    if let (Some(held), Some(number)) = (held.as_ref(), number) {
+                        let _ = held.stop.install_number.set(number);
+                    }
                     self.replace_other_app_version(handle, principal_id.as_deref(), &members)
                         .await?;
                     Some(guard)
@@ -6803,8 +6818,12 @@ impl Runtime {
                     .and_then(|()| {
                         // A removal stops what it can see. One that ran before
                         // this row was there has already emptied the list.
-                        self.recheck_active_version(handle, &held.stop.members, dir, listed)
+                        let listed = listed.map(|_| held.stop.install_number.get().copied());
+                        self.recheck_active_app(handle, &held.stop.members, dir, listed)
                     });
+                if let Ok(Some(number)) = checked {
+                    let _ = held.stop.install_number.set(number);
+                }
                 if let Err(refusal) = checked {
                     drop(register_hold);
                     let cause = match &refusal {
@@ -6854,21 +6873,26 @@ impl Runtime {
     }
 
     /// The installed list, read again after the load. `listed` is what it said
-    /// at admission: an app that was on it and is gone was removed since.
-    fn recheck_active_version(
+    /// at admission: an app that was on it and is gone, or was installed again,
+    /// was removed since. Returns the installation this copy runs from.
+    fn recheck_active_app(
         &self,
         handle: &CapsuleHandle,
         members: &[(String, String)],
         data_dir: Option<&Path>,
-        listed: Option<bool>,
-    ) -> std::result::Result<(), BundleRefusal> {
+        listed: Option<Option<u64>>,
+    ) -> std::result::Result<Option<u64>, BundleRefusal> {
         let (Some(listed), Some(dir), Some((cid, signer))) = (listed, data_dir, members.first())
         else {
-            return Ok(());
+            return Ok(None);
         };
-        match crate::app_install::active_version(dir, signer, &handle.manifest.name) {
-            Ok(Some(active)) if active == *cid => Ok(()),
-            Ok(None) if !listed => Ok(()),
+        match crate::app_install::active_app(dir, signer, &handle.manifest.name) {
+            Ok(Some((active, number)))
+                if active == *cid && listed.is_none_or(|listed| listed == number) =>
+            {
+                Ok(Some(number))
+            }
+            Ok(None) if listed.is_none() => Ok(None),
             Ok(_) => Err(BundleRefusal::NotActiveVersion),
             Err(error) => {
                 tracing::warn!(%error, "Could not read the installed apps");

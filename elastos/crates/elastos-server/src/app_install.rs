@@ -39,6 +39,7 @@ struct KeptData {
     publisher_did: String,
     app_name: String,
     /// The installation that was removed. Only its own removal may delete.
+    #[serde(default)]
     install_number: u64,
     /// The removal has started and not ended. The next start of Home ends it.
     #[serde(default)]
@@ -205,16 +206,17 @@ pub fn list_installed_apps(data_dir: &Path) -> Result<Vec<InstalledAppRecord>> {
     Ok(read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?.apps)
 }
 
-/// The bundle Home opens for this publisher's app, if it is installed.
-pub(crate) fn active_version(
+/// The bundle Home opens for this publisher's app, and the number of that
+/// installation, if it is installed.
+pub(crate) fn active_app(
     data_dir: &Path,
     publisher_did: &str,
     app_name: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, u64)>> {
     Ok(list_installed_apps(data_dir)?
         .into_iter()
         .find(|app| app.publisher_did == publisher_did && app.app_name == app_name)
-        .map(|app| app.active_cid))
+        .map(|app| (app.active_cid, app.install_number)))
 }
 
 /// The manifest of a staged app, from files that still match its CID.
@@ -487,7 +489,8 @@ pub(crate) enum SavedState {
     Deleted,
     /// There was none.
     None,
-    /// The app is gone, and the next start of Home deletes what is left.
+    /// The app is off the list. Something did not stop or could not be deleted
+    /// yet, and the next start of Home ends it.
     Pending,
 }
 
@@ -553,19 +556,6 @@ impl Removal {
     }
 }
 
-/// The app's copies did not stop, so list it again and the owner can retry. Any
-/// install or removal since then has made this one stale.
-pub(crate) fn undo_removal(dir: &Path, removal: &Removal, app: InstalledAppRecord) -> Result<()> {
-    edit_ledger(dir, |ledger| {
-        if removal.is_current(ledger) {
-            ledger.kept_data.retain(|kept| !removal.left(kept));
-            ledger.number += 1;
-            ledger.apps.push(app);
-        }
-        Ok(())
-    })
-}
-
 /// End a removal: delete the saved data it was approved for, if any. The list
 /// stays locked from the check to the end. A stale removal deletes nothing.
 pub(crate) fn finish_removal(dir: &Path, removal: &Removal) -> Result<SavedState> {
@@ -578,14 +568,19 @@ pub(crate) fn finish_removal(dir: &Path, removal: &Removal) -> Result<SavedState
         let mut state = SavedState::Kept;
         if let Some(person) = kept.delete_for.clone() {
             let (did, name) = (&removal.publisher_did, &removal.app_name);
-            // Another publisher's app may use the folder by now. Then it stays.
-            if let Ok(folder) = saved_state_folder(dir, &person, did, name) {
-                state = match fs::remove_dir_all(folder) {
-                    Ok(()) => SavedState::Deleted,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => SavedState::None,
-                    Err(error) => return Err(error.into()),
-                };
-                kept.deleted_for.push(person);
+            match saved_state_folder(dir, &person, did, name) {
+                Ok(folder) => {
+                    state = match fs::remove_dir_all(folder) {
+                        Ok(()) => SavedState::Deleted,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => SavedState::None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    kept.deleted_for.push(person);
+                }
+                // Another app uses the folder by now, so it stays.
+                Err(error) if error.to_string() == SHARED_DATA => {}
+                // Home cannot tell right now. The removal stays open.
+                Err(error) => return Err(error),
             }
         }
         kept.unfinished = false;

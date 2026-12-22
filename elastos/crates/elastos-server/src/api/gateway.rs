@@ -301,7 +301,7 @@ pub use gateway_home_cli_mint::{run_exported_home_cli_launch_grant, AppChange};
 /// Ask the running Home for a grant that covers this one change.
 #[cfg(unix)]
 pub async fn request_app_change_grant(url: &str, change: &AppChange) -> anyhow::Result<String> {
-    Ok(gateway_home_cli_mint::request_app_change_grant(url, change).await?)
+    gateway_home_cli_mint::request_app_change_grant(url, change).await
 }
 
 #[cfg(unix)]
@@ -1027,6 +1027,14 @@ async fn remove_home_app(
                 SavedState::None => "none",
                 SavedState::Pending => "pending",
             };
+            if saved == "pending" {
+                return Json(serde_json::json!({
+                    "removed": record.active_cid,
+                    "saved_state": saved,
+                    "message": "The app is being removed. Home finishes this when it starts next."
+                }))
+                .into_response();
+            }
             Json(serde_json::json!({"removed": record.active_cid, "saved_state": saved}))
                 .into_response()
         }
