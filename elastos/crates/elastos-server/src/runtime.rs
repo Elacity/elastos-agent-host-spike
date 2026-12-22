@@ -5798,15 +5798,7 @@ impl Runtime {
             ));
         }
         let (manifest, bytes) = root.starts.into_component();
-        // It would be refused at every call. Say so before it is installed.
-        let app = crate::app_data::AppData::new(&root.accepted.signer_did, &manifest.name);
-        if let Some(ask) = manifest
-            .asks
-            .iter()
-            .find(|ask| app.own_address(&ask.resource).is_err())
-        {
-            return Err(BundleRefusal::AsksForAnotherAppsData(ask.resource.clone()));
-        }
+        crate::app_data::check_asks(&root.accepted.signer_did, &manifest)?;
         ComponentProvider::check_v2_startable(bytes)
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;

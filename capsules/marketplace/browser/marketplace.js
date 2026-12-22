@@ -686,12 +686,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     showToast(answer.message, Boolean(answer.failed));
   }
 
-  async function removeInstalled(appId) {
-    const app = state.apps.find((candidate) => candidate.id === appId);
-    if (!app?.removable) return;
+  // The installation the open details show. A refresh behind them can bring a
+  // newer one, and that one is not what the person is asked about.
+  let shownInstallation = null;
+
+  async function removeInstalled() {
+    const removable = shownInstallation;
+    if (!removable) return;
     closeDetail();
     const answer = await attempt(() => removeInstalledApp({
-      fetch: (...args) => fetch(...args), token: homeToken, app: app.removable }));
+      fetch: (...args) => fetch(...args), token: homeToken, app: removable }));
     await Promise.all([loadCatalogData(), loadFoundApps()]);
     render();
     showToast(answer.message, Boolean(answer.failed));
@@ -3013,6 +3017,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (!app) {
       return;
     }
+    shownInstallation = app.removable;
     renderDetail({
       icon: appIconHtml(app, "modal-icon-size"), title: app.name, developer: detailPublisher(app),
       developerTitle: app.developer, version: app.version,
@@ -4322,7 +4327,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "remove-installed") {
           // The first press asks. The second one, on the same button, removes.
           if (target.dataset.sure === "true") {
-            removeInstalled(appId);
+            removeInstalled();
           } else {
             target.dataset.sure = "true";
             target.textContent = "Remove this app?";

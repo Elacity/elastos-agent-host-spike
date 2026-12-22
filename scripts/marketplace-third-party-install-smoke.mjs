@@ -15,7 +15,7 @@ const pages = join(root, "capsules/marketplace/browser");
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
 const publisher = "did:key:z6MkPublisher";
-const home = { trusted: false, asked: false, installed: false, calls: [] };
+const home = { trusted: false, asked: false, installed: false, number: 3, calls: [] };
 
 const offer = () => ({
   bundle_cid: "bafynotes", name: "notes-demo", version: "0.1.0", description: shots ? "Keeps your notes on your own Home." : "Keeps <b>one</b> note.",
@@ -28,12 +28,12 @@ const offer = () => ({
 const installedApp = {
   name: "notes-demo", title: "Notes demo", version: "0.1.0", role: "app", installed: true, launchable: true,
   launch_target: "notes-demo", active_cid: "bafynotes", cid: "bafynotes", publisher_did: publisher, requires: [],
-  source: "installed-app", install_number: 3, publisher_key: "ab12-cd34-ef56-7890", publisher_approved: true,
+  source: "installed-app", publisher_key: "ab12-cd34-ef56-7890", publisher_approved: true,
 };
 
 function answer(path, body) {
   home.calls.push({ path, body });
-  if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [installedApp] : [] }];
+  if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [{ ...installedApp, install_number: home.number }] : [] }];
   if (path === "/api/capsules/interfaces") return [200, { interfaces: [] }];
   if (path === "/api/apps/marketplace/capsules") return [200, { capsules: [offer()] }];
   if (path === "/api/apps/marketplace/capsules/install") {
@@ -86,7 +86,7 @@ const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
 try {
   for (const [name, viewport] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
-    Object.assign(home, { trusted: false, asked: false, installed: false, calls: [] });
+    Object.assign(home, { trusted: false, asked: false, installed: false, number: 3, calls: [] });
     const page = await browser.newPage({ viewport });
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
@@ -147,6 +147,14 @@ try {
     await mine.locator(".store-row-title").click();
     await detail.getByRole("button", { name: "Remove" }).click();
     assert.equal(home.installed, true, `${name}: one press already removed the app`);
+    // Somebody removes it elsewhere and installs it again, and the page reads
+    // the list again while the question is still open.
+    home.number = 5;
+    const read = home.calls.length;
+    await app.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message",
+      { origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" } })));
+    while (!home.calls.slice(read).some((call) => call.path === "/api/capsules/catalog")) await page.waitForTimeout(50);
+    await page.waitForTimeout(300);
     await detail.getByRole("button", { name: "Remove this app?" }).click();
     await app.getByText("The app is removed. Your saved data stays on this computer.").waitFor();
     // The page named the installation it showed.

@@ -60,8 +60,10 @@ test("a refused update says at its card how to get the app back", async () => {
       else await inbox.locator(".entry-row").first().click();
       // Twice: the second answer takes the place of the first.
       for (let press = 0; press < 2; press += 1) {
-        await inbox.locator('[data-action-id="app-update-approve:bafynotes"]').click();
         const note = inbox.locator(".entry-refusal");
+        const earlier = press ? await note.elementHandle() : null;
+        await inbox.locator('[data-action-id="app-update-approve:bafynotes"]').click();
+        await earlier?.waitForElementState("hidden");
         await note.waitFor();
         assert.equal(await note.count(), 1, view);
         assert.equal(await note.innerText(), advice, view);

@@ -54,8 +54,8 @@ pub struct InstalledAppRecord {
     /// Each installation has its own number. An update keeps it.
     #[serde(default)]
     pub install_number: u64,
-    /// The helper services of the version in use and of one that waits for the
-    /// owner's answer. They go when the app goes.
+    /// The helper services this app came with. Every version has the same ones,
+    /// and they go when the app goes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub helpers: BTreeSet<String>,
     pub updated_at: u64,
@@ -276,41 +276,90 @@ pub fn publisher_source(
     }))
 }
 
-/// Whether the list has a place for this app, or already holds it.
-pub(crate) fn room_for(data_dir: &Path, publisher_did: &str, app_name: &str) -> Result<()> {
+/// What the list says about a new app or version, before any of it is stored.
+pub(crate) fn may_install(
+    data_dir: &Path,
+    offer: &crate::marketplace_capsule_discovery::Listing,
+    helper: Option<&elastos_bundle_identity::CheckedBundle>,
+) -> Result<()> {
+    use crate::bundle_admission::{admit_bundle_manifest, bundle_slot};
     let apps = list_installed_apps(data_dir)?;
-    let listed = apps
+    let (did, name) = (&offer.publisher_did, &offer.name);
+    let taken = used_by_another(&apps, &offer.bundle_cid, did);
+    ensure!(taken.is_none(), "installed_from_another_publisher");
+    let mine = || apps.iter().filter(|app| &app.publisher_did == did);
+    if mine().any(|app| &app.app_name == name && app.active_cid == offer.bundle_cid) {
+        return Ok(());
+    }
+    let pin = helper.map(|helper| helper.cid().to_string());
+    fits(data_dir, &apps, (did, name, &offer.version), pin.as_slice())?;
+    // One publisher's helper with a name in use would take the place of the
+    // helper that another app came with.
+    let Some(helper) = helper else { return Ok(()) };
+    let called = admit_bundle_manifest(helper)?.manifest.name;
+    for used in mine().flat_map(|app| &app.helpers) {
+        let slot = bundle_slot(data_dir, &used.parse()?);
+        if Some(used) != pin.as_ref() && slot.try_exists()? {
+            let used = admit_bundle_manifest(&crate::stage_cmd::staged_bundle(&slot)?)?;
+            ensure!(used.manifest.name != called, HELPER_IN_USE);
+        }
+    }
+    Ok(())
+}
+
+/// A new version of a listed app is newer and keeps its helpers. A new app
+/// finds a place and a name of its own.
+fn fits(
+    dir: &Path,
+    apps: &[InstalledAppRecord],
+    (publisher_did, name, version): (&str, &str, &str),
+    pins: &[String],
+) -> Result<()> {
+    let old = apps
         .iter()
-        .any(|app| app.publisher_did == publisher_did && app.app_name == app_name);
+        .find(|old| old.publisher_did == publisher_did && old.app_name == name);
+    if let Some(old) = old {
+        match compare_release_versions(&old.active_version, version)? {
+            Ordering::Less => anyhow::bail!(DOWNGRADE),
+            Ordering::Equal => anyhow::bail!(SAME_VERSION),
+            Ordering::Greater => {}
+        }
+        return keeps_helpers(dir, old, pins, |_| false);
+    }
+    ensure!(apps.len() < MAX_INSTALLED_APPS, "install_store_full");
+    // A person could not tell the two apart.
+    let alike = |old: &InstalledAppRecord| old.app_name.eq_ignore_ascii_case(name);
     ensure!(
-        listed || apps.len() < MAX_INSTALLED_APPS,
-        "install_store_full"
+        !apps.iter().any(|old| old.app_name != name && alike(old)),
+        SAME_NAME
     );
     Ok(())
 }
 
+/// In v3.0 an update brings the same helpers as the version in use, or Home
+/// does not take it. `is_app` tells which pins that are not here are apps.
+pub(crate) fn keeps_helpers(
+    dir: &Path,
+    old: &InstalledAppRecord,
+    pins: &[String],
+    is_app: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let kept = old.helpers.iter().all(|cid| pins.contains(cid));
+    ensure!(kept, HELPERS_CHANGED);
+    for pin in pins.iter().filter(|pin| !old.helpers.contains(*pin)) {
+        let slot = crate::bundle_admission::bundle_slot(dir, &pin.parse()?);
+        let app = is_app(pin) || slot.try_exists()? && !is_service(dir, pin)?;
+        ensure!(app, HELPERS_CHANGED);
+    }
+    Ok(())
+}
+
 /// Whether this stored bundle is a helper service, and not an app.
-pub(crate) fn is_service(dir: &Path, cid: &str) -> Result<bool> {
+fn is_service(dir: &Path, cid: &str) -> Result<bool> {
     use crate::bundle_admission::{admit_staged_provider, bundle_slot};
     let slot = bundle_slot(dir, &cid.parse()?);
     Ok(slot.try_exists()?
         && admit_staged_provider(&crate::stage_cmd::staged_bundle(&slot)?)?.is_some())
-}
-
-/// The helper services one version of an app pins. A pin can also be another
-/// app, and that one is never counted: it may be installed in its own right.
-fn helper_services(dir: &Path, cid: &str) -> Result<BTreeSet<String>> {
-    use crate::bundle_admission::{bundle_slot, pinned_provider_cids};
-    let mut services = BTreeSet::new();
-    let slot = bundle_slot(dir, &cid.parse()?);
-    if slot.try_exists()? {
-        for pin in pinned_provider_cids(&crate::stage_cmd::staged_bundle(&slot)?)? {
-            if is_service(dir, &pin)? {
-                services.insert(pin);
-            }
-        }
-    }
-    Ok(services)
 }
 
 /// The helper services only this app uses. They go when the app is removed.
@@ -417,29 +466,14 @@ pub async fn approve_pending_app_update(
     install(runtime, data_dir, cid, Request::Approve).await
 }
 
-/// On the heap, because a refresh and a page wait for it deep in other work.
-fn install<'a>(
-    runtime: &'a Runtime,
-    data_dir: &'a Path,
-    cid: &'a str,
+async fn install(
+    runtime: &Runtime,
+    data_dir: &Path,
+    cid: &str,
     request: Request,
-) -> futures_util::future::BoxFuture<'a, Result<InstalledAppRecord>> {
-    Box::pin(async move {
-        let admitted = runtime.admit_app_install(data_dir, cid).await?;
-        let app = install_admitted(data_dir, cid, admitted, request).await?;
-        drop_unneeded_helpers(data_dir, &app).await;
-        Ok(app)
-    })
-}
-
-/// The owner keeps the version they have. The helpers that came for the other
-/// one go, so Inbox no longer asks about them.
-pub(crate) async fn decline_app_update(data_dir: &Path, cid: &str) -> Result<()> {
-    let (dir, offer) = (data_dir.to_owned(), cid.to_owned());
-    let declined = move || clear_pending_app_update(&dir, &offer);
-    let app = tokio::task::spawn_blocking(declined).await??;
-    drop_unneeded_helpers(data_dir, &app).await;
-    Ok(())
+) -> Result<InstalledAppRecord> {
+    let admitted = runtime.admit_app_install(data_dir, cid).await?;
+    install_admitted(data_dir, cid, admitted, request).await
 }
 
 /// Take away those of these helper services that no app on the list has. The
@@ -458,52 +492,6 @@ pub(crate) async fn drop_unlisted_helpers(data_dir: &Path, helpers: &[String]) -
         }
     }
     Ok(())
-}
-
-/// The helpers that neither the version in use nor a waiting one needs go: the
-/// owner took another version, or none. One that cannot go now stays with the
-/// app and goes with its next change or its removal.
-async fn drop_unneeded_helpers(data_dir: &Path, app: &InstalledAppRecord) {
-    if app.helpers.is_empty() {
-        return;
-    }
-    let dropped = async {
-        let dir = shared_home_bundle_and_trust_dir(data_dir);
-        let stored = hold_stored_bundles(&dir).await?;
-        let apps = list_installed_apps(&dir)?;
-        let same = |other: &InstalledAppRecord| {
-            other.publisher_did == app.publisher_did && other.app_name == app.app_name
-        };
-        let Some(now) = apps.iter().find(|other| same(other)) else {
-            return Ok(());
-        };
-        let mut left = now.helpers.clone();
-        let waits = now.pending_update.as_ref().map(|update| &update.cid);
-        for version in std::iter::once(&now.active_cid).chain(waits) {
-            let slot = crate::bundle_admission::bundle_slot(&dir, &version.parse()?);
-            let bundle = crate::stage_cmd::staged_bundle(&slot)?;
-            for pin in crate::bundle_admission::pinned_provider_cids(&bundle)? {
-                left.remove(&pin);
-            }
-        }
-        for cid in &left {
-            if !apps.iter().any(|a| !same(a) && a.helpers.contains(cid)) {
-                crate::provider_install::uninstall_held(&stored, &dir, cid).await?;
-            }
-        }
-        if left.is_empty() {
-            return Ok(());
-        }
-        edit_ledger(&dir, |ledger| {
-            if let Some(now) = ledger.apps.iter_mut().find(|other| same(other)) {
-                now.helpers.retain(|cid| !left.contains(cid));
-            }
-            Ok(())
-        })
-    };
-    if let Err(error) = dropped.await {
-        tracing::warn!(%error, app = %app.app_name, "A helper that the app no longer needs stays");
-    }
 }
 
 /// Checking an app takes time. A withdrawal that arrived meanwhile decides, so
@@ -589,7 +577,15 @@ fn commit(
         custody::open_regular_lock_file(&path.with_extension("json.lock"), "installed apps")?;
     let _lock = FileLock::exclusive(lock)?;
     crate::runtime::check_members(members, &crate::bundle_revocation::load_revocations(dir)?)?;
-    app.helpers = helper_services(dir, &app.active_cid)?;
+    let slot = crate::bundle_admission::bundle_slot(dir, &app.active_cid.parse()?);
+    let bundle = crate::stage_cmd::staged_bundle(&slot)?;
+    let pins = crate::bundle_admission::pinned_provider_cids(&bundle)?;
+    // A pin can also be another app, which may be installed in its own right.
+    for pin in &pins {
+        if is_service(dir, pin)? {
+            app.helpers.insert(pin.clone());
+        }
+    }
     let mut ledger = read_ledger(dir)?;
     // Their files are installed, so the stored signature changed since. Only the
     // first publisher's own signature brings that app back.
@@ -602,6 +598,12 @@ fn commit(
         ensure!(ledger.number == number, APPS_CHANGED);
     }
     let next = ledger.number + 1;
+    let fits = fits(
+        dir,
+        &ledger.apps,
+        (&app.publisher_did, &app.app_name, &app.active_version),
+        &pins,
+    );
     let current = ledger
         .apps
         .iter_mut()
@@ -613,11 +615,7 @@ fn commit(
         if request == Request::Refresh && old.declined_cid.as_ref() == Some(&app.active_cid) {
             return Ok(old.clone());
         }
-        match compare_release_versions(&old.active_version, &app.active_version)? {
-            Ordering::Less => anyhow::bail!(DOWNGRADE),
-            Ordering::Equal => anyhow::bail!(SAME_VERSION),
-            Ordering::Greater => {}
-        }
+        fits?;
         if approve {
             ensure!(
                 old.pending_update
@@ -635,14 +633,12 @@ fn commit(
                 asks: app.approved_asks,
             });
             old.declined_cid = None;
-            old.helpers.append(&mut app.helpers);
             old.updated_at = app.updated_at;
             app = old.clone();
         } else {
             app.previous_cid = Some(old.active_cid.clone());
             app.publisher_ticket = old.publisher_ticket.clone();
             app.install_number = old.install_number;
-            app.helpers.append(&mut old.helpers);
             *old = app.clone();
         }
     } else {
@@ -651,13 +647,7 @@ fn commit(
         if request == Request::Refresh {
             return Ok(app);
         }
-        // A person could not tell the two apart.
-        ensure!(
-            !ledger.apps.iter().any(|old| {
-                old.app_name != app.app_name && old.app_name.eq_ignore_ascii_case(&app.app_name)
-            }),
-            SAME_NAME
-        );
+        fits?;
         app.install_number = next;
         ledger.apps.push(app.clone());
     }
@@ -699,7 +689,7 @@ fn edit_ledger<T>(_: &Path, _: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<
     anyhow::bail!("Installed app storage unsupported")
 }
 
-pub(crate) fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<InstalledAppRecord> {
+pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
     edit_ledger(dir, |ledger| {
         let Some(app) = ledger.apps.iter_mut().find(|app| {
             app.pending_update
@@ -711,13 +701,17 @@ pub(crate) fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<Installe
         app.pending_update = None;
         app.declined_cid = Some(cid.to_owned());
         ledger.number += 1;
-        Ok(app.clone())
+        Ok(())
     })
 }
 
 pub(crate) const NOT_INSTALLED: &str = "This app is not installed";
 pub(crate) const DOWNGRADE: &str = "Cannot downgrade an installed app";
 pub(crate) const SAME_VERSION: &str = "This version already has an active bundle";
+pub(crate) const HELPERS_CHANGED: &str =
+    "This update needs another helper program. Remove the app and install it again. Its saved data stays.";
+pub(crate) const HELPER_IN_USE: &str =
+    "Another app of this publisher needs another version of the same helper program. Remove that app first. Its saved data stays.";
 const BUSY: &str = "Home is busy with other files. Try again.";
 pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
 pub(crate) const SAME_NAME: &str =
@@ -741,6 +735,7 @@ pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
             BundleRefusal::AskTooWide(_) => Some(
                 "This app asks for more than one app may have. Home does not allow that.".into(),
             ),
+            BundleRefusal::Store(why) if why.contains("provider_scheme_held") => Some("A helper on this Home already offers the same service as this app's helper. Remove the app it belongs to first.".into()),
             _ => cause.advice(),
         };
     }
@@ -748,7 +743,7 @@ pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
     Some(match text.as_str() {
         DOWNGRADE => "You have a newer version of this app. It stays.".into(),
         SAME_VERSION => "You have this version with other files. It stays. The publisher has to give the new files a higher version number.".into(),
-        SAME_NAME | BUSY => text,
+        SAME_NAME | HELPERS_CHANGED | HELPER_IN_USE | BUSY => text,
         NOT_INSTALLED => "This app is not installed.".into(),
         APPS_CHANGED => "This app was installed again since you asked. Look at it and ask again.".into(),
         _ => return None,

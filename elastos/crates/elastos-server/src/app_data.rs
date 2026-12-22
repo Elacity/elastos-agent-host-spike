@@ -218,6 +218,22 @@ pub(crate) fn in_an_apps_folder(address: &str, path: &std::path::Path) -> bool {
     folds_to_segment(data.trim(), ".appdata") && made_here && !(inside.is_empty() && a_file())
 }
 
+/// An ask for another app's folder would be refused at every call. Say so before
+/// the app is installed.
+pub(crate) fn check_asks(
+    publisher_did: &str,
+    manifest: &elastos_common::CapsuleManifest,
+) -> Result<(), crate::bundle_admission::BundleRefusal> {
+    let app = AppData::new(publisher_did, &manifest.name);
+    let mut asked = manifest.asks.iter().map(|ask| &ask.resource);
+    match asked.find(|resource| app.own_address(resource).is_err()) {
+        Some(other) => {
+            Err(crate::bundle_admission::BundleRefusal::AsksForAnotherAppsData(other.clone()))
+        }
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

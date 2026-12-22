@@ -105,7 +105,7 @@ pub(super) async fn capsules(
         Ok((status, v)) => (status, Json(v)).into_response(),
         Err(e) => {
             let code = e.to_string();
-            let codes = "announcement_manifest_mismatch resident_name_reserved installed_from_another_publisher install_store_full app_cannot_open provider_pin_mismatch invalid_announcement app_requires_bus_v2 publisher_mismatch publisher_not_reached offer_ended";
+            let codes = "announcement_manifest_mismatch resident_name_reserved installed_from_another_publisher install_store_full app_cannot_open provider_pin_mismatch invalid_announcement app_requires_bus_v2 publisher_mismatch publisher_not_reached publisher_busy transfer_failed offer_ended";
             let safe = codes
                 .split_whitespace()
                 .find(|&c| c == code)

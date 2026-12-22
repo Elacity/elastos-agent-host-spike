@@ -52,6 +52,8 @@ const REFUSALS = {
   installed_from_another_publisher: "This app is installed from another publisher. Remove that one first. Its saved data stays.",
   install_store_full: "This Home has no room for another app. Remove one first.",
   publisher_not_reached: "The app was not installed. Its publisher may be offline. Try again later.",
+  publisher_busy: "The publisher's Home is busy. The app was not installed. Try again later.",
+  transfer_failed: "The app did not arrive completely. It was not installed. Try again later.",
   app_requires_bus_v2: "This app was made for an older version of Home. It was not installed.",
   app_cannot_open: "This app cannot open on this Home. It was not installed.",
 };

@@ -224,7 +224,7 @@ struct PendingArchive {
 fn publish(
     data: &Path,
     withdrawal: Option<(&str, &str)>,
-    edit: impl FnOnce(&PublisherKey, &mut AppCatalogPayload) -> Result<Vec<PendingArchive>>,
+    edit: impl FnOnce(&PublisherKey, &mut AppCatalogPayload) -> Result<Option<PendingArchive>>,
 ) -> Result<AppCatalogPayload> {
     static LOCKS: custody::HomeMutexes = std::sync::OnceLock::new();
     let _guard = custody::home_mutex(&LOCKS, data)
@@ -290,7 +290,7 @@ fn publish(
     catalog.published_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let archives = edit(&key, &mut catalog)?;
+    let archive = edit(&key, &mut catalog)?;
     check_counts(&catalog)?;
     let bytes = sign_envelope(key.signing_key(), &serde_json::to_vec(&catalog)?, DOMAIN)
         .context(CatalogLimit::Bytes)?;
@@ -301,7 +301,7 @@ fn publish(
     };
     // Only a validated catalog can stage an archive. Both state files can
     // refer to it as soon as their respective renames succeed.
-    for archive in archives {
+    if let Some(archive) = archive {
         let artifacts = publisher_artifacts_path(data);
         custody::ensure_regular_auth_parent(data, &artifacts)?;
         custody::write_secret_bytes_atomic(&artifacts.join(archive.name), &archive.bytes)?;
@@ -325,108 +325,45 @@ fn archive(bundle: &CheckedBundle) -> Result<Vec<u8>> {
     Ok(tar.into_inner()?.finish()?)
 }
 
-/// Sign one bundle for the catalog, with the archive that holds its files.
-fn catalog_entry(
-    data: &Path,
-    key: &PublisherKey,
-    folder: &Path,
-    kind: BundleKind,
-) -> Result<(CatalogAppEntry, PendingArchive)> {
-    let scratch = tempfile::tempdir_in(data.join("publisher"))?;
-    let signed = sign_bundle(data, folder, Some(&scratch.path().join("signature.json")))?;
-    let bundle = crate::stage_cmd::staged_bundle(folder)?;
-    ensure!(
-        bundle.cid().to_string() == signed.cid,
-        "Bundle changed after signing"
-    );
-    ensure!(signed.signer_did == key.did(), "Publisher key changed");
-    let admitted = admit_bundle_manifest(&bundle)?;
-    let expected = match kind {
-        BundleKind::Program => "Expected an app component",
-        _ => "Expected the helper of an app",
-    };
-    ensure!(admitted.kind == kind, expected);
-    let bytes = archive(&bundle)?;
-    let archive_sha256 = hex::encode(Sha256::digest(&bytes));
-    let archive_path = format!("app-{archive_sha256}.tar.gz");
-    let entry = CatalogAppEntry {
-        name: admitted.manifest.name,
-        version: admitted.manifest.version,
-        bundle_cid: signed.cid,
-        bundle_signature_json: fs::read_to_string(signed.signature_file)?,
-        archive_path: archive_path.clone(),
-        archive_sha256,
-        archive_size: bytes.len() as u64,
-        requires_cids: admitted.pins.into_iter().map(|(_, cid)| cid).collect(),
-    };
-    Ok((
-        entry,
-        PendingArchive {
+pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPayload> {
+    publish(data, None, |key, catalog| {
+        let scratch = tempfile::tempdir_in(data.join("publisher"))?;
+        let signed = sign_bundle(data, folder, Some(&scratch.path().join("signature.json")))?;
+        let bundle = crate::stage_cmd::staged_bundle(folder)?;
+        ensure!(
+            bundle.cid().to_string() == signed.cid,
+            "Bundle changed after signing"
+        );
+        ensure!(signed.signer_did == key.did(), "Publisher key changed");
+        let app = admit_bundle_manifest(&bundle)?;
+        ensure!(app.kind == BundleKind::Program, "Expected an app component");
+        let manifest = app.manifest;
+        if let Some(old) = catalog.entries.iter().find(|e| e.name == manifest.name) {
+            ensure!(
+                old.bundle_cid == signed.cid
+                    || crate::update::compare_release_versions(&old.version, &manifest.version)?
+                        .is_gt(),
+                "Publish a newer app version"
+            );
+        }
+        let bytes = archive(&bundle)?;
+        let archive_sha256 = hex::encode(Sha256::digest(&bytes));
+        let archive_path = format!("app-{archive_sha256}.tar.gz");
+        catalog.entries.retain(|e| e.name != manifest.name);
+        catalog.entries.push(CatalogAppEntry {
+            name: manifest.name,
+            version: manifest.version,
+            bundle_cid: signed.cid,
+            bundle_signature_json: fs::read_to_string(signed.signature_file)?,
+            archive_path: archive_path.clone(),
+            archive_sha256,
+            archive_size: bytes.len() as u64,
+            requires_cids: app.pins.into_iter().map(|(_, cid)| cid).collect(),
+        });
+        Ok(Some(PendingArchive {
             name: archive_path,
             bytes,
-        },
-    ))
-}
-
-/// Put a newer version in the place of the one with the same name.
-fn replace_entry(catalog: &mut AppCatalogPayload, new: CatalogAppEntry) -> Result<()> {
-    if let Some(old) = catalog.entries.iter().find(|e| e.name == new.name) {
-        ensure!(
-            old.bundle_cid == new.bundle_cid
-                || crate::update::compare_release_versions(&old.version, &new.version)?.is_gt(),
-            "Publish a newer app version"
-        );
-    }
-    catalog.entries.retain(|e| e.name != new.name);
-    catalog.entries.push(new);
-    Ok(())
-}
-
-pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPayload> {
-    publish_app_and_helper(data, folder, None)
-}
-
-/// The catalog gets the app and the helper it pins in one step, so a Home that
-/// refreshes finds both or neither.
-pub(crate) fn publish_app_and_helper(
-    data: &Path,
-    folder: &Path,
-    helper: Option<&Path>,
-) -> Result<AppCatalogPayload> {
-    publish(data, None, |key, catalog| {
-        let (app, app_files) = catalog_entry(data, key, folder, BundleKind::Program)?;
-        let mut archives = Vec::new();
-        if let Some(helper) = helper {
-            let (helper, files) = catalog_entry(data, key, helper, BundleKind::Provider)?;
-            ensure!(
-                app.requires_cids.contains(&helper.bundle_cid),
-                "The app does not use this helper"
-            );
-            // The catalog has one place for each name.
-            if let Some(old) = catalog
-                .entries
-                .iter()
-                .find(|e| e.name == helper.name && e.bundle_cid != helper.bundle_cid)
-            {
-                let users = |e: &&CatalogAppEntry| e.requires_cids.contains(&old.bundle_cid);
-                ensure!(
-                    catalog.entries.iter().any(|e| users(&e)),
-                    "This helper has the name of an app you publish"
-                );
-                ensure!(
-                    !catalog
-                        .entries
-                        .iter()
-                        .any(|e| users(&e) && e.name != app.name),
-                    "Another app you publish still uses the earlier version of this helper"
-                );
-            }
-            replace_entry(catalog, helper)?;
-            archives.push(files);
-        }
-        replace_entry(catalog, app)?;
-        archives.push(app_files);
-        Ok(archives)
+        }))
     })
 }
 
@@ -448,7 +385,7 @@ pub fn publish_catalog_revocation(
             .revocations
             .push(sign_revocation(key.signing_key(), &payload)?);
         catalog.entries.retain(|e| e.bundle_cid != cid);
-        Ok(vec![])
+        Ok(None)
     })?;
     // This Home no longer offers it to others either.
     if let Ok(offer) = cid.parse::<elastos_bundle_identity::LabCid>() {
@@ -483,7 +420,7 @@ mod tests {
     fn recovers_withdrawal_between_catalog_writes() -> Result<()> {
         let home = tempfile::tempdir()?;
         let data = home.path();
-        publish(data, None, |_, _| Ok(vec![]))?;
+        publish(data, None, |_, _| Ok(None))?;
         let public = publisher_root_path(data).join(FILE);
         let before = fs::read(&public)?;
         interrupt_after_private_write(data);
@@ -560,7 +497,7 @@ mod tests {
                     .bundle_signature_json
                     .push_str(&" ".repeat(remaining));
             }
-            Ok(vec![])
+            Ok(None)
         })
     }
 
@@ -583,7 +520,7 @@ mod tests {
             extra.name = "extra".into();
             catalog.entries[0].bundle_signature_json = extra.bundle_signature_json.clone();
             catalog.entries.push(extra);
-            Ok(vec![])
+            Ok(None)
         })
         .unwrap_err();
         assert_eq!(err.to_string(), "Catalog exceeds 48 apps");
@@ -612,7 +549,7 @@ mod tests {
                         &cid(i),
                     ));
             }
-            Ok(vec![])
+            Ok(None)
         })
     }
 

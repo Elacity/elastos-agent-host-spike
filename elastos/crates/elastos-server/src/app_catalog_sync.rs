@@ -148,7 +148,7 @@ impl std::error::Error for RefreshError {}
 
 // The publisher writes regular files, including GNU long names. Bound the expanded
 // stream (including extension records) as well as the compressed file.
-fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry, pinned: bool) -> Result<()> {
+fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()> {
     let budget = BUNDLE_WALK_BUDGET;
     let mut hash = Sha256::new();
     let size = std::io::copy(&mut file, &mut hash)?;
@@ -180,11 +180,9 @@ fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry, pinned: bool
     let bundle = stage_cmd::staged_bundle(root)?;
     ensure!(bundle.cid().to_string() == entry.bundle_cid);
     let app = admission::admit_bundle_manifest(&bundle)?;
-    // What an app pins may also be a helper service that needs nothing itself.
-    let helper = pinned && app.kind == admission::BundleKind::Provider && app.pins.is_empty();
-    ensure!(helper || app.kind == admission::BundleKind::Program);
     ensure!(
-        app.manifest.name == entry.name
+        app.kind == admission::BundleKind::Program
+            && app.manifest.name == entry.name
             && app.manifest.version == entry.version
             && app.pins.iter().map(|(_, cid)| cid).eq(&entry.requires_cids)
     );
@@ -277,6 +275,7 @@ pub async fn refresh_publisher_catalog(
     drop(lock);
 
     let revoked = bundle_revocation::load_revocations(&dir).context(RefreshError::Unavailable)?;
+    let mut held_back = Ok(());
     for app in app_install::list_installed_apps(&dir)
         .context(RefreshError::Unavailable)?
         .into_iter()
@@ -291,73 +290,44 @@ pub async fn refresh_publisher_catalog(
                 .pending_update
                 .as_ref()
                 .is_some_and(|p| p.cid == entry.bundle_cid)
-            || revoked.contains_key(&(app.publisher_did, entry.bundle_cid.clone()))
+            || revoked.contains_key(&(app.publisher_did.clone(), entry.bundle_cid.clone()))
         {
             continue;
         }
-        let mut new_pins = Vec::new();
-        let offered = take_offer(
-            runtime,
-            &dir,
-            source,
-            &catalog,
-            &cursor,
-            entry,
-            &mut new_pins,
-        );
-        let offered = offered.await;
-        // Nobody is asked about a helper whose app did not take the offer.
-        if let Err(error) = app_install::drop_unlisted_helpers(&dir, &new_pins).await {
-            tracing::warn!(%error, app = %entry.name, "The helper of a refused update stays");
+        // Nothing of such an update is fetched. The publisher's other apps go on.
+        let is_app = |cid: &str| catalog.entries.iter().any(|e| e.bundle_cid == cid);
+        if let Err(error) = app_install::keeps_helpers(&dir, &app, &entry.requires_cids, is_app) {
+            held_back = Err(error);
+            continue;
         }
-        offered?;
-    }
-    Ok(catalog.sequence)
-}
-
-/// Stage a newer version with what it pins, and offer it to the owner's app.
-/// `new_pins` names the helper services that were not here before. On the heap,
-/// because a refresh runs deep in other work.
-fn take_offer<'a>(
-    runtime: &'a Runtime,
-    dir: &'a Path,
-    source: &'a TrustedSource,
-    catalog: &'a AppCatalogPayload,
-    cursor: &'a Cursor,
-    entry: &'a CatalogAppEntry,
-    new_pins: &'a mut Vec<String>,
-) -> futures_util::future::BoxFuture<'a, Result<()>> {
-    Box::pin(async move {
-        let publisher_did = &catalog.publisher_did;
-        let revoked =
-            bundle_revocation::load_revocations(dir).context(RefreshError::Unavailable)?;
         let mut order = Vec::new();
-        stage_order(dir, catalog, entry, &mut order, 1).context(RefreshError::Stage)?;
+        stage_order(&dir, &catalog, entry, &mut order, 1).context(RefreshError::Stage)?;
         for item in order {
-            let pinned = item.bundle_cid != entry.bundle_cid;
-            if pinned
-                && pin_already_staged(runtime, dir, &item.bundle_cid)
+            if item.bundle_cid != entry.bundle_cid
+                && pin_already_staged(runtime, &dir, &item.bundle_cid)
                     .await
                     .context(RefreshError::Stage)?
             {
                 continue;
             }
             admission::check_bundle_not_revoked(&revoked, &item.bundle_cid, publisher_did)?;
-            let size = carrier::FileSize::Exact(item.archive_size);
-            let file = fetch(dir, source, &item.archive_path, size).await?;
-            let staged = stage(runtime, dir, publisher_did, item, pinned, file)
+            let file = fetch(
+                &dir,
+                source,
+                &item.archive_path,
+                carrier::FileSize::Exact(item.archive_size),
+            )
+            .await?;
+            stage(runtime, &dir, publisher_did, item, file)
                 .await
                 .context(RefreshError::Stage)?;
-            // What an app pins can also be an app, and that one stays.
-            if pinned && staged.files_written && app_install::is_service(dir, &staged.cid)? {
-                new_pins.push(staged.cid);
-            }
         }
         // A newer refresh may have completed while this one downloaded.
-        let (_lock, _) = lock_cursor(dir, cursor.clone()).await?;
-        app_install::offer_staged_update(runtime, dir, &entry.bundle_cid).await?;
-        Ok(())
-    })
+        let (_lock, _) = lock_cursor(&dir, cursor.clone()).await?;
+        app_install::offer_staged_update(runtime, &dir, &entry.bundle_cid).await?;
+    }
+    held_back?;
+    Ok(catalog.sequence)
 }
 
 fn stage_order<'a>(
@@ -390,9 +360,8 @@ async fn stage(
     dir: &Path,
     publisher: &str,
     entry: &CatalogAppEntry,
-    pinned: bool,
     file: fs::File,
-) -> Result<stage_cmd::Staged> {
+) -> Result<()> {
     let scratch = tempfile::tempdir_in(dir)?;
     let root = scratch.path().join("bundle");
     let signature = scratch.path().join("signature.json");
@@ -403,8 +372,8 @@ async fn stage(
     ensure!(accepted.signer_did == publisher);
     let folder = root.clone();
     let expected = entry.clone();
-    tokio::task::spawn_blocking(move || unpack(file, &folder, &expected, pinned)).await??;
+    tokio::task::spawn_blocking(move || unpack(file, &folder, &expected)).await??;
     let staged = stage_cmd::stage_bundle(runtime, dir, &root, &signature).await?;
     ensure!(staged.cid == entry.bundle_cid && staged.signer_did == publisher);
-    Ok(staged)
+    Ok(())
 }

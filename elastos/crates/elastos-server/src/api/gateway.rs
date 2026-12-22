@@ -922,6 +922,9 @@ async fn refresh_home_catalog(
                         RefreshError::Unavailable.to_string(),
                     )
                 }
+                None if error.to_string() == crate::app_install::HELPERS_CHANGED => {
+                    (StatusCode::CONFLICT, error.to_string())
+                }
                 None => {
                     tracing::warn!("catalog refresh refused: {error:#}");
                     (StatusCode::FORBIDDEN, "catalog_refresh_refused".into())
@@ -984,6 +987,14 @@ async fn install_home_app(
             Json(serde_json::json!({
                 "code": "app_name_taken",
                 "error": app_install::SAME_NAME
+            })),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == app_install::HELPERS_CHANGED => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_helpers_changed",
+                "error": app_install::HELPERS_CHANGED
             })),
         )
             .into_response(),
@@ -2803,15 +2814,52 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     assert_eq!(over["code"], "install_store_full");
     assert!(!b.join("capsules/by-cid").exists());
     fs::remove_file(&ledger)?;
-    // Refused only when its files are here: the list has this name already, with
-    // other letters. The helper that came with it asks for nothing.
-    crate::app_install::list_app_for_test(b, listed("NOTES".into())?)?;
-    let same = call(&buyer, "/install", published.clone(), 400).await?;
-    assert_eq!(same["message"], crate::app_install::SAME_NAME);
-    assert!(b.join("capsules/by-cid").join(&cid).is_dir());
-    assert!(!b.join("capsules/by-cid").join(&pin).exists());
-    assert!(crate::provider_install::pending(b)?.is_empty());
+    // What the list refuses is refused before anything is stored.
+    for (name, version, told) in [
+        ("NOTES", "0.0.1", crate::app_install::SAME_NAME),
+        ("notes", "0.0.0", crate::app_install::HELPERS_CHANGED),
+    ] {
+        let mut old = listed(name.into())?;
+        (old.active_cid, old.active_version) = (pin.clone(), version.into());
+        crate::app_install::list_app_for_test(b, old)?;
+        let refused = call(&buyer, "/install", published.clone(), 400).await?;
+        assert_eq!(refused["message"], told);
+        assert!(!b.join("capsules/by-cid").exists());
+        assert!(crate::provider_install::waiting(b)?.is_empty());
+        fs::remove_file(&ledger)?;
+    }
+    // Another app of this publisher came with another helper of the same name.
+    let slots = b.join("capsules/by-cid");
+    let earlier = a.join("earlier");
+    fs::create_dir_all(&earlier)?;
+    fs::write(earlier.join("tool"), b"earlier")?;
+    fs::copy(provider.join("capsule.json"), earlier.join("capsule.json"))?;
+    let used = crate::stage_cmd::bundle_cid(&earlier)?;
+    fs::create_dir_all(&slots)?;
+    fs::rename(&earlier, slots.join(&used))?;
+    let mut twin = listed("twin".into())?;
+    (twin.active_cid, twin.helpers) = (used.clone(), [used.clone()].into());
+    crate::app_install::list_app_for_test(b, twin)?;
+    let refused = call(&buyer, "/install", published.clone(), 400).await?;
+    assert_eq!(refused["message"], crate::app_install::HELPER_IN_USE);
+    assert_eq!(fs::read_dir(&slots)?.count(), 1);
     fs::remove_file(&ledger)?;
+    // Storing can fail after the helper's turn. The helper's files were here
+    // already, and still nobody is asked about it.
+    for (id, from) in [(&cid, None), (&pin, Some(&provider))] {
+        fs::create_dir_all(slots.join(id))?;
+        match from {
+            Some(from) => {
+                for file in ["tool", "capsule.json"] {
+                    fs::copy(from.join(file), slots.join(id).join(file))?;
+                }
+            }
+            None => fs::write(slots.join(id).join("other"), b"other files")?,
+        }
+    }
+    call(&buyer, "/install", published.clone(), 400).await?;
+    assert!(crate::provider_install::waiting(b)?.is_empty());
+    fs::remove_dir_all(slots.join(&cid))?;
     let row = call(&buyer, "/install", published, 200).await?;
     assert_eq!(row["active_cid"], cid);
     assert_eq!(row["helper_waiting"], true);

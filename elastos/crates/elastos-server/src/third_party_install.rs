@@ -41,17 +41,22 @@ pub async fn install_discovered_capsule(
         });
     }
     let peer = carrier::did_to_public_key(&p.holder_did).context("invalid_holder")?;
-    let away = "publisher_not_reached";
     let client = carrier::CarrierClient::connect_known_endpoint(endpoint, peer.into(), 10)
         .await
-        .context(away)?;
+        .context("publisher_not_reached")?;
     let mut fetched = Vec::with_capacity(2);
     let mismatch = "announcement_manifest_mismatch";
     for cid in std::iter::once(&p.bundle_cid).chain(p.provider.iter().map(|s| &s.bundle_cid)) {
         let temp = client.fetch_published_bundle_to_tempdir(cid).await;
         let temp = temp.map_err(|error| {
-            let other = error.to_string() == carrier::FETCHED_OTHER_FILES;
-            error.context(if other { mismatch } else { away })
+            // The publisher's Home answered, so it is never "not reached".
+            let code = match error.to_string().as_str() {
+                carrier::FETCHED_OTHER_FILES => mismatch,
+                "not_published" => "offer_ended",
+                "publisher_busy" => "publisher_busy",
+                _ => "transfer_failed",
+            };
+            error.context(code)
         })?;
         let folder = temp.path().join("bundle");
         let signature = temp.path().join(format!("{cid}.sig.json"));
@@ -77,13 +82,15 @@ pub async fn install_discovered_capsule(
         p.detached_signature.clone(),
     )?;
     ensure!(json!(actual) == json!(p), mismatch);
-    // Refuse before anything is staged: files that are installed from another
-    // publisher, a full list, and an app that cannot open.
-    let cid = &p.bundle_cid;
-    let taken = app_install::installed_from_another(home, cid, &p.publisher_did)?;
-    ensure!(taken.is_none(), "installed_from_another_publisher");
-    app_install::room_for(home, &p.publisher_did, &p.name)?;
+    // Everything that can refuse the app is asked before any of it is stored.
+    app_install::may_install(home, p, fetched.get(1).map(|t| &t.0))?;
+    let withdrawn = crate::bundle_revocation::load_revocations(home)?;
+    for (bundle, ..) in &fetched {
+        let cid = bundle.cid().to_string();
+        crate::bundle_admission::check_bundle_not_revoked(&withdrawn, &cid, &p.publisher_did)?;
+    }
     let manifest = crate::bundle_admission::admit_bundle_manifest(&fetched[0].0)?.manifest;
+    crate::app_data::check_asks(&p.publisher_did, &manifest)?;
     let component = fetched[0].0.entry(&manifest.entrypoint);
     let component = component.context("app_cannot_open")?.to_vec();
     ComponentProvider::check_v2_startable(component)
@@ -93,21 +100,22 @@ pub async fn install_discovered_capsule(
             anyhow::anyhow!("app_cannot_open")
         })?;
     // The helper goes first, because the app is refused without it.
-    let mut new_helpers = Vec::new();
+    let asked = crate::provider_install::waiting(home)?;
     let installed = async {
         for (_, folder, sig, _temp) in fetched.into_iter().rev() {
-            let staged = stage_cmd::stage_bundle(runtime, home, &folder, &sig).await?;
-            if staged.files_written && staged.cid != p.bundle_cid {
-                new_helpers.push(staged.cid);
-            }
+            stage_cmd::stage_bundle(runtime, home, &folder, &sig).await?;
         }
         // The one list of installed apps. Home launches, updates and removes from it.
         app_install::install_or_update_staged_app(runtime, home, &p.bundle_cid).await
     }
     .await;
-    // Nobody is asked about a helper whose app was not installed.
-    if let Err(error) = app_install::drop_unlisted_helpers(home, &new_helpers).await {
-        tracing::warn!(%error, app = %p.name, "The helper of a refused app stays");
+    if installed.is_err() {
+        // Storing can still fail. Nobody is asked about a helper without its app.
+        let mut new = crate::provider_install::waiting(home).unwrap_or_default();
+        new.retain(|cid| !asked.contains(cid) && p.provider.iter().any(|h| h.bundle_cid == *cid));
+        if let Err(error) = app_install::drop_unlisted_helpers(home, &new).await {
+            tracing::warn!(%error, app = %p.name, "The helper of a refused app stays");
+        }
     }
     let app = installed?;
     if let Some(ticket) = ticket {
