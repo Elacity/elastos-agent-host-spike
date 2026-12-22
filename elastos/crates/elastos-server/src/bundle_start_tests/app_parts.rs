@@ -175,8 +175,13 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
     let mut changed = helper.clone();
     *changed.last_mut().unwrap() ^= 1;
     let theirs = recorded(helper.clone(), "helper", &[], &stranger);
+    // The publisher's own record, with one digit of its signature changed.
+    let mut damaged = recorded(helper.clone(), "helper", &[], &publisher);
+    let digit = damaged.len() - 3;
+    damaged[digit] = if damaged[digit] == b'0' { b'1' } else { b'0' };
     let component = caller(&helper, &publisher);
     let pins_theirs = caller(&theirs, &publisher);
+    let pins_damaged = caller(&damaged, &publisher);
     let good = app(&home, "good", &component, &[("helper.wasm", &helper)]);
     let good_cid = bundle_cid(&good).unwrap();
     type Row<'a> = (
@@ -187,7 +192,7 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
         PartRefusal,
         &'a str,
     );
-    let rows: [Row<'_>; 6] = [
+    let rows: [Row<'_>; 7] = [
         (
             "changed",
             &component,
@@ -227,6 +232,14 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
             "helper",
             PartRefusal::OtherSigner,
             "bundle_part_other_signer: the app's part \"helper\" was signed by someone else",
+        ),
+        (
+            "damaged",
+            &pins_damaged,
+            vec![("helper.wasm", &damaged)],
+            "helper",
+            PartRefusal::BadRecord,
+            "bundle_part_bad_record: the app's part \"helper\" has a signature of its own that is damaged or does not fit it",
         ),
         (
             "not-a-part",

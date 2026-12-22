@@ -2391,16 +2391,22 @@ impl ComponentProvider {
         let stopped = control.stop_requested.load(Ordering::Acquire);
         match guest {
             Err(V2BusError::Denied(_)) if stopped => Ok(V2End::Stopped),
-            Err(V2BusError::Denied(message)) => {
+            Err(err) => {
+                let (kind, message) = match err {
+                    V2BusError::Denied(message) => ("denied", message),
+                    V2BusError::NotFound(message) => ("not found", message),
+                    V2BusError::Invalid(message) => ("invalid", message),
+                    V2BusError::Unavailable(message) => ("unavailable", message),
+                    V2BusError::Timeout(message) => ("timed out", message),
+                    V2BusError::Conflict(message) => ("conflict", message),
+                    V2BusError::Internal(message) => ("internal error", message),
+                };
                 // A person reads this one: the app's own words, on one line.
                 let words = message.replace(char::is_control, " ");
                 Err(ElastosError::Compute(format!(
-                    "the app ended: denied: {words}"
+                    "the app ended: {kind}: {words}"
                 )))
             }
-            Err(err) => Err(ElastosError::Compute(format!(
-                "V2 lifecycle denied: {err:?}"
-            ))),
             Ok(()) if stopped => Ok(V2End::Stopped),
             Ok(()) => Ok(V2End::Returned),
         }
@@ -9691,7 +9697,7 @@ mod tests {
                     assert_eq!(calls.load(Ordering::Relaxed), 1);
                 } else {
                     assert!(
-                        ending.ends_with(r#"Invalid("invoke body is over the cap")"#),
+                        ending.ends_with("the app ended: invalid: invoke body is over the cap"),
                         "{ending}"
                     );
                     assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -10258,7 +10264,7 @@ mod tests {
         });
         assert_invoke_refused_before_the_body_drains(
             bytes,
-            "Invalid(\"invoke body is over the cap\")",
+            "the app ended: invalid: invoke body is over the cap",
         )
         .await;
     }
@@ -10279,7 +10285,7 @@ mod tests {
         });
         assert_invoke_refused_before_the_body_drains(
             bytes,
-            "Invalid(\"provider invoke is over the bridge frame\")",
+            "the app ended: invalid: provider invoke is over the bridge frame",
         )
         .await;
     }
@@ -10300,7 +10306,7 @@ mod tests {
         });
         assert_invoke_refused_before_the_body_drains(
             bytes,
-            "Invalid(\"provider invoke is over the bridge frame\")",
+            "the app ended: invalid: provider invoke is over the bridge frame",
         )
         .await;
     }
@@ -10324,7 +10330,7 @@ mod tests {
         provider.start(&handle).await.unwrap();
         let ending = invoke_ending(&provider, &handle).await;
         assert!(
-            ending.contains("Invalid(\"invoke body is over the cap\")"),
+            ending.contains("the app ended: invalid: invoke body is over the cap"),
             "{ending}"
         );
         let bridge = calls.lock().expect("calls").clone();
