@@ -488,35 +488,46 @@ mod tests {
     use super::{cancellation, guest_end};
     use elastos_common::worker_load::Outcome;
 
-    /// The list Home checks is what the two linkers hold, no more.
+    /// The list Home checks is what the two linkers hold, no more. A linker
+    /// refuses a second definition, so one real function tells for each.
     #[test]
     fn the_listed_interfaces_are_the_linked_ones() {
         use super::super::{v2::ProductCapsuleV2, ProductCapsuleV1};
         use super::{HasSelf, Linker};
-        let links = |v2: bool, name: &str| {
-            let engine = super::resolve_engine(v2).unwrap();
-            let mut linker = Linker::new(&engine);
+        let linked = |v2: bool, name: &str, function: &str| {
+            let mut linker = Linker::new(&super::resolve_engine(v2).unwrap());
             if v2 {
                 ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).unwrap();
             } else {
                 ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).unwrap();
             }
-            let text = format!(r#"(component (import "{name}" (instance)))"#);
-            let app = super::Component::new(&engine, wat::parse_str(text).unwrap()).unwrap();
-            linker.instantiate_pre(&app).is_ok()
+            let mut interface = linker.instance(name).unwrap();
+            interface.func_new(function, |_, _, _, _| Ok(())).is_err()
         };
-        for name in super::LINKED_INTERFACES {
-            assert!(
-                links(name.ends_with("@2.0.0"), name),
-                "{name} is not linked"
-            );
-        }
-        for name in [
-            "elastos:messaging/inbox@0.1.0",
-            "elastos:core/runtime@0.1.0",
+        let mut probed = vec![];
+        for (interface, function, v1, v2) in [
+            ("runtime", "info", true, true),
+            ("identity", "context", true, true),
+            ("capabilities", "request", true, true),
+            ("providers", "invoke", true, true),
+            ("clock", "now-ms", false, true),
+            ("random", "fill", false, true),
+            ("ui", "present", false, true),
         ] {
-            assert!(!links(true, name), "list {name} in LINKED_INTERFACES");
+            for (is_v2, version, expected) in [(false, "1.0.0", v1), (true, "2.0.0", v2)] {
+                let name = format!("elastos:bus/{interface}@{version}");
+                assert_eq!(linked(is_v2, &name, function), expected, "{name}");
+                probed.extend(expected.then_some(name));
+            }
         }
+        // An interface of types only has nothing to link.
+        let mut listed = super::LINKED_INTERFACES.to_vec();
+        listed.retain(|name| !name.contains("/types@"));
+        listed.sort_unstable();
+        probed.sort_unstable();
+        assert_eq!(probed, listed);
+        let inbox = "elastos:messaging/inbox@0.1.0";
+        assert!(!linked(true, inbox, "send"), "list {inbox} as linked");
     }
 
     #[test]
