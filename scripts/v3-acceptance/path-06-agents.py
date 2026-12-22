@@ -163,7 +163,7 @@ def install(home):
 
 # -- what Home says ---------------------------------------------------------------------------------
 def who(said):
-    found = re.search(r"principal=(\S+) identity=(\S+) device=(\S+)", said)
+    found = re.search(r'principal=([^\s"]+) identity=([^\s"]+) device=([^\s"]+)', said)
     assert found, f"the program did not say who it is: {one_line(said)}"
     return dict(zip(("principal", "identity", "device"), found.groups()))
 
@@ -200,8 +200,10 @@ def approve_until(home, sign, what, seconds=300):
 
 
 def start_agent(home, agent):
-    proof = home.step_up("agent.start", {"agent_id": agent}, app_token=home.system_token)
-    return home.app(f"{AGENTS}/launch", {"agent_id": agent, "step_up_token": proof})
+    """As a person does: System opened from Home, Start, the passkey."""
+    system = home.open_app("system")
+    proof = home.step_up("agent.start", {"agent_id": agent}, app_token=system)
+    return home.app(f"{AGENTS}/launch", {"agent_id": agent, "step_up_token": proof}, token=system)
 
 
 def person_half(home, done, computer, person, look):
@@ -267,7 +269,7 @@ def agent_half(home, computer, person, look):
     answer = home.app(f"{AGENTS}/retire", {"agent_id": agent})
     assert answer.status == 200, f"the owner cannot retire the agent: {answer}"
     begun = home.send("/api/auth/passkey-step-up/begin", {
-        "schema": "elastos.auth.passkey-step-up.begin.request/v1", "app_token": home.system_token,
+        "schema": "elastos.auth.passkey-step-up.begin.request/v1", "app_token": home.open_app("system"),
         "operation": "agent.start", "request": {"agent_id": agent}})
     answer = begun if begun.status != 200 else start_agent(home, agent)
     assert answer.status != 200, "a retired agent starts"
