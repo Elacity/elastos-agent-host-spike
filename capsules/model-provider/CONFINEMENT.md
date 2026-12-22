@@ -64,9 +64,9 @@ sorted allow lines match this oracle.
 That test also requires the launched file's sorted non-comment lines to
 equal this oracle, and a removed `(deny network*)` fails at the post-start
 non-comment compare.
-This journey launches the stand-in text: `Launch::Profile` applies the
-generated text, hosted init creates `runs/`, and the local offer answers
-`internal_error`.
+`generated_profile_permits_hosted_and_local_descriptor_init` launches the
+stand-in text: `Launch::Profile` applies the generated text, hosted init
+creates `runs/`, and the local offer's init answers `ok`.
 `generated_profile_denies_the_hosted_connect` launches the stand-in text, the
 stand-in counts zero connections, and this is not the Runtime's refusal.
 `standin_launch_uses_the_generated_profile` drops the storage write from the
@@ -113,9 +113,11 @@ the shared lab launcher at
 `lab/agent-conformance/standin-runtime/provider_launcher.rs`, which calls the
 planted launch body in `../wallet-provider/tests/confine.rs`. Each leg reads
 its declared rights and compares the launched generated profile with its own
-committed `confine.sb`. The model leg compares 17 named permitted and denied
+committed `confine.sb`. The model leg compares 18 named permitted and denied
 cases, including startup refusal for an unbound executable, with a second run
-under the committed oracle. `standin_journeys_keep_the_shared_launcher_path`
+under the committed oracle. The provider accepts a local offer without opening
+its files; a run of it fails when Home gives no engine, and the provider does
+not start the engine file. `standin_journeys_keep_the_shared_launcher_path`
 checks that the B3 and C0 legs still use the shared launcher. Its one-line
 bypass plant is recorded with the close-out evidence.
 
@@ -625,7 +627,7 @@ does not grant".
   - a later normal `init` on `STORAGE_ROOT` passes `assert_serving` and
     creates `runs/`;
   - `shutdown` exits cleanly.
-  The evidence is the lab launcher's. It is a focused lab check. The shared 17-case B3 comparison is in
+  The evidence is the lab launcher's. It is a focused lab check. The shared 18-case B3 comparison is in
   `../wallet-provider/tests/confine.rs`; installed Runtime acceptance is B3-R.
 - `redirect_journal_materializes_outside_when_unconfined`: the control. The
   same fixture and the same request, without the profile, answer `status: ok`

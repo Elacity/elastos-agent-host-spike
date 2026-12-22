@@ -354,7 +354,7 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_RUNTIME,
-            "home_launch",
+            "launch_home_app",
             "require_home_page_or_cli_launch_context",
             1,
             "home-own:Home page or home-cli grant; conditional model+peer via Inbox services sync",
@@ -578,7 +578,7 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_RUNTIME,
-            "home_launch",
+            "launch_home_app",
             "require_carried_home_launch_token",
             1,
             "app-grant:list not resolved: counted; target grant verified; conditional model+peer via Inbox services sync",

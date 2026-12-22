@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The fast source checks: CI source-gate and the local pre-push gate both run
-# this file, so a failure shows locally before it shows in CI.
+# The fast source checks: CI (source-gate, release-proofs, production-callers) and
+# the local pre-push gate both run this file, so a failure shows locally before it
+# shows in CI.
 #   test-source-gate.sh           runs every section
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,
@@ -69,6 +70,7 @@ product_ui() {
   node scripts/home-shell-regression-smoke.mjs
   node scripts/home-shell-bridge-smoke.mjs
   node scripts/home-shell-recovery-smoke.mjs
+  node scripts/home-shell-auth-gate-smoke.mjs
   node scripts/home-agent-shell-smoke.mjs
   node scripts/people-discovery-smoke.mjs
   node scripts/run-node-tests.mjs scripts/walletconnect-capsule.test.mjs

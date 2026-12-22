@@ -27,9 +27,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request stops the older run. Every other run has a
+# group of its own and finishes, so each commit of the branch above gets its result.
 concurrency:
-  group: v3-installed-paths-${{ github.event_name == 'pull_request' && github.ref || github.event_name }}
-  cancel-in-progress: true
+  group: v3-installed-paths-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Path 14 needs the pinned AI engine. ci.yml builds it with this same workflow.

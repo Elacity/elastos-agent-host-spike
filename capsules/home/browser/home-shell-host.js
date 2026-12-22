@@ -716,6 +716,10 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     method: "POST",
     ...(renewHomeToken ? { headers: { "x-elastos-browser-renew-token": renewHomeToken } } : {}),
     body: JSON.stringify(body),
+  }).catch(error => {
+    // A lost response or incomplete JSON can follow a successful launch.
+    if (!error.status) error.launchUnconfirmed = true;
+    throw error;
   });
   const capsuleId = typeof launched?.capsule_id === "string" ? launched.capsule_id : "";
   if (launched?.attach_kind === "iframe") {
@@ -1125,6 +1129,7 @@ function replyToShellRequest(event, requestId, result, error = null) {
     result,
     error: error ? (error.message || String(error)) : undefined,
     status: Number(error?.status || 0),
+    ...(error?.launchUnconfirmed === true ? { launchUnconfirmed: true } : {}),
   }, OPAQUE_FRAME_TARGET);
 }
 

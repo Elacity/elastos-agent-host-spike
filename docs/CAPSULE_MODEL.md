@@ -14,11 +14,11 @@ Documents, a Bus v2 Component (`capsules/documents/capsule.json:9-10`).
 Runtime checks the launch token against the executable actor. Home can obtain
 each app's capability. The target gives each app a revocable capability and
 limits Home to delegation. See `elastos/crates/elastos-server/src/api/`,
-`gateway_home_runtime.rs:249-270,420` and `browser_capsules.rs:47-53,113`.
+`gateway_home_runtime.rs:346-367,517` and `browser_capsules.rs:47-53,113`.
 
 Runtime runs Components in-process with Wasmtime memory and fuel limits.
 The separate key-free worker can run Bus v1 and v2 guests. Home still uses
-Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1635,1844,3201`
+Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1650,1863,3247`
 and `elastos/crates/elastos-component-worker/src/resident.rs:57-66`.
 The [wiring table](V3_WIRING_STATUS.md) distinguishes the worker executable
 from the code that Home calls.
@@ -145,7 +145,7 @@ The common manifest parser checks modular interface pins, and admission checks
 the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1312`
 and `elastos/crates/elastos-server/src/component.rs:190`). Loading such a
 Component is still refused
-(`elastos/crates/elastos-compute/src/providers/component.rs:2117`).
+(`elastos/crates/elastos-compute/src/providers/component.rs:2136`).
 
 Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
 `elastos/crates/elastos-common/src/manifest.rs:555`). Until that UTC day, Runtime
