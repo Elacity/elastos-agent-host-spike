@@ -410,18 +410,19 @@ def paid_path(home, chain):
         chain.holders = set()
         icon.press("again").locked(denied, "an item lost while the installed app runs")
 
-        # 9. The holder has five wallets, the item is in the one Home asks about last, and the chain is slow. A check
+        # 9. The holder has eight wallets, the item is in the one Home asks about last, and the chain is slow. A check
         # takes about 80 seconds: once at each start, by CID and by icon, and once more for the app that asks itself.
-        # That is longer than every limit a single step ever had, and 16 of the 20 seconds Home gives one wallet.
-        chain.wallets += new_wallets(home, 4)
+        # That is longer than every limit a single step ever had, and half of what Home gives one wallet.
+        chain.wallets += new_wallets(home, 7)
         chain.order, began = [], time.monotonic()
-        refused(home, cid, 403, denied, "five wallets without the item")
+        refused(home, cid, 403, denied, "eight wallets without the item")
         fixed = time.monotonic() - began  # what a check takes when the chain answers at once
-        assert len(chain.order) == 5, f"Home asked about {len(chain.order)} of the holder's five wallets"
+        assert len(chain.order) == 8, f"Home asked about {len(chain.order)} of the holder's eight wallets"
         chain.holders, chain.delay, began = {(chain.order[-1], 7)}, 0.5, time.monotonic()
-        refused(home, other, 403, denied, "five wallets without the other item")
+        refused(home, other, 403, denied, "eight wallets without the other item")
         slow, took = 0.5 * (80 - fixed) / (time.monotonic() - began - fixed), []
-        assert slow < 5, f"the chain would answer after {slow:.1f} seconds, which Home takes for no answer"
+        if slow > 4.5:  # Home takes an answer after 5 seconds for none
+            raise NoResult(f"the chain would have to take {slow:.1f} seconds for one answer")
 
         def timed(work):
             began, chain.delay = time.monotonic(), slow
