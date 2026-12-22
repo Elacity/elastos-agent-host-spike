@@ -892,6 +892,32 @@ fn a_missing_agent_file_is_not_no_agents_for_a_root_key() {
     assert_eq!(refused.to_string(), agents_use_a_key_not_in_a_kit(1));
 }
 
+/// A first Recovery Kit does not ask for the list of agents, because a person
+/// without storage protection has none: an agent is refused without it
+/// (`OWNER_UNPROTECTED`), and the sign-in file only ever replaces it.
+#[test]
+fn storage_protection_is_replaced_and_never_taken_away() {
+    let auth = include_str!("../auth.rs");
+    let end = auth
+        .find("fn clear_test_principal_root_protections")
+        .expect("the tests' own way to take it away");
+    let product = &auth[..end];
+    let list = "state.principal_root_protections";
+    let count = |change: &str| product.matches(&format!("{list}{change}")).count();
+    assert_eq!(count(".retain("), 2, "each makes room for the new one");
+    assert_eq!(count(".push("), 2);
+    for taken in [
+        ".clear(",
+        ".remove(",
+        ".drain(",
+        ".pop(",
+        ".truncate(",
+        " = ",
+    ] {
+        assert_eq!(count(taken), 0, "{taken}");
+    }
+}
+
 #[test]
 fn wire_u14_refuses_unsigned_advances_and_altered_pending_writes() {
     let home = Home::new();

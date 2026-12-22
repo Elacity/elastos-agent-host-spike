@@ -460,7 +460,7 @@ def agent_half(home, computer, person, none_yet, look):
     ended = json.loads(kept.read_text())
     look("the plan that the agent signed runs once the owner approves it", ended["status"], "completed")
     answer = written()
-    look("the agent's file is there, with what the plan said", answer.status == 200 and answer.json["content"], said)
+    look("the agent's file is there, with what the plan said", answer.status == 200 and answer.json["content"] == said, True)
 
     # Someone puts an older list of agents back, or takes it away: Home refuses until the right one returns.
     newest = records.read_bytes()
@@ -480,7 +480,8 @@ def agent_half(home, computer, person, none_yet, look):
     answer = home.app(f"{AGENTS}/retire", {"agent_id": agent})
     assert answer.status == 200, f"the owner cannot retire the agent: {answer}"
     answer = start_agent(home, agent)
-    assert answer.status == 409 and answer.text == "agent is already retired", f"a retired agent's start: {answer}"
+    assert answer.status == 409 and answer.text == "the caller owns no agent with that id", \
+        f"a retired agent's start: {answer}"
 
 
 with Case("ID-1") as case:
@@ -488,8 +489,9 @@ with Case("ID-1") as case:
         wrong, later, home = [], [], case.home()
 
         def look(what, seen, want):
-            """Note every link before judging, so that one run shows all that is missing."""
-            if NOT_OFFERED in str(seen):
+            """Note every link before judging, so that one run shows all that is missing. Only an identity that the
+            interface cannot give yet is put off; everything else is compared now."""
+            if all(field == NOT_OFFERED for field in (seen if isinstance(seen, tuple) else (seen,))):
                 print(f"LOOK LATER {what}: the app interface has no field for it", file=sys.stderr, flush=True)
                 later.append(what)
                 return
@@ -502,10 +504,9 @@ with Case("ID-1") as case:
         computer, person, none_yet = person_half(case, home, done, build(home, "person-probe", False), look)
         assert not wrong, f"a person's identity: {'; '.join(what for what, _ in wrong)}"
         agent_half(home, computer, person, none_yet, look)
-        swapped = [what for what, seen in wrong if re.fullmatch(DID, str(seen))]
-        assert not swapped, f"Home gives another identity in its place: {'; '.join(swapped)}"
-        if wrong or later:
-            raise NotConnected("; ".join([*(what for what, _ in wrong), *later]) + ": not yet")
+        assert not wrong, f"an agent's identity: {'; '.join(what for what, _ in wrong)}"
+        if later:
+            raise NotConnected("; ".join(later) + ": not yet")
         proven("a person and an agent each have an identity of their own, apart from the computer's: an app learns the "
                "person's only while they allow it, it is the same on another Home, the agent signs its plan with its "
                "own, a plan with another signature is not approved, and an older or missing agent record and a "
