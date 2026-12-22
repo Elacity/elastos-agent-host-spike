@@ -502,7 +502,7 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     let documents = format!("{root}/Documents");
     let uri = format!("{documents}/plain.txt");
     let request = json!({"op":"read", "principal_id":principal, "uri":uri});
-    let mut wire = object_wire_request(dir.path(), request).unwrap();
+    let (mut wire, _) = object_wire_request(dir.path(), request).unwrap();
     let protected = LibraryContext::from_envelope(&wire).unwrap();
     assert!(object_wire_request(dir.path(), wire.clone()).is_err());
     wire["_runtime_object_key"] = json!(vec![0u8; 32]);
@@ -1646,7 +1646,8 @@ fn envelope_migrates_only_bounded_legacy_files_without_auth() -> anyhow::Result<
     let principal = "person:local:ada";
     let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
     let uri = format!("{root}/Documents/legacy.txt");
-    let wire = object_wire_request(dir, json!({"op":"read","principal_id":principal,"uri":uri}))?;
+    let (wire, _) =
+        object_wire_request(dir, json!({"op":"read","principal_id":principal,"uri":uri}))?;
     let context = LibraryContext::from_envelope(&wire)?;
     make_auth_unreadable(dir);
     let bytes = "Record: 🌱".as_bytes();
@@ -1773,4 +1774,67 @@ fn coordinator_requests_stop_before_object_authority() {
         assert_eq!(raw["message"], expected, "{}", request["op"]);
     }
     assert!(std::fs::read_dir(empty.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn unprotected_object_mutations_require_the_home_lifecycle_lock() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_human_principal(dir, principal).localhost_root;
+    let folder = format!("{root}/Documents");
+    let uri = format!("{folder}/Note 1.txt");
+    crate::auth::prepare_principal_root_lifecycle(dir)?;
+    let lock = dir.join("ElastOS/System/Auth/principal-root-lifecycle.lock");
+    let other = crate::host_lock::FileLock::try_exclusive(std::fs::File::open(&lock)?)?;
+    let before = snapshot(dir);
+    for mut request in [
+        json!({"op":"write","uri":uri,"data":"aGVsbG8="}),
+        json!({"op":"mkdir","parent_uri":folder,"name":"New folder"}),
+        json!({"op":"rename","uri":uri,"name":"Renamed"}),
+        json!({"op":"copy","uri":uri,"target_parent_uri":root}),
+        json!({"op":"move","uri":uri,"target_parent_uri":root}),
+        json!({"op":"trash","uri":uri}),
+        json!({"op":"restore","uri":uri}),
+        json!({"op":"delete_permanently","uri":folder}),
+        json!({"op":"empty_trash"}),
+        json!({"op":"compress_archive","uri":uri}),
+        json!({"op":"extract_archive","uri":uri}),
+        json!({"op":"archive_extract_entries","uri":uri,"destination_uri":folder}),
+        json!({"op":"share","uri":uri}),
+        json!({"op":"shared_access","uri":uri,"recipient":"person:local:bob"}),
+    ] {
+        request["principal_id"] = json!(principal);
+        let Err(error) = object_wire_request(dir, request.clone()) else {
+            panic!("{} obtained authority during activation", request["op"]);
+        };
+        assert_eq!(
+            provider_error_from("object_authority_refused", &error),
+            json!({"status":"error","code":"object_authority_refused",
+                "message":"Library could not lock the file protection settings for this Home."}),
+            "{}",
+            request["op"]
+        );
+    }
+    for request in [
+        json!({"op":"roots","principal_id":principal}),
+        json!({"op":"list","principal_id":principal}),
+        json!({"op":"stat","principal_id":principal,"uri":uri}),
+        json!({"op":"read","principal_id":principal,"uri":uri}),
+        json!({"op":"download","principal_id":principal,"uri":uri}),
+        json!({"op":"archive_entries","principal_id":principal,"uri":uri}),
+        json!({"op":"archive_preview_entry","principal_id":principal,"uri":uri,"entry":"Note"}),
+        json!({"op":"status","principal_id":principal,"uri":uri}),
+        json!({"op":"events","principal_id":principal}),
+    ] {
+        drop(object_wire_request(dir, request)?);
+    }
+    assert_eq!(snapshot(dir), before);
+    drop(other);
+    let write = json!({"op":"write","principal_id":principal,"uri":uri,"data":"aGVsbG8="});
+    drop(object_wire_request(dir, write.clone())?);
+    crate::auth::store_test_principal_root_protection(dir, principal);
+    let _other = crate::host_lock::FileLock::try_exclusive(std::fs::File::open(lock)?)?;
+    drop(object_wire_request(dir, write)?);
+    Ok(())
 }

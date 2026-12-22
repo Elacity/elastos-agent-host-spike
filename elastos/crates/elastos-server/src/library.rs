@@ -818,14 +818,48 @@ struct LoadedRuntimeCustodyPublishInput {
     pool_did: Option<String>,
 }
 
+#[cfg(unix)]
+impl ObjectProviderRequest {
+    // Only these operations leave unprotected storage unchanged. Even a
+    // refused shared_access can append an event. Fence new operations by default.
+    fn may_change_storage(&self) -> bool {
+        !matches!(
+            self,
+            Self::Roots { .. }
+                | Self::List { .. }
+                | Self::Stat { .. }
+                | Self::Read { .. }
+                | Self::Download { .. }
+                | Self::ArchiveEntries { .. }
+                | Self::ArchivePreviewEntry { .. }
+                | Self::Status { .. }
+                | Self::Events { .. }
+        )
+    }
+}
+
 /// Build the assertion only after the closed request schema rejects caller
 /// authority. The private pipe receives one root key, never the archive key.
 #[cfg(unix)]
-fn object_wire_request(dir: &Path, mut request: Value) -> anyhow::Result<Value> {
+fn object_wire_request(
+    dir: &Path,
+    mut request: Value,
+) -> anyhow::Result<(Value, Option<crate::host_lock::FileLock>)> {
     use crate::auth::principal_root_data_key_from_protection as root_key;
+    use crate::auth::reads::{lock_object_lifecycle, object_root};
     let typed = ObjectProviderRequest::deserialize(&request)?.require_helper_operation()?;
     let id = typed.principal_id();
-    let (root, protection) = crate::auth::reads::object_root(dir, id)?;
+    let (mut root, mut protection) = object_root(dir, id)?;
+    let lifecycle = if protection.is_none() && typed.may_change_storage() {
+        // Setup could have finished since the first snapshot. Only this
+        // second resolution can authorize an unprotected change.
+        let lock = lock_object_lifecycle(dir)
+            .context("Library could not lock the file protection settings for this Home.")?;
+        (root, protection) = object_root(dir, id)?;
+        Some(lock)
+    } else {
+        None
+    };
     let access = if matches!(typed, ObjectProviderRequest::Roots { .. }) {
         json!({"mode":"metadata"})
     } else if let Some(protection) = protection {
@@ -840,7 +874,7 @@ fn object_wire_request(dir: &Path, mut request: Value) -> anyhow::Result<Value> 
         "principal_id":id, "root":root.localhost_root(), "access":access
     });
     LibraryContext::from_envelope(&request)?;
-    Ok(request)
+    Ok((request, lifecycle))
 }
 
 #[cfg(unix)]
@@ -909,8 +943,9 @@ impl Provider for ConfinedObjectProvider {
         request: &Value,
         fence: Option<elastos_runtime::provider::dispatch::DispatchFence>,
     ) -> Result<Value, ProviderError> {
-        // Take the provider turn before reading authority. Auth releases the
-        // directory and vault locks before bridge I/O and the dispatch fence.
+        // Provider turn, then Auth preparation on the blocking worker. Only
+        // the lifecycle file lock can follow the turn into bridge I/O and
+        // the dispatch fence. The directory, vault and object mutex are free.
         // Raw exchanges have no internal deadline. Waiters hold no root key.
         let turn = self.turn.clone().lock_owned().await;
         let dir = self.dir.clone();
@@ -925,12 +960,13 @@ impl Provider for ConfinedObjectProvider {
         .await
         .map_err(|e| ProviderError::Provider(e.to_string()))?;
         match prepared {
-            Ok(wire) => {
+            Ok((wire, lifecycle)) => {
                 let provider = self.provider.clone();
-                Self::exchange(
-                    turn,
-                    async move { provider.send_raw_fenced(&wire, fence).await },
-                )
+                Self::exchange(turn, async move {
+                    // Own the lock through the reply even on caller disconnect.
+                    let _lifecycle = lifecycle;
+                    provider.send_raw_fenced(&wire, fence).await
+                })
                 .await
             }
             Err(error) => Ok(provider_error_from("object_authority_refused", &error)),

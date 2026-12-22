@@ -4824,9 +4824,8 @@ fn lock_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
     let file = open_principal_root_lifecycle_file(data_dir, create)?;
     #[cfg(unix)]
     let metadata = file.metadata()?;
-    let lock = FileLock::try_exclusive(file).context(
-        "another process owns principal-root migration or cleanup; retry after it finishes",
-    )?;
+    let lock = FileLock::try_exclusive(file)
+        .context("Library or another process owns the Home file protection lock. Try again.")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

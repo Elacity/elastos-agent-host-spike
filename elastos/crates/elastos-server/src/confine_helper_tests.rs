@@ -3087,3 +3087,199 @@ fn queued_object_requests_recheck_home_lock() -> anyhow::Result<()> {
             Ok(())
         })
 }
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn disconnected_object_write_fences_root_activation() -> anyhow::Result<()> {
+    use crate::auth;
+    use elastos_runtime::provider::dispatch::DispatchFence;
+    use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Notify, time::timeout};
+
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let principal = "person:local:ada";
+    let root = auth::store_test_human_principal(&data, principal).localhost_root;
+    let inventory = crate::library::principal_root_protected_object_inventory(&root);
+    let activate = || {
+        auth::begin_declarative_principal_root_protection_activation_migrating_plaintext(
+            &data, principal, &root, &inventory,
+        )
+    };
+    let (_, did) = elastos_identity::load_or_create_did(&data)?;
+    let object = spawn_object(
+        &heavy,
+        &hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
+    let bridge = object.bridge();
+    let uri = format!("{root}/Documents/First note.txt");
+    let log = format!("{root}/.AppData/LocalHost/.Runtime/Library/events.jsonl");
+    let path = |uri: &str| elastos_common::localhost::rooted_localhost_fs_path(&data, uri).unwrap();
+    let write = json!({"op":"write","principal_id":principal,"uri":uri,"data":"aGVsbG8="});
+    // A dispatch refusal releases the lifecycle lock without either commit.
+    let refused = DispatchFence::new(|| Err("test approval expired".into()));
+    let error = timeout(
+        Duration::from_secs(45),
+        bridge.send_raw_fenced(&write, Some(refused)),
+    )
+    .await?
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        elastos_runtime::provider::ProviderError::Provider(message)
+            if message == "provider dispatch refused: test approval expired"
+    ));
+    assert!(activate()?.plaintext_objects.is_empty());
+    assert!(!path(&uri).try_exists()? && !path(&log).try_exists()?);
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    // The dispatch check holds bridge I/O for at most 10 s. Allow 45 s for
+    // entry and another 45 s via exchange_ok to observe the drained pipe.
+    let fence = DispatchFence::new(|| Ok(())).with_async_check({
+        let entered = entered.clone();
+        let release = release.clone();
+        move || {
+            let release = release.clone();
+            entered.notify_one();
+            Box::pin(async move {
+                timeout(Duration::from_secs(10), release.notified())
+                    .await
+                    .map_err(|_| "test dispatch gate timed out".to_owned())
+            })
+        }
+    });
+    let mut pending = bridge.send_raw_fenced(&write, Some(fence));
+    tokio::select! {
+        result = timeout(Duration::from_secs(45), entered.notified()) => result?,
+        _ = &mut pending => panic!("write missed the dispatch fence"),
+    }
+    drop(pending);
+    let Err(error) = activate() else {
+        panic!("activation overtook an admitted write");
+    };
+    assert_eq!(
+        error.to_string(),
+        "Library or another process owns the Home file protection lock. Try again."
+    );
+    assert!(!path(&uri).try_exists()? && !path(&log).try_exists()?);
+    release.notify_one();
+    // The next request takes its turn only after both commits.
+    let roots = exchange_ok(bridge, json!({"op":"roots","principal_id":principal})).await;
+    assert_eq!(roots["status"], "ok", "{roots}");
+    assert_eq!(std::fs::read(path(&uri))?, b"hello");
+    let before = std::fs::read(path(&log))?;
+    let lock = data.join("ElastOS/System/Auth/principal-root-lifecycle.lock");
+    let other = crate::host_lock::FileLock::try_exclusive(std::fs::File::open(lock)?)?;
+    assert_eq!(
+        exchange_ok(bridge, write.clone()).await,
+        json!({"status":"error","code":"object_authority_refused",
+            "message":"Library could not lock the file protection settings for this Home."})
+    );
+    assert_eq!(std::fs::read(path(&log))?, before);
+    drop(other);
+    {
+        let activation = activate()?;
+        assert_eq!(activation.plaintext_objects.len(), 2);
+        auth::store_test_principal_root_protection(&data, principal);
+        let receipt = auth::migrate_principal_root_plaintext_objects_under_activation(
+            &activation.guard,
+            &data,
+            principal,
+            &root,
+            activation.plaintext_objects,
+        )?;
+        assert_eq!(receipt.object_count, 2);
+    }
+    assert_ne!(std::fs::read(path(&uri))?, b"hello");
+    let events = auth::read_principal_root_object(&data, principal, &root, &log, &path(&log))?;
+    assert_ne!(std::fs::read(path(&log))?, events);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&events)?["op"],
+        "write"
+    );
+    let reply = exchange_ok(bridge, write).await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert!(crate::api::auth_gateway::verify_configured_principal_roots_ready(&data)?.is_empty());
+    bridge.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn object_write_rechecks_protection_after_activation() -> anyhow::Result<()> {
+    use crate::auth;
+    use serde_json::json;
+    use std::time::Duration;
+
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let principal = "person:local:ada";
+    let root = auth::store_test_human_principal(&data, principal).localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data)?;
+    let object = spawn_object(
+        &heavy,
+        &hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
+    let bridge = object.bridge();
+    let uri = format!("{root}/Documents/First note.txt");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(&data, &uri).unwrap();
+    let write = json!({"op":"write","principal_id":principal,"uri":uri,"data":"aGVsbG8="});
+    let mut pending = bridge.send_raw(&write);
+    {
+        let activation =
+            auth::begin_declarative_principal_root_protection_activation_migrating_plaintext(
+                &data,
+                principal,
+                &root,
+                &crate::library::principal_root_protected_object_inventory(&root),
+            )?;
+        // Warm the verified snapshot. Its hit hook pauses inside the audit
+        // lock for at most 5 s. Resume before storing protection. The worker
+        // then waits for the object mutex while setup finishes on this thread.
+        auth::reads::verify_ready(&data)?;
+        let (hit, resume) = auth::install_verified_auth_state_cache_hit_hook(&data);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        hit.recv_timeout(Duration::from_secs(10))?;
+        resume.send(()).unwrap();
+        auth::store_test_principal_root_protection(&data, principal);
+        drop(activation);
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(45), pending).await??;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_ne!(std::fs::read(&path)?, b"hello");
+    assert_eq!(
+        auth::read_principal_root_object(&data, principal, &root, &uri, &path)?,
+        b"hello"
+    );
+    assert!(crate::api::auth_gateway::verify_configured_principal_roots_ready(&data)?.is_empty());
+    bridge.shutdown().await?;
+    Ok(())
+}

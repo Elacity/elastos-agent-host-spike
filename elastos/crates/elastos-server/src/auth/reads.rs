@@ -273,6 +273,15 @@ pub(crate) fn object_root(
     Ok((root, protection))
 }
 
+/// Follow activation's order on the blocking worker. The Home object mutex
+/// waits for local setup. The lifecycle file lock has zero wait and also
+/// excludes other processes. Only the file lock travels to the async task.
+#[cfg(unix)]
+pub(crate) fn lock_object_lifecycle(dir: &Path) -> anyhow::Result<FileLock> {
+    let _objects = PrincipalRootObjectMutation::acquire(dir)?;
+    lock_principal_root_lifecycle(dir)
+}
+
 impl<'a> PrincipalRootView<'a> {
     fn read(data_dir: &'a Path) -> anyhow::Result<Self> {
         Self::read_from(data_dir, data_dir)
