@@ -191,6 +191,7 @@ fn change_keys(
             NO_WRAPPED_KEY
         });
     }
+    let session = std::sync::OnceLock::new();
     HomeKeyVault::open(
         dir,
         key,
@@ -203,14 +204,17 @@ fn change_keys(
                 "home unlocked",
             )
             .map_err(|_| anyhow!(CHECK_FAILED))?;
+            let _ = session.set(owner.session_id.clone());
             Ok(owner.session_id)
         }),
     )?;
-    // The owner signed in while nobody could read their Profile.
-    let owner = owner_session(dir, headers, false).map_err(|_| anyhow!(OWNER_REQUIRED))?;
-    let auth_dir = gateway::home_launch_auth_data_dir(dir);
-    if let Err(error) = crate::principal_did::bind_active(&auth_dir, owner.session_id()) {
-        tracing::warn!("the session has no identity until it is refreshed: {error:#}");
+    // The owner signed in while nobody could read their Profile. Home is open
+    // now, whatever becomes of this.
+    if let Some(session) = session.get() {
+        let auth_dir = gateway::home_launch_auth_data_dir(dir);
+        if let Err(error) = crate::principal_did::bind_active(&auth_dir, session) {
+            tracing::warn!("the session has no identity until it is refreshed: {error:#}");
+        }
     }
     Ok(())
 }
