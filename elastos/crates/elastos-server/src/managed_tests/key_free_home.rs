@@ -68,7 +68,7 @@ fn managed_home_refuses_every_key_file_reader() {
     let new_key = root.join("custody/new.key");
     assert!(protected_content_config::create_policy_authority_key(&new_key).is_err());
     assert!(!new_key.exists());
-    // Checks still know who signed. Only the key is out of reach.
+    // Checks still know who signed. Home only does not open the key.
     assert_eq!(elastos_identity::load_authority_did(root).unwrap().1, did);
     assert_eq!(
         elastos_identity::store::load_optional_existing_did(root).unwrap(),
@@ -147,7 +147,7 @@ fn names_a_secret_file(literal: &str) -> bool {
 }
 
 // Shipped code can name a secret file only where this list says why Home of a
-// managed install cannot read it there. A new place fails until it is listed.
+// managed install does not read it there. A new place fails until it is listed.
 #[test]
 fn every_place_that_names_a_secret_file_is_listed() {
     // GUARDED: the function that opens it calls ensure_key_access first.
