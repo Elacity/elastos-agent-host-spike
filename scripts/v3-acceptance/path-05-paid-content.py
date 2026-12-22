@@ -411,15 +411,16 @@ def paid_path(home, chain):
         icon.press("again").locked(denied, "an item lost while the installed app runs")
 
         # 9. The holder has five wallets, the item is in the one Home asks about last, and the chain is slow. A check
-        # takes about 76 seconds: once at each start, by CID and by icon, and once more for the app that asks itself.
-        # That is longer than every limit a single step ever had, and 15 of the 20 seconds Home gives one wallet.
+        # takes about 80 seconds: once at each start, by CID and by icon, and once more for the app that asks itself.
+        # That is longer than every limit a single step ever had, and 16 of the 20 seconds Home gives one wallet.
         chain.wallets += new_wallets(home, 4)
-        chain.order = []
+        chain.order, began = [], time.monotonic()
         refused(home, cid, 403, denied, "five wallets without the item")
+        fixed = time.monotonic() - began  # what a check takes when the chain answers at once
         assert len(chain.order) == 5, f"Home asked about {len(chain.order)} of the holder's five wallets"
         chain.holders, chain.delay, began = {(chain.order[-1], 7)}, 0.5, time.monotonic()
         refused(home, other, 403, denied, "five wallets without the other item")
-        slow, took = 0.5 * 76 / (time.monotonic() - began), []
+        slow, took = 0.5 * (80 - fixed) / (time.monotonic() - began - fixed), []
         assert slow < 5, f"the chain would answer after {slow:.1f} seconds, which Home takes for no answer"
 
         def timed(work):
@@ -436,7 +437,7 @@ def paid_path(home, chain):
         late = timed(lambda: Screen(home, app))
         assert late.open, f"the holder started the app but stays locked out of it: {late.why!r}"
         if min(took) < 71:  # the app is open, but the check was not slow enough to show anything
-            raise NoResult(f"the slow checks took {', '.join(f'{one:.0f}' for one in took)} seconds, not about 76")
+            raise NoResult(f"the slow checks took {', '.join(f'{one:.0f}' for one in took)} seconds, not about 80")
     assert not chain.wrong, f"Home asked the chain something else: {chain.wrong[:2]}"
 
 
