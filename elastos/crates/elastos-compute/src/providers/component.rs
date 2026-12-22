@@ -1786,6 +1786,25 @@ impl ComponentProvider {
         Ok(bytes)
     }
 
+    /// Lets go of an app that was loaded and that nothing has started. Its
+    /// bytes and its grant book go with it. A started app is not touched.
+    pub async fn drop_unstarted(&self, id: &CapsuleId) {
+        let mut instances = self.instances.write().await;
+        let unclaimed = instances.get(id).is_some_and(|instance| {
+            matches!(&instance.execution, Execution::Worker(worker) if worker.start.is_some())
+        });
+        if unclaimed {
+            instances.remove(id);
+        }
+    }
+
+    /// How many apps and grant books this provider holds.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn testing_held(&self) -> (usize, usize) {
+        let books = self.host_state.books.lock().expect("books").len();
+        (self.instances.read().await.len(), books)
+    }
+
     /// Whether apps run in processes of their own. Then an app compiles when it
     /// starts and not when it loads.
     pub fn compiles_at_start(&self) -> bool {
@@ -1936,6 +1955,7 @@ impl ComponentProvider {
         let slot = self.compile_slot.clone();
         tokio::spawn(async move {
             let Ok((order, reply, bus)) = claim.await else {
+                stop.host.close_guest(&id);
                 return;
             };
             let run = async {

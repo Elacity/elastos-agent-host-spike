@@ -91,6 +91,25 @@ struct Opening {
     ending: bool,
 }
 
+/// An app that is loaded and not started yet. A start that goes away or fails
+/// before that lets go of the app. One that began is ended by its own watcher.
+struct Unstarted(Option<(Arc<ComponentProvider>, elastos_common::CapsuleId)>);
+
+impl Unstarted {
+    fn new(component: Option<&Arc<ComponentProvider>>, handle: &CapsuleHandle) -> Self {
+        let component = component.filter(|_| handle.manifest.is_component_capsule());
+        Self(component.map(|component| (component.clone(), handle.id.clone())))
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some((component, id)) = self.0.take() {
+            tokio::spawn(async move { component.drop_unstarted(&id).await });
+        }
+    }
+}
+
 tokio::task_local! {
     /// The app that the launch running this start is counted for.
     static HELD: Arc<StdMutex<Option<String>>>;
@@ -4569,6 +4588,7 @@ impl Runtime {
         "providers",
         "signature",
         "load",
+        "loaded",
         "principal",
         "register",
     ];
@@ -5299,6 +5319,9 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
+        let mut unstarted = Unstarted::new(self.component_provider.as_ref(), &handle);
+        #[cfg(test)]
+        self.live_run_await("loaded").await;
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
@@ -5322,6 +5345,7 @@ impl Runtime {
             mode,
         )
         .await?;
+        unstarted.0 = None;
 
         Ok((handle, signer))
     }
@@ -5902,6 +5926,7 @@ impl Runtime {
         let (manifest, bytes) = starts.into_component();
         let loaded = component.load_admitted(bytes, manifest).await;
         let mut handle = loaded.map_err(failed)?;
+        let mut unstarted = Unstarted::new(Some(&component), &handle);
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;
@@ -5914,6 +5939,7 @@ impl Runtime {
             LaunchMode::Detached,
         );
         started.await.map_err(failed)?;
+        unstarted.0 = None;
         Ok((handle, accepted))
     }
 

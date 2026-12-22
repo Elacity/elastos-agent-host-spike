@@ -206,6 +206,7 @@ use gateway_custody::*;
 use gateway_esp::*;
 use gateway_home_external_link::*;
 pub(crate) use gateway_home_runtime::is_wallet_connector_capsule_id;
+pub(in crate::api) use gateway_home_runtime::HOME_LAUNCH_LIMIT;
 use gateway_home_runtime::*;
 use gateway_home_shared_content::*;
 use gateway_onchain_directory::*;

@@ -1028,7 +1028,8 @@ pub async fn home_launch_resident(
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
         let client = crate::tls_provider::reqwest_client_builder()
-            .timeout(std::time::Duration::from_secs(70))
+            // The Runtime answers when the app is ready or has failed.
+            .timeout(super::gateway::HOME_LAUNCH_LIMIT)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let shell =
