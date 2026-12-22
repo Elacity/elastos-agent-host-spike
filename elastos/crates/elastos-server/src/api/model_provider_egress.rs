@@ -1992,7 +1992,6 @@ mod tests {
 
     use std::fs::{self, OpenOptions};
     use std::io::Write as _;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -4075,6 +4074,18 @@ Connection: close\r\n\
     /// `write_all` of this 37-byte chunk needs that much free space.
     const STALLED_END_CHUNK: &[u8] = b"1F\r\n: elastos-hosted-access ended\n\n\r\n";
 
+    /// True when End may treat the unread pair as full: body bytes have
+    /// arrived and free space cannot hold the End chunk. On 64-bit Linux a
+    /// shrunk pair filled with Runtime's small writes can hold fewer than
+    /// head + End bytes, so the head alone already leaves too little room
+    /// for End. Treating that as full drops `body_tx` before body arrives.
+    /// `unix_pipe_full_waits_for_body_when_capacity_is_below_head_plus_end`
+    /// fails if the body check is removed.
+    fn unix_pipe_full_after_stalled_body(capacity: usize, unread: usize) -> bool {
+        unread > STALLED_REPLY_HEAD.len()
+            && capacity.saturating_sub(unread) < STALLED_END_CHUNK.len()
+    }
+
     /// Writes one upstream line. Returns false when the connection is gone.
     /// The first successful bytes mean streaming started. After a yield, a
     /// TCP send buffer that is still full means this writer is blocked.
@@ -4193,6 +4204,42 @@ Connection: close\r\n\
         );
     }
 
+    #[test]
+    fn unix_pipe_full_waits_for_body_when_capacity_is_below_head_plus_end() {
+        // Independent of the helper: this fixture's head is 99 bytes and the
+        // End chunk is 37. 64-bit Linux small-write fill sits near 125.
+        assert_eq!(STALLED_REPLY_HEAD.len(), 99);
+        assert_eq!(STALLED_END_CHUNK.len(), 37);
+        let linux_small_write_capacity = 125usize;
+        let after_head = 99usize;
+        assert!(
+            linux_small_write_capacity < 99 + 37,
+            "this row is the Linux case where head plus End exceed capacity"
+        );
+        assert!(
+            linux_small_write_capacity.saturating_sub(after_head) < 37,
+            "after the head alone, Linux free space cannot hold the End chunk"
+        );
+        assert!(
+            !unix_pipe_full_after_stalled_body(linux_small_write_capacity, after_head),
+            "the head alone is not a filled pipe: body bytes have not arrived"
+        );
+        let after_body = 100usize;
+        assert!(
+            unix_pipe_full_after_stalled_body(linux_small_write_capacity, after_body),
+            "once body bytes arrive and free space cannot hold End, the pipe is full"
+        );
+        let mac_capacity = 2048usize;
+        assert!(
+            !unix_pipe_full_after_stalled_body(mac_capacity, after_head),
+            "macOS still has room for End after the head alone"
+        );
+        assert!(
+            unix_pipe_full_after_stalled_body(mac_capacity, mac_capacity),
+            "a filled macOS pair cannot hold the End chunk"
+        );
+    }
+
     #[tokio::test]
     async fn end_drops_a_reply_whose_provider_stopped_reading() {
         let StreamedReplyFixture {
@@ -4282,11 +4329,17 @@ Connection: close\r\n\
         let (pipe_full_tx, pipe_full_rx) = tokio::sync::oneshot::channel();
         let provider_hold = tokio::spawn(async move {
             provider_side.readable().await.unwrap();
+            // Record unread before the sink starts. Otherwise the sink can
+            // sample 0, see the head as growth, and skip waiting for body.
+            let unread = unix_unread_bytes(&provider_side);
+            unread_bytes.store(unread, Ordering::SeqCst);
             let _ = filled_tx.send(());
             let _ = filled_sink_tx.send(());
             // The head stays unread, so `readable` remains ready. Yield until
-            // free space cannot hold the End chunk; TCP `WouldBlock` can fire
-            // while this pipe still has room for that line.
+            // body bytes have arrived and free space cannot hold the End
+            // chunk; TCP `WouldBlock` can fire while this pipe still has room
+            // for that line. On Linux the head alone can already leave too
+            // little room for End, so body must arrive first.
             let mut body_tx = Some(body_tx);
             // 30_000 waits of 1 ms match the 30 s hang guard.
             let mut waits = 0usize;
@@ -4298,16 +4351,16 @@ Connection: close\r\n\
                         let _ = body_tx.send(());
                     }
                 }
-                // End only when the free space cannot hold the End chunk.
-                if pipe_capacity.saturating_sub(unread) < STALLED_END_CHUNK.len() {
+                // End only after body bytes arrived and free space cannot
+                // hold the End chunk.
+                if unix_pipe_full_after_stalled_body(pipe_capacity, unread) {
                     let _ = pipe_full_tx.send(());
                     break;
                 }
                 waits = waits.saturating_add(1);
                 assert!(
                     waits <= 30_000,
-                    "unread provider pipe left room for the End line: {} free of {pipe_capacity}",
-                    pipe_capacity.saturating_sub(unread)
+                    "unread provider pipe was not full after body: {unread} unread of {pipe_capacity}"
                 );
                 // A 1 ms pause lets `forward` keep writing under CPU load.
                 // `yield_now` alone can spin this task and starve the writer.
