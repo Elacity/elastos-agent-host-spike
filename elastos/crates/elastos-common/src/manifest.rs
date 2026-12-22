@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::localhost::{
-    is_runtime_system_service_resource, is_supported_resource_scheme,
+    canonicalize_resource_uri, is_runtime_system_service_resource, is_supported_resource_scheme,
     is_system_only_backend_resource,
 };
 
@@ -1111,7 +1111,7 @@ impl CapsuleManifest {
                     ));
                 }
             }
-            if !resources.insert(ask.resource.as_str()) {
+            if !resources.insert(canonicalize_resource_uri(&ask.resource)) {
                 return Err(format!(
                     "ask_invalid: \"{}\" is asked for twice",
                     ask.resource

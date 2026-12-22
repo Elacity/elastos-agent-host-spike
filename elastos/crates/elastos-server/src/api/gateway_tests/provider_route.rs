@@ -575,6 +575,28 @@ async fn revoked_grant_refused() {
 }
 
 #[tokio::test]
+async fn an_app_may_name_a_service_in_either_spelling() {
+    for spelling in ["localhost", "elastos"] {
+        let home = RouteHome::new();
+        let ask = format!("{spelling}://{THIRD_PARTY_SCHEME}/quote");
+        let token = home.install_app(
+            "quote-reader",
+            json!([{"resource": ask, "actions": ["execute"]}]),
+        );
+        home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+            .await;
+        let calls = home
+            .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+            .await;
+        let (status, body) = home
+            .post_json(THIRD_PARTY_SCHEME, "quote", &token, json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ask}: {body}");
+        assert_eq!(calls.lock().await.len(), 1, "{ask}");
+    }
+}
+
+#[tokio::test]
 async fn app_without_ask_refused() {
     let home = RouteHome::new();
     let undeclared_token = home.install_app("plain-notes-app", json!([]));

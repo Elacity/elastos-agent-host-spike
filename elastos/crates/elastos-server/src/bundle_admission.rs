@@ -2224,7 +2224,7 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         BundleKind::Page
     } else if component_of_the_contract {
         if let Some(ask) = manifest.asks.iter().find(|ask| {
-            ask_misspells_a_service(&ask.resource)
+            localhost::canonical_resource_name(&ask.resource).is_err()
                 || ask.resource.starts_with("localhost://")
                     && (!ask_is_canonical(&ask.resource)
                         || ask_matches_runtime_resource(&ask.resource))
@@ -2342,25 +2342,6 @@ pub(crate) fn ask_is_canonical(resource: &str) -> bool {
         || (localhost::parse_local_service_uri(resource).is_some()
             && !ask_has_query_or_fragment(rest)
             && ask_has_final_wildcard(rest))
-}
-
-/// `elastos://Did`, `elastos://dıd` or `elastos://localhost:x`: it reads like a
-/// service or a scheme and names neither. A content address may hold capitals,
-/// so only the known names are judged for them.
-fn ask_misspells_a_service(resource: &str) -> bool {
-    let Some(rest) = resource.strip_prefix("elastos://") else {
-        return false;
-    };
-    let name = rest.split('/').next().unwrap_or_default();
-    !name.is_ascii()
-        || name.contains(':') && !name.starts_with("sha256:")
-        || ["elastos", "localhost"]
-            .iter()
-            .any(|scheme| scheme.eq_ignore_ascii_case(name))
-        || localhost::LOCAL_SERVICE_NAMES
-            .iter()
-            .chain(localhost::ELASTOS_NETWORK_NAMES)
-            .any(|known| *known != name && known.eq_ignore_ascii_case(name))
 }
 
 fn ask_refusal(resource: &str) -> String {

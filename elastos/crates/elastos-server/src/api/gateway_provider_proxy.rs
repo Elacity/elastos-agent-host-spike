@@ -5,6 +5,7 @@ use base64::Engine as _;
 use sha2::Digest as _;
 
 use super::*;
+use elastos_common::localhost::canonicalize_resource_uri;
 use elastos_model_contract::{
     model_input_hash, RuntimeAccessBinding, RuntimeCreateBinding, RUNTIME_ACCESS_BINDING_SCHEMA,
     RUNTIME_CREATE_BINDING_SCHEMA,
@@ -285,7 +286,7 @@ fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str, op: Option<&str>) -
         return Vec::new();
     };
     let root = crate::api::capsule_inventory::installed_capsules_root(data_dir);
-    let prefix = format!("elastos://{scheme}/");
+    let prefix = format!("localhost://{scheme}/");
     active
         .into_iter()
         .filter(|name| name != HOME_CAPSULE_ID && capsule_is_offered(data_dir, name))
@@ -294,9 +295,11 @@ fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str, op: Option<&str>) -
                 .is_some_and(|manifest| {
                     manifest.role == CapsuleRole::App
                         && manifest.asks.iter().any(|ask| {
-                            ask.resource.strip_prefix(&prefix).is_some_and(|rest| {
-                                !rest.is_empty() && op.is_none_or(|op| rest == op)
-                            })
+                            canonicalize_resource_uri(&ask.resource)
+                                .strip_prefix(&prefix)
+                                .is_some_and(|rest| {
+                                    !rest.is_empty() && op.is_none_or(|op| rest == op)
+                                })
                         })
                 })
         })
@@ -316,7 +319,7 @@ async fn third_party_provider_proxy(
         return provider_proxy_json_error(
             StatusCode::FORBIDDEN,
             "provider_app_not_declared",
-            format!("no installed app capsule declares an ask for elastos://{scheme}/"),
+            format!("no installed app capsule declares an ask for localhost://{scheme}/"),
         );
     }
     let allowed_refs = allowed_apps.iter().map(String::as_str).collect::<Vec<_>>();
@@ -1265,7 +1268,7 @@ fn project_model_run_output(output: &mut serde_json::Value) -> anyhow::Result<()
             }
         }
         MODEL_OBJECT_OUTPUT_SCHEMA => {
-            project_model_output_resource(object, "elastos://object/")?;
+            project_model_output_resource(object, "localhost://object/")?;
         }
         MODEL_CONTENT_OUTPUT_SCHEMA => {
             project_model_output_resource(object, "elastos://content/")?;
@@ -1285,6 +1288,7 @@ fn project_model_output_resource(
     let uri = output
         .get("uri")
         .and_then(serde_json::Value::as_str)
+        .map(canonicalize_resource_uri)
         .ok_or_else(|| anyhow::anyhow!("model resource output is missing uri"))?;
     if uri.trim() != uri
         || uri.len() <= prefix.len()

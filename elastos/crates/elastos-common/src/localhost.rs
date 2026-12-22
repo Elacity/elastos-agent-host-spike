@@ -153,6 +153,52 @@ pub fn canonicalize_resource_uri(uri: &str) -> Cow<'_, str> {
     Cow::Owned(format!("localhost://{service}{remainder}"))
 }
 
+/// The service or peer name a resource names, in either spelling. A Home folder
+/// and a whole scheme name none.
+pub fn service_name(uri: &str) -> Option<&str> {
+    let rest = uri
+        .strip_prefix("localhost://")
+        .or_else(|| uri.strip_prefix("elastos://"))?;
+    let name = rest.split(['/', '?', '#']).next()?;
+    (!name.is_empty() && name != "*" && !is_localhost_root_name(name)).then_some(name)
+}
+
+/// The one spelling of a name that comes from an app or a manifest. Every such
+/// name passes here once, before anything compares it: an old `elastos://` name
+/// of a local service becomes its `localhost://` name. A name that only reads
+/// like a service, or hides one behind a dot or an empty part, is refused.
+/// Whether the name exists, and who may use it, is decided later.
+pub fn canonical_resource_name(uri: &str) -> Result<Cow<'_, str>, &'static str> {
+    const ODD: &str = "a resource name must be spelled exactly, like localhost://did/get_did";
+    let Some(rest) = uri
+        .strip_prefix("localhost://")
+        .or_else(|| uri.strip_prefix("elastos://"))
+    else {
+        // Not a resource name. Where one is needed, the scheme is checked.
+        return Ok(Cow::Borrowed(uri));
+    };
+    let name = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let is_file = uri.starts_with("localhost://") && ALL_ROOTS.contains(&name);
+    if rest.is_empty() || is_file {
+        return Ok(Cow::Borrowed(uri));
+    }
+    let reads_like = |known: &&str| *known != name && known.eq_ignore_ascii_case(name);
+    let scheme_word = name.split(':').next().unwrap_or_default();
+    if matches!(name, "" | "." | "..")
+        || !name.is_ascii()
+        || scheme_word.eq_ignore_ascii_case("localhost")
+        || scheme_word.eq_ignore_ascii_case("elastos")
+        || is_localhost_root_name(name) && uri.starts_with("localhost://")
+        || LOCAL_SERVICE_NAMES
+            .iter()
+            .chain(ELASTOS_NETWORK_NAMES)
+            .any(|known| reads_like(known))
+    {
+        return Err(ODD);
+    }
+    Ok(canonicalize_resource_uri(uri))
+}
+
 /// `elastos` for a blockchain or Carrier name, `localhost` for a local service.
 pub fn canonical_provider_resource_prefix(scheme: &str) -> &'static str {
     if is_elastos_network_name(scheme) {
@@ -691,6 +737,66 @@ mod tests {
                 None,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_name_has_one_spelling() {
+        for (given, name) in [
+            ("elastos://did/get_did", "localhost://did/get_did"),
+            ("localhost://did/get_did", "localhost://did/get_did"),
+            ("elastos://my-service/*", "localhost://my-service/*"),
+            ("elastos://did?x", "localhost://did?x"),
+            ("elastos://peer/did:key:z6Mk", "elastos://peer/did:key:z6Mk"),
+            (
+                "elastos://exit:1-2/open_stream",
+                "elastos://exit:1-2/open_stream",
+            ),
+            ("elastos://sha256:0a", "elastos://sha256:0a"),
+            (
+                "elastos://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/a",
+                "elastos://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/a",
+            ),
+            (
+                "localhost://Users/self/A b/../é",
+                "localhost://Users/self/A b/../é",
+            ),
+            ("localhost://", "localhost://"),
+            ("localhost://*", "localhost://*"),
+            ("https://did/get_did", "https://did/get_did"),
+        ] {
+            assert_eq!(
+                canonical_resource_name(given).as_deref(),
+                Ok(name),
+                "{given}"
+            );
+            assert_eq!(canonical_resource_name(name).as_deref(), Ok(name), "{name}");
+        }
+        for odd in [
+            "elastos://Did/get_did",
+            "localhost://DID/get_did",
+            "elastos://PEER/x",
+            "elastos://d\u{131}d/get_did",
+            "localhost://d\u{456}d/get_did",
+            "elastos://./did/get_did",
+            "elastos://../did/get_did",
+            "elastos:///did/get_did",
+            "localhost://./did/get_did",
+            "localhost://users/a",
+            "elastos://localhost/did",
+            "elastos://localhost:did/x",
+            "elastos://ElastOS/x",
+        ] {
+            assert!(canonical_resource_name(odd).is_err(), "{odd}");
+        }
+        for (uri, name) in [
+            ("localhost://did/*", Some("did")),
+            ("elastos://did?x", Some("did")),
+            ("localhost://WebSpaces/*", None),
+            ("localhost://*", None),
+            ("localhost://", None),
+        ] {
+            assert_eq!(service_name(uri), name, "{uri}");
         }
     }
 

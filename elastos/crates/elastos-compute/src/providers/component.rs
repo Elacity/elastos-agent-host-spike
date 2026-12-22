@@ -204,7 +204,7 @@ const V2_PLAN_HOST_DEADLINE: Duration = Duration::from_secs(V2_PLAN_PARK_SECS + 
 const V2_INVOKE_BODY_MAX: usize = 1_048_576;
 const V2_BRIDGE_FRAME_MAX: usize = V2_INVOKE_BODY_MAX;
 // The local bridge measures the workspace body separately from its envelope.
-const WORKSPACE_URI: &str = "elastos://assistant/workspace-v2";
+const WORKSPACE_URI: &str = "localhost://assistant/workspace-v2";
 const WORKSPACE_PUT_MAX: usize = 8 * 1024 * 1024;
 
 fn workspace_put(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
@@ -3846,12 +3846,7 @@ impl ComponentState {
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
         }
-        if request
-            .resource
-            .strip_prefix("elastos://")
-            .and_then(|rest| rest.split(['/', '?', '#']).next())
-            == Some("peer")
-        {
+        if elastos_common::localhost::service_name(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
                 "Carrier-by-DID is not yet available".into(),
             ));
@@ -4155,7 +4150,7 @@ impl ComponentState {
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
         }
-        if backend_name(&request.resource) == Some("peer") {
+        if elastos_common::localhost::service_name(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
                 "peer calls are not available".into(),
             ));
@@ -4417,7 +4412,7 @@ impl ComponentState {
                 "component capability requests currently require exactly one action".into(),
             ));
         }
-        let resource = request.resource;
+        let resource = one_spelling(&request.resource).map_err(|why| bus_error("invalid", why))?;
         let action = request.actions[0].clone();
         let response = self.call_bridge(
             guest_bus::capability_request(guest_bus::CapabilityRequest {
@@ -4478,7 +4473,7 @@ impl ComponentState {
             ));
         }
         let epoch = self.grants.lock().expect("grant book").epoch();
-        let resource = request.resource;
+        let resource = one_spelling(&request.resource).map_err(|why| bus_error("invalid", why))?;
         let action = request.actions[0].clone();
         let line = guest_bus::bridge_envelope_json(
             1,
@@ -4560,8 +4555,9 @@ impl elastos::bus::providers::Host for ComponentState {
             ));
         };
         let body = json_body(&request.body)?;
+        let resource = one_spelling(&request.resource).map_err(|why| bus_error("invalid", why))?;
         let response = self.call_bridge(guest_bus::invoke_request(guest_bus::InvokeRequest {
-            resource: request.resource,
+            resource,
             operation: request.operation,
             body,
             grant: Some(grant),
@@ -4821,19 +4817,16 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
     }
 }
 
-/// The service a resource names, for both spellings of a local service.
-fn backend_name(resource: &str) -> Option<&str> {
-    let rest = resource
-        .strip_prefix("elastos://")
-        .or_else(|| resource.strip_prefix("localhost://"))?;
-    let name = rest.split(['/', '?', '#']).next().unwrap_or("");
-    (!name.is_empty()).then_some(name)
+/// The Bus host is where an app's names enter. Behind this call a name has
+/// one spelling, so the code below compares that one alone.
+fn one_spelling(resource: &str) -> std::result::Result<String, &'static str> {
+    elastos_common::localhost::canonical_resource_name(resource).map(Into::into)
 }
 
 fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
     request.operation != "read"
         || matches!(
-            backend_name(&request.resource),
+            elastos_common::localhost::service_name(&request.resource),
             Some("object" | "model" | "inspect")
         )
 }
@@ -4845,7 +4838,6 @@ fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
     if resource == MESSAGING_NEXT_EVENT_URI && operation == "next_event" {
         return V2_MESSAGING_NEXT_EVENT_DEADLINE;
     }
-    let resource = elastos_common::localhost::canonicalize_resource_uri(resource);
     if operation == "submit_agent_plan" && resource == "localhost://inspect/submit_agent_plan" {
         return V2_PLAN_HOST_DEADLINE;
     }
@@ -5188,9 +5180,18 @@ impl v2::elastos::bus::providers::Host for ComponentState {}
 impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn invoke(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-        request: v2::elastos::bus::types::InvokeRequest,
+        mut request: v2::elastos::bus::types::InvokeRequest,
         body: Option<StreamReader<u8>>,
     ) -> std::result::Result<ProviderInvokeOut, V2BusError> {
+        match one_spelling(&request.resource) {
+            Ok(resource) => request.resource = resource,
+            Err(why) => {
+                if let Some(mut body) = body {
+                    let _ = accessor.with(|mut access| body.close(&mut access));
+                }
+                return Err(V2BusError::Invalid(why.into()));
+            }
+        }
         if uses_provider_invoke(&request) {
             return invoke_provider(accessor, request, body).await;
         }
@@ -9744,7 +9745,7 @@ mod tests {
         wat::parse_str(provider_invoke_source(resource, operation)).expect("provider invoke guest")
     }
 
-    const WORKSPACE: &str = "elastos://assistant/workspace-v2";
+    const WORKSPACE: &str = "localhost://assistant/workspace-v2";
     const WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9791,7 +9792,10 @@ mod tests {
     fn only_exact_workspace_put_gets_the_larger_body() {
         let mut request = invoke_request(WORKSPACE, "put");
         request.params = object_of_len(V2_INVOKE_BODY_MAX + 1);
-        refuse_unbounded_invoke_request(&request).expect("exact workspace put");
+        for spelling in [WORKSPACE, "elastos://assistant/workspace-v2"] {
+            request.resource = one_spelling(spelling).unwrap();
+            refuse_unbounded_invoke_request(&request).expect("exact workspace put");
+        }
         for (uri, op) in [
             (WORKSPACE, "get"),
             (WORKSPACE, "PUT"),
@@ -9812,7 +9816,7 @@ mod tests {
             ("elastos://[::1]/workspace-v2", "put"),
             ("file:///tmp/workspace-v2", "put"),
         ] {
-            request.resource = uri.into();
+            request.resource = one_spelling(uri).unwrap_or_default();
             request.operation = op.into();
             assert!(
                 matches!(refuse_unbounded_invoke_request(&request),
@@ -10037,7 +10041,7 @@ mod tests {
         let plan = "elastos://inspect/submit_agent_plan";
         for name in [plan, "localhost://inspect/submit_agent_plan"] {
             assert_eq!(
-                provider_host_deadline(name, "submit_agent_plan"),
+                provider_host_deadline(&one_spelling(name).unwrap(), "submit_agent_plan"),
                 V2_PLAN_HOST_DEADLINE
             );
         }
@@ -10052,7 +10056,7 @@ mod tests {
             "localhost://model/runs/sha256/ab",
         ] {
             assert_eq!(
-                provider_host_deadline(runs, "runs_get"),
+                provider_host_deadline(&one_spelling(runs).unwrap(), "runs_get"),
                 V2_APPROVAL_DEADLINE
             );
         }
@@ -10684,7 +10688,7 @@ mod tests {
         assert_eq!(ending, "returned", "{ending}");
         let line = calls.lock().expect("calls").pop().expect("bridge line");
         assert!(line.contains("\"operation\":\"read\""), "{line}");
-        assert!(line.contains("elastos://object/read"), "{line}");
+        assert!(line.contains("localhost://object/read"), "{line}");
         assert!(line.contains("\"n\":1"), "{line}");
         assert!(!line.contains("\"path\""), "{line}");
     }

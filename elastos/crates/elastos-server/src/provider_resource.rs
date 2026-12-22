@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 // The local Bus binds this name. The generic session proxy has no launch principal.
-pub(crate) const ASSISTANT_WORKSPACE: &str = "elastos://assistant/workspace-v2";
+pub(crate) const ASSISTANT_WORKSPACE: &str = "localhost://assistant/workspace-v2";
 pub const WALLET_STATUS_RESOURCE: &str = "localhost://wallet/meta/status";
 
 /// Build the capability resource string for a provider request.

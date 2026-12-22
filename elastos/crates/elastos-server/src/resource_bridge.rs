@@ -23,8 +23,9 @@ use crate::provider_resource::{
 };
 use anyhow::{Context, Result};
 use elastos_common::localhost::{
-    canonicalize_resource_uri, is_supported_resource_scheme, is_system_only_backend_resource,
-    parse_local_service_uri, rooted_localhost_fs_path, rooted_localhost_uri,
+    canonical_resource_name, canonicalize_resource_uri, is_supported_resource_scheme,
+    is_system_only_backend_resource, parse_local_service_uri, rooted_localhost_fs_path,
+    rooted_localhost_uri,
 };
 use elastos_common::AuthorityBound;
 use elastos_model_contract::{
@@ -2764,7 +2765,7 @@ fn resource_invoke_dispatch(
         reject_localhost_parent_segments(&scoped)?;
         Ok(scoped)
     };
-    let uri = scope_path(uri)?;
+    let uri = canonical_resource_name(&scope_path(uri)?)?.into_owned();
 
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
@@ -2772,7 +2773,7 @@ fn resource_invoke_dispatch(
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     if scheme == "wallet" {
-        if canonicalize_resource_uri(&uri) != WALLET_STATUS_RESOURCE || operation != "status" {
+        if uri != WALLET_STATUS_RESOURCE || operation != "status" {
             return Err(
                 "generic Wallet dispatch is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
                     .into(),
@@ -2830,11 +2831,10 @@ fn resource_invoke_dispatch(
     // Only the in-Runtime bridge serves the workspace. Leave the document
     // intact for the gateway's strict PutRequest decoder.
     let resource = if scheme == "assistant" {
-        let canonical = canonicalize_resource_uri(&uri);
-        if canonical != canonicalize_resource_uri(crate::provider_resource::ASSISTANT_WORKSPACE) {
+        if uri != crate::provider_resource::ASSISTANT_WORKSPACE {
             return Err("Invalid Assistant workspace URI".into());
         }
-        canonical.into_owned()
+        uri
     } else {
         let resource = build_capability_resource(&scheme, &operation, &body)?;
         body["op"] = serde_json::Value::String(operation.clone());
@@ -4535,8 +4535,7 @@ fn fits_workspace_put(line: &str) -> bool {
     };
     let bytes = request.body.get().len();
     request.r#type == "resource_invoke"
-        && canonicalize_resource_uri(request.uri)
-            == canonicalize_resource_uri(crate::provider_resource::ASSISTANT_WORKSPACE)
+        && canonicalize_resource_uri(request.uri) == crate::provider_resource::ASSISTANT_WORKSPACE
         && request.operation == "put"
         && bytes <= LIMIT
         && line.len() - bytes <= MAX_RESOURCE_FRAME_BYTES
@@ -4644,6 +4643,11 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
+                let resource = match canonical_resource_name(resource) {
+                    Ok(resource) => resource,
+                    Err(why) => return Ok(bridge_error_envelope(id, "unsupported_resource", why)),
+                };
+                let resource = resource.as_ref();
                 if !manifest_allows_resource(
                     &ctx.manifest_capabilities,
                     resource,
@@ -4677,7 +4681,7 @@ async fn handle_request_with_launch(
                 if target == RequestTarget::Launch {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.is_some()
-                        && match canonicalize_resource_uri(resource).as_ref() {
+                        && match resource {
                             LAUNCH_CONTENT_PATTERN => action == Read,
                             LAUNCH_OUTPUT_PATTERN => matches!(action, Read | Write),
                             _ => false,

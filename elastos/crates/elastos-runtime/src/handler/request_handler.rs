@@ -9,7 +9,9 @@
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use elastos_common::localhost::{is_supported_resource_scheme, rooted_localhost_uri};
+use elastos_common::localhost::{
+    is_supported_resource_scheme, parse_local_service_uri, rooted_localhost_uri,
+};
 use elastos_namespace::ContentUri;
 
 use crate::capability::token::{Action, ResourceId, TokenConstraints as InternalConstraints};
@@ -716,7 +718,8 @@ impl RequestHandler {
             RuntimeResponse::error("invalid_token", "Failed to decode capability token")
         })?;
 
-        let resource = if resource_uri.starts_with("localhost://") {
+        let is_service = parse_local_service_uri(resource_uri).is_some();
+        let resource = if resource_uri.starts_with("localhost://") && !is_service {
             let uri = rooted_localhost_uri(resource_uri).ok_or_else(|| {
                 RuntimeResponse::error(
                     "invalid_input",

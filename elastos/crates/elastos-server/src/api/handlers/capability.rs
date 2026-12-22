@@ -169,7 +169,17 @@ pub async fn request_capability(
         }));
     }
 
-    let resource = ResourceId::new(resource.into_owned());
+    let resource = match elastos_common::localhost::canonical_resource_name(&resource) {
+        Ok(resource) => ResourceId::new(resource),
+        Err(reason) => {
+            return Ok(Json(RequestCapabilityOutput {
+                status: "denied".to_string(),
+                request_id: None,
+                token: None,
+                reason: Some(reason.to_string()),
+            }));
+        }
+    };
 
     // For now, all requests go to pending (no auto-grant policy yet)
     // Future: check if session already has this capability, or if policy allows auto-grant
