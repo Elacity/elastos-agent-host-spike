@@ -1695,7 +1695,8 @@ class ReleasePolicyTests(unittest.TestCase):
         def title(step):
             return re.match(r"(?:name|uses): ([^\n]+)", step)[1]
         first, second = whole(main), whole(agents)
-        own = ["allow confined engine tests", "cargo test with prototype-agents", "cargo test custody without product-bundle",
+        own = ["allow confined engine tests", "build the programs of the two-Home test",
+               "cargo test with prototype-agents", "cargo test custody without product-bundle",
                "Agent Host real guest and joined planner rows"]
         self.assertEqual([title(step) for step in second if step not in first], own)
         for name in own:
@@ -1707,7 +1708,7 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):", name)
         # Both prepare in the same order, and the agents job ends as the other one does.
         self.assertEqual(second[:6], first[:6])
-        self.assertEqual([title(step) for step in second[10:]],
+        self.assertEqual([title(step) for step in second[11:]],
                          ["report Rust compile memory after every compile", "remove the lib-test swap",
                           "Rust compile cache statistics", "Rust compile cache holds no Actions credential"])
         allow = second[6]
