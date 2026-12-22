@@ -1786,7 +1786,7 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
         if changed {
             // It is ended, and Home goes on to start a new one. This Home has
             // no helper programs, so it says so instead.
-            let error = found.err().expect("an outdated Runtime was reused");
+            let error = found.expect_err("an outdated Runtime was reused");
             assert!(
                 error.to_string().contains("prerequisites not installed"),
                 "{error:#}"
