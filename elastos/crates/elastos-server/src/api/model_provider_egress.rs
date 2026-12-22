@@ -1992,8 +1992,9 @@ mod tests {
 
     use std::fs::{self, OpenOptions};
     use std::io::Write as _;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt as _;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     #[test]
     fn retired_operator_setting_requires_inbox_for_saved_routes() {
@@ -3945,7 +3946,7 @@ mod tests {
         let _ = socket.read(&mut bytes).await.unwrap();
     }
 
-    fn shrink_unix_stream_buffers(stream: &UnixStream) {
+    fn shrink_unix_stream_buffers(stream: &impl AsRawFd) {
         let fd = stream.as_raw_fd();
         let size: libc::c_int = 2048;
         for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
@@ -3963,12 +3964,74 @@ mod tests {
     }
 
     /// Bytes already written to the Unix pair and not yet read by the provider.
-    fn unix_unread_bytes(stream: &UnixStream) -> usize {
+    fn unix_unread_bytes(stream: &impl AsRawFd) -> usize {
         let mut queued: libc::c_int = 0;
         let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::FIONREAD, &mut queued) };
         assert_eq!(rc, 0, "unix unread");
         assert!(queued >= 0, "unix unread");
         queued as usize
+    }
+
+    /// True when `poll` reports `events` on this socket without waiting.
+    fn unix_fd_ready(stream: &impl AsRawFd, events: libc::c_short) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert!(rc >= 0, "unix poll");
+        rc > 0 && (pfd.revents & events) != 0
+    }
+
+    /// Bytes a shrunk Unix pair holds when the reader never reads. Fill uses
+    /// `try_write`, which can occupy the last bytes; `write_all` of a large
+    /// chunk stops earlier. Fill stops at `WouldBlock` with no poll-out
+    /// ready, and stays inside a 1 MiB bound.
+    async fn unix_pair_unread_capacity() -> usize {
+        const FILL_BOUND: usize = 1024 * 1024;
+        let (writer, reader) = UnixStream::pair().unwrap();
+        shrink_unix_stream_buffers(&writer);
+        shrink_unix_stream_buffers(&reader);
+        let chunk = [0u8; 512];
+        let mut written = 0usize;
+        let mut spins = 0usize;
+        writer.writable().await.unwrap();
+        loop {
+            match writer.try_write(&chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written = written.saturating_add(n);
+                    assert!(
+                        written <= FILL_BOUND,
+                        "unix pair fill stayed bounded: {written}"
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if unix_fd_ready(&writer, libc::POLLOUT) {
+                        spins = spins.saturating_add(1);
+                        assert!(
+                            spins <= FILL_BOUND,
+                            "unix pair fill retries stayed bounded: {spins}"
+                        );
+                        writer.writable().await.unwrap();
+                        continue;
+                    }
+                    break;
+                }
+                Err(error) => panic!("unix pair fill: {error}"),
+            }
+        }
+        let capacity = unix_unread_bytes(&reader);
+        assert!(
+            capacity > STALLED_REPLY_HEAD.len(),
+            "shrunk unix pair holds the response head: {capacity}"
+        );
+        assert!(
+            capacity > STALLED_END_CHUNK.len(),
+            "shrunk unix pair holds the End chunk: {capacity}"
+        );
+        capacity
     }
 
     /// The chunked 200 head `write_response_head` writes for this fixture.
@@ -3978,10 +4041,15 @@ Transfer-Encoding: chunked\r\n\
 Connection: close\r\n\
 \r\n";
 
+    /// Chunked framing Runtime writes for the hosted-access End line.
+    /// `write_all` of this 37-byte chunk needs that much free space.
+    const STALLED_END_CHUNK: &[u8] = b"1F\r\n: elastos-hosted-access ended\n\n\r\n";
+
     /// Writes one upstream line. Returns false when the connection is gone.
     /// The first successful bytes mean streaming started. After a yield, a
-    /// send buffer that is still full is the real "writer is blocked"
-    /// condition: `forward` has had a chance to drain TCP into the Unix pair.
+    /// TCP send buffer that is still full means this writer is blocked.
+    /// End still waits until the Unix pair has too little free space for
+    /// the End chunk: TCP can fill while that pair still has room.
     async fn write_upstream_line_until_blocked_or_closed(
         socket: &mut tokio::net::TcpStream,
         line: &[u8],
@@ -4095,6 +4163,13 @@ Connection: close\r\n\
         let (filled_sink_tx, filled_sink_rx) = tokio::sync::oneshot::channel();
         let upstream_closed = Arc::new(AtomicBool::new(false));
         let sink_closed = Arc::clone(&upstream_closed);
+        // The provider side is never read.
+        let (mut broker_side, provider_side) = UnixStream::pair().unwrap();
+        shrink_unix_stream_buffers(&broker_side);
+        shrink_unix_stream_buffers(&provider_side);
+        let pipe_capacity = unix_pair_unread_capacity().await;
+        let unread_bytes = Arc::new(AtomicUsize::new(0));
+        let sink_unread = Arc::clone(&unread_bytes);
         let sink_task = tokio::spawn(async move {
             let (mut socket, _) = sink.accept().await.unwrap();
             read_upstream_request(&mut socket).await;
@@ -4106,12 +4181,10 @@ Connection: close\r\n\
             // onto the Unix pair. Otherwise this task can fill TCP and report
             // `WouldBlock` before `forward` has written a byte.
             filled_sink_rx.await.unwrap();
-            // Lines stay short so `WouldBlock` means the pipe is full, not that
-            // one write was larger than the current send window.
-            let line = format!(
-                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
-                "x".repeat(512)
-            );
+            // Short lines keep each Unix `write_all` smaller than the End
+            // chunk. A 500-byte `write_all` can block with hundreds of bytes
+            // still free, and End would then write the End line into that gap.
+            let line = "data: x\n\n";
             let mut streaming_tx = Some(streaming_tx);
             let mut blocked_tx = Some(blocked_tx);
             loop {
@@ -4126,28 +4199,71 @@ Connection: close\r\n\
                 {
                     break;
                 }
+                // Flush one short line at a time so Runtime cannot coalesce a
+                // large `write_all` that blocks with room left for the End line.
+                if socket.flush().await.is_err() {
+                    break;
+                }
+                // Wait until that line reaches the Unix pair, but only while
+                // the pair still has room. After it is full, keep writing so
+                // the TCP send buffer can fill and report `WouldBlock`.
+                if pipe_capacity.saturating_sub(sink_unread.load(Ordering::SeqCst))
+                    >= STALLED_END_CHUNK.len()
+                {
+                    let before = sink_unread.load(Ordering::SeqCst);
+                    // 30_000 waits of 1 ms match the 30 s hang guard.
+                    let mut waits = 0usize;
+                    loop {
+                        if sink_unread.load(Ordering::SeqCst) > before {
+                            break;
+                        }
+                        waits = waits.saturating_add(1);
+                        assert!(
+                            waits <= 30_000,
+                            "unix unread grew after a short upstream line"
+                        );
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
             }
             sink_closed.store(true, Ordering::SeqCst);
             let _ = closed_tx.send(());
         });
-        // The provider side is never read.
-        let (mut broker_side, provider_side) = UnixStream::pair().unwrap();
-        shrink_unix_stream_buffers(&broker_side);
-        shrink_unix_stream_buffers(&provider_side);
         let (filled_tx, filled_rx) = tokio::sync::oneshot::channel();
         let (body_tx, body_rx) = tokio::sync::oneshot::channel();
+        let (pipe_full_tx, pipe_full_rx) = tokio::sync::oneshot::channel();
         let provider_hold = tokio::spawn(async move {
             provider_side.readable().await.unwrap();
             let _ = filled_tx.send(());
             let _ = filled_sink_tx.send(());
             // The head stays unread, so `readable` remains ready. Yield until
-            // `forward` writes body bytes; a second `readable` wait would spin.
+            // free space cannot hold the End chunk; TCP `WouldBlock` can fire
+            // while this pipe still has room for that line.
+            let mut body_tx = Some(body_tx);
+            // 30_000 waits of 1 ms match the 30 s hang guard.
+            let mut waits = 0usize;
             loop {
-                if unix_unread_bytes(&provider_side) > STALLED_REPLY_HEAD.len() {
-                    let _ = body_tx.send(());
+                let unread = unix_unread_bytes(&provider_side);
+                unread_bytes.store(unread, Ordering::SeqCst);
+                if unread > STALLED_REPLY_HEAD.len() {
+                    if let Some(body_tx) = body_tx.take() {
+                        let _ = body_tx.send(());
+                    }
+                }
+                // End only when the free space cannot hold the End chunk.
+                if pipe_capacity.saturating_sub(unread) < STALLED_END_CHUNK.len() {
+                    let _ = pipe_full_tx.send(());
                     break;
                 }
-                tokio::task::yield_now().await;
+                waits = waits.saturating_add(1);
+                assert!(
+                    waits <= 30_000,
+                    "unread provider pipe left room for the End line: {} free of {pipe_capacity}",
+                    pipe_capacity.saturating_sub(unread)
+                );
+                // A 1 ms pause lets `forward` keep writing under CPU load.
+                // `yield_now` alone can spin this task and starve the writer.
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
             // Hold the unread provider side until the test takes it back.
             provider_side
@@ -4173,7 +4289,11 @@ Connection: close\r\n\
                 streaming_rx.await.unwrap();
                 filled_rx.await.unwrap();
                 body_rx.await.unwrap();
-                // End only after the writer is blocked: the provider is not reading.
+                // TCP `WouldBlock` is not enough: loopback can fill the TCP
+                // send buffer while the Unix pipe still has room for the End
+                // line. End only after that free space cannot hold the End
+                // chunk and the writer stays blocked.
+                pipe_full_rx.await.unwrap();
                 blocked_rx.await.unwrap();
             })
             .await
@@ -4207,7 +4327,10 @@ Connection: close\r\n\
         );
         ender.await.unwrap();
         drop(guard);
-        let mut provider_side = provider_hold.await.unwrap();
+        let mut provider_side = tokio::time::timeout(HANG, provider_hold)
+            .await
+            .expect("provider hold finishes")
+            .unwrap();
         drop(broker_side);
         let mut unread = Vec::new();
         tokio::time::timeout(HANG, provider_side.read_to_end(&mut unread))
@@ -4222,6 +4345,11 @@ Connection: close\r\n\
             unread.len() > STALLED_REPLY_HEAD.len(),
             "the unread provider side still holds more than the response head: {}",
             unread.len()
+        );
+        assert!(
+            pipe_capacity.saturating_sub(unread.len()) < STALLED_END_CHUNK.len(),
+            "the unread provider pipe left room for the End line: {} free of {pipe_capacity}",
+            pipe_capacity.saturating_sub(unread.len())
         );
         let unread_text = String::from_utf8_lossy(&unread);
         assert!(
