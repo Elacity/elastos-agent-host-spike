@@ -11117,6 +11117,29 @@ mod tests {
         .await;
     }
 
+    /// A call without a grant is refused while its body is still open. Waiting
+    /// for the body first would take the host's two seconds and hide the reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invoke_without_a_grant_is_refused_before_its_body_drains() {
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: 128,
+            resource_len: SHORT_RESOURCE.len(),
+            operation_ptr: 200,
+            operation_len: SHORT_OPERATION.len(),
+            params_ptr: INVOKE_BUFFER,
+            params_len: 8,
+        });
+        let worker = super::app_bus::tests::joined_and(true);
+        for provider in [ComponentProvider::new(), worker] {
+            let handle = load_v2_fixture(&provider, bytes.clone()).await;
+            let started = Instant::now();
+            provider.start(&handle).await.unwrap();
+            let ending = invoke_ending(&provider, &handle).await;
+            assert!(ending.contains("Denied(\"the grant is"), "{ending}");
+            assert!(started.elapsed() < V2_HOST_DEADLINE, "{ending}");
+        }
+    }
+
     /// The operation alone fits in the frame. Added to the resource, it is one
     /// byte over. The host refuses before it reads the body.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

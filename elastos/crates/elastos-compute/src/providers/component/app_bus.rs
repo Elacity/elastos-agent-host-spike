@@ -328,6 +328,22 @@ impl AppPort {
         }
     }
 
+    /// Home's word on the grant, before the app may keep its body open.
+    async fn may_invoke(
+        &self,
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        request: &InvokeRequest,
+    ) -> V2Result<()> {
+        let ask = Ask::MayInvoke {
+            resource: request.resource.clone(),
+            grant: request.grant.clone(),
+        };
+        match Self::ask(accessor, self, ask, Vec::new()).await? {
+            (Answer::MayInvoke {}, _) => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
     pub(super) async fn invoke(
         &self,
         accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
@@ -343,7 +359,11 @@ impl AppPort {
         } else {
             Ok(())
         };
-        if let Err(refusal) = bounded {
+        let admitted = match bounded {
+            Ok(()) if provider && streamed => self.may_invoke(accessor, &request).await,
+            bounded => bounded,
+        };
+        if let Err(refusal) = admitted {
             if let Some(mut body) = body {
                 let _ = accessor.with(|mut access| body.close(&mut access));
             }
@@ -603,7 +623,7 @@ impl WorkerBus {
 /// Every check and every bridge call of the in-process guest, in Home.
 async fn answer(
     state: &Arc<Mutex<ComponentState>>,
-    share: &Share,
+    share: &Arc<Share>,
     ask: Ask<Block>,
     bytes: Vec<u8>,
     input: ReadHold,
@@ -615,6 +635,16 @@ async fn answer(
             actions,
             reason,
         } => grant(state, resource, actions, reason).await,
+        Ask::MayInvoke { resource, grant } => {
+            let request = InvokeRequest {
+                resource,
+                operation: String::new(),
+                grant,
+                params: Vec::new(),
+            };
+            let grant = locked(state).provider_invoke_grant(&request);
+            grant.map(|_| (Answer::MayInvoke {}, Vec::new(), None))
+        }
         Ask::Invoke {
             resource,
             operation,
@@ -642,7 +672,11 @@ fn locked(state: &Mutex<ComponentState>) -> std::sync::MutexGuard<'_, ComponentS
     state.lock().expect("app state")
 }
 
-async fn line(state: &Mutex<ComponentState>, share: &Share, line: Vec<u8>) -> V2Result<Finished> {
+async fn line(
+    state: &Mutex<ComponentState>,
+    share: &Arc<Share>,
+    line: Vec<u8>,
+) -> V2Result<Finished> {
     let (hostcall, id, principal) = {
         let state = locked(state);
         if state.sealed {
@@ -658,13 +692,15 @@ async fn line(state: &Mutex<ComponentState>, share: &Share, line: Vec<u8>) -> V2
         .ok_or_else(|| V2BusError::Unavailable("component bridge is not configured".into()))?;
     let line = String::from_utf8(line)
         .map_err(|_| V2BusError::Invalid("the request is not text".into()))?;
-    // The bridge call has a thread that nothing can stop. It keeps its place
-    // until it returns, also when the app or this wait has ended.
+    // The bridge call has a thread that nothing can stop. It keeps its place,
+    // and with it this person's share, until it returns: also when the wait or
+    // the person's last app has ended.
     let place = share.lines.clone().try_acquire_owned().map_err(|_| {
         V2BusError::Unavailable("too many calls of this person's apps are open".into())
     })?;
+    let share = share.clone();
     let call = tokio::task::spawn_blocking(move || {
-        let _place = place;
+        let _place = (place, share);
         let _leg = BridgeLegGuard::enter(ComponentBridgeLeg::Caller);
         hostcall(&line, &id, principal.as_deref())
     });

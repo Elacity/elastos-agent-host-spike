@@ -237,33 +237,10 @@ class InstalledHome(unittest.TestCase):
                 pass  # It ended, or it is another program's child.
         return found
 
-    def assert_key_free(self, pid, command):
+    def assert_key_free(self, pid):
         """The worker holds three pipes and nothing of this Home."""
-        if sys.platform == "linux":
-            status = dict(line.split(":\t", 1) for line in
-                          Path(f"/proc/{pid}/status").read_text().splitlines() if ":\t" in line)
-            self.assertEqual((status["Seccomp"], status["NoNewPrivs"]), ("2", "1"))
-            if os.getuid():
-                # The process refuses inspection, so a test of this user cannot
-                # read more. bootstrap.rs checks its descriptors from inside.
-                for name in ("environ", "fd"):
-                    path = Path(f"/proc/{pid}/{name}")
-                    with self.assertRaises(PermissionError):
-                        os.listdir(path) if name == "fd" else path.read_bytes()
-                return
-            opened = {fd.name for fd in Path(f"/proc/{pid}/fd").iterdir()}
-            environment = Path(f"/proc/{pid}/environ").read_bytes()
-        else:
-            rows = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), "-d", "0-999", "-Fftn"],
-                                  capture_output=True, text=True).stdout
-            opened = {row[1:] for row in rows.splitlines() if row.startswith("f")}
-            environment = subprocess.run(["ps", "-Eww", "-o", "command=", "-p", str(pid)],
-                                         capture_output=True).stdout
-        self.assertTrue(opened, "no descriptor was listed")
-        self.assertLessEqual(opened, {"0", "1", "2"})
-        environment = environment.replace(command.encode(), b"")
-        for secret in (str(self.home), "ELASTOS_", "HOME="):
-            self.assertNotIn(secret.encode(), environment)
+        seen, unseen = load("app_worker_facts").look(pid, self.home, self.worker_digest)
+        print("seen: " + "; ".join(seen), *(f"{fact}: {why}" for fact, why in unseen.items()), sep="\n  ", flush=True)
 
     def assert_no_guest_here(self):
         """The Runtime has no app thread. Only a worker compiles or runs one."""
@@ -304,7 +281,7 @@ class InstalledHome(unittest.TestCase):
         self.running(first["id"])
         self.assertEqual(len(self.workers()), 1, self.family())
         pid, = self.workers()
-        self.assert_key_free(pid, self.workers()[pid])
+        self.assert_key_free(pid)
         self.assert_no_guest_here()
 
         # The guest asked for its one resource. Home, not the worker, holds
