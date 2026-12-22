@@ -274,6 +274,8 @@ struct ComponentActivation {
     #[cfg(test)]
     test_max_ticks: u64,
     #[cfg(test)]
+    wake_probe: Option<Arc<WakeProbe>>,
+    #[cfg(test)]
     pending_read: Arc<AtomicBool>,
     #[cfg(test)]
     test_wall_clock: bool,
@@ -469,7 +471,20 @@ pub const STOPPED_DURING_START: &str = "v2 guest was stopped before it was publi
 const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
+/// Private to one resident. The test advances the wait clock independently
+/// of the engine epoch and observes the guest's next blocked read.
+#[cfg(test)]
+struct WakeProbe {
+    origin: Instant,
+    elapsed_ms: AtomicU64,
+    tick_on_resume: AtomicBool,
+    delivered: AtomicUsize,
+    read: tokio::sync::watch::Sender<Option<(usize, u64)>>,
+}
+
 struct ComponentState {
+    #[cfg(test)]
+    wake_probe: Option<Arc<WakeProbe>>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -1673,6 +1688,8 @@ impl ComponentProvider {
                 #[cfg(test)]
                 test_max_ticks: V2_TEST_EPOCH_TICKS,
                 #[cfg(test)]
+                wake_probe: None,
+                #[cfg(test)]
                 pending_read: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 test_wall_clock: false,
@@ -1757,6 +1774,8 @@ impl ComponentProvider {
             async_hostcall,
             #[cfg(test)]
             in_clock_sleep: instance.in_clock_sleep.clone(),
+            #[cfg(test)]
+            wake_probe: instance.wake_probe.clone(),
             #[cfg(test)]
             clock_sleep_completed: instance.clock_sleep_completed.clone(),
             #[cfg(test)]
@@ -2403,7 +2422,7 @@ impl StreamProducer<ComponentState> for V2EventFeed {
         }
         match self.0.poll_recv(cx) {
             Poll::Ready(Some(event)) => {
-                end_event_wait(&self.4);
+                end_event_wait(&self.4, store.data());
                 close_wait_loan(&self.4, &mut store);
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
@@ -2444,6 +2463,15 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                 }
                 destination.set_buffer(Some(event));
                 #[cfg(test)]
+                if let Some(probe) = &store.data().wake_probe {
+                    probe.delivered.fetch_add(1, Ordering::Relaxed);
+                    // The deadline is armed. The next Wasm entry now has to
+                    // run the real epoch callback before its next read.
+                    if probe.tick_on_resume.swap(false, Ordering::Relaxed) {
+                        store.engine().increment_epoch();
+                    }
+                }
+                #[cfg(test)]
                 if let Some(delivered_ticks) = &self.6 {
                     delivered_ticks
                         .lock()
@@ -2453,13 +2481,13 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                 Poll::Ready(Ok(StreamResult::Completed))
             }
             Poll::Ready(None) => {
-                end_event_wait(&self.4);
+                end_event_wait(&self.4, store.data());
                 close_wait_loan(&self.4, &mut store);
                 store.set_epoch_deadline(1);
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
             Poll::Pending if finish => {
-                end_event_wait(&self.4);
+                end_event_wait(&self.4, store.data());
                 close_wait_loan(&self.4, &mut store);
                 store.set_epoch_deadline(1);
                 Poll::Ready(Ok(StreamResult::Cancelled))
@@ -2471,7 +2499,13 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                 self.4
                     .lock()
                     .expect("fuel")
-                    .begin_event_wait(Instant::now());
+                    .begin_event_wait(store.data().event_time());
+                #[cfg(test)]
+                if let Some(probe) = &store.data().wake_probe {
+                    let count = probe.delivered.load(Ordering::Relaxed);
+                    let ticks = self.4.lock().expect("fuel").window_ticks;
+                    let _ = probe.read.send_replace(Some((count, ticks)));
+                }
                 #[cfg(test)]
                 self.5.store(true, Ordering::Release);
                 Poll::Pending
@@ -2560,6 +2594,8 @@ struct V2Join {
     #[cfg(test)]
     refuse_spawn: AtomicBool,
     #[cfg(test)]
+    join_on_exit: OnceLock<AtomicBool>,
+    #[cfg(test)]
     attach_gate: Option<Arc<TestGate>>,
 }
 
@@ -2590,6 +2626,8 @@ impl V2Join {
             wake,
             #[cfg(test)]
             refuse_spawn: AtomicBool::new(refuse_spawn),
+            #[cfg(test)]
+            join_on_exit: OnceLock::new(),
             #[cfg(test)]
             attach_gate,
         })
@@ -2665,7 +2703,12 @@ impl V2Join {
             return;
         }
         let worker_done = self.worker_done.lock().expect("join").take();
+        #[cfg(test)]
+        let mode = self.join_on_exit.get();
         let grace_expired = match worker_done {
+            // Cooperative tests go straight to worker.join() below.
+            #[cfg(test)]
+            Some(_) if mode.is_some_and(|armed| armed.swap(false, Ordering::AcqRel)) => false,
             Some(exit) => {
                 let expired = exit.done.recv_timeout(V2_STOP_GRACE)
                     == Err(thread_mpsc::RecvTimeoutError::Timeout);
@@ -2873,11 +2916,14 @@ fn resume_guard(
 /// that fuel, and wake. A dropped guard still clears `open` without a store.
 /// The event read ended. An idle gap becomes a parked wait so
 /// [`FuelBucket::wake_from_park`] can refill the window. A burn does not.
-fn end_event_wait(bucket: &Mutex<crate::providers::fuel_bucket::FuelBucket>) {
+fn end_event_wait(
+    bucket: &Mutex<crate::providers::fuel_bucket::FuelBucket>,
+    state: &ComponentState,
+) {
     bucket
         .lock()
         .expect("fuel")
-        .end_event_wait(Instant::now(), DEADLINE_TICK);
+        .end_event_wait(state.event_time(), DEADLINE_TICK);
 }
 
 fn close_wait_loan(
@@ -3603,6 +3649,14 @@ struct PendingGrant {
 }
 
 impl ComponentState {
+    fn event_time(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(probe) = &self.wake_probe {
+            return probe.origin + Duration::from_millis(probe.elapsed_ms.load(Ordering::Relaxed));
+        }
+        Instant::now()
+    }
+
     fn new(
         hostcall: Option<BridgeHostcall>,
         capsule_id: String,
@@ -3610,6 +3664,8 @@ impl ComponentState {
     ) -> Self {
         Self {
             sealed: false,
+            #[cfg(test)]
+            wake_probe: None,
             hostcall,
             launch: LaunchContext {
                 session: capsule_id.clone(),
@@ -6208,6 +6264,36 @@ mod tests {
         }
     }
 
+    // Keep the 2 s join bound. Only cooperative tests skip the 20 ms abort
+    // race. Abort on unwind so a broken close cannot strand a worker.
+    async fn cooperative_stop(
+        provider: &ComponentProvider,
+        handle: &CapsuleHandle,
+        stop: impl std::future::Future<Output = Result<()>>,
+    ) {
+        struct AbortOnFailure(tokio::task::AbortHandle);
+        impl Drop for AbortOnFailure {
+            fn drop(&mut self) {
+                if !self.0.is_finished() {
+                    self.0.abort();
+                }
+            }
+        }
+        let (join, task) = {
+            let entries = provider.instances.read().await;
+            let guest = &entries[&handle.id];
+            (guest.join.clone().unwrap(), guest.task.clone().unwrap())
+        };
+        let _cleanup = AbortOnFailure(task);
+        join.join_on_exit.set(AtomicBool::new(true)).unwrap();
+        stop.await.expect("cooperative Stop");
+        assert!(join.finished(), "Stop returned before the worker joined");
+        let armed = join.join_on_exit.get().expect("cooperative join");
+        assert!(!armed.load(Ordering::Acquire), "join skipped");
+        assert!(!join.is_aborted(), "cooperative Stop aborted the guest");
+        assert!(!provider.instances.read().await.contains_key(&handle.id));
+    }
+
     #[tokio::test]
     async fn v2_guest_returns_stopped_when_the_events_stream_closes() {
         let provider = ComponentProvider::new();
@@ -6229,21 +6315,23 @@ mod tests {
             CapsuleStatus::Running
         );
         assert!(!provider.endings.read().await.contains_key(&handle.id));
-        provider.stop(&handle).await.unwrap();
+        cooperative_stop(&provider, &handle, provider.stop(&handle)).await;
         assert_eq!(v2_ending(&provider, &handle).await, "stopped");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p213_resident_interface_preserves_end() {
         async fn end(
-            facade: &dyn ResidentLifecycle,
+            provider: &ComponentProvider,
             handle: &CapsuleHandle,
             stop: bool,
         ) -> ActivationOutcome {
+            let facade: &dyn ResidentLifecycle = provider;
+            // The 5 s lifecycle watchdog encloses the provider's 2 s join.
             tokio::time::timeout(Duration::from_secs(5), async {
                 let mut activation = facade.start_resident(handle).await.unwrap();
                 if stop {
-                    facade.stop_resident(handle).await.unwrap();
+                    cooperative_stop(provider, handle, facade.stop_resident(handle)).await;
                 }
                 activation.ended().await
             })
@@ -6363,7 +6451,7 @@ mod tests {
             provider.status(&handle).await.unwrap(),
             CapsuleStatus::Running
         );
-        provider.stop(&handle).await.unwrap();
+        cooperative_stop(&provider, &handle, provider.stop(&handle)).await;
         assert_eq!(v2_ending(&provider, &handle).await, "stopped");
     }
 
@@ -9147,10 +9235,11 @@ mod tests {
         let started = Instant::now();
         let reached = tokio::time::timeout(Duration::from_secs(2), parked.notified()).await;
         assert!(reached.is_ok(), "the parked call must reach the bridge");
-        tokio::time::timeout(Duration::from_secs(2), provider.stop(&handle))
+        // The original 2 s watchdog covers the whole Stop, including the join.
+        let stop = cooperative_stop(&provider, &handle, provider.stop(&handle));
+        tokio::time::timeout(Duration::from_secs(2), stop)
             .await
-            .expect("stop during a parked wait")
-            .unwrap();
+            .expect("stop during a parked wait");
         assert!(started.elapsed() < Duration::from_secs(2));
         let ending = v2_ending(&provider, &handle).await;
         assert_eq!(ending, "stopped", "{ending}");
@@ -13759,9 +13848,72 @@ mod tests {
         check_resident_wakes(400, 5, 30);
     }
 
-    #[test]
-    fn a_resident_lives_through_2000_short_wakes() {
-        check_resident_wakes(2_000, 12, 30);
+    impl WakeProbe {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                origin: Instant::now(),
+                elapsed_ms: AtomicU64::new(0),
+                tick_on_resume: AtomicBool::new(false),
+                delivered: AtomicUsize::new(0),
+                read: tokio::sync::watch::channel(None).0,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resident_lives_through_2000_short_wakes() {
+        // Give manual polls their own budget, independent of Tokio's scheduler.
+        tokio::task::unconstrained(async { check_resident_wakes(2_000, 12, 30) }).await;
+        let probe = WakeProbe::new();
+        let mut reads = probe.read.subscribe();
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .wake_probe = Some(probe.clone());
+        provider.start(&handle).await.expect("the resident starts");
+        // One message in flight. A new blocked read acknowledges it.
+        for count in 0..=2_000 {
+            let next = reads.wait_for(|read| read.is_some_and(|(seen, _)| seen >= count));
+            let read = tokio::time::timeout(V2_HOST_DEADLINE, next)
+                .await
+                .expect("worker read")
+                .unwrap();
+            assert_eq!(read.unwrap().0, count);
+            drop(read); // Release the watch before another send or Stop.
+            if count == 2_000 {
+                break;
+            }
+            let sender = provider
+                .instances
+                .read()
+                .await
+                .get(&handle.id)
+                .and_then(|instance| instance.events.clone());
+            let Some(sender) = sender else {
+                panic!(
+                    "the resident ended during the short wakes: {:?}",
+                    provider.endings.read().await.get(&handle.id)
+                );
+            };
+            probe.elapsed_ms.fetch_add(12, Ordering::Relaxed);
+            sender
+                .send(v2::elastos::bus::types::Event::Message(Vec::new()))
+                .unwrap();
+        }
+        assert!(!provider.endings.read().await.contains_key(&handle.id));
+        cooperative_stop(&provider, &handle, provider.stop(&handle)).await;
+        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
+        assert_eq!(probe.delivered.load(Ordering::Relaxed), 2_001);
+        assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
     }
 
     fn assert_resident_stopped(ending: Poll<impl AsRef<str>>) {
@@ -13777,7 +13929,9 @@ mod tests {
     fn check_resident_wakes(wakes: usize, interval_ms: u64, max_ticks: u64) {
         let engine = quiet_v2_engine();
         let component = Component::new(&engine, v2_variant(&[])).expect("resident");
-        let state = ComponentState::new(None, "resident".into(), None);
+        let probe = WakeProbe::new();
+        let mut state = ComponentState::new(None, "resident".into(), None);
+        state.wake_probe = Some(probe.clone());
         let stop = state.stop_requested.clone();
         let wake = state.wake.clone();
         let pending = Arc::new(AtomicBool::new(false));
@@ -13808,35 +13962,34 @@ mod tests {
             ready_tx,
         ));
         let signal = Arc::new(TaskWake::default());
-        let mut expect_read = |count: usize| {
-            if count > 0 {
-                assert!(
-                    signal.was_woken(),
-                    "event {count} did not wake the resident"
-                );
-            }
+        let parks = Duration::from_millis(interval_ms) > DEADLINE_TICK;
+        let mut expect_read = |count: usize, expected_ticks: u64| {
+            assert!(count == 0 || signal.was_woken(), "missed wake {count}");
             let result = signal.poll_once(task.as_mut());
-            assert!(
-                result.is_pending(),
-                "ended after {count} events: {result:?}"
-            );
-            // One event in flight. Every delivery must leave the guest's
-            // charged tick count at zero, even when several epochs passed.
+            assert!(result.is_pending(), "event {count}: {result:?}");
+            // At delivery the previous tick survives a short wait. Once the
+            // guest runs, its next read must reflect the new epoch charge.
+            let retained = u64::from(!parks && count > 1);
             let mut ticks = deliveries.lock().expect("deliveries");
-            assert_eq!(ticks.pop(), (count > 0).then_some(0), "event {count}");
+            let expected = (count > 0).then_some(retained);
+            assert_eq!(ticks.pop(), expected, "event {count}");
             assert!(ticks.is_empty(), "more than one event per wake");
-            assert!(
-                pending.swap(false, Ordering::AcqRel),
-                "missing events read after {count} deliveries"
-            );
+            drop(ticks);
+            let read = *probe.read.borrow();
+            assert_eq!(read, Some((count, expected_ticks)), "read {count}");
+            assert!(pending.swap(false, Ordering::AcqRel), "read {count}");
         };
-        expect_read(0);
+        expect_read(0, 0);
         ready_rx.try_recv().expect("ready signal").expect("start");
 
-        // Advance only while the guest is waiting. Carry the fraction of a
-        // tick between wakes. At 5, 12 or 15 ms this takes at most two ticks.
+        // At 5 ms only the first wake charges a tick, which must survive
+        // every later wait. At 12/15 ms each quiet wait must refill it.
+        // Leave wake 2 uncharged to catch stale deadlines on guest re-entry.
         let mut elapsed = Duration::ZERO;
         for count in 1..=wakes {
+            probe.elapsed_ms.fetch_add(interval_ms, Ordering::Relaxed);
+            let charge = count == 1 || (parks && count != 2 && count < wakes);
+            probe.tick_on_resume.store(charge, Ordering::Relaxed);
             elapsed += Duration::from_millis(interval_ms);
             while elapsed >= DEADLINE_TICK {
                 engine.increment_epoch();
@@ -13845,7 +13998,7 @@ mod tests {
             sender
                 .send(v2::elastos::bus::types::Event::Message(Vec::new()))
                 .expect("resident accepts the wake");
-            expect_read(count);
+            expect_read(count, u64::from(charge || !parks));
         }
 
         // Stop sends Closed before it drops the last sender. The guest reads
@@ -13854,17 +14007,12 @@ mod tests {
         sender
             .send(v2::elastos::bus::types::Event::Closed)
             .expect("resident accepts Closed");
-        expect_read(wakes + 1);
+        expect_read(wakes + 1, u64::from(!parks));
         drop(sender);
         let woken_by_close = signal.was_woken();
-        let ending = signal
-            .poll_once(task.as_mut())
-            .map(|result| result.expect("stop"));
-        assert_resident_stopped(ending);
-        assert!(
-            woken_by_close,
-            "closing the stream did not wake the resident"
-        );
+        let ending = signal.poll_once(task.as_mut());
+        assert_resident_stopped(ending.map(|result| result.expect("stop")));
+        assert!(woken_by_close, "stream closure missed the resident");
     }
 
     #[test]
@@ -14745,7 +14893,7 @@ mod tests {
             .join
             .clone()
             .unwrap();
-        provider.stop_resident(&idle).await.unwrap();
+        cooperative_stop(&provider, &idle, provider.stop_resident(&idle)).await;
         assert!(!idle_join.is_aborted(), "idle Stop must not wait out grace");
         assert_eq!(idle_activation.ended().await, ActivationOutcome::Stopped);
         assert!(provider.instances.read().await.is_empty());
