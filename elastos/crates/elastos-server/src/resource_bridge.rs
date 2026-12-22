@@ -14718,7 +14718,8 @@ fn after() {
         assert!(
             one_line.contains(
                 "if home_keys && super::super::home_lock_gateway::owner_session( \
-                 &state.data_dir, headers, path == \"/api/auth/home/wrap-keys\", \
+                 &state.data_dir, headers, matches!(path, \"/api/auth/home/wrap-keys\" | \
+                 \"/api/auth/home/later\"), \
                  ) .is_err() { return refused(); } if !public"
             ),
             "Home key changes require an owner before the shared launch gate"

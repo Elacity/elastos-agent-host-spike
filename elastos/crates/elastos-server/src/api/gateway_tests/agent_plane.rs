@@ -110,6 +110,23 @@ impl Home {
             .unwrap();
         let session = context.session_id().to_string();
         let proof = record.proof_binding_id.clone();
+        // A real sign-in stores an owner session for this proof. The idle
+        // lock keeps apps running only while that grant is live.
+        let now = crate::auth::now_ts();
+        crate::auth::store_session_grant(
+            &data,
+            elastos_runtime::auth::AuthSessionGrantV1 {
+                schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+                grant_id: format!("grant:{}", super::uuid_like_token()),
+                session_id: format!("auth:{}", super::uuid_like_token()),
+                principal_id: owner.clone(),
+                proof_binding_id: proof.clone(),
+                issued_at: now,
+                expires_at: now.saturating_add(crate::auth::AUTH_SESSION_TTL_SECS),
+                apps: vec![HOME_CAPSULE_ID.to_string()],
+            },
+        )
+        .unwrap();
         let home = Self {
             _temp: temp,
             _lock: crate::host_lock::acquire_host_process_lock(&data, "gateway", "127.0.0.1:0")

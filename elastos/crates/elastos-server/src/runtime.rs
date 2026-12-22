@@ -11685,12 +11685,15 @@ pub(crate) mod tests {
         crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
             .await
             .expect("test provider claim");
+        let data_dir = temp_dir.path().join("runtime-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        elastos_identity::load_or_create_did(&data_dir).unwrap();
         runtime
             .set_provider_registry(
                 registry,
                 capability_manager.clone(),
                 pending_store.clone(),
-                temp_dir.path().join("runtime-data"),
+                data_dir,
             )
             .await;
 

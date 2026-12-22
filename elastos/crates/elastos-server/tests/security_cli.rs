@@ -154,7 +154,8 @@ mod loopback {
         Json(json!({
             "locked": locked,
             "kek_backend": if wrapped { "passphrase-argon2id" } else { "legacy-plaintext" },
-            "legacy_plaintext_keys_present": true
+            "legacy_plaintext_keys_present": true,
+            "later": false
         }))
     }
 

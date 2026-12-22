@@ -1,0 +1,19 @@
+Teach eight suite tests the Home lock
+
+The hung-guest Home now stores the owner session a real sign-in writes.
+The managed child opens the parent with the fixture passphrase the
+gateway would hand over. The component conformance fixture creates its
+runtime-data folder. Census rows, trust columns, and the front-door pin
+name load_signer and the wrap-keys/later owner check. The security CLI
+fixture and its expected status carry later.
+
+a_hung_guest_leaves_the_gateway_up fails if that owner session is
+missing. managed_home_child_uses_the_gateway_workspace fails if the
+child has no key. component_conformance_exercises_bus_authorization_dispatch_and_audit
+fails if runtime-data is missing. The census tests fail if a row still
+names run_signer. security_commands_use_the_running_home_and_explain_refusals
+fails if later is absent.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>
+Co-Authored-By: Claude Code <noreply@anthropic.com>

@@ -816,7 +816,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
-            function: "run_signer",
+            function: "load_signer",
             call: "component.load_admitted",
             class: "n/a",
             checks: "CID+DID+closure",
@@ -827,7 +827,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
-            function: "run_signer",
+            function: "load_signer",
             call: "provider.load",
             class: "n/a",
             checks: "CID+DID+closure",

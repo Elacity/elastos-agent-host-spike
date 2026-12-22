@@ -320,6 +320,10 @@ mod component {
         if let Ok(principal) = std::env::var(CHILD) {
             let parent =
                 PathBuf::from(std::env::var_os(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV).unwrap());
+            // The gateway hands a managed child the Home key before the first
+            // read. This process starts with an empty vault, so open the
+            // parent with the fixture passphrase the parent already wrapped.
+            crate::HomeKeyVault::unlock_for_test(&parent).unwrap();
             let child = crate::runtime_control::managed_home_child_data_dir(&parent);
             let ctx = bridge(&child, &principal);
             let initial = invoke(&ctx, "get", json!({})).await;
