@@ -20,6 +20,7 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
 const REPORTS: &str = "docs/security-audit/reports/";
 const SOURCE_FILE: &str = "source 📄.rs";
+const SOURCE: &[u8] = b"mod tests {\n    #[test]\n    fn case() {}\n}\n";
 const FILES: [&str; 3] = [
     SOURCE_FILE,
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -46,7 +47,7 @@ impl Fixture {
         fs::write(repo.join("SECURITY.md"), "## Open Findings\n").unwrap();
         for path in FILES {
             fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
-            fs::write(repo.join(path), b"source").unwrap();
+            fs::write(repo.join(path), SOURCE).unwrap();
         }
         let scope = SURFACES.map(|name| (name.to_string(), json!(FILES)));
         let scope = Value::from_iter(scope).to_string();
@@ -55,7 +56,7 @@ impl Fixture {
         fs::write(repo.join("elastos/trusted-code.json"), trusted.to_string()).unwrap();
         let key = SigningKey::from_bytes(&[61; 32]);
         let custodian_did = encode_signing_key_did(&key);
-        let hash = hex::encode(Sha256::digest(b"source"));
+        let hash = hex::encode(Sha256::digest(SOURCE));
         let files = FILES.map(|path| json!({"path": path, "sha256": hash}));
         let surfaces = SURFACES.map(|name| json!({"name": name, "files": files}));
         let reviewers = FAMILIES.map(|family| {
@@ -190,7 +191,7 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
     // Changed byte in audited source file and in reviewer report.
     fs::write(fx.repo.join(SOURCE_FILE), b"sourcE").unwrap();
     fail(&fx.verify(), "Source digest mismatch");
-    fs::write(fx.repo.join(SOURCE_FILE), b"source").unwrap();
+    fs::write(fx.repo.join(SOURCE_FILE), SOURCE).unwrap();
     fs::write(fx.repo.join(format!("{REPORTS}codex.md")), b"Codex").unwrap();
     fail(&fx.verify(), "Report digest mismatch");
     let report = format!("codex {COMMIT}");
@@ -198,7 +199,7 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
     // Missing audited file.
     fs::remove_file(fx.repo.join(SOURCE_FILE)).unwrap();
     fail(&fx.verify(), "Cannot read audit evidence");
-    fs::write(fx.repo.join(SOURCE_FILE), b"source").unwrap();
+    fs::write(fx.repo.join(SOURCE_FILE), SOURCE).unwrap();
     // Missing envelope, directory as envelope, missing --repo, file as --repo.
     let missing = fx._dir.path().join("missing.envelope.json");
     fail(
@@ -237,12 +238,12 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
     {
         // Symlink inside --repo for audited evidence is rejected.
         let target = fx._dir.path().join("outside.rs");
-        fs::write(&target, b"source").unwrap();
+        fs::write(&target, SOURCE).unwrap();
         fs::remove_file(fx.repo.join(SOURCE_FILE)).unwrap();
         std::os::unix::fs::symlink(&target, fx.repo.join(SOURCE_FILE)).unwrap();
         fail(&fx.verify(), "Cannot read audit evidence");
         fs::remove_file(fx.repo.join(SOURCE_FILE)).unwrap();
-        fs::write(fx.repo.join(SOURCE_FILE), b"source").unwrap();
+        fs::write(fx.repo.join(SOURCE_FILE), SOURCE).unwrap();
         // FIFO passed as envelope is rejected without hanging.
         let fifo = fx._dir.path().join("audit.fifo");
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
@@ -466,7 +467,7 @@ fn a_person_signs_a_review_only_after_reading_it() {
     let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
     assert!(!ended && screen.contains("Source digest mismatch"));
     assert!(!screen.contains("Type SIGN"), "{screen}");
-    fs::write(fx.repo.join(SOURCE_FILE), b"source").unwrap();
+    fs::write(fx.repo.join(SOURCE_FILE), SOURCE).unwrap();
 
     let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
     assert!(ended, "{screen}");
