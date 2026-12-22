@@ -19,33 +19,51 @@ try {
   process.exit(1);
 }
 
-// Where these words are in their own document, or null while something hides them there. The element that holds the
-// words must itself be in front at their beginning, middle and end: words cut off by a parent do not count.
-const placeOf = ({ words, most }) => {
-  if (innerWidth > most) return null;
-  for (const node of document.querySelectorAll("body *")) {
-    if (node.children.length || node.textContent.trim() !== words || getComputedStyle(node).visibility !== "visible") continue;
+// Where this element's words are, or null while something keeps them from the eye. With `points` the element is a frame
+// around the words, and the points are theirs. What a click meets is not enough: something can let clicks through, or be
+// transparent. A picture of the page is saved with each run for what no such check can say.
+const placeOf = (node, { points, most }) => {
+  const box = node.getBoundingClientRect();
+  if (points) {
+    points = points.map(([x, y]) => [x + box.left + node.clientLeft, y + box.top + node.clientTop]);
+  } else {
+    if (innerWidth > most || node.children.length || getComputedStyle(node).visibility !== "visible") return null;
+    if (/^rgba\(.*,\s*0(\.[0-4]\d*)?\)$/.test(getComputedStyle(node).webkitTextFillColor)) return null;
     const range = document.createRange();
     range.selectNodeContents(node);
     const lines = [...range.getClientRects()].filter(({ width, height }) => width > 0 && height > 0);
-    const points = lines.flatMap(({ left, top, width, height }) => [0.02, 0.5, 0.98].map((part) => [left + width * part, top + height / 2]));
-    if (points.length && points.every(([x, y]) => document.elementFromPoint(x, y) === node)) return points;
+    // The beginning, middle and end of every line: words cut off by a parent do not count.
+    points = lines.flatMap(({ left, top, width, height }) => [0.02, 0.5, 0.98].map((part) => [left + width * part, top + height / 2]));
   }
-  return null;
+  if (!points.length || !points.every(([x, y]) => document.elementFromPoint(x, y) === node)) return null;
+  const opacity = (each) => (each ? Number(getComputedStyle(each).opacity) * opacity(each.parentElement) : 1);
+  if (opacity(node) < 0.5) return null;
+  const covers = (each) => {
+    const { backgroundColor, backgroundImage } = getComputedStyle(each);
+    const clear = /^rgba\(.*,\s*0(\.[0-4]\d*)?\)$/.test(backgroundColor) && backgroundImage === "none";
+    return opacity(each) >= 0.5 && (!clear || each.matches("img, svg, video, canvas, iframe"));
+  };
+  const all = new CSSStyleSheet();
+  all.replaceSync("* { pointer-events: auto !important }");
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, all];
+  const open = points.every(([x, y]) => {
+    const front = document.elementsFromPoint(x, y);
+    return front.includes(node) && !front.slice(0, front.indexOf(node)).some(covers);
+  });
+  document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== all);
+  return open ? points : null;
 };
 
-// The same points seen from every page around the frame: nothing of Home's own may lie over the app.
-async function uncovered(frame, points) {
-  for (let inner = frame; inner.parentFrame(); inner = inner.parentFrame()) {
-    const element = await inner.frameElement();
-    points = await element.evaluate((node, points) => {
-      const { left, top } = node.getBoundingClientRect();
-      const moved = points.map(([x, y]) => [x + left + node.clientLeft, y + top + node.clientTop]);
-      return moved.every(([x, y]) => document.elementFromPoint(x, y) === node) ? moved : null;
-    }, points);
-    if (!points) return false;
+// The words in their own page, then the same points in every page around it: nothing of Home's own may lie over the app.
+async function visible(frame, words, most) {
+  for (const element of await frame.getByText(words, { exact: true }).elementHandles()) {
+    let points = await element.evaluate(placeOf, { most });
+    for (let inner = frame; points && inner.parentFrame(); inner = inner.parentFrame()) {
+      points = await (await inner.frameElement()).evaluate(placeOf, { points });
+    }
+    if (points) return true;
   }
-  return true;
+  return false;
 }
 
 // A person can read these words, for a second in a row, in a page of this width.
@@ -55,8 +73,7 @@ async function readable(page, frame, words) {
     assert(tries < 300, `nobody could read "${words}" at a width of ${most}`);
     await frame.getByText(words, { exact: true }).first().scrollIntoViewIfNeeded(wait);
     await page.waitForTimeout(200);
-    const points = await frame.evaluate(placeOf, { words, most });
-    steady = points && await uncovered(frame, points) ? steady + 1 : 0;
+    steady = await visible(frame, words, most) ? steady + 1 : 0;
   }
 }
 

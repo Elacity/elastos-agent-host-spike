@@ -1398,10 +1398,17 @@ async fn lookup_source_bootstrap_ticket(
         };
         let read = async {
             let request = client.get(url.clone()).timeout(SOURCE_BOOTSTRAP_TIMEOUT);
-            let response = request.send().await?.error_for_status()?;
-            response.json::<SourceCarrierBootstrapDocument>().await
+            let response = request.send().await?;
+            // Only a success counts: a redirect can carry a valid document too.
+            if !response.status().is_success() {
+                return Ok(None);
+            }
+            let document = response.json::<SourceCarrierBootstrapDocument>().await;
+            document.map(Some)
         };
-        let Some(Ok(document)) = while_owner_allows(data_dir, &url, read).await else {
+        let Some(Ok::<_, reqwest::Error>(Some(document))) =
+            while_owner_allows(data_dir, &url, read).await
+        else {
             continue;
         };
         if let Some(ticket) = verified_source_bootstrap_ticket(source, &document) {
@@ -24028,6 +24035,15 @@ pub(crate) mod tests {
     async fn serve_publisher_bootstrap(
         document: serde_json::Value,
     ) -> ((String, String, String), tokio::task::JoinHandle<()>) {
+        serve_publisher_answer(200, document).await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn serve_publisher_answer(
+        status: u16,
+        document: serde_json::Value,
+    ) -> ((String, String, String), tokio::task::JoinHandle<()>) {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = axum::Router::new().route(
@@ -24036,7 +24052,7 @@ pub(crate) mod tests {
                 let document = document.clone();
                 move || {
                     let document = document.clone();
-                    async move { axum::Json(document) }
+                    async move { (status, axum::Json(document)) }
                 }
             }),
         );
@@ -24090,6 +24106,41 @@ pub(crate) mod tests {
         serde_json::from_value(serde_json::json!({
             "name":"Test publisher", "publisher_node_id":node, "connect_ticket":ticket, "gateways":[first, origin]
         })).unwrap()
+    }
+
+    /// A valid document counts only with a success. Any other answer, a
+    /// redirect too, sends Home to the next gateway.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web1_a_redirect_with_a_valid_document_goes_to_the_next_gateway() -> Result<()> {
+        let (key, did, other, live) = holder_tickets_for_secret([46; 32]);
+        let node = iroh::SecretKey::from_bytes(&key.to_bytes())
+            .public()
+            .to_string();
+        let answer = |ticket: &str| {
+            publisher_bootstrap_document(ticket, &node, "publisher", "elastos.carrier.bootstrap/v1")
+        };
+        let (second, _next) = serve_publisher_answer(200, answer(&live)).await;
+        // The same document from the first gateway: used with 200, not else.
+        for (status, expected) in [(200, &other), (302, &live), (404, &live), (500, &live)] {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path();
+            let (first, _server) = serve_publisher_answer(status, answer(&other)).await;
+            let config = [&first, &second].map(|(origin, _, pin)| {
+                format!(
+                    "[[carrier.web_gateway.allowlist]]\norigin='{origin}'\ngateway_did='{did}'\nspki_sha256_pins='{pin}'\n"
+                )
+            });
+            std::fs::write(home.join("fixture-ca.pem"), first.1.clone() + &second.1)?;
+            web_gateway_policy::tests::write_config(home, &config.concat());
+            crate::carrier_www::set_policy(home, true, Some(vec!["localhost".into()]))?;
+            let source: TrustedSource = serde_json::from_value(serde_json::json!({
+                "name":"Test", "publisher_node_id":node, "gateways":[first.0, second.0]
+            }))?;
+            let ticket = live_source_bootstrap_ticket(home, &source).await;
+            assert_eq!(ticket.as_ref(), Some(expected), "status {status}");
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

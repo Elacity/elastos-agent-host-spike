@@ -1278,9 +1278,14 @@ mod tests {
                 .unwrap();
             held.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
-            while late.generation().is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            let both_noted = async {
+                while first.generation().is_none() || late.generation().is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(super::REQUEST_LIMIT, both_noted)
+                .await
+                .unwrap();
             // One that was never sent has no helper to end.
             started
                 .bridge
