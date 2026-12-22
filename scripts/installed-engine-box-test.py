@@ -231,6 +231,12 @@ class MacFacts(unittest.TestCase):
         return BOX["macos_lsof"]("".join(f"f{fd}\nt{kind}\nD{device}\ni{inode}\nn{name}\n" for fd, kind, device, inode, name in
                                          (("cwd", "DIR", "0x1", "2", "/"), *rows)))
 
+    def test_two_unknown_files_are_not_the_same_file(self):
+        file = {"type": "REG", "device": "0x1", "inode": "77", "name": "/log"}
+        self.assertEqual(BOX["regular_file"](file), ("0x1", "77", "/log"))
+        for field in file:
+            self.assertIsNone(BOX["regular_file"]({**file, field: ""}), field)
+
     def test_only_the_runtimes_own_setting_opens_its_log_to_the_provider(self):
         flag, log = "ELASTOS_MODEL_TIMING_DIAGNOSTICS=1", "/private/tmp/h/home.log"
         def facts(runtime_env, given, runtime_type="REG", role=PROVIDER, held=("REG", "0x1", "77", log), number="2"):

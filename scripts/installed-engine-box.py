@@ -488,7 +488,8 @@ def macos_open_files(pid):
 
 def regular_file(row):
     """Which file this is, not only what it is called. None unless it is a regular file."""
-    return (row["device"], row["inode"], row["name"]) if row["type"] == "REG" and row["device"] and row["inode"] else None
+    file = row["device"], row["inode"], row["name"]
+    return file if row["type"] == "REG" and all(file) else None
 
 
 def macos_descriptors(rows, role, data, weight, engine_socket, timing_log=None):
