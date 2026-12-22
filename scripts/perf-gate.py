@@ -31,6 +31,17 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 SETTLE_SECONDS = 5
 HELPER = "elastos-component-worker"
+GATE = ("scripts/perf-gate.py", "scripts/perf-gate-home.mjs", "elastos/perf-budgets.json")
+
+
+def version(root=ROOT):
+    """This gate, named by its bytes: how it measures, and the limits. A result
+    that carries another name was made by another gate."""
+    digest = hashlib.sha256()
+    for name in GATE:
+        data = (root / name).read_bytes()
+        digest.update(f"{name} {len(data)}\n".encode() + data)
+    return digest.hexdigest()
 
 
 def limits():
@@ -221,6 +232,7 @@ def main():
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
     if installed["source"]["commit"] != head.strip():
         raise SystemExit("this Home was built from another version of the source")
+    gate = version()
     sizes = packages(data)
     rounds = []
     for number in range(args.rounds):
@@ -247,7 +259,7 @@ def main():
     loads = {"package": [], "open": [row["load"]["open"] for row in rounds], "helper": helper_loads,
              "idle": [row["load"]["idle"] for row in rounds]}
     receipt = {"source": installed["source"], "runtime_sha256": runtime,
-               "machine": f"{platform.system()} {platform.machine()}, {os.cpu_count()} cores",
+               "gate_sha256": gate, "machine": f"{platform.system()} {platform.machine()}, {os.cpu_count()} cores",
                "helper_basis": basis, "loads": loads, "results": rows, "packages": sizes, "rounds": rounds, "not_running": broken}
     (args.evidence / "perf.json").write_text(json.dumps(receipt, indent=2) + "\n")
     for name, row in rows.items():

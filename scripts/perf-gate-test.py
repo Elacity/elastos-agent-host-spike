@@ -37,6 +37,19 @@ class Gate(unittest.TestCase):
         self.assertFalse(rows["idle"]["holds"])
         self.assertTrue(rows["open"]["holds"])
 
+    def test_a_changed_script_or_limit_is_another_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder)
+            for name in GATE["GATE"]:
+                (copy / name).parent.mkdir(exist_ok=True)
+                shutil.copy(GATE["ROOT"] / name, copy / name)
+            self.assertEqual(GATE["version"](copy), GATE["version"]())
+            for name in GATE["GATE"]:
+                before = (copy / name).read_bytes()
+                (copy / name).write_bytes(before + b" ")
+                self.assertNotEqual(GATE["version"](copy), GATE["version"](), name)
+                (copy / name).write_bytes(before)
+
     def test_only_component_apps_are_weighed_with_every_file(self):
         with tempfile.TemporaryDirectory() as folder:
             data = Path(folder)
