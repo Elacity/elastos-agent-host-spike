@@ -1397,8 +1397,9 @@ async fn ensure_managed_runtime(
     let dependency_sha256 = managed_runtime_dependency_sha256();
     // The one comparison for a Runtime that is already there, however it was
     // found: it must have been started from this program, with this policy and
-    // these helper programs.
+    // these helper programs. This program must still be the installed release.
     let fits = |coords: &RuntimeCoords| -> anyhow::Result<bool> {
+        admitted.ensure_still_installed(data_dir)?;
         let binary_sha256 = match &signed_sha {
             Some(sha) => sha.clone(),
             None => crate::running_executable::RunningExecutable::current()?.sha256,
@@ -1466,6 +1467,7 @@ async fn ensure_managed_runtime(
                 }
             }
         } else {
+            admitted.ensure_still_installed(data_dir)?;
             return Ok(coords);
         }
     }
@@ -1557,6 +1559,7 @@ async fn ensure_managed_runtime(
     let log_file = std::fs::File::create(&log_path)
         .map_err(|e| anyhow::anyhow!("Failed to create runtime log: {}", e))?;
 
+    admitted.ensure_still_installed(data_dir)?;
     let mut prepared = admitted.prepare()?;
     let binary_sha256 = match signed_sha {
         Some(sha) => sha,
@@ -1727,14 +1730,16 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             .unwrap()
     };
     // Whose coordinates appear, whether a helper program has changed since that
-    // one was started, and whether another launch is still deciding about it.
-    for (its_own, changed, deciding) in [
-        (true, false, false),
-        (true, true, false),
-        (false, false, false),
-        (false, true, false),
-        (true, false, true),
-        (true, true, true),
+    // one was started, whether another launch is still deciding about it, and
+    // whether an update comes right after this launch checked its program.
+    for (its_own, changed, deciding, updated) in [
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (true, false, false, true),
     ] {
         let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
         let data = fixture.data.clone();
@@ -1811,7 +1816,22 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             std::fs::rename(partial, path).unwrap();
         });
         let other_launch = deciding.then(|| acquire_managed_runtime_start_lock(&data).unwrap());
-        let launch = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home", None);
+        let next = crate::installed_release::tests::Fixture::new();
+        let update = next.data.clone();
+        let early = updated.then(|| {
+            crate::binaries::EarlyAdmission::begin_with(&data, move |home| {
+                let checked = crate::binaries::checked_running_runtime(home)?;
+                for file in [
+                    elastos_common::localhost::publisher_release_head_path,
+                    elastos_common::localhost::publisher_release_manifest_path,
+                    |home: &Path| home.join("sources.json"),
+                ] {
+                    std::fs::copy(file(&update), file(home))?;
+                }
+                Ok(checked)
+            })
+        });
+        let launch = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home", early);
         tokio::pin!(launch);
         if let Some(other_launch) = other_launch {
             assert!(matches!(other_launch, ManagedRuntimeStart::Owner(_)));
@@ -1825,6 +1845,13 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
         }
         let found = launch.await;
         match (its_own, changed) {
+            (_, false) if updated => {
+                let error = found.expect_err("used after another release was installed");
+                assert!(
+                    error.to_string().contains("not the installed release"),
+                    "{error:#}"
+                );
+            }
             (_, false) => assert_eq!(found.unwrap().pid, pid),
             // It is ended, and Home goes on to start a new one. This Home has
             // no helper programs, so it says so instead.
