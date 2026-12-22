@@ -3457,8 +3457,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}\n', SOURCE_GATE)
         self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
         self.assertNotIn("test-source-gate.sh callers", JOBS["source-gate"])
-        # The same commit, compiler and Node as source-gate, and the whole section.
-        *setup, proofs = steps("release-proofs")
+        # The same commit, compiler and Node as source-gate, the packages of the lock file, and the whole section.
+        *setup, packages, proofs = steps("release-proofs")
+        self.assertIn("\n        run: cargo fetch --locked --manifest-path elastos/Cargo.toml", packages)
+        self.assertNotRegex(packages, r"(?m)^        (?:if|continue-on-error):")
         same = steps("source-gate")[:3]
         self.assertEqual([step.rstrip() for step in setup],
                          [step.replace("        with:\n          components: rustfmt\n", "").rstrip() for step in same])

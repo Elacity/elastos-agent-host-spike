@@ -137,6 +137,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: fetch locked packages for the offline build
+        # The proofs build offline, and this job starts with no packages of its own.
+        run: cargo fetch --locked --manifest-path elastos/Cargo.toml
       - name: release artifact source proofs
         run: ./scripts/test-source-gate.sh release
 
