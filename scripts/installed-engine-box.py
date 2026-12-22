@@ -95,12 +95,14 @@ def look(read):
         time.sleep(.05)
 
 
+# Each answer names its kind, and so does each list of facts to see. No number mixes two kinds.
+RUNNING = "seen on the running engine and provider"
+UNDER_RULES = "tried by the harness under their own rules"
+ABSENT = "seen with the engine correctly absent or cleaned up"
 RIGHT, ALLOWED, REFUSED = "right", "allowed", "refused"
-# The harness tried these under the live process's own rules. The process itself did not, so they are counted apart.
-REFUSED_RULES = "refused when tried under its own rules"
-TRIED_UNDER_RULES = {"start another process", "connect to an address", "connect to another program's Unix socket",
-                     "signal another process"} if not LINUX else set()
-COUNTS = ("facts_seen", "facts_required", "tried_under_rules", "tries_required")
+REFUSED_RULES, GONE = "refused when tried under its own rules", "right without the engine"
+KIND = {RIGHT: RUNNING, ALLOWED: RUNNING, REFUSED: RUNNING, REFUSED_RULES: UNDER_RULES, GONE: ABSENT}
+KINDS = (RUNNING, UNDER_RULES, ABSENT)
 # Part of the box that this harness cannot see. Every result names it, so nobody takes it for seen.
 NOT_VISIBLE = {} if LINUX else {
     "no core dump": "not visible on macOS, proven on the test engine by "
@@ -108,16 +110,25 @@ NOT_VISIBLE = {} if LINUX else {
 
 
 def tally(facts, needed):
-    """The facts that were seen against those that must be. Both lists are written out, never derived."""
-    require(set(facts.values()) <= {RIGHT, ALLOWED, REFUSED, REFUSED_RULES}, "a fact without a right answer was counted",
-            Unsure)
+    """The facts that were seen against those that must be: `needed` is {name: kind}, written out, never derived."""
     missing = sorted(set(needed) - set(facts))
     require(not missing, "not seen: " + ", ".join(missing), Unsure)
-    require(set(facts) == set(needed), "a fact is not on the list of those to see", Unsure)
-    tried, tries = {name for name in facts if facts[name] == REFUSED_RULES}, set(needed) & TRIED_UNDER_RULES
-    require(tried == tries, "an answer of the harness was counted for the process, or the reverse", Unsure)
-    return {"facts": dict(facts), "facts_seen": len(facts) - len(tried), "facts_required": len(set(needed) - tries),
-            "tried_under_rules": len(tried), "tries_required": len(tries)}
+    kinds = {name: KIND.get(answer) for name, answer in facts.items()}
+    require(kinds == needed, "a fact is not on the list, or its answer is not of the listed kind", Unsure)
+    return {"facts": dict(facts), "counts": {kind: [list(kinds.values()).count(kind), list(needed.values()).count(kind)]
+                                             for kind in KINDS}}
+
+
+def total(stages):
+    return {kind: [sum(stage["counts"][kind][place] for stage in stages) for place in (0, 1)] for kind in KINDS}
+
+
+def summary(counts):
+    """One number for each kind, never one for all. Every kind must be complete."""
+    parts = [f"{seen} of {needed} facts {kind}" for kind, (seen, needed) in counts.items() if seen or needed]
+    require(parts and all(seen == needed for seen, needed in counts.values()), "; ".join(parts) or "nothing was seen", Unsure)
+    hidden = NOT_VISIBLE if counts[RUNNING][1] else {}
+    return "; ".join([*parts, *(f"{name}: {why}" for name, why in hidden.items())])
 
 
 def sha256(path):
@@ -213,7 +224,7 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
     require(b"HOME=" in (proc / str(runtime) / "environ").read_bytes(), "a live process environment is not readable here",
             Unsure)
     check_environment((directory / "environ").read_bytes().decode(errors="replace").split("\0"), role, data)
-    facts["environment"] = "right"
+    facts["environment"] = RIGHT
     # A Unix socket is in the table of the network namespace that made it. The
     # listener's is the engine's own; a connection the Runtime opened to it is in
     # the Runtime's. Reading both sides of the descriptors covers a new one.
@@ -226,7 +237,7 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
     require(names, "the live process descriptors are not readable", Unsure)
     unix |= unix_sockets()
     check_files(names, role, data, weight, lambda name: name[8:-1] in unix)
-    facts["open files"] = "right"
+    facts["open files"] = RIGHT
     return facts, len(names)
 
 
@@ -471,13 +482,16 @@ def macos_open_files(pid):
     return rows
 
 
-def macos_descriptors(rows, role, data, weight, engine_socket):
+def macos_descriptors(rows, role, data, weight, engine_socket, timing_log=None):
+    """`timing_log` is the Runtime's own log, which the model provider writes to when its owner asks for timings."""
     names = []
     for row in rows:
         if row["fd"] == "cwd":
             require(row["name"] == "/", f"{role} runs outside the root folder")
         elif row["fd"] in ("txt", "rtd"):
             continue  # mapped code: the executable check and the profile cover it
+        elif role == PROVIDER and row["fd"] == "2" and timing_log and row["name"] == timing_log:
+            continue
         elif row["type"] in ("IPv4", "IPv6"):
             raise BoxError(f"{role} holds a socket that is not a Unix socket")
         elif row["type"] == "unix":
@@ -533,10 +547,13 @@ def macos_facts(pid, runtime, role, data, weight, engine_socket, executable_sha)
     # The Runtime's own environment is readable the same way, so an empty answer means empty.
     require(any(entry.startswith("HOME=") for entry in macos_ps_environment(runtime)),
             "macOS does not show a live process environment here", Unsure)
-    check_environment(macos_ps_environment(pid), role, data)
-    facts["environment"] = "right"
-    count = macos_descriptors(macos_open_files(pid), role, data, weight, engine_socket)
-    facts["root folder"] = facts["open files"] = "right"
+    environment, timing_log = macos_ps_environment(pid), None
+    check_environment(environment, role, data)
+    facts["environment"] = RIGHT
+    if TIMING + "=1" in environment:
+        timing_log = next(row["name"] for row in macos_listed(runtime) if row["fd"] == "2")
+    count = macos_descriptors(macos_open_files(pid), role, data, weight, engine_socket, timing_log)
+    facts["root folder"] = facts["open files"] = RIGHT
     return facts, count
 
 
@@ -602,9 +619,9 @@ def macos_try_rules(rules, role):
     return {name: REFUSED_RULES for name in after}
 
 
-MACOS_CALLS = {"write in the Home folder", "run another program", "be allowed another process", "start another process",
-               "ask the Keychain service",
-               "connect to an address", "connect to another program's Unix socket", "signal another process"}
+MACOS_CALLS = {"write in the Home folder", "run another program", "be allowed another process", "ask the Keychain service"}
+MACOS_TRIES = {"start another process", "connect to an address", "connect to another program's Unix socket",
+               "signal another process"}
 
 
 def macos_probe(pid, role, allowed, refused, folder):
@@ -650,7 +667,7 @@ def needed_facts(role, asked, absent=()):
             needed.add("open the model file")
         elif LINUX:
             needed.add("connect a socket")
-    return needed
+    return {**dict.fromkeys(needed, RUNNING), **dict.fromkeys(MACOS_TRIES if asked and not LINUX else (), UNDER_RULES)}
 
 
 def refused_paths(data, weight, role, complete):
@@ -753,7 +770,7 @@ def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER),
         require(identity(pid) == before, f"{role} changed while it was read", Unsure)
         receipt[role] = {**tally(facts, needed_facts(role, role in roles, absent)), "open_descriptors": count,
                          "not_present": absent, "not_visible": NOT_VISIBLE}
-    return {**receipt, **{key: sum(row[key] for row in receipt.values()) for key in COUNTS}}
+    return {**receipt, "counts": total(receipt.values())}
 
 
 NO_ANSWER = "no answer was growing"
@@ -1211,8 +1228,7 @@ def answer(server, engine_sha, provider_sha):
             break
     require(receipt, "the box was not read while an answer grew: " + why, Unsure)
     idle = look(read)
-    return {**receipt, "prompts": attempt, "idle": idle, "reply_characters": len(text),
-            **{key: receipt[key] + idle[key] for key in COUNTS}}
+    return {**receipt, "prompts": attempt, "idle": idle, "reply_characters": len(text), "counts": total([receipt, idle])}
 
 
 @contextlib.contextmanager
@@ -1235,8 +1251,8 @@ def other_home_folder(live):
 
 
 ALL_ENDED = "engine, provider and any watcher ended"
-RECOVERY_FACTS = {ALL_ENDED, "the killed Runtime left its folders", "the next start cleared them",
-                  "a dead Home's folder was cleared", "a live Home's folder was kept"}
+RECOVERY_FACTS = dict.fromkeys({ALL_ENDED, "the killed Runtime left its folders", "the next start cleared them",
+                  "a dead Home's folder was cleared", "a live Home's folder was kept"}, ABSENT)
 
 
 def loaded(server, engine_sha, provider_sha):
@@ -1259,24 +1275,24 @@ def kill_and_recover(server, engine_sha, provider_sha):
         server.child.wait(PATIENCE)
         wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
                    "the engine, the provider or a watcher outlived a killed Runtime")
-        facts[ALL_ENDED] = "right"
+        facts[ALL_ENDED] = GONE
         require(all(folder.is_dir() for folder in folders),
                 "the killed Runtime left no folder, so recovery proves nothing", Unsure)
-        facts["the killed Runtime left its folders"] = "right"
+        facts["the killed Runtime left its folders"] = GONE
         server.start()
         wait_until(lambda: not any(folder.exists() for folder in folders),
                    "the next start left a dead Runtime's socket folder")
-        facts["the next start cleared them"] = "right"
+        facts["the next start cleared them"] = GONE
         wait_until(lambda: not dead.exists(), "the next start left another dead Home's socket folder")
-        facts["a dead Home's folder was cleared"] = "right"
+        facts["a dead Home's folder was cleared"] = GONE
         require((live / ".copy-live.lock").is_file(), "the next start removed a live Home's socket folder")
-        facts["a live Home's folder was kept"] = "right"
+        facts["a live Home's folder was kept"] = GONE
     return tally(facts, RECOVERY_FACTS)
 
 
-STOP_FACTS = {"no engine is left", "no private copy is left"}
-LOADED_STOP_FACTS = STOP_FACTS | {"engine and provider were loaded", "a private copy was in use", ALL_ENDED,
-                                  "both socket folders are gone"}
+STOP_FACTS = dict.fromkeys({"no engine is left", "no private copy is left"}, ABSENT)
+LOADED_STOP_FACTS = {**STOP_FACTS, "engine and provider were loaded": RUNNING, "a private copy was in use": RUNNING,
+                     ALL_ENDED: ABSENT, "both socket folders are gone": ABSENT}
 
 
 def stop_clean(server, engine_sha, provider_sha, with_engine=True):
@@ -1286,21 +1302,21 @@ def stop_clean(server, engine_sha, provider_sha, with_engine=True):
         births, folders = look(lambda: loaded(server, engine_sha, provider_sha))
         # The same looks that find nothing later must find something now.
         look(lambda: require(engine_processes(server.data), "the loaded engine is not in the process list", Unsure))
-        facts["engine and provider were loaded"] = "right"
+        facts["engine and provider were loaded"] = RIGHT
         look(lambda: require(private_copies(server.data), "the private copy in use was not found", Unsure))
-        facts["a private copy was in use"] = "right"
+        facts["a private copy was in use"] = RIGHT
     server.child.terminate()
     server.child.wait(PATIENCE + 10)
     if with_engine:
         wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
                    "the engine, the provider or a watcher outlived Home")
-        facts[ALL_ENDED] = "right"
+        facts[ALL_ENDED] = GONE
         require(not any(folder.exists() for folder in folders), "Home left a private socket folder")
-        facts["both socket folders are gone"] = "right"
+        facts["both socket folders are gone"] = GONE
     wait_until(lambda: not engine_processes(server.data), "an engine outlived Home")
-    facts["no engine is left"] = "right"
+    facts["no engine is left"] = GONE
     require(not private_copies(server.data), "Home left a private copy")
-    facts["no private copy is left"] = "right"
+    facts["no private copy is left"] = GONE
     return tally(facts, LOADED_STOP_FACTS if with_engine else STOP_FACTS)
 
 
@@ -1328,8 +1344,8 @@ class EngineWatch(threading.Thread):
         return any(began >= after and ended <= before for began, ended in list(self.looks))
 
 
-REFUSAL_FACTS = {"no engine before the prompt", "no engine while Home answered", "no engine after the refusal",
-                 "the prompt failed", "the refusal names the cause", "Home goes on"}
+REFUSAL_FACTS = dict.fromkeys({"no engine before the prompt", "no engine while Home answered", "no engine after the refusal",
+                 "the prompt failed", "the refusal names the cause", "Home goes on"}, ABSENT)
 
 
 def refuse_without_namespaces(server):
@@ -1342,24 +1358,24 @@ def refuse_without_namespaces(server):
         watch.start()
         try:
             look(lambda: require(watch.saw(began), "the process list was not read before the prompt", Unsure))
-            facts["no engine before the prompt"] = "right"
+            facts["no engine before the prompt"] = GONE
             sent = time.monotonic()
             terminal = server.finish(server.send("Hello"))
             ended = time.monotonic()
             look(lambda: require(watch.saw(ended), "the process list was not read after the refusal", Unsure))
-            facts["no engine after the refusal"] = "right"
+            facts["no engine after the refusal"] = GONE
         finally:
             watch.stop.set()
             watch.join(20)
         require(terminal.get("status") == "failed", "a prompt was answered without a private namespace")
-        facts["the prompt failed"] = "right"
+        facts["the prompt failed"] = GONE
         require("namespaces" in json.dumps(terminal), f"the refusal does not name the cause: {terminal}")
-        facts["the refusal names the cause"] = "right"
+        facts["the refusal names the cause"] = GONE
         if watch.saw(sent, ended):
-            facts["no engine while Home answered"] = "right"
+            facts["no engine while Home answered"] = GONE
             break
     require(server.call("GET", "/healthz")[0] == 200, "the refusal stopped Home")
-    facts["Home goes on"] = "right"
+    facts["Home goes on"] = GONE
     return {**tally(facts, REFUSAL_FACTS), "looks": len(watch.looks), "names_apparmor": "AppArmor" in json.dumps(terminal),
             "terminal": terminal}
 
@@ -1367,16 +1383,6 @@ def refuse_without_namespaces(server):
 # Ubuntu's own profile for a program it does not trust with namespaces. The
 # machine setting moves programs into it; aa-exec does so for this Home alone.
 STOCK_PROFILE = ("aa-exec", "-p", "unprivileged_userns", "--")
-
-
-def summary(stages):
-    """What was seen and what was only tried, never as one number. Both must be complete."""
-    seen, needed, tried, tries = (sum(stage[key] for stage in stages) for key in COUNTS)
-    require(seen == needed and tried == tries, f"{seen} of {needed} facts, {tried} of {tries} tries", Unsure)
-    text = f"{seen} of {needed} facts seen on the live programs"
-    if tries:
-        text += f", {tried} of {tries} tried under their own rules"
-    return "; ".join([text, *(f"{name}: {why}" for name, why in NOT_VISIBLE.items())])
 
 
 def main():
@@ -1423,13 +1429,16 @@ def main():
             server.start()
             server.enroll()
             record["box"] = answer(server, engine_sha, provider_sha)
+            # The second start also asks the model provider for timings, as the installed journey does.
+            environment[TIMING] = "1"
             record["killed_runtime"] = kill_and_recover(server, engine_sha, provider_sha)
             record["box_after_restart"] = answer(server, engine_sha, provider_sha)
         record["stopped"] = stop_clean(server, engine_sha, provider_sha, not arguments.no_namespaces)
         require(not list(scratch.glob("em-*")), "Home left a broker socket folder")
         stages = [record[name] for name in (("refusal", "stopped") if arguments.no_namespaces else
                                             ("box", "killed_runtime", "box_after_restart", "stopped"))]
-        record.update({key: sum(stage[key] for stage in stages) for key in COUNTS}, summary=summary(stages))
+        record["counts"] = total(stages)
+        record["summary"] = summary(record["counts"])
         record["status"] = "passed"
     except (BoxError, *NOT_SEEN) as error:
         record["reason"] = reason(error)

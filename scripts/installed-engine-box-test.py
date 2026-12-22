@@ -166,6 +166,16 @@ class MacFacts(unittest.TestCase):
                 ("f7\ntVMNET\nnx\n", "unexpected descriptor")):
             with self.subTest(message=message), self.assertRaisesRegex(BoxError, message):
                 self.descriptors(closed + extra)
+        log = "f2\ntREG\nn/private/tmp/h/home.log\n"
+        provider = closed.replace(f"f6\ntREG\nn{self.WEIGHT}\n", "")
+        def held(text, role, timing_log):
+            return BOX["macos_descriptors"](BOX["macos_lsof"](text), role, self.DATA, self.WEIGHT, self.BOUND, timing_log)
+        self.assertEqual(held(provider + log, PROVIDER, "/private/tmp/h/home.log"), 4)
+        for text, role, timing_log in ((provider + log, PROVIDER, None), (provider + log, PROVIDER, "/private/tmp/h/other.log"),
+                                       (provider + log.replace("f2", "f7"), PROVIDER, "/private/tmp/h/home.log"),
+                                       (closed + log, ENGINE, "/private/tmp/h/home.log")):
+            with self.subTest(role=role, log=timing_log), self.assertRaisesRegex(BoxError, "outside its box"):
+                held(text, role, timing_log)
         with self.assertRaisesRegex(BoxError, "root folder"):
             self.descriptors(closed.replace("nDIR\nn/\n", "").replace("tDIR\nn/\n", "tDIR\nn/Users/x\n"))
         with self.assertRaisesRegex(BoxError, "not readable"):
@@ -274,21 +284,54 @@ class OneRule(unittest.TestCase):
             BOX["look"](wrong)
         self.assertEqual(wrong.call_count, 1)
 
-    def test_every_fact_on_the_list_must_be_seen(self):
-        self.assertEqual(BOX["tally"]({"a": "right"}, {"a"})["facts_seen"], 1)
-        right = "right"
-        for facts, needed in (({}, {"a"}), ({"a": right}, {"a", "b"}), ({"a": right, "b": right}, {"a"}),
-                              ({"a": "not seen"}, {"a"}), ({"a": True}, {"a"})):
-            with self.assertRaises(Unsure):
-                BOX["tally"](facts, needed)
+    ANSWER = {BOX["RUNNING"]: "right", BOX["UNDER_RULES"]: BOX["REFUSED_RULES"], BOX["ABSENT"]: BOX["GONE"]}
 
-    TRIED = {"start another process", "connect to an address", "connect to another program's Unix socket",
-             "signal another process"}
+    def test_every_fact_on_the_list_must_be_seen(self):
+        running = BOX["RUNNING"]
+        self.assertEqual(BOX["tally"]({"a": "right"}, {"a": running})["counts"][running], [1, 1])
+        for facts, needed in (({}, "a"), ({"a": "right"}, "ab"), ({"a": "right", "b": "right"}, "a"),
+                              ({"a": "not seen"}, "a"), ({"a": True}, "a")):
+            with self.assertRaises(Unsure):
+                BOX["tally"](facts, dict.fromkeys(needed, running))
+
+    def test_an_answer_counts_only_as_the_kind_on_the_list(self):
+        for listed in BOX["KINDS"]:
+            for given, answer in self.ANSWER.items():
+                with self.subTest(listed=listed, given=given):
+                    if listed == given:
+                        counts = BOX["tally"]({"a": answer}, {"a": listed})["counts"]
+                        self.assertEqual({kind: count[0] for kind, count in counts.items() if count[0]}, {given: 1})
+                    else:
+                        with self.assertRaisesRegex(Unsure, "not of the listed kind"):
+                            BOX["tally"]({"a": answer}, {"a": listed})
+
+    def test_each_list_is_of_the_right_kind(self):
+        # Codex's case: a refusal and a stop without an engine say nothing about a running one.
+        for name in ("REFUSAL_FACTS", "STOP_FACTS", "RECOVERY_FACTS"):
+            self.assertEqual(set(BOX[name].values()), {BOX["ABSENT"]}, name)
+        self.assertEqual(sorted(name for name, kind in BOX["LOADED_STOP_FACTS"].items() if kind != BOX["ABSENT"]),
+                         ["a private copy was in use", "engine and provider were loaded"])
+        self.globals(NOT_VISIBLE={"no core dump": "not visible"})
+        stages = [BOX["tally"](dict.fromkeys(BOX[name], BOX["GONE"]), BOX[name]) for name in ("REFUSAL_FACTS", "STOP_FACTS")]
+        self.assertEqual(BOX["summary"](BOX["total"](stages)), f"8 of 8 facts {BOX['ABSENT']}")
+
+    def test_the_result_has_one_number_for_each_kind(self):
+        running, tried, absent = BOX["KINDS"]
+        stage = {"counts": {running: [5, 5], tried: [2, 2], absent: [1, 1]}}
+        self.globals(NOT_VISIBLE={"no core dump": "not visible"})
+        self.assertEqual(BOX["summary"](BOX["total"]([stage, stage])),
+                         f"10 of 10 facts {running}; 4 of 4 facts {tried}; 2 of 2 facts {absent}; no core dump: not visible")
+        for kind in BOX["KINDS"]:
+            short = {"counts": {**stage["counts"], kind: [0, 1]}}
+            with self.assertRaises(Unsure):
+                BOX["summary"](BOX["total"]([stage, short]))
+        with self.assertRaisesRegex(Unsure, "nothing was seen"):
+            BOX["summary"](BOX["total"]([]))
+        self.assertIn("no core dump", BOX["LINUX_FACTS"])
 
     def box(self, linux, identities, facts=None, wrong=None):
         """check_box with every reader replaced, so that only its own judgement is left."""
-        self.globals(TRIED_UNDER_RULES=set() if linux else self.TRIED)
-        names = {role: {name: BOX["REFUSED_RULES"] if name in self.TRIED and not linux else "right" for name in needed}
+        names = {role: {name: self.ANSWER[kind] for name, kind in needed.items()}
                  for role, needed in self.needed(linux).items()}
         if facts:
             facts(names)
@@ -306,28 +349,9 @@ class OneRule(unittest.TestCase):
     def test_the_numbers_are_the_whole_list(self):
         for linux in (True, False):
             receipt = self.box(linux, [1] * 4)
-            tries = 0 if linux else 8  # four for each of the two processes, never among the facts seen
-            self.assertEqual([receipt[key] for key in BOX["COUNTS"]],
-                             [sum(map(len, self.needed(linux).values())) - tries] * 2 + [tries] * 2)
-
-    def test_a_try_of_the_harness_is_not_a_fact_about_the_process(self):
-        self.globals(TRIED_UNDER_RULES={"tried"})
-        self.assertEqual(BOX["tally"]({"tried": BOX["REFUSED_RULES"], "a": "right"}, {"tried", "a"})["facts_seen"], 1)
-        for facts in ({"tried": "refused", "a": "right"}, {"tried": BOX["REFUSED_RULES"], "a": BOX["REFUSED_RULES"]}):
-            with self.assertRaisesRegex(Unsure, "counted for the process"):
-                BOX["tally"](facts, {"tried", "a"})
-
-    def test_the_result_keeps_the_two_kinds_apart(self):
-        stage = dict(zip(BOX["COUNTS"], (5, 5, 2, 2)))
-        self.globals(NOT_VISIBLE={"no core dump": "not visible"})
-        self.assertEqual(BOX["summary"]([stage, stage]), "10 of 10 facts seen on the live programs, "
-                         "4 of 4 tried under their own rules; no core dump: not visible")
-        self.globals(NOT_VISIBLE={})
-        self.assertNotIn("tried", BOX["summary"]([dict(zip(BOX["COUNTS"], (5, 5, 0, 0)))]))
-        for counts in ((4, 5, 2, 2), (5, 5, 1, 2)):
-            with self.assertRaises(Unsure):
-                BOX["summary"]([dict(zip(BOX["COUNTS"], counts))])
-        self.assertIn("no core dump", BOX["LINUX_FACTS"])
+            tries, needed = 0 if linux else 8, sum(map(len, self.needed(linux).values()))  # four for each process
+            self.assertEqual(receipt["counts"], {BOX["RUNNING"]: [needed - tries] * 2, BOX["UNDER_RULES"]: [tries] * 2,
+                                                 BOX["ABSENT"]: [0, 0]})
 
     def test_one_missing_fact_is_no_answer(self):
         for linux in (True, False):
@@ -425,7 +449,7 @@ class OneRule(unittest.TestCase):
             time.sleep(.002)
             return []
         receipt = self.refuse(slow)
-        self.assertEqual((receipt["facts_seen"], receipt["names_apparmor"]), (len(BOX["REFUSAL_FACTS"]), True))
+        self.assertEqual((receipt["counts"][BOX["ABSENT"]], receipt["names_apparmor"]), ([6, 6], True))
         with self.assertRaisesRegex(Unsure, "PermissionError|was not read"):
             self.refuse(mock.Mock(side_effect=PermissionError()))
         def slower(_):
@@ -548,10 +572,11 @@ class Answer(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(Unsure, message):
                 self.during(*journal)
 
-    def answer(self, readings, terminal=None):
+    def answer(self, readings, terminal=None, first=None):
+        """`first` is what the first look at each prompt finds: None while it runs."""
         readings, states = iter(readings), []
         server = mock.Mock(child=mock.Mock(pid=1), data=Path("/x"))
-        server.send.side_effect = lambda _: states.append(iter([None, self.DONE, self.DONE])) or f"run-{len(states)}"
+        server.send.side_effect = lambda _: states.append(iter([first, self.DONE, self.DONE])) or f"run-{len(states)}"
         server.state.side_effect = lambda _: next(states[-1])
         server.finish.return_value = terminal or self.DONE
         def during(data, read, run, given_up):
@@ -560,7 +585,7 @@ class Answer(unittest.TestCase):
             if isinstance(reading, Exception):
                 raise reading
             return read()
-        check = mock.Mock(side_effect=lambda *_, **__: dict.fromkeys(BOX["COUNTS"], 3))
+        check = mock.Mock(side_effect=lambda *_, **__: {"counts": dict.fromkeys(BOX["KINDS"], [3, 3])})
         with mock.patch.dict(BOX["answer"].__globals__, {"check_box": check, "during_an_answer": during}):
             try:
                 return BOX["answer"](server, "a", "b")
@@ -570,12 +595,17 @@ class Answer(unittest.TestCase):
 
     def test_a_prompt_without_a_reading_is_followed_by_another(self):
         seen = self.answer(["read"])
-        self.assertEqual((seen["prompts"], seen["facts_seen"], seen["facts_required"]), (1, 6, 6))
+        self.assertEqual((seen["prompts"], seen["counts"][BOX["RUNNING"]]), (1, [6, 6]))
         self.assertEqual(self.answer([Unsure("early"), "read"])["prompts"], 2)
         with self.assertRaisesRegex(Unsure, "while an answer grew: PermissionError|did not answer: PermissionError"):
             self.answer([PermissionError()] * BOX["PROMPTS"])
         with self.assertRaisesRegex(BoxError, "open box"):
             self.answer([BoxError("open box")])
+
+    def test_a_check_after_the_prompt_never_counts(self):
+        # Every prompt has ended before the first look at it, though a reading could be had.
+        with self.assertRaisesRegex(Unsure, "while an answer grew: no answer was growing"):
+            self.answer(["read"] * BOX["PROMPTS"], first=self.DONE)
 
     def test_a_home_that_stops_or_stalls_mid_answer_ends_the_wait(self):
         # Its journal says "running" for ever.

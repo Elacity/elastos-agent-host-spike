@@ -109,7 +109,7 @@ asks the operating system what those two processes may do. On Linux it makes
 the system calls in the live process; on macOS it asks Seatbelt about the live
 process. The same question must be answered "allowed" for the file the engine
 needs, and for the harness itself. macOS gives no exact answer about another
-process's connections and signals, so there the harness takes on the live
+process's connections, signals and new processes, so there the harness takes on the live
 process's own rules and tries those calls itself. The result counts these
 tries apart from what was seen on the live processes. Something it could not read
 never counts: it looks again, and in the end the check fails with that reason.

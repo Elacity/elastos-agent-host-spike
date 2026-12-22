@@ -10,10 +10,11 @@ must keep to the copy inside its own signed program, so the engine still answers
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
-macOS needs a second kind of answer. It says "refused" about another process's connections and signals even where
-its rules allow some, so the harness takes on the live process's own rules and tries those itself. The result gives
-both numbers, apart. And macOS shows no other process's core-dump limit: the result names that as not visible, and a
-Runtime test reads it from inside a test engine. On Linux both are seen on the live programs.
+macOS needs a second kind of answer. It gives no exact one about another process's connections, signals and new
+processes: it says "refused" even where the rules allow some. So the harness takes on the live process's own rules
+and tries those itself. The result gives each kind its own number: seen on the running programs, tried under their
+rules, and seen with the engine absent or cleaned up. And macOS shows no other process's core-dump limit: the result
+names that as not visible, and a Runtime test reads it from inside a test engine. On Linux all is seen live.
 
 Not tried here: getting a model from Marketplace (the installed-Home journey in CI does that), the refusal on an
 Ubuntu that forbids private namespaces, and the static release (scripts/ci-engine-box.sh does both).
@@ -59,7 +60,7 @@ class Owner(box.Home):
     """The harness's prompts, sent through the acceptance Home as Assistant's page sends them."""
 
     def __init__(self, home):
-        self.home, self.data = home, home.data
+        self.home, self.data, self.extra = home, home.data, {}
 
     child = property(lambda self: self.home.process)
 
@@ -76,7 +77,7 @@ class Owner(box.Home):
 
     def start(self):
         # Two things the engine must never see, set on the Runtime itself.
-        self.home.start(env={"ELASTOS_BOX_CANARY": SECRET, "OPENAI_API_KEY": SECRET})
+        self.home.start(env={"ELASTOS_BOX_CANARY": SECRET, "OPENAI_API_KEY": SECRET, **self.extra})
 
 
 def add_engine(home, installed):
@@ -103,7 +104,10 @@ with Case("SEC-CON-1") as case:
             owner.start()
             home.enrol()
             owner.open_assistant()
-            seen = [box.answer(owner, engine, provider), box.kill_and_recover(owner, engine, provider)]
+            seen = [box.answer(owner, engine, provider)]
+            # The second start also asks the model provider for timings, as the installed journey in CI does.
+            owner.extra = {box.TIMING: "1"}
+            seen.append(box.kill_and_recover(owner, engine, provider))
             owner.open_assistant()
             seen += [box.answer(owner, engine, provider), box.stop_clean(owner, engine, provider)]
         except box.Unsure as why:
@@ -112,4 +116,4 @@ with Case("SEC-CON-1") as case:
             raise AssertionError(wrong) from wrong
         pinned = "the pinned engine" if installed["engine_archive_pinned"] else "the lab's own engine build"
         proven(f"{pinned} answered in its box on {sys.platform}, before and after a killed Home, and was gone when Home "
-               f"stopped: {box.summary(seen)}")
+               f"stopped: {box.summary(box.total(seen))}")
