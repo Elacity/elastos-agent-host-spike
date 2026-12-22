@@ -44,7 +44,7 @@ test("the window tells the owner how to get an app back, and hides technical cau
     for (const [answer, expected] of [
       [{ launch_status: "publisher_changed", launch_detail: advice }, advice],
       [{ launch_status: "failed", launch_detail: "runtime launch failed (400): bundle_store_io" },
-        "The app did not start. Close this window and try again."],
+        "Runtime refused to open this app."],
     ]) {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
       page.setDefaultTimeout(10000);
