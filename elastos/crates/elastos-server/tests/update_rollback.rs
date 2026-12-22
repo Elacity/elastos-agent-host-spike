@@ -284,10 +284,15 @@ async fn update_to(start: &str, interrupt: bool) -> Duration {
     let version = String::from_utf8(reported.stdout).unwrap();
     let version = version.trim().strip_prefix("elastos ").unwrap().to_owned();
 
+    // While the update is open this is the installed program. As every release
+    // does, it hands `home --browser` to the updater that was kept.
     let candidate = format!(
         "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'elastos {NEXT_VERSION}'; exit 0; fi\n\
+         if [ \"$ELASTOS_UPDATE_CONTROLLER_HOST\" != 1 ]; then exec '{updater}/runtime' \
+         __update-controller --receipt '{updater}/receipt.json'; fi\n\
          echo $$ >> '{}'\n{start}\n",
-        root.join("candidate-pids").display()
+        root.join("candidate-pids").display(),
+        updater = data.join("update-controller").display()
     );
     let key = SigningKey::from_bytes(&[47; 32]);
     let archive = home_archive();
