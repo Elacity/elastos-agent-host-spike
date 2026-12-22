@@ -1884,7 +1884,13 @@ async fn reuse_makes_no_private_copy() {
     assert!(ready, "health server did not accept a connection");
     let (_key, did) = elastos_identity::load_or_create_did(&fixture.data).unwrap();
     let allow = managed_home_allow_resources();
-    let policy_sha256 = managed_runtime_policy_sha256(&fixture.data, allow, &did).unwrap();
+    // Written out here, so a change to the stored policy text is noticed.
+    let policy = serde_json::json!({
+        "allow": allow,
+        "home_launch_signer_did": did,
+        "home_launch_auth_data_dir": fixture.data.display().to_string(),
+    });
+    let policy_sha256 = sha256_bytes(serde_json::to_vec(&policy).unwrap().as_slice());
     let sleeper = KillChild(
         std::process::Command::new("/bin/sleep")
             .arg("300")

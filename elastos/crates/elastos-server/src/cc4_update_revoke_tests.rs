@@ -679,6 +679,9 @@ async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
         2,
         "a refusal changed the list"
     );
+    // The same check guards the deletion itself, after the app was stopped.
+    let late = delete_saved_state_folder(data, &user, did, "notes-app").unwrap_err();
+    assert_eq!(late.to_string(), SHARED_DATA);
     state(data, false)?;
     // A link in place of the folder is not followed.
     take_installed_app(data, other.did(), "notes-app")?;

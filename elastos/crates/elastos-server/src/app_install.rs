@@ -350,9 +350,10 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
     })
 }
 
-/// Take an app off the list. Home and Runtime both start only listed apps, so
-/// none of its versions can open after this. The record is returned, so a
-/// removal that cannot finish can put it back.
+/// Take an app off the list, so Home no longer offers or launches it. Its
+/// staged files stay, and the owner can still open one by its CID unless it was
+/// withdrawn. The record is returned, so a removal that cannot finish can put
+/// it back.
 pub(crate) fn take_installed_app(
     dir: &Path,
     publisher_did: &str,
@@ -386,6 +387,25 @@ pub(crate) fn restore_installed_app(dir: &Path, app: InstalledAppRecord) -> Resu
 
 pub(crate) const NOT_INSTALLED: &str = "This app is not installed";
 pub(crate) const SHARED_DATA: &str = "This app shares its data folder";
+
+/// Delete one person's saved data for an app. The list stays locked from the
+/// check to the end, so no other publisher's app of that name can arrive in
+/// between and lose its data.
+pub(crate) fn delete_saved_state_folder(
+    dir: &Path,
+    principal_id: &str,
+    publisher_did: &str,
+    app_name: &str,
+) -> Result<bool> {
+    edit_ledger(dir, |_| {
+        let folder = saved_state_folder(dir, principal_id, publisher_did, app_name)?;
+        match fs::remove_dir_all(folder) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
 
 /// The folder where one person's copy of an app keeps its data, when deleting
 /// it cannot touch anyone else's. Folder names ignore case on some systems, so

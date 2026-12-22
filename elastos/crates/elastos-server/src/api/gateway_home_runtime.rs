@@ -2818,11 +2818,10 @@ pub(super) async fn remove_home_app(
             .any(|app| app.publisher_did == publisher_did && app.app_name == app_name),
         NOT_INSTALLED
     );
-    // Decide this before anything changes.
-    let saved = match delete_saved_state {
-        true => Some(saved_state_folder(&dir, owner, publisher_did, app_name)?),
-        false => None,
-    };
+    // Refuse this before anything changes. It is checked again at the deletion.
+    if delete_saved_state {
+        saved_state_folder(&dir, owner, publisher_did, app_name)?;
+    }
     let what = HomeStop::App {
         publisher_did,
         app_name,
@@ -2830,15 +2829,16 @@ pub(super) async fn remove_home_app(
     stop_on_every_runtime(data_dir, what).await?;
     let app = take_installed_app(&dir, publisher_did, app_name)?;
     let finish = async {
-        // An open that read the list before the line above ends here.
+        // An open that registered before the line above ends here. A later one
+        // reads the list again and ends itself.
         stop_on_every_runtime(data_dir, what).await?;
-        if let Some(folder) = saved {
-            let deleted = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder));
-            return match deleted.await? {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error.into()),
-            };
+        if delete_saved_state {
+            let (dir, owner) = (dir.clone(), owner.to_owned());
+            let (did, name) = (publisher_did.to_owned(), app_name.to_owned());
+            return tokio::task::spawn_blocking(move || {
+                crate::app_install::delete_saved_state_folder(&dir, &owner, &did, &name)
+            })
+            .await?;
         }
         anyhow::Ok(false)
     };
