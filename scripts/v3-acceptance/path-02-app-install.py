@@ -1,5 +1,6 @@
 """Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2)."""
 import hashlib
+import json
 import shutil
 
 import local_names
