@@ -67,8 +67,12 @@ This closes the two former OPEN items on short numbers and on typed DID invoke.
 - Agent ids are not Bus addresses in v3. An agent is reached through its
   Home's DID.
 
-`identity-context.principal-did` is part of the app interface. It answers none
-until Home fills it in. The other WIT details (`type did = string` and the
+`identity-context.principal-did` is the public identity of the person the app
+runs for. An app asks for it like any other right: its manifest lists an ask to
+`read` `localhost://people/self/identity`, and the app requests exactly that
+name. The field says none until the person allows it in Inbox, again after they
+take it back, and always when they have no Profile. It is never this computer's
+identity, which is `device`. The other WIT details (`type did = string` and the
 refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
 
 ## Closed inventory

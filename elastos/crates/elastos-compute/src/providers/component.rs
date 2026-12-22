@@ -204,6 +204,8 @@ pub enum LaunchRead {
 
 #[derive(Clone, Default)]
 struct LaunchContext {
+    /// Whose public identity this app may ask for.
+    principal_did: Option<String>,
     cid: Option<String>,
     session: String,
     device: Option<String>,
@@ -211,12 +213,15 @@ struct LaunchContext {
     spent_document: Option<String>,
 }
 
+#[cfg(test)]
+type ObservedContext = (Option<String>, String, Option<String>, Option<String>);
+
 struct ComponentActivation {
     root_hash: [u8; 32],
     bundle: Option<Arc<ModuleBundle>>,
     launch: LaunchContext,
     #[cfg(test)]
-    observed_context: Option<(Option<String>, String, Option<String>)>,
+    observed_context: Option<ObservedContext>,
     engine: Engine,
     component: Component,
     status: CapsuleStatus,
@@ -1366,7 +1371,17 @@ impl ComponentProvider {
         id: &CapsuleId,
         cid: Option<String>,
         device: Option<String>,
+        principal_did: Option<String>,
     ) -> Result<()> {
+        if let Some(did) = &principal_did {
+            if Some(did) == device.as_ref() {
+                return Err(ElastosError::Compute(
+                    "a person or an agent cannot have this computer's identity".into(),
+                ));
+            }
+            elastos_common::parse_did_shape(did)
+                .map_err(|err| ElastosError::Compute(err.to_string()))?;
+        }
         let mut entries = self.instances.write().await;
         let instance = entries
             .get_mut(id)
@@ -1377,6 +1392,7 @@ impl ComponentProvider {
             ));
         }
         instance.launch = LaunchContext {
+            principal_did,
             cid,
             session: id.0.clone(),
             device,
@@ -1966,7 +1982,9 @@ impl ComponentProvider {
             let mut state = state;
             let info = v2::elastos::bus::runtime::Host::info(&mut state);
             let identity = v2::elastos::bus::identity::Host::context(&mut state);
-            instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
+            let who = identity.principal_did;
+            instance.observed_context =
+                Some((info.capsule_cid, identity.session, identity.device, who));
             state
         };
         let (engine, component) = (instance.engine.clone(), instance.component.clone());
@@ -4694,10 +4712,14 @@ impl v2::elastos::bus::runtime::Host for ComponentState {
 
 impl v2::elastos::bus::identity::Host for ComponentState {
     fn context(&mut self) -> v2::elastos::bus::identity::IdentityContext {
+        let allowed = self
+            .grants
+            .lock()
+            .expect("grant book")
+            .holds_read_of(elastos_common::localhost::PERSON_IDENTITY_URI);
         v2::elastos::bus::identity::IdentityContext {
-            // ID-1 fills this in. Until then Home has no answer to give.
-            principal_did: None,
             principal: self.principal_id.clone(),
+            principal_did: self.launch.principal_did.clone().filter(|_| allowed),
             capsule: self.capsule_id.clone(),
             session: self.launch.session.clone(),
             device: self.launch.device.clone(),
@@ -6278,6 +6300,16 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
+    /// The person allowed these apps to know who they are.
+    async fn allow_identity(provider: &ComponentProvider, apps: [&CapsuleHandle; 2]) {
+        let instances = provider.instances.read().await;
+        for app in apps {
+            let mut book = instances[&app.id].grants.lock().expect("grant book");
+            let name = elastos_common::localhost::PERSON_IDENTITY_URI;
+            assert!(book.hold("identity", name, "read"));
+        }
+    }
+
     #[tokio::test]
     async fn v2_launch_context_is_isolated_and_detects_a_copied_identity() {
         for copy_identity in [false, true] {
@@ -6286,17 +6318,31 @@ mod tests {
             let first = load_v2_fixture(&provider, bytes.clone()).await;
             let second = load_v2_fixture(&provider, bytes).await;
             let device = Some("did:key:existing-device".to_string());
+            let did = |cid: &str| Some(format!("did:key:{cid}"));
+            let same = "a person or an agent cannot have this computer's identity";
+            for (bad, message) in [
+                ("did:key:existing-device", same),
+                (" ", "the DID does not start with did:"),
+                ("did:key:", "the DID has no id after its method"),
+            ] {
+                let result = provider
+                    .set_launch_context(&first.id, None, device.clone(), Some(bad.into()))
+                    .await;
+                assert!(matches!(result, Err(ElastosError::Compute(reason)) if reason == message));
+            }
             let mut expected = Vec::new();
             for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
                 provider
                     .set_bridge_principal(&handle.id, Some("same-owner".into()))
                     .await;
                 provider
-                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone(), did(cid))
                     .await
                     .unwrap();
-                expected.push((Some(cid.to_string()), handle.id.0.clone(), device.clone()));
+                let id = handle.id.0.clone();
+                expected.push((Some(cid.to_owned()), id, device.clone(), did(cid)));
             }
+            allow_identity(&provider, [&first, &second]).await;
             assert_ne!(first.id, second.id);
             if copy_identity {
                 let mut entries = provider.instances.write().await;
@@ -6315,7 +6361,7 @@ mod tests {
             assert_eq!(isolation.is_err(), copy_identity);
             assert_eq!(observed[0], expected[0]);
             assert!(provider
-                .set_launch_context(&first.id, None, None)
+                .set_launch_context(&first.id, None, None, None)
                 .await
                 .is_err());
             provider.stop(&first).await.unwrap();
@@ -6331,10 +6377,11 @@ mod tests {
             let second = load_v2_fixture(&provider, bytes).await;
             for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
                 provider
-                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone(), did(cid))
                     .await
                     .unwrap();
             }
+            allow_identity(&provider, [&first, &second]).await;
             let expected = [&first, &second].map(|handle| handle.id.0.clone());
             if copy_identity {
                 let mut entries = provider.instances.write().await;
@@ -6356,7 +6403,7 @@ mod tests {
             }
             for (index, handle) in [&first, &second].into_iter().enumerate() {
                 let report = format!(
-                    "cid-{}|{}|{}|{}",
+                    "cid-{0}|did:key:cid-{0}|{1}|{2}|{3}",
                     if index == 0 { "first" } else { "second" },
                     handle.id.0,
                     expected[index],
@@ -6371,7 +6418,7 @@ mod tests {
             }
             if copy_identity {
                 let copied = format!(
-                    "cid-first|{}|{}|{}",
+                    "cid-first|did:key:cid-first|{}|{}|{}",
                     second.id.0,
                     first.id.0,
                     device.as_deref().unwrap()

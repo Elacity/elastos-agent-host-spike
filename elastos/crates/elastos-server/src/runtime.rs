@@ -5481,7 +5481,8 @@ impl Runtime {
         }
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
-            self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
+            let dir = folder_data_dir.as_deref();
+            self.bind_component_context(&handle, bundle_cid, dir, principal_id.as_ref())
                 .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
@@ -6095,7 +6096,7 @@ impl Runtime {
             let attached = component.set_module_bundle(&handle.id, parts).await;
             attached.map_err(failed)?;
         }
-        self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
+        self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir), Some(&principal))
             .await
             .map_err(failed)?;
         let started = self.start_loaded(
@@ -6292,7 +6293,7 @@ impl Runtime {
         }
     }
 
-    /// Tells the app this computer's identity.
+    /// Tells the app this computer's identity and, once allowed, the person's.
     /// A Runtime that Home started has a key of its own; it answers with the
     /// identity Home gave it. A launch creates no identity.
     async fn bind_component_context(
@@ -6300,6 +6301,7 @@ impl Runtime {
         handle: &CapsuleHandle,
         cid: Option<String>,
         data_dir: Option<&Path>,
+        principal: Option<&BridgePrincipal>,
     ) -> Result<()> {
         let home = self
             .instance_authority
@@ -6328,8 +6330,10 @@ impl Runtime {
             Ok::<Option<String>, ElastosError>(homes)
         };
         if let Some(component) = &self.component_provider {
+            let did = principal.and_then(BridgePrincipal::public_did);
+            let id = &handle.id;
             if let Err(err) = match device {
-                Ok(device) => component.set_launch_context(&handle.id, cid, device).await,
+                Ok(device) => component.set_launch_context(id, cid, device, did).await,
                 Err(err) => Err(err),
             } {
                 component.stop(handle).await?;
@@ -12317,6 +12321,7 @@ pub(crate) mod tests {
             }
             for (handle, (_, cid)) in handles.iter().zip(&folders) {
                 let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+                // Nobody allowed this app to know who the person is.
                 let report = format!("{cid}|{0}|{0}|{device}", handle.id.0);
                 assert!(
                     ended.cause.as_deref().unwrap().contains(&report),

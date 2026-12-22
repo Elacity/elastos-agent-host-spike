@@ -473,6 +473,17 @@ impl GrantBook {
         held.expires_at_ms.is_none_or(|exp| wall_ms() < exp)
     }
 
+    /// Whether the guest holds a live approval of exactly this name, in the
+    /// `localhost://` or the older `elastos://` spelling. A pattern over more
+    /// names does not count: the person was not shown this one.
+    pub(super) fn holds_read_of(&self, name: &str) -> bool {
+        self.grants.iter().any(|grant| {
+            elastos_common::localhost::canonicalize_resource_uri(&grant.resource) == name
+                && grant.actions.iter().any(|action| action == "read")
+                && !self.blocks_read(&grant.id)
+        })
+    }
+
     /// An expired held grant is distinct from a revoked or missing grant.
     pub(super) fn held_grant_expired(&self, id: &str) -> bool {
         self.grants
@@ -1662,6 +1673,34 @@ fn clean_item(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app knows the person's identity while it holds a live approval of
+    /// exactly that name, and at no other time.
+    #[test]
+    fn a_person_is_named_only_while_they_allow_it() {
+        let name = elastos_common::localhost::PERSON_IDENTITY_URI;
+        let mut book = GrantBook::default();
+        for (id, resource, action) in [
+            ("pattern", "localhost://people/*", "read"),
+            ("longer", "localhost://people/self/identity/more", "read"),
+            ("action", name, "write"),
+        ] {
+            book.hold(id, resource, action);
+            assert!(!book.holds_read_of(name), "{id}");
+        }
+        for spelling in [name, "elastos://people/self/identity"] {
+            book.hold(spelling, spelling, "read");
+            assert!(book.holds_read_of(name));
+            book.revoke(spelling);
+            assert!(!book.holds_read_of(name));
+        }
+        book.hold("short", name, "read");
+        book.testing_expire("short");
+        assert!(!book.holds_read_of(name));
+        book.hold("last", name, "read");
+        book.clear();
+        assert!(!book.holds_read_of(name));
+    }
 
     #[test]
     fn accept_frame_admits_bounded_table_card_and_status_badge_and_refuses_violations() {
