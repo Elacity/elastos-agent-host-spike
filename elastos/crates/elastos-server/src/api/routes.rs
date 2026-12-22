@@ -515,7 +515,7 @@ async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<Strin
     Ok(app.to_owned())
 }
 
-async fn resident_frame_body(
+pub(crate) async fn resident_frame_body(
     runtime: &Runtime,
     app: &str,
     principal: &str,
@@ -529,13 +529,17 @@ async fn resident_frame_body(
     let Some(app) = resident_app_id(runtime, app, principal).await else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
+    let empty = || Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
+    let Some(frame) = runtime.host_state().read_v2_frame(Some(principal), &app) else {
+        return empty();
+    };
     // From its first frame on a person sees the app. One that is ending because
-    // every launch left it is not shown any more.
-    let frame = runtime.host_state().read_v2_frame(Some(principal), &app);
-    if frame.is_some() && !runtime.show_opening(&app) {
-        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
+    // every launch left it is not shown any more. The frame read above is the
+    // one that goes out: a later one could be the first, and not be marked.
+    if !runtime.show_opening(&app) {
+        return empty();
     }
-    match crate::component::v2_frame_answer(runtime.host_state().as_ref(), principal, &app).await {
+    match crate::component::v2_frame_answer(&frame) {
         Ok(bytes) => (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/json")],

@@ -614,7 +614,7 @@ async fn an_app_that_cannot_be_compiled_is_not_launched() {
     let (runtime, _home, folder) = installed(true, bytes, worker_binary()).await;
     let runtime = Arc::new(runtime);
     let (id, launch) = Launch::of(&runtime, Box::pin(start(&runtime, &folder))).await;
-    let id = id.unwrap();
+    id.unwrap();
     let error = launch.opened().await.unwrap_err();
     assert!(error.contains("the app did not start"), "{error}");
     assert!(error.contains("could not be compiled"), "{error}");
@@ -748,22 +748,53 @@ async fn an_app_stays_while_one_launch_answers_for_it() {
     }
 }
 
-/// A frame of the app went out before its launch took the answer. A person
-/// sees that app, so it stays when the launch goes away. An app that is ending
-/// is not shown any more.
+/// The page got a frame of the app before its launch took the answer. A person
+/// sees that app, so it stays when the launch goes away. A page that asked and
+/// got no frame saw nothing, and an app that is ending is not shown any more.
 #[tokio::test]
 async fn an_app_whose_frame_was_shown_is_not_ended_as_unseen() {
+    use elastos_compute::providers::bus2_ui::Block;
     let home = tempfile::tempdir().unwrap();
     let data = home.path().canonicalize().unwrap();
     let (runtime, _told, folder) = slow_home(&data, true).await;
+    let nodes = |id: String| {
+        let runtime = runtime.clone();
+        async move {
+            let person = runtime.get_capsule(&id).await.unwrap().principal.unwrap();
+            let answer = crate::api::routes::resident_frame_body(&runtime, &id, &person).await;
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+            let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            body["nodes"].as_array().unwrap().len()
+        }
+    };
+    let present = |id: String| {
+        let runtime = runtime.clone();
+        async move {
+            let person = runtime.get_capsule(&id).await.unwrap().principal;
+            let text = Block::Code { text: "x".into() };
+            let guests = runtime.component_guests().unwrap();
+            guests.testing_store_v2_frame(&id, person.as_deref(), vec![text]);
+        }
+    };
+    for (asked, presented) in [(false, false), (true, false), (true, true)] {
+        let (id, launch) = press(&runtime, &folder).await;
+        if presented {
+            present(id.clone()).await;
+        }
+        if asked {
+            assert_eq!(nodes(id.clone()).await, usize::from(presented));
+        }
+        drop(launch);
+        assert_eq!(runtime.opening_is_ending(&id), !presented);
+        if presented {
+            runtime.stop_capsule_by_id(&id).await.unwrap();
+        }
+        ended(&runtime, &id).await;
+    }
     let (id, launch) = press(&runtime, &folder).await;
-    assert!(runtime.show_opening(&id));
     drop(launch);
-    assert!(!runtime.opening_is_ending(&id));
-    runtime.stop_capsule_by_id(&id).await.unwrap();
-    let (id, launch) = press(&runtime, &folder).await;
-    drop(launch);
-    assert!(!runtime.show_opening(&id));
+    present(id.clone()).await;
+    assert_eq!(nodes(id.clone()).await, 0, "an ending app is not shown");
     ended(&runtime, &id).await;
 }
 

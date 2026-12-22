@@ -13545,6 +13545,10 @@ pub(crate) mod tests {
             .load_admitted(v2_home_bytes("stay"), first.manifest.clone())
             .await
             .unwrap();
+        component
+            .set_launch_document(&second.id, "localhost://documents/next.md".into())
+            .await
+            .unwrap();
         let turn = runtime.documents_resident_turn(&second, Some(principal));
         let turn = turn.expect("Documents has a turn").lock_owned().await;
         let second_id = second.id.0.clone();
