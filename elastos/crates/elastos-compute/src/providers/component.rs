@@ -1106,6 +1106,14 @@ impl TestingOpenRead {
     }
 }
 
+const APP_ENDED: &str = "the app ended: ";
+
+/// A person reads this one: the app's own words, on one line.
+fn app_ended(why: &str) -> String {
+    let why = why.replace(char::is_control, " ");
+    format!("{APP_ENDED}{why}")
+}
+
 /// One launch that needs the compiler. Preparing waits for it.
 struct Launching(watch::Sender<usize>);
 
@@ -2207,6 +2215,7 @@ impl ComponentProvider {
                 stop.host.close_guest(&id);
                 return;
             };
+            let said = bus.said();
             let run = async {
                 let waits = Launching::new(launching);
                 let permit = tokio::select! {
@@ -2257,7 +2266,11 @@ impl ComponentProvider {
             let end = match result {
                 Ok(Outcome::Returned) => WorkerFinish::Guest(ActivationOutcome::Returned),
                 Ok(Outcome::Trapped) => {
-                    WorkerFinish::Guest(ActivationOutcome::Trapped("worker guest trapped".into()))
+                    let why = match said.get() {
+                        Some(why) => app_ended(why),
+                        None => "worker guest trapped".into(),
+                    };
+                    WorkerFinish::Guest(ActivationOutcome::Trapped(why))
                 }
                 Ok(Outcome::Limited) => {
                     WorkerFinish::Guest(ActivationOutcome::Limited("worker execution limit".into()))
@@ -3099,11 +3112,8 @@ impl ComponentProvider {
                     V2BusError::Conflict(message) => ("conflict", message),
                     V2BusError::Internal(message) => ("internal error", message),
                 };
-                // A person reads this one: the app's own words, on one line.
-                let words = message.replace(char::is_control, " ");
-                Err(ElastosError::Compute(format!(
-                    "the app ended: {kind}: {words}"
-                )))
+                let why = format!("{kind}: {message}");
+                Err(ElastosError::Compute(app_ended(&why)))
             }
             Ok(()) if stopped => Ok(V2End::Stopped),
             Ok(()) => Ok(V2End::Returned),
@@ -6919,7 +6929,7 @@ mod tests {
                 *child.last_mut().unwrap() ^= 1;
             }
             // In this process, and with the two workers of an installed Home.
-            let worker = super::app_bus::tests::joined_and(true);
+            let worker = super::app_bus::tests::joined_and(false);
             for (provider, in_worker) in [(ComponentProvider::new(), false), (worker, true)] {
                 let bundle = signed(module_guest(&child), Some(pin));
                 let handle = load_v2_fixture(&provider, bundle.root.clone()).await;

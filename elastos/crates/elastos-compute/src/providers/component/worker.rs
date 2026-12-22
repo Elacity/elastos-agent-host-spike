@@ -427,9 +427,14 @@ fn run_v2(
                 }
             }
             Err(err) => Err(io::Error::other(err)),
-            Ok(Err(_error)) => {
+            Ok(Err(error)) => {
                 #[cfg(test)]
-                GUEST_ERROR.set(Some(_error.to_string()));
+                GUEST_ERROR.set(Some(error.to_string()));
+                if let (ElastosError::Compute(why), Some(port)) = (&error, stop.port.get()) {
+                    if let Some(why) = why.strip_prefix(super::APP_ENDED) {
+                        port.ended_saying(why);
+                    }
+                }
                 let failed = if limited.load(Ordering::Acquire) {
                     Outcome::Limited
                 } else {

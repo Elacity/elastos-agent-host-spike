@@ -8,10 +8,11 @@ use super::*;
 use crate::providers::bus2_stream::{ReadHold, WindowRead};
 use elastos_common::worker_load::app::{
     pack, unpack, Answer, Ask, Context as AppContext, FromHome, FromWorker, Input, Refusal,
-    MAX_CALLS,
+    MAX_CALLS, MAX_WORDS,
 };
 use elastos_common::worker_load::WireError;
 use std::io;
+use std::sync::OnceLock;
 use tokio::sync::OwnedSemaphorePermit;
 
 type Refused = (Refusal, String);
@@ -206,6 +207,13 @@ impl AppPort {
             .clone()
             .unwrap_or_else(|| mpsc::unbounded_channel().0);
         Some((sender, receiver))
+    }
+
+    /// Gives Home the app's own reason for its end.
+    pub(super) fn ended_saying(&self, why: &str) {
+        let why = why.chars().take(MAX_WORDS / 4).collect();
+        let ended = FromWorker::<Block>::EndedSaying { why };
+        (self.send)(pack(&ended, &[]).expect("a short record"));
     }
 
     pub(super) fn selector_read(&self) {
@@ -473,6 +481,7 @@ pub type HomeJob = Pin<Box<dyn Future<Output = HomeReply> + Send>>;
 /// Home's end of one app's bus.
 pub struct WorkerBus {
     state: Arc<Mutex<ComponentState>>,
+    said: Arc<OnceLock<String>>,
     pins: Option<Vec<String>>,
     events: mpsc::UnboundedReceiver<Event>,
     revoked_all: watch::Receiver<u64>,
@@ -503,7 +512,13 @@ impl WorkerBus {
             v2: manifest.uses_bounded_bus(),
             last: 0,
             line: Arc::default(),
+            said: Arc::default(),
         }
+    }
+
+    /// Where the app's own reason for its end arrives, if it gives one.
+    pub(super) fn said(&self) -> Arc<OnceLock<String>> {
+        self.said.clone()
     }
 
     /// The first message. It says who the app runs for and carries no key.
@@ -544,6 +559,12 @@ impl WorkerBus {
                     .queued_selectors
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                     .map_err(|_| WireError::Field("selector"))?;
+                return Ok(None);
+            }
+            (FromWorker::EndedSaying { why }, _) => {
+                if why.len() > MAX_WORDS || self.said.set(why).is_err() {
+                    return Err(WireError::Field("words"));
+                }
                 return Ok(None);
             }
         };

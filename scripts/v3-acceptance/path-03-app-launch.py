@@ -18,6 +18,7 @@ import threading
 import urllib.parse
 import urllib.request
 
+import v3home
 from v3home import ROOT, Case, NoResult, NotConnected, confined, edit_manifest
 
 WORKER = "elastos-component-worker"
@@ -82,6 +83,13 @@ class Watch:
         """(ended, still there), of the workers that were started."""
         alive = set(workers(self.home))
         return self.seen - alive, self.seen & alive
+
+
+def build_documents(home):
+    """Documents from this source, built with the program that is being tested, as setup installs it."""
+    built, name = home.folder / "documents-bundle", "documents.component.wasm"
+    home.run("capsule", "build", ROOT / "capsules/documents", "--out", built, timeout=900)
+    shutil.copy2(built / name, home.data / "capsules/documents" / name)
 
 
 def documents(home):
@@ -162,7 +170,8 @@ def recorded(home, app):
 
 # `start()` runs `elastos gateway`, as people do.
 with Case("CORE-3") as case:
-    home = case.home().install().start()
+    v3home.PAGES = (*v3home.PAGES, "library", "documents")
+    home = case.home().install(build_documents).start()
     home.enrol()
     _, bundle = home.new_app()
     accepted, cid = home.install_app(bundle)

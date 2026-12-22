@@ -17,6 +17,8 @@ const LAST: u8 = 1;
 pub const MAX_MESSAGE: usize = 24 * 1024 * 1024;
 /// The JSON part of a message. Bytes travel beside it, not inside it.
 pub const MAX_JSON: usize = 1024 * 1024;
+/// The longest reason an app may give for its own end.
+pub const MAX_WORDS: usize = 2048;
 /// Calls one app may have open. A guest holds at most 32 grants.
 pub const MAX_CALLS: usize = 32;
 
@@ -97,6 +99,11 @@ pub enum FromWorker<Block> {
     },
     /// The guest took one launch selector from its events.
     SelectorRead {},
+    /// The app ended with an error, in its own words. Sent once, just before
+    /// the worker's own record of the end.
+    EndedSaying {
+        why: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -49,6 +49,10 @@ async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
         tokio::select! {
             end = &mut guest => {
                 let (end, error) = end.unwrap();
+                // Home reads what the worker sent before its end.
+                while let Ok(message) = from_worker.try_recv() {
+                    let _ = job.bus.receive(message);
+                }
                 return match error.filter(|_| name_error) {
                     Some(error) => Err(DriverCause::Failed(error)),
                     None => Ok(end.unwrap()),
