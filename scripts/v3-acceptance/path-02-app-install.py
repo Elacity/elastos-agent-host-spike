@@ -418,14 +418,18 @@ def programs_of_the_browser(home, service):
             any(line.startswith("GET /readiness ") for line in service.asked), \
             f"{when} the Engine was not asked whether it is ready: {last_words()}; {service.asked}; {answer}"
 
+    def ran_for_the_engine():  # Home itself asks the checked launcher whether this computer has KVM
+        return [line for line in (home.folder / "browser-ran").read_text().splitlines()
+                if not line.endswith(" --host-capabilities")]
+
     def is_not_asked(what):
         service.asked.clear()
-        ran = (home.folder / "browser-ran").read_text()
+        ran = ran_for_the_engine()
         answer = open_browser(home, page)
         assert answer.status >= 400 and answer.json.get("reason") == "artifact_invalid", \
             f"with {what} Browser does not say that it needs repair: {answer}"
-        assert not service.asked and (home.folder / "browser-ran").read_text() == ran, \
-            f"with {what} the running Engine was asked: {service.asked}"
+        assert not service.asked and ran_for_the_engine() == ran, \
+            f"with {what} the running Engine was asked: {service.asked}, or ran {ran_for_the_engine()}"
     # On Linux Home first says that Browser needs KVM, which a machine for tests may not have.
     can_ask = home.platform_key() == "darwin-arm64" or os.access("/dev/kvm", os.R_OK | os.W_OK)
     if can_ask:

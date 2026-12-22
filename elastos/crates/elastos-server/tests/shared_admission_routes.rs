@@ -388,7 +388,7 @@ impl Home {
     }
 
     /// Stand-ins for the programs the shipped adapter makes run: two at their
-    /// own path, and node out of an archive with its link in `bin`.
+    /// own path, and the others out of an archive with their link in `bin`.
     fn install_browser_host(&self) -> Vec<(&'static str, Value)> {
         let mut rows = Vec::new();
         for name in [
@@ -402,18 +402,21 @@ impl Home {
                 "checksum": format!("sha256:{}", hex_sha(&program)), "cid": raw_cid(&program)});
             rows.push((name, row));
         }
-        let node = self.recording_program("node");
-        let path = self.data.join("libexec/node/bin/node");
-        write(&path, &node, 0o755);
-        std::os::unix::fs::symlink(&path, self.data.join("bin/node")).unwrap();
-        let archive = b"the archive node came in";
-        rows.push((
-            "node",
-            json!({"release_path": "node.tar.gz", "install_path": "libexec/node",
-                "extract_path": "node", "binary_path": "bin/node", "size": archive.len(),
-                "checksum": format!("sha256:{}", hex_sha(archive)), "cid": raw_cid(archive),
-                "executable_checksum": format!("sha256:{}", hex_sha(&node))}),
-        ));
+        for name in ["node", "python3", "turnserver", "debugfs"] {
+            let program = self.recording_program(name);
+            let path = self.data.join(format!("libexec/{name}/bin/{name}"));
+            write(&path, &program, 0o755);
+            std::os::unix::fs::symlink(&path, self.data.join("bin").join(name)).unwrap();
+            let archive = format!("the archive {name} came in").into_bytes();
+            rows.push((
+                name,
+                json!({"release_path": format!("{name}.tar.gz"),
+                    "install_path": format!("libexec/{name}"), "extract_path": name,
+                    "binary_path": format!("bin/{name}"), "size": archive.len(),
+                    "checksum": format!("sha256:{}", hex_sha(&archive)), "cid": raw_cid(&archive),
+                    "executable_checksum": format!("sha256:{}", hex_sha(&program))}),
+            ));
+        }
         rows
     }
 
@@ -1320,6 +1323,9 @@ fn the_browser_adapter_starts_only_with_the_host_programs_of_the_release() {
             "ELASTOS_BROWSER_VM_DATA_DIR": home.data,
             "ELASTOS_BROWSER_VM_PLATFORM": elastos_server::setup::detect_platform(),
             "ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE": "1",
+            "ELASTOS_BROWSER_VM_PYTHON": bin.join("python3"),
+            "ELASTOS_BROWSER_VM_TURN_PROGRAM": bin.join("turnserver"),
+            "ELASTOS_DEBUGFS_BIN": bin.join("debugfs"),
         });
         if let Some((name, value)) = setting {
             env[name] = json!(value);
@@ -1389,6 +1395,7 @@ fn the_browser_adapter_starts_only_with_the_host_programs_of_the_release() {
             planted.to_str().unwrap(),
         ),
         ("ELASTOS_BROWSER_VM_DATA_DIR", "/tmp"),
+        ("ELASTOS_BROWSER_VM_PYTHON", ""),
         ("NODE_OPTIONS", "--import=/tmp/other"),
     ] {
         select(&supervisor, &[], Some((name, value)));
