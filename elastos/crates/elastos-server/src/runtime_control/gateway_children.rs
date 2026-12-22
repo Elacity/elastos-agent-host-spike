@@ -38,16 +38,19 @@ impl Owner {
         }
         let coords = read_private_runtime_coords(&path)
             .ok_or_else(|| anyhow::anyhow!("gateway owner coordinates are invalid or changed"))?;
+        let expected = coords.pid == pid && coords.generation == update_generation;
+        // A gateway that was killed leaves its file until the next one writes its
+        // own. Its process must be gone; the file stays, for only a gateway that
+        // holds the host lock may change it.
         anyhow::ensure!(
             coords.is_gateway_runtime()
-                && coords.pid == pid
                 && !update_generation.is_empty()
-                && coords.generation == update_generation,
+                && (expected || process_ended(&coords)?),
             "gateway owner generation mismatch"
         );
         Ok(Some(Self {
             data_dir: data_dir.to_path_buf(),
-            pid,
+            pid: coords.pid,
             generation: sha256_bytes(&serde_json::to_vec(&coords)?),
         }))
     }
@@ -117,6 +120,15 @@ struct Record {
     pid: u32,
     process_start: String,
     coords_path: PathBuf,
+}
+
+/// Whether the process that wrote `coords` is gone. A process with that number
+/// and no recorded start may still be it.
+fn process_ended(coords: &RuntimeCoords) -> anyhow::Result<bool> {
+    Ok(match process_ownership::process_identity(coords.pid)? {
+        None => true,
+        Some(start) => !coords.process_start.is_empty() && start != coords.process_start,
+    })
 }
 
 fn process_start(pid: u32) -> Option<String> {
@@ -227,25 +239,6 @@ pub fn watch_gateway_owner() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     });
-    Ok(())
-}
-
-/// Clean up after a gateway whose process is proven gone, its own record last.
-/// One that was killed cannot remove that record, and the next gateway would be
-/// taken for a stranger until it writes its own.
-pub(crate) async fn shutdown_ended(owner: Option<Owner>) -> anyhow::Result<()> {
-    shutdown(owner.clone()).await?;
-    let Some(owner) = owner else {
-        return Ok(());
-    };
-    let path = gateway_runtime_coord_path(&owner.data_dir);
-    let left = read_private_runtime_coords(&path).is_some_and(|coords| {
-        serde_json::to_vec(&coords).is_ok_and(|bytes| sha256_bytes(&bytes) == owner.generation)
-    });
-    if left {
-        std::fs::remove_file(&path)?;
-        std::fs::File::open(&owner.data_dir)?.sync_all()?;
-    }
     Ok(())
 }
 
@@ -1190,6 +1183,26 @@ mod tests {
         assert!(Owner::read_for_generation(temp.path(), owner.pid + 1, "gateway-fixture").is_err());
         assert!(Owner::read_for_generation(temp.path(), owner.pid, "another-generation").is_err());
         assert!(Owner::read_for_generation(temp.path(), owner.pid, "").is_err());
+        // A killed gateway's file stops nobody, and nobody removes it: another
+        // gateway may have started and written its own at any moment.
+        let path = gateway_runtime_coord_path(temp.path());
+        let mut coords = read_private_runtime_coords(&path).unwrap();
+        coords.process_start = "another start".into();
+        write_private_runtime_coords_atomically(&path, &coords).unwrap();
+        let stale = Owner::read_for_generation(temp.path(), owner.pid, "another-generation")
+            .unwrap()
+            .unwrap();
+        coords.process_start = process_start(owner.pid).unwrap();
+        coords.generation = "started-in-between".into();
+        write_private_runtime_coords_atomically(&path, &coords).unwrap();
+        let running = std::fs::read(&path).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(shutdown(Some(stale)))
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), running);
+        assert!(Owner::read(temp.path()).unwrap().active());
+        assert!(Owner::read_for_generation(temp.path(), owner.pid, "another-generation").is_err());
         std::fs::write(
             gateway_runtime_coord_path(temp.path()),
             b"invalid coordinates",

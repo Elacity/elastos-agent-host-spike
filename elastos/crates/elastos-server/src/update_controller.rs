@@ -1574,7 +1574,7 @@ impl Controller {
             child.stop().await?;
         }
         let owner = owner_result?.flatten();
-        crate::runtime_control::gateway_children::shutdown_ended(owner).await?;
+        crate::runtime_control::gateway_children::shutdown(owner).await?;
         crate::runtime_control::gateway_children::refuse_unreconciled_groups(
             &self.receipt.data_dir,
         )?;
@@ -1711,13 +1711,20 @@ impl Controller {
     }
 
     /// The controller's last act. Home is gone then and no page can say how to go
-    /// on, so the terminal that ran Home says it, first.
+    /// on, so the terminal that ran Home says it, also after a clean Ctrl+C.
     async fn end(&mut self, result: Result<()>) -> Result<()> {
         let closed = self.close_carrier().await;
         let stopped = self.stop_child().await;
-        result.and(closed).and(stopped).map_err(|error| {
+        let ended = result.and(closed).and(stopped).map_err(|error| {
             crate::install_transaction::explain_recovery(&self.receipt.binary, error)
-        })
+        });
+        if let (Ok(()), Some(sentence)) = (
+            &ended,
+            crate::install_transaction::recovery_instruction(&self.receipt.binary),
+        ) {
+            eprintln!("{sentence}");
+        }
+        ended
     }
 
     /// What follows one update attempt; false ends the controller's serving loop.
@@ -1886,7 +1893,7 @@ impl Controller {
                 pid,
                 &record.generation,
             )?;
-            crate::runtime_control::gateway_children::shutdown_ended(owner).await?;
+            crate::runtime_control::gateway_children::shutdown(owner).await?;
         }
         crate::runtime_control::gateway_children::refuse_unreconciled_groups(
             &self.receipt.data_dir,

@@ -42,10 +42,6 @@ pub(crate) async fn shutdown(owner: Option<Owner>) -> Result<()> {
     }
 }
 
-pub(crate) async fn shutdown_ended(owner: Option<Owner>) -> Result<()> {
-    shutdown(owner).await
-}
-
 pub(crate) fn refuse_unreconciled_groups(_data_dir: &Path) -> Result<()> {
     Err(unsupported().into())
 }

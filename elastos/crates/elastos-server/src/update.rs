@@ -556,17 +556,32 @@ fn verify_installed_binary_version_output(
     Ok(())
 }
 
+fn source_binary(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let sources = load_trusted_sources(data_dir)?;
+    Ok(sources.default_source().map(|source| {
+        if source.install_path.is_empty() {
+            default_install_path()
+        } else {
+            PathBuf::from(&source.install_path)
+        }
+    }))
+}
+
+/// Where a pending update of this Home keeps its journal. The controller's
+/// receipt names it also while the sources are replaced; a Home that was never
+/// opened has only the sources.
+fn pending_binary(data_dir: &Path) -> Option<PathBuf> {
+    crate::update_controller::installed_writer_binary(data_dir)
+        .ok()
+        .flatten()
+        .or_else(|| source_binary(data_dir).ok().flatten())
+}
+
 /// Restore an interrupted offline installation before opening release transport.
 /// Check-only callers retain their read-only behavior by omitting this hook.
 pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
-    let sources = load_trusted_sources(data_dir)?;
-    let Some(source) = sources.default_source() else {
+    let Some(binary) = source_binary(data_dir)? else {
         return Ok(());
-    };
-    let binary = if source.install_path.is_empty() {
-        default_install_path()
-    } else {
-        PathBuf::from(&source.install_path)
     };
     if InstallTransaction::has_pending_recovery(&binary) {
         let transaction = InstallTransaction::acquire(data_dir, &binary)?;
@@ -1001,16 +1016,12 @@ async fn run_update_for_data_dir_with_mode(
     })
     .await
     .map_err(|error| match pending_binary(data_dir) {
-        Some(binary) => crate::install_transaction::explain_recovery(&binary, error),
-        None => error,
+        // A refused release changed nothing, and its own words are the answer.
+        Some(binary) if !error.is::<ReleaseRefused>() => {
+            crate::install_transaction::explain_recovery(&binary, error)
+        }
+        _ => error,
     })
-}
-
-/// Where a pending update of this Home keeps its journal.
-fn pending_binary(data_dir: &Path) -> Option<PathBuf> {
-    crate::update_controller::installed_writer_binary(data_dir)
-        .ok()
-        .flatten()
 }
 
 #[allow(clippy::too_many_arguments)]

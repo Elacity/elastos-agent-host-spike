@@ -160,7 +160,8 @@ impl Journal {
     fn recovery_sentence(&self) -> String {
         let requested = crate::update_controller::has_active_request(&self.data_dir);
         let step = match self.recovery(requested) {
-            Recovery::ByHand => "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, keep all recovery files: no command can finish this update, it needs repair by hand.".into(),
+            // Every file stays where it is, also one in the way of a clean-up.
+            Recovery::ByHand => return "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, keep all recovery files: no command can finish this update, it needs repair by hand.".into(),
             Recovery::Home => self
                 .restart
                 .as_ref()

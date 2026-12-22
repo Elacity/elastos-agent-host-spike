@@ -267,7 +267,9 @@ fn running(pid: i32) -> bool {
 
 /// Install the built Runtime, start its Home, approve a signed release whose
 /// Runtime runs `start`, and return how long the previous Home took to return.
-async fn update_to(start: &str) -> Duration {
+/// With `interrupt`, the owner presses Ctrl+C while that release starts, reads
+/// the terminal and runs the command it names.
+async fn update_to(start: &str, interrupt: bool) -> Duration {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let data = if cfg!(target_os = "macos") {
@@ -366,28 +368,31 @@ async fn update_to(start: &str) -> Duration {
         private(path, bytes, 0o600);
     }
 
-    let log = root.join("controller.log");
-    let output = fs::File::create(&log).unwrap();
-    let child = Command::new(&binary)
-        .args(["home", "--browser", "--no-open"])
-        .env_clear()
-        .env("HOME", &root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("TMPDIR", &root)
-        .env("ELASTOS_CARRIER_NETWORK", "direct")
-        .env("ELASTOS_CARRIER_MDNS", "0")
-        .current_dir(&root)
-        .stdin(Stdio::null())
-        .stdout(output.try_clone().unwrap())
-        .stderr(output)
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let mut home = Home {
-        child,
-        log,
-        data: data.clone(),
+    let open_home = |terminal: &str| {
+        let log = root.join(terminal);
+        let output = fs::File::create(&log).unwrap();
+        let child = Command::new(&binary)
+            .args(["home", "--browser", "--no-open"])
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("TMPDIR", &root)
+            .env("ELASTOS_CARRIER_NETWORK", "direct")
+            .env("ELASTOS_CARRIER_MDNS", "0")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        Home {
+            child,
+            log,
+            data: data.clone(),
+        }
     };
+    let mut home = open_home("controller.log");
     let before = home.wait("ready", Duration::from_secs(300));
     assert_eq!(before.current_version, version);
     // The failed update must leave every one of these files as it is now.
@@ -416,11 +421,33 @@ async fn update_to(start: &str) -> Duration {
         std::thread::sleep(Duration::from_millis(20));
     }
     let started = Instant::now();
+    if interrupt {
+        let journal = binary.with_file_name(".elastos.update-journal.json");
+        while !fs::read_to_string(&journal).is_ok_and(|text| text.contains("candidate_running")) {
+            assert!(Instant::now() < deadline, "{}", home.evidence());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Ctrl+C reaches every process of the terminal's group.
+        unsafe { libc::kill(-(home.child.id() as i32), libc::SIGINT) };
+        while home.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "{}", home.evidence());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(home.child.wait().unwrap().success(), "{}", home.evidence());
+        let terminal = fs::read_to_string(&home.log).unwrap();
+        assert!(
+            terminal.trim_end().ends_with(
+                "Home restart recovery is pending. Run `elastos home --browser` to finish it."
+            ),
+            "{terminal}"
+        );
+        home = open_home("next-controller.log");
+    }
     let after = home.wait("restored", READY_TIMEOUT + Duration::from_secs(180));
     let elapsed = started.elapsed();
 
     assert_eq!(after.current_version, version);
-    assert_eq!(after.controller_pid, before.controller_pid);
+    assert_eq!(after.controller_pid == before.controller_pid, !interrupt);
     assert_ne!(after.generation, before.generation);
     assert_ne!(after.host_pid, before.host_pid);
     // The new release ran exactly once and is gone.
@@ -491,16 +518,19 @@ async fn update_to(start: &str) -> Duration {
     elapsed
 }
 
-/// One test, because both cases use the Home port.
+/// One test, because all cases use the Home port.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_built_program_rolls_back_a_release_that_dies_or_never_becomes_healthy() {
     // A crash is seen at once; it does not wait for the readiness deadline.
-    let died = update_to("exit 1").await;
+    let died = update_to("exit 1", false).await;
     eprintln!("a release that dies: previous Home back after {died:?}");
     assert!(died < READY_TIMEOUT / 2, "crash rollback took {died:?}");
 
     // This release stays alive, ignores a polite stop and never serves Home.
-    let hung = update_to("trap '' TERM\nwhile :; do sleep 1; done").await;
+    let hangs = "trap '' TERM\nwhile :; do sleep 1; done";
+    let interrupted = update_to(hangs, true).await;
+    eprintln!("Ctrl+C and a new start: previous Home back after {interrupted:?}");
+    let hung = update_to(hangs, false).await;
     eprintln!("a release that hangs: previous Home back after {hung:?}");
     assert!(
         hung >= READY_TIMEOUT - Duration::from_secs(5),

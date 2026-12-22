@@ -5239,10 +5239,13 @@ async fn the_named_command_finishes_every_interrupted_update() {
                 ..
             } = ready_candidate_scenario(&heavy, end).await;
             let head = request.head_cid.clone();
+            let receipt: Receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
             owner.abort = by_home && state == "recovering";
             if !by_home {
                 owner.controller.stop_child().await.unwrap();
+                // This owner updates by command and never opened Home.
                 fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
+                fs::remove_file(fixture.directory.join(RECEIPT)).unwrap();
             }
             let (data, stop_head) = (fixture.data.clone(), head.clone());
             let first = if state == "recovering" && !by_home {
@@ -5303,6 +5306,8 @@ async fn the_named_command_finishes_every_interrupted_update() {
             );
             assert_eq!(refused.unwrap_err().to_string(), plain, "{case}");
             if named == HAND {
+                fs::create_dir(cleanup_obstacle(&receipt)).unwrap();
+                assert_eq!(recovery_instruction(&fixture.binary).unwrap(), plain);
                 let journal = fixture
                     .binary
                     .with_file_name(".elastos.update-journal.json");
@@ -5325,7 +5330,6 @@ async fn the_named_command_finishes_every_interrupted_update() {
                 if !copies {
                     continue;
                 }
-                let receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
                 let obstacle = cleanup_obstacle(&receipt);
                 fs::create_dir(&obstacle).unwrap();
                 let sentence = recovery_instruction(&fixture.binary).unwrap();
@@ -5356,6 +5360,52 @@ async fn the_named_command_finishes_every_interrupted_update() {
                 .unwrap();
         }
     }
+}
+
+/// The command's own failure says how to go on, also before Home was ever opened:
+/// then no controller has left a receipt that names the program.
+#[tokio::test]
+async fn a_failed_update_command_says_how_to_go_on_before_home_was_ever_opened() {
+    use crate::install_transaction::{JournalFault::NotSaved, JOURNAL_FAULTS};
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let RestartScenario {
+        fixture,
+        mut owner,
+        request,
+        fetch,
+        ..
+    } = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+    owner.controller.stop_child().await.unwrap();
+    fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
+    fs::remove_file(fixture.directory.join(RECEIPT)).unwrap();
+    JOURNAL_FAULTS.with(|slot| {
+        *slot.borrow_mut() = vec![("committed", 0, NotSaved), ("recovering", 0, NotSaved)]
+    });
+    let error = crate::update::run_update_for_data_dir(
+        &fixture.data,
+        &fetch,
+        None,
+        false,
+        Some(request.head_cid.clone()),
+        "0.7.0",
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    JOURNAL_FAULTS.with(|slot| slot.borrow_mut().clear());
+    let sentence = recovery_instruction(&fixture.binary).unwrap();
+    assert!(
+        sentence.contains("Run `elastos update` again."),
+        "{sentence}"
+    );
+    let terminal = format!("{error:?}");
+    assert!(terminal.starts_with(&sentence), "{terminal}");
+    follow_instruction(&fixture, &fetch, &request.head_cid, &sentence)
+        .await
+        .unwrap();
+    assert_no_recovery_files(&fixture);
 }
 
 /// The new Home ended after its release was decided, and no write is saved any
