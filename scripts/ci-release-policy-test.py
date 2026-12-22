@@ -1497,7 +1497,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertEqual(evaluate(expression, ctx), "pr" if journey else "shipped")
 
     def test_musl_fence_cold_host_profile_and_elapsed_time(self):
-        # Exercise both Cargo calls without a compiler cache. A different
+        # Exercise both Cargo calls with and without cache statistics. A different
         # profile on the second call triggers a rebuild under the start timer.
         for arch in ("aarch64", "x86_64"):
             with self.subTest(arch=arch), tempfile.TemporaryDirectory() as directory:
@@ -1510,17 +1510,27 @@ class ReleasePolicyTests(unittest.TestCase):
                     (release / name).touch()
                 for tool, body in {
                     "rustc": f"echo 'host: {arch}-unknown-linux-gnu'",
+                    "python3": 'echo "$2 $3" >> "$CARGO_TARGET_DIR/limits"\n'
+                               f'exec "{sys.executable}" "$@"',
+                    "sccache": '[ "$*" = --show-stats ] || exit 1\n'
+                               'echo "Cache hits rate (C/C++)    50.33 %"\n'
+                               'echo "Cache hits rate (Rust)      0.13 %"',
                     "cargo": 'printf "%s\\n" "$*" >> "$CARGO_TARGET_DIR/calls"\n'
                              'case " $* " in *" --no-run "*) sleep 1 ;;\n'
                              '  *" --exact "*) echo "musl helper fence: started" ;; esac',
-                    "timeout": 'shift 2\nexec "$@"',
+                    "timeout": 'echo "$1 $2" > "$CARGO_TARGET_DIR/start"\n'
+                               f'echo "$CARGO_TARGET_{arch.upper()}_UNKNOWN_LINUX_GNU_RUNNER" '
+                               '>> "$CARGO_TARGET_DIR/start"\nshift 2\nexec "$@"',
                 }.items():
                     shim = fixture / tool
                     shim.write_text("#!/bin/sh\n" + body + "\n")
                     shim.chmod(0o755)
                 env = {**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
-                       "CARGO_TARGET_DIR": directory, "MUSL_FENCE_LIMIT": "15s"}
+                       "CARGO_TARGET_DIR": directory}
+                env.pop("MUSL_FENCE_LIMIT", None)
                 env.pop("RUSTC_WRAPPER", None)
+                if arch == "aarch64":
+                    env["RUSTC_WRAPPER"] = "sccache"
                 started = time.monotonic()
                 result = subprocess.run(["/bin/bash", "scripts/musl-helper-fence.sh", target],
                                         cwd=REPO, env=env, capture_output=True, text=True, timeout=40)
@@ -1535,12 +1545,19 @@ class ReleasePolicyTests(unittest.TestCase):
                         host + " --no-run",
                         host + " -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence",
                     ])
-                if arch == "aarch64":
-                    timing = re.findall(r"(?m)^musl helper fence: host test compile took (\d+)s \(status 0\)$",
-                                        result.stdout)
-                    self.assertEqual(len(timing), 1, result.stdout)
-                    self.assertGreaterEqual(int(timing[0]), 1)
-                    self.assertLessEqual(int(timing[0]), elapsed + 1)
+                arm = arch == "aarch64"
+                with self.subTest(check="effective deadlines"):
+                    self.assertEqual((fixture / "limits").read_text().splitlines(), ["2100s cargo"] * 3 +
+                                     (["4200s cargo", "5s sccache"] if arm else ["2340s cargo"]) + ["2340s bash"])
+                    self.assertIn("fence budget 99m" if arm else "fence budget 64m", result.stdout)
+                    self.assertEqual((fixture / "start").read_text().splitlines(),
+                                     ["--kill-after=20s 600", "timeout --verbose --kill-after=5s 180s"])
+                rate = "0.13%" if arm else "unavailable"
+                timing = re.findall(r"(?m)^musl helper fence: host test compile took (\d+)s \(status 0\) "
+                                    + re.escape(f"Rust cache hit rate {rate}") + "$", result.stdout)
+                self.assertEqual(len(timing), 1, result.stdout)
+                self.assertGreaterEqual(int(timing[0]), 1)
+                self.assertLessEqual(int(timing[0]), elapsed + 1)
 
     def test_musl_fence_preserves_failed_host_compile(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1554,6 +1571,8 @@ class ReleasePolicyTests(unittest.TestCase):
             # A successful start would mask the failed compile if the fence continued.
             for tool, body in {
                 "rustc": "echo 'host: aarch64-unknown-linux-gnu'",
+                "sccache": 'echo "Cache hits rate (Rust) $RATE %"\n'
+                           'case "$RATE" in 99.99) exit 7 ;; 23.45) exec sleep 6 ;; esac',
                 "cargo": 'if [ "$1" = build ]; then\n'
                          '  [ "$*" = "build --locked --release --target aarch64-unknown-linux-musl '
                          '-p $BROKEN --bin $BROKEN" ] && exit 42\n'
@@ -1565,13 +1584,17 @@ class ReleasePolicyTests(unittest.TestCase):
                 shim.chmod(0o755)
             # The fence maps a command timeout (124) to its deadline status (123).
             # Its 15s budget plus 15s TERM grace and 6s reap fit inside 40s.
-            for broken, status, expected in (("localhost-provider", 0, 42), ("object-provider", 0, 42),
-                                             ("chain-provider", 0, 42), ("", 41, 41), ("", 124, 123), ("", 0, 0)):
-                with self.subTest(broken=broken, compile_status=status):
+            # A query one second over its 5s cap, a nonzero exit or malformed
+            # output cannot mask the failure or publish a partial percentage.
+            cases = [(name, 0, 42, "", "") for name in ("localhost-provider", "object-provider", "chain-provider")]
+            cases += [("", 41, 41, rate, "unavailable") for rate in ("23.45", "99.99", "100.01", "bad")]
+            cases += [("", 124, 123, "0.00", "0.00%"), ("", 0, 0, "100.00", "100.00%")]
+            for broken, status, expected, rate, reported in cases:
+                with self.subTest(broken=broken, compile_status=status, rate=rate):
                     result = subprocess.run(
                         ["/bin/bash", "scripts/musl-helper-fence.sh", target], cwd=REPO,
                         env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
-                             "BROKEN": broken,
+                             "BROKEN": broken, "RUSTC_WRAPPER": "sccache", "RATE": rate,
                              "CARGO_TARGET_DIR": directory, "COMPILE_STATUS": str(status),
                              "MUSL_FENCE_LIMIT": "15s"}, capture_output=True, text=True, timeout=40)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -1579,7 +1602,8 @@ class ReleasePolicyTests(unittest.TestCase):
                     if broken:
                         self.assertNotIn("building host test", result.stdout)
                     else:
-                        self.assertRegex(result.stdout, rf"host test compile took \d+s \(status {expected}\)")
+                        self.assertRegex(result.stdout, rf"host test compile took \d+s \(status {expected}\) "
+                                         + re.escape(f"Rust cache hit rate {reported}") + r"\n")
 
     def test_musl_fence_reports_the_start_limit_apart_from_the_budget(self):
         # GNU timeout exits 124 (or 137 after --kill-after) when the 600s start limit fires.
@@ -1659,10 +1683,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(named("musl-check-linux-arm64", "check native musl release crates"),
                          "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
                          + join + "          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl\n")
-        # 65 is the backstop. The script's own 64-minute deadline kills the
+        # 100 is the backstop. The script's own 99-minute deadline kills the
         # stalled cargo's process group first (see test_musl_fence_limits_nest).
         fence_step = named("musl-check-linux-arm64", "start musl helpers under the fence")
-        self.assertIn("        timeout-minutes: 65\n", fence_step)
+        self.assertIn("        timeout-minutes: 100\n", fence_step)
         self.assertNotIn("timeout-minutes: 40\n", fence_step)
         self.assertIn("          bash scripts/musl-helper-fence.sh "
                       "aarch64-unknown-linux-musl\n", fence_step)
@@ -1689,13 +1713,23 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(self_test.returncode, 0, self_test.stderr)
 
     def test_musl_fence_limits_nest(self):
-        # On 19 Dec the arm64 fence stopped three live compiles at its 39-minute
-        # clock (1767s and 1719s left for the host test). The script clock must
-        # fire before the step's, and the step's before the job's, with room
-        # for the job's setup steps.
+        # A 50-minute cold ARM64 fence exhausted the 39-minute compile cap.
+        # Reserve at least a quarter of the new cap even for a 50-minute compile.
         script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
-        default = re.findall(r"(?m)^FENCE_DEFAULT_LIMIT=(\d+)m$", script)
-        self.assertEqual(default, ["64"])
+
+        def minutes(name, expected):
+            pattern = rf"(?m)^ *{name}=(\d+)m$"
+            values = [int(n) for n in re.findall(pattern, script)]
+            self.assertEqual(values, expected)
+            for n in values:
+                changed = script.replace(f"{name}={n}m", f"{name}=1m")
+                self.assertNotEqual([int(v) for v in re.findall(pattern, changed)], expected)
+            return values
+
+        x86_wall, arm_wall = minutes("FENCE_DEFAULT_LIMIT", [64, 99])
+        _, arm_compile = minutes("host_compile_limit", [39, 70])
+        self.assertGreaterEqual(arm_compile * 3, 50 * 4)
+        self.assertGreaterEqual(arm_wall, arm_compile + 15 + 11)  # helpers and start
         self.assertIn('FENCE_LIMIT="${MUSL_FENCE_LIMIT:-$FENCE_DEFAULT_LIMIT}"', script)
         self.assertNotIn(":-39m}", script)
         for job in ("musl-check-linux", "musl-check-linux-arm64"):
@@ -1705,8 +1739,9 @@ class ReleasePolicyTests(unittest.TestCase):
                          if step.startswith("name: start musl helpers under the fence\n")]
                 self.assertEqual(len(fence), 1)
                 step_limit = re.findall(r"(?m)^        timeout-minutes: (\d+)$", fence[0])
-                self.assertEqual((job_limit, step_limit), (["90"], ["65"]))
-                self.assertLess(int(default[0]), int(step_limit[0]))
+                arm = job == ARM_FENCE
+                self.assertEqual((job_limit, step_limit), (["140"], ["100"]) if arm else (["90"], ["65"]))
+                self.assertLess(arm_wall if arm else x86_wall, int(step_limit[0]))
                 self.assertGreaterEqual(int(job_limit[0]), int(step_limit[0]) + 15)
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
@@ -3715,7 +3750,7 @@ class ReleasePolicyTests(unittest.TestCase):
                          'env "${PROOF_ENV[@]}" "$CARGO_BIN" test --locked -p elastos-server --lib -- --ignored --nocapture '
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
-                         "run_with_budget 39m \"host test compile for $target\" "
+                         'run_with_budget "$host_compile_limit" "host test compile for $target" '
                          'cargo test --locked -p elastos-server --lib "$@" --no-run || compile_status=$?'),
                         ("scripts/musl-helper-fence.sh",
                          "run_with_budget 39m \"host test compile and run for $target\" "
