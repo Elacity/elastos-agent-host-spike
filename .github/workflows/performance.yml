@@ -45,8 +45,8 @@ jobs:
       # One system's numbers say nothing about the others: let each finish.
       fail-fast: false
       matrix:
-        # Hosted Macs are few, so they measure at night and by hand.
-        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04", "ubuntu-22.04-arm", "macos-15"]' || '["ubuntu-24.04", "ubuntu-22.04-arm"]') }}
+        # Measuring branch, not for merging: one hosted Mac as well.
+        os: [ubuntu-24.04, ubuntu-22.04-arm, macos-15]
     env:
       CARGO_TERM_COLOR: never
       # The shipped release profile, unlike the pull request journeys.
