@@ -13647,17 +13647,83 @@ mod tests {
         assert_eq!(ticks, 15);
     }
 
-    async fn run_invoke_spins(spins: u32) -> (Result<V2End>, bool, usize, u64) {
-        let engine = quiet_v2_engine();
-        let source = INVOKE_LOOP
-            .replace("(i32.const 2000)", &format!("(i32.const {spins})"))
-            .replace("(i64.const 0)", "(i64.const 50)");
+    fn replace_invoke_loop_once(source: &str, from: &str, to: &str) -> String {
+        // Guard: invoke_loop_spin_rewrite_refuses_each_missing_anchor
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "invoke-loop fixture must contain {from} once"
+        );
+        source.replacen(from, to, 1)
+    }
+
+    fn rewrite_invoke_loop_source(source: &str, spins: u32) -> String {
+        let source =
+            replace_invoke_loop_once(source, "(i32.const 2000)", &format!("(i32.const {spins})"));
+        let source = replace_invoke_loop_once(&source, "(i64.const 0)", "(i64.const 50)");
         // Without this substitution the original wall clock completes all
         // six spins on the quiet engine, reproducing a stalled ticker.
-        let source = source.replace(
+        replace_invoke_loop_once(
+            &source,
             r#"(alias export $clock "now-ms" (func $now-f))"#,
             r#"(import "spin-now" (func $now-f (result u64)))"#,
+        )
+    }
+
+    fn rewrite_invoke_loop_spins(spins: u32) -> String {
+        rewrite_invoke_loop_source(INVOKE_LOOP, spins)
+    }
+
+    #[test]
+    fn invoke_loop_spin_rewrite_refuses_each_missing_anchor() {
+        let anchors = [
+            "(i32.const 2000)",
+            "(i64.const 0)",
+            r#"(alias export $clock "now-ms" (func $now-f))"#,
+        ];
+        for from in anchors {
+            let broken = INVOKE_LOOP.replacen(from, "", 1);
+            let panicked = std::panic::catch_unwind(|| rewrite_invoke_loop_source(&broken, 6))
+                .expect_err("a missing fixture anchor must refuse");
+            let message = panicked
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    panicked
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_string())
+                })
+                .unwrap_or_default();
+            let expected = format!("invoke-loop fixture must contain {from} once");
+            assert!(message.contains(&expected), "missing {from}: {message}");
+        }
+        let doubled = format!("{INVOKE_LOOP}\n{INVOKE_LOOP}");
+        let panicked = std::panic::catch_unwind(|| rewrite_invoke_loop_source(&doubled, 6))
+            .expect_err("a duplicated fixture anchor must refuse");
+        let message = panicked
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                panicked
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+            })
+            .unwrap_or_default();
+        assert!(
+            message.contains("invoke-loop fixture must contain (i32.const 2000) once"),
+            "duplicate: {message}"
         );
+        let rewritten = rewrite_invoke_loop_spins(6);
+        assert!(rewritten.contains("(i32.const 6)"));
+        assert!(!rewritten.contains("(i32.const 2000)"));
+        assert!(rewritten.contains("(i64.const 50)"));
+        assert!(rewritten.contains(r#"(import "spin-now" (func $now-f (result u64)))"#));
+        assert!(!rewritten.contains(r#"(alias export $clock "now-ms" (func $now-f))"#));
+    }
+
+    async fn run_invoke_spins(spins: u32) -> (Result<V2End>, bool, usize, u64) {
+        let engine = quiet_v2_engine();
+        let source = rewrite_invoke_loop_spins(spins);
         let component = Component::new(&engine, wat::parse_str(source).unwrap()).unwrap();
         let mut linker = Linker::new(&engine);
         v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).unwrap();
