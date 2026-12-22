@@ -48,17 +48,29 @@ impl Endpoint {
     }
 
     /// Runtime can still be working when one socket wait ends. Keep reading
-    /// up to `wait`. A Runtime that stops closes the stream and ends this.
+    /// up to `wait`, plus at most one socket limit. A Runtime that stops
+    /// closes the stream and ends this.
     fn receive_within<T: DeserializeOwned>(&self, wait: Duration) -> Result<T> {
         use std::io::ErrorKind::{TimedOut, WouldBlock};
         let started = Instant::now();
         let mut bytes = Vec::new();
-        let mut input = (&self.stream).take(513);
-        while let Err(error) = input.read_to_end(&mut bytes) {
-            let idle = matches!(error.kind(), TimedOut | WouldBlock);
-            if !idle || started.elapsed() >= wait {
-                return Err(error.into());
+        let mut part = [0; 513];
+        while bytes.len() <= 512 {
+            // Check after every read, so a slow trickle ends on time as well.
+            match (&self.stream).read(&mut part) {
+                Ok(0) => break,
+                Ok(count) => bytes.extend_from_slice(&part[..count]),
+                Err(error) if matches!(error.kind(), TimedOut | WouldBlock) => {
+                    if started.elapsed() >= wait {
+                        return Err(error.into());
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
+            ensure!(
+                wait.is_zero() || started.elapsed() < wait,
+                "Runtime did not finish checking local files in time. Restart Home."
+            );
         }
         ensure!(bytes.len() <= 512, "oversized startup message");
         Ok(serde_json::from_slice(&bytes)?)

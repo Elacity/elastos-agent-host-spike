@@ -637,7 +637,7 @@ pub(crate) struct LocalhostMigrationLock {
 pub(crate) fn hold_localhost_migration_lock(
     data_dir: &Path,
 ) -> anyhow::Result<LocalhostMigrationLock> {
-    acquire_migration_lock(data_dir)
+    acquire_migration_lock(data_dir, None)
 }
 
 #[cfg(unix)]
@@ -1739,7 +1739,10 @@ fn ensure_identity_dir(identity: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn acquire_migration_lock(data_dir: &Path) -> anyhow::Result<LocalhostMigrationLock> {
+fn acquire_migration_lock(
+    data_dir: &Path,
+    limit: Option<std::time::Duration>,
+) -> anyhow::Result<LocalhostMigrationLock> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let identity = data_dir.join("identity");
@@ -1772,14 +1775,40 @@ fn acquire_migration_lock(data_dir: &Path) -> anyhow::Result<LocalhostMigrationL
             tracing::info!(target: "elastos", "localhost file migration is waiting");
             #[cfg(test)]
             note_migration_lock_wait();
-            file.lock()
-                .with_context(|| localhost_refused(&lock_path, "cannot be locked"))?;
+            match limit {
+                None => file.lock(),
+                Some(limit) => lock_within(&file, limit),
+            }
+            .with_context(|| localhost_refused(&lock_path, "cannot be locked"))?;
         }
         Err(err) => {
             return Err(err).with_context(|| localhost_refused(&lock_path, "cannot be locked"));
         }
     }
     Ok(LocalhostMigrationLock { _file: file })
+}
+
+/// Runtime holds the host lock while it waits here, so it must give up before
+/// Home does. Otherwise it would block the next start as well.
+#[cfg(unix)]
+pub(crate) const MANAGED_LOCK_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 100 });
+
+#[cfg(unix)]
+fn lock_within(file: &std::fs::File, limit: std::time::Duration) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() >= limit => {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1839,7 +1868,10 @@ fn migrate_localhost_files_to_file_key(
     {
         return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE));
     }
-    let _lock = acquire_migration_lock(data_dir)?;
+    let _lock = acquire_migration_lock(
+        data_dir,
+        managed_roots.is_some().then_some(MANAGED_LOCK_WAIT),
+    )?;
     let plan = plan_for_this_home(data_dir, &marker, &file_key)?;
     sweep_identity_temps(&identity)?;
     if matches!(plan, MarkerPlan::Keep) {
@@ -2121,7 +2153,7 @@ fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<Mark
     let plan = read_startup_marker(data_dir, device_key)?;
     // Confirm a matching marker under the lock without starting a file walk.
     if matches!(plan, MarkerPlan::Keep) {
-        let _lock = acquire_migration_lock(data_dir)?;
+        let _lock = acquire_migration_lock(data_dir, Some(MANAGED_LOCK_WAIT))?;
         if !matches!(read_startup_marker(data_dir, device_key)?, MarkerPlan::Keep) {
             let marker = data_dir.join("identity").join(LOCALHOST_MIGRATION_MARKER);
             return Err(localhost_refused(&marker, "changed"));
@@ -2142,7 +2174,7 @@ fn read_startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result
 #[cfg(unix)]
 fn confirm_completed_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
-    let _lock = acquire_migration_lock(data_dir)?;
+    let _lock = acquire_migration_lock(data_dir, Some(MANAGED_LOCK_WAIT))?;
     let plan = read_startup_marker(data_dir, device_key)?;
     anyhow::ensure!(
         matches!(plan, MarkerPlan::Keep),

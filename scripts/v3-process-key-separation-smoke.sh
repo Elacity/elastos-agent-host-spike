@@ -162,11 +162,37 @@ def gone(pids, seconds=30):
     raise AssertionError(f"still running: {pids}")
 
 
-def refuses(witness, binary, data, home, expected, may_read=True):
+def snapshot(data):
+    # Compare metadata without reading the key or following links.
+    return {p: (st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+            for p in [data, *data.rglob("*")] for st in [p.lstat()]}
+
+
+def refuses_without_installer_identity(witness, binary, data, home):
+    """Nothing is read or changed, whoever starts Home and whatever the key is."""
+    expected = ("Error: Managed Home cannot start because the installer did not provide a trusted identity. "
+                "Ask your administrator to complete setup.")
+    key, saved = data / "identity/device.key", home / "saved.key"
+    key.rename(saved)
+    for host, state in [("0", "installed"), ("1", "installed"), ("1", "missing"), ("0", "link")]:
+        if state == "installed" and not key.exists():
+            saved.rename(key)
+        elif state == "missing":
+            key.rename(saved)
+        elif state == "link":
+            key.symlink_to("device.key")
+        before = snapshot(data)
+        refuses(witness, binary, data, home, expected, may_read=False, host=host)
+        assert snapshot(data) == before, f"the refusal changed the installation (host={host}, key={state})"
+    key.unlink()
+    saved.rename(key)
+
+
+def refuses(witness, binary, data, home, expected, may_read=True, host="0"):
     """No page, no Home process, and nothing recreated or repaired."""
     key = data / "identity/device.key"
     before = key.lstat() if os.path.lexists(key) else None
-    args, env = witness.start([str(binary), "home", "--browser", "--no-open"], environment(home))
+    args, env = witness.start([str(binary), "home", "--browser", "--no-open"], dict(environment(home), ELASTOS_UPDATE_CONTROLLER_HOST=host))
     with tempfile.TemporaryFile(dir=home) as log, process(
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
         status = child.wait(timeout=60)
@@ -251,9 +277,7 @@ with tempfile.TemporaryDirectory(dir=root) as work:
 
     marker = data / "managed-install"
     marker.mkdir()
-    refuses(witness, binary, data, home,
-            "Managed Home cannot start because the installer did not provide a trusted identity. "
-            "Ask your administrator to complete setup.", may_read=False)
+    refuses_without_installer_identity(witness, binary, data, home)
     subprocess.run([binary, "managed-enroll", "--data-dir", data], cwd=home, env=environment(home),
                    check=True, timeout=30)
 

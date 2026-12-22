@@ -3037,7 +3037,7 @@ jobs:
     runs-on: ubuntu-22.04-arm
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: (needs.installed-app-paths.outputs.run != 'false') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
-    timeout-minutes: 90  # the 65-minute fence step plus 25 minutes of setup
+    timeout-minutes: 140  # 100 for the fence, 30 for the native check, 10 for setup and cleanup
     needs: [installed-app-paths, fork-gate]
     env:
       # musl-tools is the only host package the musl release check needs.
@@ -3130,10 +3130,9 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # The host compile has 39 minutes inside the 64-minute script budget.
-        # The extra minute before the 65-minute step ends lets the script
-        # stop the stalled command and name it. The job limit is 90 minutes.
-        timeout-minutes: 65
+        # A cold host compile exceeded 39m. Allow 70m inside the 99m
+        # script budget, then 1m for session cleanup before the step ends.
+        timeout-minutes: 100
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl
@@ -3239,7 +3238,8 @@ jobs:
   cancel-on-failure:
     name: cancel-on-failure
     runs-on: ubuntu-24.04
-    timeout-minutes: 160
+    # Keep 70m for dependencies and queueing above the 140m ARM64 job.
+    timeout-minutes: 210
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write

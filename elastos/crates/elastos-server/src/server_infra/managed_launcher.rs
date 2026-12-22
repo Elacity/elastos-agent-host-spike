@@ -30,7 +30,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, task::spawn_blocking};
+use tokio::{io::AsyncReadExt, sync::oneshot, task::spawn_blocking};
 
 mod channel;
 pub(crate) mod record;
@@ -184,6 +184,7 @@ async fn admit(local: Peer, links: Links, install: VerifiedInstall<'_>) -> Resul
 /// The checked part of the start. Home can serve pages from here on.
 struct Checked {
     check: InitialCheck,
+    decrypt: Option<ManagedStartup>,
     localhost: Endpoint,
 }
 
@@ -192,8 +193,17 @@ async fn check_home(
     check: ManagedStartup,
     decrypt: Option<ManagedStartup>,
     localhost: Endpoint,
+    root: &Path,
     addr: &str,
 ) -> Result<Checked> {
+    // Home's object helper reads this key itself. Home must not open it, so
+    // check it before Home gets an answer and can start that helper.
+    let data = root.to_owned();
+    let prepared =
+        spawn_blocking(move || elastos_server::library::prepare_object_helper(&data)).await?;
+    if let Err(error) = prepared {
+        tracing::warn!("Library stays off: {error:#}");
+    }
     let check = check
         .start_check(addr, LocalhostProfile::CheckedHelper)
         .await?;
@@ -202,19 +212,25 @@ async fn check_home(
         LocalRoots::Ready(_) => tracing::info!("Local app folders verified."),
         LocalRoots::Deferred => tracing::info!("Local app folders wait for the update to finish."),
     }
-    if let Some(decrypt) = decrypt {
-        // Protected reads stay off without this answer. Home still starts.
-        if let Err(error) = spawn_blocking(move || decrypt.serve_decrypt()).await? {
-            tracing::warn!("protected content stays off: {error:#}");
-        }
-    }
-    Ok(Checked { check, localhost })
+    Ok(Checked {
+        check,
+        decrypt,
+        localhost,
+    })
 }
 
 impl Checked {
     /// Serve local files until Home closes the stream. Keep the host guard
     /// after a delivered refusal, because Home is still up.
     async fn run(self) -> Result<FileLock> {
+        if let Some(decrypt) = self.decrypt {
+            // Protected reads stay off without this answer.
+            spawn_blocking(move || {
+                if let Err(error) = decrypt.serve_decrypt() {
+                    tracing::warn!("protected content stays off: {error:#}");
+                }
+            });
+        }
         let (host, outcome) = self.check.serve_localhost(self.localhost).await?;
         if let Err(error) = outcome {
             tracing::warn!("local apps stay off: {error:#}");
@@ -234,7 +250,7 @@ async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
         credentials,
         life,
     } = admitted;
-    let checked = check_home(check, decrypt, localhost, &home_addr()).await?;
+    let checked = check_home(check, decrypt, localhost, root, &home_addr()).await?;
     let registry = Arc::new(ProviderRegistry::new());
     let audit = Arc::new(AuditLog::new());
     let store = super::serve_capability_store(root).await?;
@@ -256,11 +272,6 @@ async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
             tracing::warn!("{name} stays off: {error:#}");
         }
     };
-    // Home's object helper reads the recovery key itself. Home never opens it.
-    let data = root.to_owned();
-    let prepared =
-        spawn_blocking(move || elastos_server::library::prepare_object_helper(&data)).await?;
-    optional("recovery key check", prepared);
     let helpers = async {
         tokio::join!(
             async { optional("chain", chain.serve_chain(&registry).await) },
@@ -313,6 +324,7 @@ struct HomeStart {
     root: PathBuf,
     registry: Arc<ProviderRegistry>,
     localhost: Endpoint,
+    decrypt: Endpoint,
 }
 
 /// Wait for the checked answer, then claim only what Runtime serves.
@@ -327,30 +339,59 @@ async fn prepare_home(
     let (identity, registry, _) = check
         .request_check_within(local, LocalhostProfile::CheckedHelper, root, wait)
         .await?;
-    if protected_content_enabled(root) {
-        if let Err(error) = decrypt.register_decrypt_provider(local, &registry).await {
-            tracing::warn!("protected content stays off: {error:#}");
-        }
-    }
     let home = HomeStart {
         local,
         root: root.to_owned(),
         registry,
         localhost,
+        decrypt,
     };
     Ok((home, identity))
 }
 
 impl HomeStart {
-    async fn follow_files(self) -> Result<()> {
-        self.localhost
-            .follow_profile(
+    /// Runtime waits only briefly for Home to take the local files, so a slow
+    /// optional helper must not delay that answer. `ready` tells when the
+    /// optional helpers are up or have failed.
+    async fn follow(self, identity: &AdmittedIdentity, ready: oneshot::Sender<()>) -> Result<()> {
+        let files = self.localhost.follow_profile(
+            self.local,
+            &self.root,
+            &self.registry,
+            LocalhostProfile::CheckedHelper,
+        );
+        let helpers = async {
+            start_helpers(
+                self.decrypt,
                 self.local,
                 &self.root,
+                identity,
                 &self.registry,
-                LocalhostProfile::CheckedHelper,
             )
-            .await
+            .await;
+            let _ = ready.send(());
+        };
+        let (files, ()) = tokio::join!(files, helpers);
+        files
+    }
+}
+
+/// Home starts without these. Without one, its requests stay refused.
+async fn start_helpers(
+    decrypt: Endpoint,
+    local: Peer,
+    root: &Path,
+    identity: &AdmittedIdentity,
+    registry: &Arc<ProviderRegistry>,
+) {
+    if protected_content_enabled(root) {
+        if let Err(error) = decrypt.register_decrypt_provider(local, registry).await {
+            tracing::warn!("protected content stays off: {error:#}");
+        }
+    }
+    // Runtime leaves ElastOS unmade while the first check is deferred.
+    if !local_apps::refusal_leaves_elastos_unmade(root) {
+        start_object(root, identity, registry).await;
     }
 }
 
@@ -369,20 +410,6 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
     .await?;
     elastos_identity::install_managed_home_did(identity.did())?;
     let registry = home.registry.clone();
-    // Runtime leaves ElastOS unmade while the first check is deferred.
-    if !local_apps::refusal_leaves_elastos_unmade(root) {
-        start_object(root, &identity, &registry).await;
-    }
-    super::register_content_plane(&registry, root).await?;
-    provider_claims::register_builtin(
-        &registry,
-        "documents",
-        Arc::new(DocumentsProvider::new(
-            root.to_owned(),
-            Arc::downgrade(&registry),
-        )),
-    )
-    .await?;
     let runtime = links.credentials.peer;
     let client = credentials::Client::connect(runtime, local, links.credentials.stream)?;
     let plane = GatewayControlPlane {
@@ -396,6 +423,8 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
         },
         collaboration_service: None,
     };
+    let addr = home_addr();
+    let (ready, helpers) = oneshot::channel();
     let followers = async {
         let keep = |name: &'static str, result: Result<()>| {
             if let Err(error) = result {
@@ -403,7 +432,7 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
             }
         };
         tokio::join!(
-            async { keep("local files", home.follow_files().await) },
+            async { keep("local files", home.follow(&identity, ready).await) },
             async { keep("chain", links.chain.follow_chain(local, &registry).await) },
             async {
                 keep(
@@ -420,10 +449,23 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
         );
         std::future::pending::<()>().await;
     };
+    let serve = async {
+        let _ = helpers.await;
+        super::register_content_plane(&registry, root).await?;
+        provider_claims::register_builtin(
+            &registry,
+            "documents",
+            Arc::new(DocumentsProvider::new(
+                root.to_owned(),
+                Arc::downgrade(&registry),
+            )),
+        )
+        .await?;
+        serve_managed_home(&addr, plane, on_ready).await
+    };
     let mut life = links.life.chain_stream()?;
-    let addr = home_addr();
     tokio::select! {
-        result = serve_managed_home(&addr, plane, on_ready) => result,
+        result = serve => result,
         _ = life.read_u8() => anyhow::bail!("Runtime stopped, so Home stopped too. Open Home again."),
         () = followers => unreachable!("the followers never finish"),
     }
@@ -465,7 +507,7 @@ async fn start_object(root: &Path, identity: &AdmittedIdentity, registry: &Provi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_infra::managed_tests::{start_install, HOME, LIMIT, RUNTIME};
+    use crate::server_infra::managed_tests::{sign_probe_as, start_install, HOME, LIMIT, RUNTIME};
     use elastos_server::host_lock::active_host_process;
     use std::num::NonZeroU64;
 
@@ -490,17 +532,23 @@ mod tests {
 
     // The Runtime and Home halves of a real start, without the gateway.
     async fn runtime(links: Links, install: VerifiedInstall<'_>) -> Result<Checked> {
+        let root = install.root;
         let admitted = admit(RUNTIME, links, install).await?;
         check_home(
             admitted.check,
             admitted.decrypt,
             admitted.localhost,
+            root,
             "fixture",
         )
         .await
     }
 
-    async fn home(links: Links, root: &Path, wait: Duration) -> Result<(HomeStart, String)> {
+    async fn home(
+        links: Links,
+        root: &Path,
+        wait: Duration,
+    ) -> Result<(HomeStart, AdmittedIdentity)> {
         links.check_peers(HOME)?;
         prepare_home(
             HOME,
@@ -511,7 +559,6 @@ mod tests {
             wait,
         )
         .await
-        .map(|(home, identity)| (home, identity.did().to_owned()))
     }
 
     #[tokio::test]
@@ -586,8 +633,8 @@ mod tests {
             authority.check.roots,
             LocalRoots::Ready(MarkerPlan::Write)
         ));
-        let (peer, owner) = peer.unwrap();
-        assert_eq!(owner, did);
+        let (peer, identity) = peer.unwrap();
+        assert_eq!(identity.did(), did);
         assert!(active_host_process(root).unwrap().is_some());
         // Home has no key file. Its local files come from the Runtime's helper.
         assert!(!home_root.path().join("identity").exists());
@@ -610,7 +657,11 @@ mod tests {
             claim.shutdown().await.unwrap();
         };
         let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
-            tokio::join!(authority.run(), peer.follow_files(), session)
+            tokio::join!(
+                authority.run(),
+                peer.follow(&identity, oneshot::channel().0),
+                session
+            )
         })
         .await
         .unwrap();
@@ -619,5 +670,127 @@ mod tests {
         assert!(active_host_process(root).unwrap().is_some());
         drop(guard);
         assert!(active_host_process(root).unwrap().is_none());
+    }
+
+    /// Start both halves, read the Runtime's file through Home and stop. The
+    /// change runs on Home's streams and on its data folder before the start.
+    async fn read_through_home(
+        sign: impl Fn(&Path, &Path),
+        change: impl FnOnce(&mut Links, &Path),
+        ready: impl FnOnce(),
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let home_root = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let did = start_install(root);
+        sign(root, &root.join("bin/localhost-provider"));
+        let (ours, mut theirs) = pair();
+        change(&mut theirs, home_root.path());
+        let (authority, peer) = tokio::join!(
+            runtime(ours, install(root, &did)),
+            home(theirs, home_root.path(), LIMIT)
+        );
+        let (peer, identity) = peer.unwrap();
+        let registry = peer.registry.clone();
+        let read = async {
+            #[cfg(target_os = "linux")]
+            crate::server_infra::managed_tests::record_parent(root).await;
+            assert_eq!(
+                local_apps::await_local_apps_decision(home_root.path()).await,
+                None
+            );
+            let claim = registry.get("localhost").await.unwrap();
+            let request = serde_json::json!({"op":"read", "path":"localhost://Public/original"});
+            let answer = claim.send_raw(&request).await.unwrap();
+            assert_eq!(
+                answer["data"]["content"],
+                serde_json::json!(b"original bytes")
+            );
+            ready();
+            claim.shutdown().await.unwrap();
+        };
+        let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(
+                authority.unwrap().run(),
+                peer.follow(&identity, oneshot::channel().0),
+                read
+            )
+        })
+        .await
+        .unwrap();
+        guard.unwrap();
+        followed.unwrap();
+    }
+
+    #[tokio::test]
+    async fn launcher_accepts_every_form_of_a_signed_helper_digest() {
+        use sha2::Digest;
+        let capitals = |root: &Path, helper: &Path| {
+            let digest = sha2::Sha256::digest(std::fs::read(helper).unwrap());
+            sign_probe_as(root, helper, format!("sha256:{digest:X}"));
+        };
+        let sha512 = |root: &Path, helper: &Path| {
+            let digest = sha2::Sha512::digest(std::fs::read(helper).unwrap());
+            sign_probe_as(root, helper, format!("sha512:{digest:x}"));
+        };
+        read_through_home(capitals, |_, _| (), || ()).await;
+        read_through_home(sha512, |_, _| (), || ()).await;
+    }
+
+    // The override is a process-wide variable, so give it a process of its own.
+    #[tokio::test]
+    async fn launcher_starts_the_installed_helper_despite_a_folder_override() {
+        const OVERRIDE: &str = "ELASTOS_CAPSULE_BIN_DIR";
+        const CHILD: &str = "ELASTOS_TEST_LAUNCHER_OVERRIDE";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::var_os(OVERRIDE).is_some());
+            return read_through_home(|_, _| (), |_, _| (), || ()).await;
+        }
+        let empty = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server_infra::managed_launcher::tests::launcher_starts_the_installed_helper_despite_a_folder_override",
+                "--nocapture",
+            ])
+            .env(OVERRIDE, empty.path())
+            .env(CHILD, "1")
+            .output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Hold Home's optional request open. Local files must be ready meanwhile.
+    #[tokio::test]
+    async fn slow_optional_helpers_do_not_delay_local_files() {
+        let (held, stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        held.set_read_timeout(Some(LIMIT)).unwrap();
+        // Runtime's end keeps its own partner, which it would miss at once.
+        let mut partner = None;
+        let change = |home: &mut Links, root: &Path| {
+            std::fs::write(root.join("config.toml"), "protected_content = true\n").unwrap();
+            partner = Some(std::mem::replace(&mut home.decrypt.stream, stream));
+        };
+        let ready = move || {
+            use std::io::Read;
+            let mut request = Vec::new();
+            // Home has sent its request and shut that side, but still waits.
+            (&held).read_to_end(&mut request).unwrap();
+            assert!(!request.is_empty());
+            let answer = b"{}";
+            assert_eq!(
+                std::io::Write::write(&mut &held, answer).unwrap(),
+                answer.len(),
+                "Home gave up on its optional helper before local files were ready"
+            );
+        };
+        read_through_home(|_, _| (), change, ready).await;
+        drop(partner);
     }
 }
