@@ -37,6 +37,7 @@ pub(super) fn directory(_: &Path) -> io::Result<fs::File> {
 #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
 thread_local! {
     pub(super) static READ_ONLY_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAILED_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(not(all(test, unix, not(elastos_unsupported_os_check))))]
@@ -66,6 +67,19 @@ pub(super) fn stage(dir: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempF
     file.as_file_mut().write_all(bytes)?;
     file.as_file().sync_all()?;
     Ok(file)
+}
+
+#[cfg(not(all(test, unix, not(elastos_unsupported_os_check))))]
+fn sync_folder(dir: &fs::File) -> io::Result<()> {
+    dir.sync_all()
+}
+
+#[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
+fn sync_folder(dir: &fs::File) -> io::Result<()> {
+    if FAILED_SYNC.replace(false) {
+        return Err(io::Error::other("the folder sync failed"));
+    }
+    dir.sync_all()
 }
 
 fn read_epoch(dir: &Path) -> io::Result<u64> {
@@ -188,8 +202,10 @@ impl CapabilityStore {
         let (dir, epoch) = self.lock_epoch(path)?;
         let epoch = if advance { next_epoch(epoch)? } else { epoch };
         stage(path, epoch.to_string().as_bytes())?.persist(path.join("epoch"))?;
-        dir.sync_all()?;
+        // The file already has the new epoch. Memory follows it even if the folder
+        // sync then fails, so this process refuses what the next start refuses.
         self.set_epoch(epoch);
+        sync_folder(&dir)?;
         Ok(epoch)
     }
 
@@ -336,7 +352,7 @@ fn open_store_dir(dir: &Path) -> io::Result<(fs::File, Option<fs::File>)> {
     let mut options = fs::File::options();
     let dir = options
         .read(true)
-        .custom_flags(libc::O_DIRECTORY)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(dir)?;
     dir.lock().map(|()| (dir, None))
 }
@@ -581,6 +597,23 @@ mod tests {
             .to_string()
             .contains("revoked_tokens.tmp: is a symlink"));
         assert_eq!(fs::read(&target).unwrap(), b"7");
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn an_epoch_on_disk_counts_in_memory_when_the_folder_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || CapabilityStore::with_persistence(dir.path());
+        let store = open().await.unwrap();
+        FAILED_SYNC.set(true);
+        assert!(store.advance_epoch().is_err());
+        assert_eq!(fs::read(dir.path().join("epoch")).unwrap(), b"1");
+        assert_eq!(store.current_epoch(), 1);
+        assert!(!store.is_epoch_valid(0));
+        // A later save keeps the epoch, and a retry moves on from it.
+        store.persist().await.unwrap();
+        assert_eq!(open().await.unwrap().current_epoch(), 1);
+        assert_eq!(store.advance_epoch().unwrap(), 2);
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]

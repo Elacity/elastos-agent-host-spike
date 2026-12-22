@@ -318,7 +318,10 @@ fn closed(root: &Path, findings: &[AuditFindingV1]) -> Result<(), AuditRecordErr
             "critical" | "high" => {
                 return Err(AuditRecordError("A Critical or High finding is open"))
             }
-            "medium" | "low" => (),
+            "low" => (),
+            // This section lists findings that affect security, so no other Medium may stay.
+            "medium" if title == HOST_PLANE_NOTE => (),
+            "medium" => return Err(AuditRecordError("A Medium finding is open")),
             _ => return Err(AuditRecordError("An open finding has no clear severity")),
         }
         let accepted = findings.iter().any(|f| {
@@ -455,6 +458,7 @@ pub fn check_audit_record(
     require(record.is_printable(), "Audit record has unprintable text")?;
     let signoff = &record.human_signoff;
     require(signer == signoff.custodian_did, "Signoff mismatch")?;
+    require(decode_did_key_public(signer).is_ok(), "Invalid signoff key")?;
     let reviewers = &record.reviewers;
     let mut reports = HashSet::new();
     let mut report_files = HashSet::new();

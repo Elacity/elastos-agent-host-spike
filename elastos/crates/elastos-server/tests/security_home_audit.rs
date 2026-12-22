@@ -42,6 +42,31 @@ impl Home {
         append_audit_event(&self.data, event).unwrap();
     }
 
+    /// A Runtime that Home starts for its apps has a data folder and a key of its own.
+    fn with_app_runtime(&self) -> PathBuf {
+        let nested = self.data.strip_prefix(self.dir.path()).unwrap();
+        let nested = if cfg!(target_os = "macos") {
+            nested.to_path_buf()
+        } else {
+            Path::new(".local/share").join(nested)
+        };
+        let app = self.data.join("managed-runtimes/home/home").join(nested);
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("signing_key"), [7; 32]).unwrap();
+        app
+    }
+
+    /// `emergency rotate`: (ended well, output, errors).
+    fn rotate(&self) -> (bool, String, String) {
+        let output = self.run(&["emergency", "rotate"]);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.success(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    }
+
     fn state(&self) -> PathBuf {
         self.data.join("ElastOS/System/Auth/auth-state.json")
     }
@@ -248,16 +273,7 @@ fn a_key_rotation_adds_one_signed_record() {
     let long = "x".repeat(513);
     let output = home.run(&["emergency", "rotate", "--reason", &long]);
     assert!(!output.status.success() && !home.data.join("signing_key").exists());
-    // A Runtime that Home starts for its apps has a key of its own.
-    let nested = home.data.strip_prefix(home.dir.path()).unwrap();
-    let nested = if cfg!(target_os = "macos") {
-        nested.to_path_buf()
-    } else {
-        Path::new(".local/share").join(nested)
-    };
-    let app = home.data.join("managed-runtimes/home/home").join(nested);
-    fs::create_dir_all(&app).unwrap();
-    fs::write(app.join("signing_key"), [7; 32]).unwrap();
+    let app = home.with_app_runtime();
     let output = home.run(&["emergency", "rotate", "--reason", "lost laptop: 📄"]);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
@@ -281,4 +297,104 @@ fn a_key_rotation_adds_one_signed_record() {
         error.contains("could not add this to its audit record"),
         "{error}"
     );
+}
+
+#[test]
+fn a_rotation_that_cannot_reach_every_key_changes_none() {
+    let home = Home::with_events(1);
+    let app = home.with_app_runtime();
+    let (done, _, _) = home.rotate();
+    assert!(done);
+    let keys = || {
+        [&home.data, &app].map(|dir| {
+            (
+                fs::read(dir.join("signing_key")).unwrap(),
+                fs::read(dir.join("capability_store/epoch")).unwrap(),
+            )
+        })
+    };
+    // A damaged epoch of the second Runtime is found before the first key changes.
+    fs::write(app.join("capability_store/epoch"), "damaged").unwrap();
+    let before = keys();
+    let (done, out, error) = home.rotate();
+    assert!(!done && out.is_empty());
+    assert!(error.contains("Key rotation failed."), "{error}");
+    assert!(error.contains("Invalid capability epoch"), "{error}");
+    assert!(keys() == before);
+    assert!(home.accepted().contains("Records:      1 to 2"));
+    // A key that cannot be looked at is not taken for a missing one.
+    let runtimes = home.data.join("managed-runtimes");
+    fs::rename(&runtimes, home.data.join("moved")).unwrap();
+    fs::write(&runtimes, "a file").unwrap();
+    let key = fs::read(home.data.join("signing_key")).unwrap();
+    let (done, out, error) = home.rotate();
+    assert!(!done && out.is_empty() && error.contains("Key rotation failed."));
+    assert_eq!(fs::read(home.data.join("signing_key")).unwrap(), key);
+}
+
+#[test]
+fn an_incomplete_rotation_names_each_key_and_is_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::with_events(1);
+    let app = home.with_app_runtime();
+    let store = app.join("capability_store");
+    fs::create_dir(&store).unwrap();
+    let mode = |mode| fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    if fs::write(store.join("probe"), "").is_ok() {
+        return; // An administrator can write everywhere, so no write fails here.
+    }
+    let key = fs::read(home.data.join("signing_key")).ok();
+    let (done, out, error) = home.rotate();
+    assert!(!done && out.is_empty(), "{out}");
+    assert!(
+        error.contains("Rotated: Home. Not rotated: apps. This is in Home's audit record."),
+        "{error}"
+    );
+    assert_ne!(fs::read(home.data.join("signing_key")).ok(), key);
+    assert_eq!(fs::read(app.join("signing_key")).unwrap(), [7; 32]);
+    let state: Value = serde_json::from_slice(&fs::read(home.state()).unwrap()).unwrap();
+    assert_eq!(state["audit"][1]["result"], "incomplete");
+    let detail: Value =
+        serde_json::from_str(state["audit"][1]["reason"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["rotated"], json!(["Home"]));
+    assert_eq!(detail["not_rotated"], json!(["apps"]));
+    // The same command finishes the work.
+    mode(0o700);
+    let (done, _, error) = home.rotate();
+    assert!(done, "{error}");
+    assert_ne!(fs::read(app.join("signing_key")).unwrap(), [7; 32]);
+    assert!(home.accepted().contains("Records:      1 to 3"));
+}
+
+#[test]
+fn a_rotation_reports_a_record_that_is_gone() {
+    let home = Home::with_events(1);
+    fs::remove_file(home.state()).unwrap();
+    let (done, _, error) = home.rotate();
+    assert!(!done);
+    assert!(
+        error.contains("could not add this to its audit record"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_first_end_mark_that_home_is_writing_is_waited_for() {
+    let home = Home::with_events(1);
+    let mark = fs::read(home.mark()).unwrap();
+    fs::remove_file(home.mark()).unwrap();
+    // Home holds this lock from the record to its end mark.
+    let lock = fs::File::open(home.mark().with_file_name("audit-chain-required.json.lock"));
+    let lock = lock.unwrap();
+    lock.lock().unwrap();
+    let path = home.mark();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        fs::write(path, mark).unwrap();
+        lock.unlock().unwrap();
+    });
+    let text = home.accepted();
+    writer.join().unwrap();
+    assert!(text.contains("Records:      1 to 1"), "{text}");
 }

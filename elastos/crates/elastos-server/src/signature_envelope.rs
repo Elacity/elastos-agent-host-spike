@@ -301,7 +301,14 @@ fn audit_requires_closed_headings() {
     let path = dir.path().join("SECURITY.md");
     let low = serde_json::json!({"id":"Slow requests","severity":"Low","status":"AcceptedFollowUp",
         "regression_test":null,"tracking_issue":"#1","security":true,"changed_code":false});
-    record["findings"].as_array_mut().unwrap().push(low);
+    let mut boundary = low.clone();
+    boundary["id"] = "Runtime owns Carrier admission".into();
+    boundary["severity"] = "Medium".into();
+    // Calling a Medium entry "not a security finding" does not let it stay.
+    let mut medium = low.clone();
+    (medium["severity"], medium["security"]) = ("Medium".into(), false.into());
+    let findings = record["findings"].as_array_mut().unwrap();
+    findings.extend([low, boundary, medium]);
     let verify = || check(dir.path(), &record);
     let open = "## Open Findings\nThese findings are open.\n";
     let resolved = "## Resolved Findings\n";
@@ -333,7 +340,14 @@ fn audit_requires_closed_headings() {
             "### Slow requests\n**Severity:** critical (was Low)\n",
             Some(serious),
         ),
-        ("### Slow requests\n**Severity:** Medium\n", Some(unsigned)),
+        (
+            "### Slow requests\n**Severity:** Medium\n",
+            Some("A Medium finding is open"),
+        ),
+        (
+            "### Runtime owns Carrier admission\n**Severity:** Medium\n",
+            None,
+        ),
         ("### Other finding\n**Severity:** Low\n", Some(unsigned)),
         ("### Slow requests\n", Some(unclear)),
         ("### Slow requests\n**Severity:** Unknown\n", Some(unclear)),

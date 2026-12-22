@@ -10,20 +10,25 @@ pub use crate::auth::reads::{check_home_audit, HomeAuditRecord};
 /// The longest reason an operator can give for a rotation, in bytes.
 pub const REASON_LIMIT: usize = 512;
 
+/// What a rotation of this Home's permission keys did.
+#[derive(serde::Serialize)]
+pub struct KeyRotation<'a> {
+    pub reason: &'a str,
+    /// The new public key of Home itself, when that key was rotated.
+    pub new_public_key: Option<String>,
+    pub rotated: Vec<&'static str>,
+    pub not_rotated: Vec<&'static str>,
+}
+
 /// Add the rotation to the audit record. A Home that has no record yet has no
 /// owner either: nothing is added, and the answer is false.
-pub fn record_key_rotation(
-    data_dir: &Path,
-    reason: &str,
-    new_public_key: &str,
-) -> anyhow::Result<bool> {
+pub fn record_key_rotation(data_dir: &Path, rotation: &KeyRotation) -> anyhow::Result<bool> {
     if !crate::auth::reads::has_saved_state(data_dir)? {
         return Ok(false);
     }
     let mut id = [0u8; 16];
     getrandom::getrandom(&mut id)
         .map_err(|error| anyhow::anyhow!("OS randomness unavailable: {error}"))?;
-    let detail = serde_json::json!({"reason": reason, "new_public_key": new_public_key});
     let event = RuntimeAuditEventV1 {
         schema: RuntimeAuditEventV1::SCHEMA.to_string(),
         event_id: format!("audit:{}", hex::encode(id)),
@@ -33,8 +38,13 @@ pub fn record_key_rotation(
         session_id: None,
         challenge_id: None,
         capsule_id: None,
-        result: "ok".to_string(),
-        reason: detail.to_string(),
+        result: if rotation.not_rotated.is_empty() {
+            "ok"
+        } else {
+            "incomplete"
+        }
+        .to_string(),
+        reason: serde_json::to_string(rotation)?,
         occurred_at: elastos_common::SecureTimestamp::now().unix_secs,
         signer_did: None,
         signature: None,

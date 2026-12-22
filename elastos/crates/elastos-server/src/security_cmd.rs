@@ -245,13 +245,19 @@ fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow
     // The same check that everyone else runs, on the bytes that are written.
     verify_signed_audit_record(&signed, &[&signer], repo)
         .map_err(|error| anyhow::anyhow!("Nothing was written. {error}."))?;
-    let mut written = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(out)
-        .map_err(|err| anyhow::anyhow!("Cannot create '{}': {err}", out.display()))?;
-    written.write_all(&signed)?;
-    written.sync_all()?;
+    // The file appears complete or not at all, and never replaces another one.
+    let folder = match out.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let write = || -> std::io::Result<()> {
+        let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+        staged.write_all(&signed)?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(out)?;
+        Ok(())
+    };
+    write().map_err(|err| anyhow::anyhow!("Cannot create '{}': {err}", out.display()))?;
     println!("Signed. The signed review is in {}.", out.display());
     Ok(())
 }
@@ -596,41 +602,97 @@ pub fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<(
                 cfg!(all(unix, not(elastos_unsupported_os_check))),
                 "This platform cannot safely rotate the capability signing key."
             );
-            use elastos_server::home_audit::{record_key_rotation, REASON_LIMIT};
+            use elastos_server::home_audit::{record_key_rotation, KeyRotation, REASON_LIMIT};
             anyhow::ensure!(
                 reason.len() <= REASON_LIMIT,
                 "Give a shorter reason: at most {REASON_LIMIT} bytes."
             );
             std::fs::create_dir_all(data_dir).context("Home could not open its data directory.")?;
 
-            let rotate = |dir: &Path| -> anyhow::Result<[u8; 32]> {
-                let mut mgr = capability::CapabilityManager::load_or_generate(
-                    dir,
+            // A linked data folder is the folder it names.
+            let data_dir = &data_dir
+                .canonicalize()
+                .context("Home could not open its data directory.")?;
+            const FAILED: &str = "Key rotation failed. Check the Home data directory and capability store before retrying.";
+            // The Runtimes that run this Home's apps have keys of their own.
+            let mut keys = vec![("Home", data_dir.clone())];
+            for (name, dir) in elastos_server::runtime_control::managed_runtime_data_dirs(data_dir)
+            {
+                match dir.join("signing_key").symlink_metadata() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    found => {
+                        found.context(FAILED)?;
+                        keys.push((name, dir));
+                    }
+                }
+            }
+            // Check every key before the first one changes.
+            let mut ready = Vec::new();
+            for (name, dir) in keys {
+                let mgr = capability::CapabilityManager::load_or_generate(
+                    &dir,
                     Arc::new(capability::CapabilityStore::new()),
                     Arc::new(primitives::audit::AuditLog::new()),
                     Arc::new(primitives::metrics::MetricsManager::new()),
-                )?;
-                mgr.rotate_signing_key(dir, &reason)
-                    .context("Key rotation failed. Check the Home data directory and capability store before retrying.")
+                )
+                .and_then(|mgr| mgr.check_rotation(&dir).map(|()| mgr))
+                .context(FAILED)?;
+                ready.push((name, dir, mgr));
+            }
+            // A rotated key ends earlier permissions, so one failure stops no other rotation.
+            let mut done = KeyRotation {
+                reason: &reason,
+                new_public_key: None,
+                rotated: Vec::new(),
+                not_rotated: Vec::new(),
             };
-            // The Runtimes that run this Home's apps have keys of their own.
-            let mut apps = 0;
-            for dir in elastos_server::runtime_control::managed_runtime_data_dirs(data_dir) {
-                if dir.join("signing_key").symlink_metadata().is_ok() {
-                    rotate(&dir)?;
-                    apps += 1;
+            let mut failure = None;
+            for (name, dir, mut mgr) in ready {
+                match mgr.rotate_signing_key(&dir, &reason) {
+                    Ok(public) => {
+                        done.rotated.push(name);
+                        if name == "Home" {
+                            done.new_public_key = Some(hex::encode(public));
+                        }
+                    }
+                    Err(error) => {
+                        done.not_rotated.push(name);
+                        failure = Some(error);
+                    }
                 }
             }
-            let new_pub = rotate(data_dir)?;
+            if done.rotated.is_empty() {
+                return Err(failure.expect("one key is always tried")).context(FAILED);
+            }
+            let recorded = record_key_rotation(data_dir, &done);
+            if let Some(error) = failure {
+                let record = match recorded {
+                    Ok(true) => "This is in Home's audit record.",
+                    Ok(false) => "This Home has no audit record yet.",
+                    Err(_) => "Home could not add this to its audit record.",
+                };
+                return Err(error).with_context(|| {
+                    format!(
+                        "Key rotation is not complete. Rotated: {}. Not rotated: {}. {record} Check the folder of each key that is not rotated, then run this command again.",
+                        done.rotated.join(", "),
+                        done.not_rotated.join(", ")
+                    )
+                });
+            }
             println!("Signing key rotated.");
-            println!("  New public key: {}", hex::encode(new_pub));
+            println!(
+                "  New public key: {}",
+                done.new_public_key.as_deref().unwrap_or("-")
+            );
             println!("  Epoch advanced: all prior tokens invalidated.");
-            println!("  Keys of the Runtimes that run apps, also rotated: {apps}");
+            println!(
+                "  Keys of the Runtimes that run apps, also rotated: {}",
+                done.rotated.len() - 1
+            );
             println!("  Reason: {}", reason);
-            let recorded = record_key_rotation(data_dir, &reason, &hex::encode(new_pub)).context(
+            if recorded.context(
                 "The key was rotated, but Home could not add this to its audit record. Restart Home, then run elastos security verify-audit.",
-            )?;
-            if recorded {
+            )? {
                 println!("  Added to this Home's audit record.");
             }
             println!();

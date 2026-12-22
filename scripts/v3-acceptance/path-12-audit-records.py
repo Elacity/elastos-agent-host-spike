@@ -127,14 +127,18 @@ class Runtime:
     def use(self, program, permission):
         return self.send("/api/provider/content/status", {}, program, permission)
 
+    def works(self, program, permission, when):
+        """The operation itself must succeed: a failed one also answers 200, with an error inside."""
+        used = self.use(program, permission)
+        assert used.status == 200 and used.json.get("status") == "ok", f"{when} does not work: {used}"
+
 
 def rotation(home):
     """A permission given before a key rotation is refused after the restart, because of the rotation."""
     runtime = Runtime(home)
     program = runtime.session("client")
     permission = runtime.grant(program)
-    used = runtime.use(program, permission)
-    assert used.status == 200, f"a fresh permission does not work: {used}"
+    runtime.works(program, permission, "a fresh permission")
     home.stop()
     # The control: after a plain restart the signature still counts, and only the ended session is refused.
     runtime = Runtime(home)
@@ -163,18 +167,30 @@ def rotation(home):
     old = runtime.use(program, permission)
     assert old.status == 403 and "invalid token signature" in old.text, \
         f"a permission from before the rotation is not refused for its signature: {old}"
-    used = runtime.use(program, runtime.grant(program))
-    assert used.status == 200, f"a new permission does not work after the rotation: {used}"
+    runtime.works(program, runtime.grant(program), "a new permission after the rotation")
     home.stop()
 
 
 def unsaved_key(home):
-    """Home does not run when it cannot save its first permission key."""
-    (home.data / "signing_key").mkdir()
-    code, out, err = home.command("gateway", "--addr", "127.0.0.1:0")
-    why = said(err or out)
-    assert code != 0 and "permission key could not be read" in why, f"Home runs without a saved key: {why}"
-    (home.data / "signing_key").rmdir()
+    """Home does not run when it cannot save a new permission key, or cannot read the saved one."""
+    key = home.data / "signing_key"
+    saved = key.read_bytes()
+
+    def refuses(want):
+        code, out, err = home.command("gateway", "--addr", "127.0.0.1:0")
+        why = said(err or out)
+        assert code != 0 and want in why, f"Home runs without a saved key: {why}"
+    key.write_bytes(saved[:16])
+    refuses("permission key could not be read")
+    key.unlink()
+    home.data.chmod(0o500)  # every other file is there already, so only the new key cannot be saved
+    try:
+        refuses("permission key could not be saved")
+        assert not key.exists(), "a refused start left a key behind"
+    finally:
+        home.data.chmod(0o700)
+    key.write_bytes(saved)
+    key.chmod(0o600)
 
 
 with Case("SEC-AUD") as case:
@@ -184,7 +200,6 @@ with Case("SEC-AUD") as case:
             raise NotConnected("the installed program has no `elastos security verify-audit`, so nobody can check the "
                                "signed audit record")
         refused(home, "no audit record yet", "a Home that nobody has set up")
-        unsaved_key(home)
         home.start()
         home.enrol()
         home.allow_guests()
@@ -196,6 +211,7 @@ with Case("SEC-AUD") as case:
         older = tampering(home)
         _, end = accepted(home, "with every file put back")
         rotation(home)
+        unsaved_key(home)
         assert accepted(home, "after all restarts")[1] > end, "the later events are not in the record"
         (home.data / "ElastOS/System/Auth/auth-state.json").write_bytes(older)
         refused(home, "An older copy was put back", "an older copy of the record")

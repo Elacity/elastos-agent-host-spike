@@ -420,6 +420,14 @@ fn a_person_signs_a_review_only_after_reading_it() {
         assert!(!ended && screen.contains(why), "{screen}");
         assert!(!signed.exists());
     }
+    // The name of the signer is a key, never text that moves the cursor.
+    let mut painted = fx.record.clone();
+    painted["human_signoff"]["custodian_did"] = json!("did:key:z6Mk\u{1b}[2J\u{202e}");
+    fs::write(&draft, painted.to_string()).unwrap();
+    let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
+    assert!(!ended && screen.contains("Invalid signoff key"), "{screen}");
+    assert!(!screen.contains(['\u{1b}', '\u{202e}']), "{screen:?}");
+    fs::write(&draft, fx.record.to_string()).unwrap();
     // A review that does not hold is refused before the question.
     fs::write(fx.repo.join(SOURCE_FILE), b"sourcE").unwrap();
     let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
@@ -449,4 +457,8 @@ fn a_person_signs_a_review_only_after_reading_it() {
     let before = fs::read(&signed).unwrap();
     let (ended, _) = sign_in_terminal(&fx, &draft, &key, "SIGN");
     assert!(!ended && fs::read(&signed).unwrap() == before);
+    // No attempt left a half-written file behind.
+    let kept = fs::read_dir(&fx.home).unwrap();
+    let kept = kept.filter(|entry| entry.as_ref().unwrap().path().is_file());
+    assert_eq!(kept.count(), 4);
 }

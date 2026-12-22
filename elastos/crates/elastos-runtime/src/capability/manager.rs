@@ -684,8 +684,13 @@ impl CapabilityManager {
         Ok(new_epoch)
     }
 
-    /// Replace both files before publishing either value in memory.
-    pub fn rotate_signing_key(&mut self, data_dir: &Path, reason: &str) -> io::Result<[u8; 32]> {
+    /// Whether a rotation could start now. It changes neither the key nor the epoch.
+    pub fn check_rotation(&self, data_dir: &Path) -> io::Result<()> {
+        self.rotation_start(data_dir).map(|_| ())
+    }
+
+    /// The two locked or opened folders, and the epochs before and after.
+    fn rotation_start(&self, data_dir: &Path) -> io::Result<(fs::File, fs::File, u64, u64)> {
         let root = directory(data_dir)?;
         let key_path = data_dir.join("signing_key");
         if !key_path.symlink_metadata()?.is_file() {
@@ -703,7 +708,14 @@ impl CapabilityManager {
                 "Signing key changed. Reload before rotating.",
             ));
         }
-        let new_epoch = next_epoch(old_epoch)?;
+        Ok((root, dir, old_epoch, next_epoch(old_epoch)?))
+    }
+
+    /// Replace both files before publishing either value in memory.
+    pub fn rotate_signing_key(&mut self, data_dir: &Path, reason: &str) -> io::Result<[u8; 32]> {
+        let (root, dir, old_epoch, new_epoch) = self.rotation_start(data_dir)?;
+        let key_path = data_dir.join("signing_key");
+        let path = self.store.rotation_dir(data_dir);
         let new_key = SigningKey::generate(&mut rand10::rng());
         let new_pub = new_key.verifying_key();
         let key = stage(data_dir, new_key.as_bytes())?;

@@ -1,6 +1,7 @@
 //! The owner's check of the signed audit record this Home saved.
 //!
-//! It takes no lock and saves nothing, so it can run beside a running Home.
+//! It saves nothing, so it can run beside a running Home. It waits for Home's own
+//! lock only when the end mark is missing, because Home may be writing its first one.
 //! The verdict is the one Home itself uses at start. The sentences below only
 //! say in plain words what that verdict found.
 
@@ -9,6 +10,8 @@ use std::path::Path;
 use super::super::*;
 
 const TRIES: usize = 5;
+const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const STILL_SAVING: &str = "Home is saving new records right now. Run this check again.";
 
 /// The kept part of the record, after every check passed.
 pub struct HomeAuditRecord {
@@ -82,8 +85,19 @@ pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
     })
 }
 
+/// Whether any part of the audit record is there. An end mark without its record
+/// counts, so that a caller meets the refusal and does not take it for a new Home.
 pub(crate) fn has_saved_state(data_dir: &Path) -> anyhow::Result<bool> {
-    Ok(auth_state_path(data_dir)?.try_exists()?)
+    for path in [
+        auth_state_path(data_dir)?,
+        audit_chain_activation_path(data_dir)?,
+    ] {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            found => return Ok(found.map(|_| true)?),
+        }
+    }
+    Ok(false)
 }
 
 type Saved = (Option<AuditChainActivationV2>, Option<AuthState>);
@@ -91,6 +105,7 @@ type Saved = (Option<AuditChainActivationV2>, Option<AuthState>);
 /// The end mark is read first. A record read after it is never behind it,
 /// also when Home saves a new one in between.
 fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
+    let mut waited = false;
     for _ in 0..TRIES {
         let marked = observe_audit_chain_activation_file_identity(data_dir);
         let mark = match marked {
@@ -110,6 +125,10 @@ fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
         };
         match read_auth_state_bytes(data_dir) {
             Ok(None) => return Ok((mark, None)),
+            Ok(Some(_)) if mark.is_none() && !waited => {
+                waited = true;
+                wait_for_home(data_dir)?;
+            }
             Ok(Some((bytes, _))) => {
                 let state = parse_auth_state(data_dir, &bytes).map_err(|_| {
                     anyhow!("The audit record cannot be read. Its file was changed or damaged.")
@@ -124,7 +143,22 @@ fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
             ),
         }
     }
-    anyhow::bail!("Home is saving new records right now. Run this check again.")
+    anyhow::bail!(STILL_SAVING)
+}
+
+/// Home holds this lock while it saves a record and then its end mark. A Home that
+/// never saved an end mark has no lock file, and there is nothing to wait for.
+fn wait_for_home(data_dir: &Path) -> anyhow::Result<()> {
+    let path = audit_chain_activation_lock_path(data_dir)?;
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    let lock = File::open(path).and_then(|file| FileLock::exclusive_within(file, SAVE_WAIT));
+    match lock {
+        Ok(lock) => Ok(lock.release()?),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => anyhow::bail!(STILL_SAVING),
+        Err(_) => anyhow::bail!("The audit record cannot be read. Check the owner of its files."),
+    }
 }
 
 /// Why the record was refused. The refusal does not depend on this text.
