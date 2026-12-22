@@ -741,6 +741,11 @@ enum CapsuleSubcommand {
         /// Print bundle_cid, bundle_dir and component_sha256 as JSON
         #[arg(long)]
         json: bool,
+        /// Sign the component and its dependency pins with a 32-byte key file
+        #[arg(long)]
+        sign_key_file: Option<PathBuf>,
+        #[arg(long = "sign-key", aliases = ["key", "private-key", "signing-key"], hide = true, allow_hyphen_values = true)]
+        inline_key: Option<std::ffi::OsString>,
     },
 }
 
@@ -1837,8 +1842,22 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(CapsuleSubcommand::Init { name, dir }) => {
                 init_cmd::run_capsule_init(name, dir)?;
             }
-            Some(CapsuleSubcommand::Build { dir, out, json }) => {
-                build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            Some(CapsuleSubcommand::Build {
+                dir,
+                out,
+                json,
+                sign_key_file,
+                inline_key,
+            }) => {
+                if inline_key.is_some() {
+                    anyhow::bail!("pass the signing key in a file with --sign-key-file");
+                }
+                build_cmd::run_with_options(build_cmd::BuildOptions {
+                    dir,
+                    out,
+                    json,
+                    sign_key_file,
+                })?;
             }
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;

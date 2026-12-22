@@ -180,6 +180,8 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         #[cfg(unix)]
         key_tasks.clone(),
     );
+    #[cfg(unix)]
+    crate::runtime_control::stop_earlier_home_runtime(&data_dir).await?;
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {

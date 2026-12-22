@@ -4,7 +4,7 @@ use elastos_common::worker_load::{
     app::{is_app_frame, next_frame, Assembly, MAX_CALLS},
     body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES,
 };
-use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
+use elastos_common::CapsuleManifest;
 use elastos_compute::providers::{
     ActivationOrder, DriverCause, HomeJob, HomeReply, WorkerBus, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START,
@@ -32,7 +32,7 @@ pub(crate) struct Resident {
 
 impl Resident {
     fn is_v2(&self) -> bool {
-        self.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+        self.manifest.uses_bounded_bus()
     }
 
     pub(crate) fn stopped_before_run(&self) -> anyhow::Error {

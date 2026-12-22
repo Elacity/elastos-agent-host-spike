@@ -29,6 +29,10 @@ pub const DOMAIN: &str = "elastos.module.v1";
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 /// Most dependencies a record may pin.
 pub const MAX_DEPENDENCIES: usize = 32;
+/// Largest dependency a Runtime loads. Builders refuse a larger one.
+pub const MAX_DEPENDENCY_BYTES: usize = 2 * 1024 * 1024;
+/// Most dependency bytes one module may bring, summed.
+pub const MAX_DEPENDENCIES_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 128;
 const MAX_JSON_DEPTH: u32 = 8;
 const DID_KEY_PREFIX: &str = "did:key:z";

@@ -43,6 +43,14 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:core/types@0.1.0",
+    "elastos:core/runtime@0.1.0",
+    "elastos:core/identity@0.1.0",
+    "elastos:core/capabilities@0.1.0",
+    "elastos:core/providers@0.1.0",
+    "elastos:core/clock@0.1.0",
+    "elastos:core/random@0.1.0",
+    "elastos:ui/ui@0.2.0",
 ];
 
 struct V2Task {
@@ -290,8 +298,15 @@ fn run_v2(
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut linker = Linker::new(&engine);
+    let mut state = state;
     let linked = match &state.port {
-        Some(_) => super::link_v2(&mut linker),
+        Some(port) => match port.pins() {
+            Some(pins) => {
+                super::modular::prepare(&component, |id| pins.iter().any(|pin| pin == id))
+                    .map(|pinned| state.modular = Some(pinned))
+            }
+            None => super::link_v2(&mut linker),
+        },
         None => linker.instance("elastos:bus/types@2.0.0").map(drop),
     };
     if linked.is_err() {
@@ -532,6 +547,29 @@ mod tests {
                 probed.extend(expected.then_some(name));
             }
         }
+        // Pinned packages have a linker of their own, one import at a time.
+        let engine = super::resolve_engine(true).unwrap();
+        let app = |name: &str| {
+            let guest = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
+                .replace("elastos:bus/", "elastos:core/")
+                .replace("@2.0.0", "@0.1.0");
+            let import = format!(r#"(component (import "{name}" (instance))"#);
+            let guest = wat::parse_str(guest.replacen("(component", &import, 1)).unwrap();
+            super::Component::new(&engine, guest).unwrap()
+        };
+        for interface in [
+            "core/runtime@0.1.0",
+            "core/identity@0.1.0",
+            "core/capabilities@0.1.0",
+            "core/providers@0.1.0",
+            "core/clock@0.1.0",
+            "core/random@0.1.0",
+            "ui/ui@0.2.0",
+        ] {
+            let name = format!("elastos:{interface}");
+            super::super::modular::prepare(&app(&name), |_| true).unwrap();
+            probed.push(name);
+        }
         // An interface of types only has nothing to link.
         let mut listed = super::LINKED_INTERFACES.to_vec();
         listed.retain(|name| !name.contains("/types@"));
@@ -539,7 +577,11 @@ mod tests {
         probed.sort_unstable();
         assert_eq!(probed, listed);
         let inbox = "elastos:messaging/inbox@0.1.0";
-        assert!(!linked(true, inbox, "send"), "list {inbox} as linked");
+        // These two are bound, but Home does not answer them for a worker yet.
+        // Until it does, an app that needs one is refused by its name.
+        for name in ["elastos:bus/modules@2.0.0", inbox] {
+            assert!(!super::LINKED_INTERFACES.contains(&name), "{name}");
+        }
     }
 
     #[test]

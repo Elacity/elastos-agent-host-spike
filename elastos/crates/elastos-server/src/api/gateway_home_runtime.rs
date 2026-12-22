@@ -425,6 +425,7 @@ pub(super) fn home_targets_from_catalog(
             let typed_frame = crate::api::browser_capsules::is_typed_frame_contract(
                 capsule.runtime_abi.as_ref(),
                 capsule.bus_contract.as_deref(),
+                &capsule.wit_interfaces,
             );
             Some(HomeTargetSummary {
                 target: capsule.launch_target.clone()?,
@@ -726,6 +727,7 @@ async fn launch_runtime_home_target<'a>(
                     && crate::api::browser_capsules::is_typed_frame_contract(
                         manifest.runtime_abi.as_ref(),
                         manifest.bus_contract.as_deref(),
+                        &manifest.wit_interfaces,
                     ))
         })
     else {
@@ -3398,7 +3400,7 @@ mod tests {
         assert_eq!(ids[0], ids[1]);
         let ended = wait_v2_status(&runtime, &ids[0], false).await;
         let report = ended.cause.unwrap();
-        assert!(report.contains(&format!("{expected:?}")), "{report}");
+        assert!(report.ends_with(&format!("denied: {expected}")), "{report}");
     }
 
     #[cfg(unix)]

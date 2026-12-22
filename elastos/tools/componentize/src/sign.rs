@@ -1,6 +1,6 @@
 //! Build-time signer for `elastos.module.v1`.
 //!
-//! The private key is 32 bytes in a file. The signature covers the canonical
+//! The private key is 32 bytes in a file, raw or as one line of hex. The signature covers the canonical
 //! payload from `elastos-module-record`, and the record is appended as a WASM
 //! custom section after that hash is taken.
 
@@ -41,15 +41,55 @@ impl Drop for SecretSeed {
     }
 }
 
+#[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
+fn open_seed_file(path: &Path) -> anyhow::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    // Check the handle we read, even when the caller already checked the path.
+    let refused = || anyhow::anyhow!("choose a regular signing key file");
+    let file = options.open(path).map_err(|_| refused())?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        anyhow::ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            refused()
+        );
+    }
+    anyhow::ensure!(meta.is_file(), refused());
+    Ok(file)
+}
+
+#[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
+fn open_seed_file(_: &Path) -> anyhow::Result<File> {
+    anyhow::bail!("this platform cannot open signing keys without following links")
+}
+
 pub(crate) fn read_seed_file(path: &Path) -> anyhow::Result<SecretSeed> {
-    let mut file = File::open(path)?;
-    let mut buf = [0u8; 33];
+    let mut file = open_seed_file(path)?;
+    let mut buf = [0u8; 67];
     let result = read_exact_seed(&mut file, &mut buf);
     buf.zeroize();
     result
 }
 
-fn read_exact_seed(file: &mut File, buf: &mut [u8; 33]) -> anyhow::Result<SecretSeed> {
+/// The 32 key bytes, or the same bytes as 64 hex letters on one line, which
+/// is how `elastos keys` stores a key. One key then signs the app's parts and
+/// its bundle.
+fn read_exact_seed(file: &mut File, buf: &mut [u8; 67]) -> anyhow::Result<SecretSeed> {
     let mut filled = 0usize;
     while filled < buf.len() {
         let read = file.read(&mut buf[filled..])?;
@@ -58,12 +98,19 @@ fn read_exact_seed(file: &mut File, buf: &mut [u8; 33]) -> anyhow::Result<Secret
         }
         filled += read;
     }
-    if filled != 32 {
-        anyhow::bail!("signing key file must be 32 bytes");
+    let mut seed = SecretSeed::new([0u8; 32]);
+    if filled == 32 {
+        seed.bytes.copy_from_slice(&buf[..32]);
+        return Ok(seed);
     }
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&buf[..32]);
-    Ok(SecretSeed::new(bytes))
+    let line = buf[..filled].trim_ascii_end();
+    let wrong = || anyhow::anyhow!("signing key file must be 32 bytes");
+    anyhow::ensure!(line.len() == 64 && filled < buf.len(), wrong());
+    let digit = |letter: u8| char::from(letter).to_digit(16).ok_or_else(wrong);
+    for (byte, pair) in seed.bytes.iter_mut().zip(line.chunks_exact(2)) {
+        *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+    }
+    Ok(seed)
 }
 
 #[derive(Debug)]
@@ -140,10 +187,32 @@ pub(crate) fn sign_validated_wasm(
     Ok(SignedWasm { wasm, record })
 }
 
+#[cfg(all(test, any(unix, windows), not(elastos_unsupported_os_check)))]
+pub(super) fn seed_dir() -> impl AsRef<Path> {
+    use std::hash::BuildHasher;
+    struct SeedDir(std::path::PathBuf);
+    impl AsRef<Path> for SeedDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for SeedDir {
+        fn drop(&mut self) {
+            let result = std::fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+    let id = std::hash::RandomState::new().hash_one(std::process::id());
+    let path = std::env::temp_dir().join(format!("elastos-seed-{id:x}"));
+    std::fs::create_dir(&path).unwrap();
+    SeedDir(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     use elastos_module_record::{
         canonical_payload_bytes, canonical_record_bytes, content_sha256, encode_lower_hex,
@@ -611,7 +680,7 @@ mod tests {
     fn signed_component_verifies_and_a_changed_byte_is_refused_by_name() {
         let (key, did) = creator(7);
         let core = b"\0asm\x01\0\0\0";
-        let component = crate::encode::componentize_core(core, None).unwrap();
+        let component = super::super::encode::componentize_core(core, None).unwrap();
         let dep = b"left-bytes".to_vec();
         let deps = [ModuleDependency {
             name: "left",
@@ -681,10 +750,11 @@ mod tests {
     #[test]
     fn signed_bus_v2_component_round_trips_through_the_record() {
         let (key, did) = creator(3);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm");
-        let component = fs_read(&path);
-        let signed = sign_validated_wasm(&key.to_bytes(), "bus-v2", &component, &[]).unwrap();
+        let component = include_bytes!(
+            "../../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"
+        )
+        .as_slice();
+        let signed = sign_validated_wasm(&key.to_bytes(), "bus-v2", component, &[]).unwrap();
         let (module, record) = split_module_record(&signed.wasm).unwrap();
         assert_eq!(module, component);
         verify_module_record(record, &module, &[], &[&did]).unwrap();
@@ -703,20 +773,14 @@ mod tests {
         let (_key, did) = creator(7);
         let signed = sign_validated_wasm(&[7u8; 32], "demo", b"\0asm\x01\0\0\0", &[]).unwrap();
         let expected = encode_lower_hex(&signed.wasm);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/module-record-guest/signed-demo.wasm.txt");
-        let committed = std::fs::read_to_string(&path).unwrap_or_default();
+        let committed =
+            include_str!("../../../tests/fixtures/module-record-guest/signed-demo.wasm.txt");
         assert_eq!(
             committed.trim(),
             expected,
-            "{} must hold the signed module for creator {did}",
-            path.display()
+            "signed-demo.wasm.txt must hold the signed module for creator {did}"
         );
         verify_signed_wasm(&signed.wasm, &[], &[&did]).unwrap();
-    }
-
-    fn fs_read(path: &Path) -> Vec<u8> {
-        std::fs::read(path).unwrap()
     }
 
     #[test]
@@ -727,12 +791,54 @@ mod tests {
         assert_eq!(seed.bytes(), &[0u8; 32]);
     }
 
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
+    #[test]
+    fn seed_directory_is_removed_on_panic() {
+        let dir = seed_dir();
+        let path = dir.as_ref().to_owned();
+        std::fs::write(path.join("key"), [7; 32]).unwrap();
+        assert!(std::panic::catch_unwind(move || {
+            let _dir = dir;
+            panic!("interrupted key test");
+        })
+        .is_err());
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
+    #[test]
+    fn seed_file_refuses_a_link_to_a_valid_key() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let scratch = seed_dir();
+        let dir = scratch.as_ref();
+        let key = dir.join("key");
+        let link = dir.join("link");
+        std::fs::write(&key, [7; 32]).unwrap();
+        symlink(&key, &link).unwrap();
+        let result = read_seed_file(&link);
+        let error = result.err().expect("the signer followed a key link");
+        assert_eq!(error.to_string(), "choose a regular signing key file");
+    }
+
+    #[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
+    #[test]
+    fn seed_file_requires_a_platform_with_no_follow_open() {
+        let error = read_seed_file(Path::new("key")).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "this platform cannot open signing keys without following links"
+        );
+    }
+
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
     #[test]
     fn seed_file_must_be_exactly_32_bytes() {
-        let dir =
-            std::env::temp_dir().join(format!("elastos-module-record-seed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("key.bin");
+        let dir = seed_dir();
+        let path = dir.as_ref().join("key.bin");
         std::fs::write(&path, [7u8; 32]).unwrap();
         let seed = read_seed_file(&path).unwrap();
         assert_eq!(seed.bytes(), &[7u8; 32]);
@@ -741,7 +847,20 @@ mod tests {
         assert!(read_seed_file(&path).is_err());
         std::fs::write(&path, [7u8; 33]).unwrap();
         assert!(read_seed_file(&path).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        // `elastos keys` stores the same key as one line of hex.
+        for (text, accepted) in [
+            ("07".repeat(32), true),
+            ("07".repeat(32) + "\n", true),
+            ("07".repeat(31), false),
+            ("07".repeat(33), false),
+            ("0g".repeat(32), false),
+            ("07".repeat(32) + "\n\n07", false),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let seed = read_seed_file(&path);
+            assert_eq!(seed.is_ok(), accepted, "{text:?}");
+            assert!(seed.is_err() || seed.unwrap().bytes() == &[7u8; 32]);
+        }
     }
 
     #[test]

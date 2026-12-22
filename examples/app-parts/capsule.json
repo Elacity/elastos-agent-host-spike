@@ -1,0 +1,21 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "parts-demo",
+  "version": "0.1.0",
+  "description": "An app that runs a signed part",
+  "author": "elastos",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "bus_contract": "elastos:bus@2.0.0",
+  "wit_world_sha256": "b44069204dfef01bf4031c872236e1c6114c3339dbc276a06626524bd287e1ba",
+  "execution": "component",
+  "projections": [
+    "facts"
+  ],
+  "entrypoint": "parts-demo.component.wasm",
+  "resources": {
+    "memory_mb": 16,
+    "gpu": false
+  }
+}

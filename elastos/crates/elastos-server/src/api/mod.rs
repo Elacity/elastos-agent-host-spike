@@ -24,6 +24,8 @@ pub mod gateway;
 pub(crate) mod gateway_local_control;
 pub mod handlers;
 #[cfg(unix)]
+pub mod home_door;
+#[cfg(unix)]
 mod hosted_egress_admission;
 pub mod middleware;
 mod model_provider_config;

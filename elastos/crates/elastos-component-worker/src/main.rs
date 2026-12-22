@@ -7,6 +7,21 @@
 #[path = "load.rs"]
 mod load;
 
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod large_blocks;
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[global_allocator]
+static ALLOCATOR: large_blocks::LargeBlocks = large_blocks::LargeBlocks;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use elastos_compute::providers::run_v1;
 

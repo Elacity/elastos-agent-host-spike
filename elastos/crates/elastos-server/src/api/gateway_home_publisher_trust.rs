@@ -303,6 +303,8 @@ pub(super) async fn revoke(
                 Ok(())
             })
             .await?;
+            #[cfg(unix)]
+            super::super::home_door::retire_ended(&state.data_dir);
             Ok(json!({"revoked": input.did}))
         })
         .await

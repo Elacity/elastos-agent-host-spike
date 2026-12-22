@@ -36,7 +36,7 @@ async fn app() -> (ComponentProvider, CapsuleHandle, Pump) {
     }));
     let mut manifest: elastos_common::CapsuleManifest =
         serde_json::from_str(&crate::runtime::tests::component_manifest_json("pressed")).unwrap();
-    manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
     manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
     let app = provider
         .load_admitted(b"app".to_vec(), manifest)

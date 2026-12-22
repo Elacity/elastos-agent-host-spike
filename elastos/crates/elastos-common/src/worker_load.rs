@@ -418,6 +418,9 @@ impl Loaded {
         run["bus"] = match manifest.bus_contract.as_deref() {
             Some(crate::ELASTOS_BUS_V1_CONTRACT) => 1.into(),
             Some(crate::ELASTOS_BUS_V2_CONTRACT) => 2.into(),
+            // An app that pins its interfaces. Home's first message names them,
+            // so it can only run with calls.
+            None if calls && manifest.is_modular_bus() => 2.into(),
             _ => return Err(WireError::Field("bus")),
         };
         if calls {
@@ -759,6 +762,19 @@ mod tests {
         ack().write_run(&mut frames, 1, &manifest).unwrap();
         let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
         assert_eq!(ack().run_bus(&run, 1).unwrap(), 2);
+
+        let mut pinned = manifest.clone();
+        pinned.bus_contract = None;
+        pinned
+            .wit_interfaces
+            .insert("elastos:core@0.1".into(), "d".into());
+        for (calls, bus) in [(true, Some(2)), (false, None)] {
+            frames.clear();
+            let written = ack().write_run_mode(&mut frames, 1, &pinned, calls);
+            assert_eq!(written.is_ok(), bus.is_some());
+            let run = read_frame(&mut frames.as_slice()).unwrap();
+            assert_eq!(run.map(|run| ack().run_mode(&run, 1).unwrap().0), bus);
+        }
 
         for contract in [Some("unknown".into()), None] {
             manifest.bus_contract = contract;

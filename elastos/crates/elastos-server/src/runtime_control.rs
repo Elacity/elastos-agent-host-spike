@@ -1221,6 +1221,24 @@ async fn terminate_managed_chat_runtime(
     Ok(())
 }
 
+/// Ends the apps' Runtime of an earlier gateway. It has no door to this one,
+/// so its apps could not use messages. Called once, before Home is ready:
+/// later on, ending it would end the apps a person is using.
+#[cfg(unix)]
+pub(crate) async fn stop_earlier_home_runtime(data_dir: &Path) -> anyhow::Result<()> {
+    let path = home_runtime_coord_path(data_dir);
+    match read_runtime_coords(&path).await {
+        Some(coords) if coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME => {
+            tracing::info!(
+                pid = coords.pid,
+                "ending the apps' Runtime of an earlier Home"
+            );
+            terminate_managed_chat_runtime(&coords, &path).await
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn read_operator_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     let coords = read_runtime_coords(path).await?;
     if coords.is_operator_runtime() {
@@ -1699,10 +1717,19 @@ async fn ensure_managed_runtime(
         &policy_sha256,
         &dependency_sha256,
     );
+    // Only the process that owns this Home opens the door, and only for the
+    // Runtime that runs its apps.
+    let mut door = match runtime_kind {
+        RUNTIME_KIND_MANAGED_HOME => crate::api::home_door::open(data_dir)?,
+        _ => None,
+    };
     child
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
-        .stdin(std::process::Stdio::null());
+        .stdin(match door.as_mut() {
+            Some(door) => door.childs_end(),
+            None => std::process::Stdio::null(),
+        });
     if subordinate_gateway_host {
         child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
         child.env("ELASTOS_RUNTIME_COORDS_FILE", &coords_path);
@@ -1744,6 +1771,9 @@ async fn ensure_managed_runtime(
     let mut child =
         gateway_children::StartingChild::new(child, gateway_owner.as_ref(), &coords_path)?;
     drop(ownership_lock);
+    if let Some(door) = door {
+        door.serve(child.child.id())?;
+    }
 
     if runtime_notices_enabled() {
         eprintln!(
