@@ -454,6 +454,7 @@ impl PendingRequestStore {
             reason,
             self.timeout_secs,
         );
+        row.principal_did = token.principal_did().map(str::to_string);
         row.status = RequestStatus::Granted {
             token: Box::new(token.clone()),
             duration: GrantDuration::Session,
