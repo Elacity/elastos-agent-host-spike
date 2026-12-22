@@ -786,7 +786,11 @@ fn module_record(
     let Some(module) = bundle.entry(&manifest.entrypoint) else {
         return Ok(RecordStep::Keep);
     };
-    if record_is_inside(module, bundle.entry(MODULE_RECORD_FILE), key.did())? {
+    if record_is_inside(
+        module,
+        bundle.entry(MODULE_RECORD_FILE).is_some(),
+        key.did(),
+    )? {
         return Ok(RecordStep::Inside);
     }
     if let Some(existing) = bundle.entry(MODULE_RECORD_FILE) {
@@ -814,17 +818,11 @@ fn module_record(
 
 /// Whether `module` carries its own record. Home takes that record out before
 /// it hashes the module, so a `record.json` over the whole file would make it
-/// refuse the app. The record inside must be this key's, and a `record.json`
-/// beside it must be the same bytes. The parts it pins are Home's to check:
+/// refuse the app. The record inside must be this key's, and the only one: no
+/// `record.json` may lie beside it. The parts it pins are Home's to check:
 /// `DependencyListMismatch` comes only after creator, signature and hash hold.
-fn record_is_inside(
-    module: &[u8],
-    sidecar: Option<&[u8]>,
-    did: &str,
-) -> Result<bool, SignBundleError> {
-    use elastos_module_record::{
-        module_record_sections, split_module_record, verify_signed_wasm, ModuleRecordError,
-    };
+fn record_is_inside(module: &[u8], beside: bool, did: &str) -> Result<bool, SignBundleError> {
+    use elastos_module_record::{module_record_sections, verify_signed_wasm, ModuleRecordError};
     let refused = |error: ModuleRecordError| {
         let why = error.text();
         SignBundleError::Record(format!(
@@ -838,11 +836,9 @@ fn record_is_inside(
         Ok(_) | Err(ModuleRecordError::DependencyListMismatch) => {}
         Err(error) => return Err(refused(error)),
     }
-    let (_, inside) = split_module_record(module).map_err(refused)?;
-    if sidecar.is_some_and(|sidecar| sidecar != inside) {
-        return Err(SignBundleError::Record(format!(
-            "{MODULE_RECORD_FILE} differs from the signed record inside the app"
-        )));
+    if beside {
+        let why = crate::bundle_admission::RECORD_TWICE;
+        return Err(SignBundleError::Record(why.to_string()));
     }
     Ok(true)
 }
@@ -1652,17 +1648,25 @@ mod tests {
             assert_eq!(signed.cid, bundle_cid(&folder).unwrap());
         }
 
-        // The same bytes beside the app stay. Any other record stops signing.
+        // A record beside the app stops signing, also one with the same bytes.
         fs::write(&entry, &plain).unwrap();
-        fs::write(&beside, &inside).unwrap();
-        assert!(sign().unwrap().record_inside);
-        fs::write(&beside, b"{}").unwrap();
         fs::remove_file(&out).unwrap();
         let refusal = |why: &str| {
             assert_eq!(sign().unwrap_err().to_string(), why);
             assert!(!out.exists());
         };
-        refusal("record.json differs from the signed record inside the app");
+        for record in [&inside[..], b"{}"] {
+            fs::write(&beside, record).unwrap();
+            refusal(crate::bundle_admission::RECORD_TWICE);
+        }
+        // Admission says the same, whoever signed the folder's CID.
+        fs::write(&beside, &inside).unwrap();
+        let walked = crate::stage_cmd::staged_bundle(&folder).unwrap();
+        let did = open_publisher_key(data.path()).unwrap().did().to_string();
+        let refused = crate::bundle_admission::admit_module_record(&walked, &did).unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains(crate::bundle_admission::RECORD_TWICE));
         fs::remove_file(&beside).unwrap();
         let mut edited = plain.clone();
         edited.extend([0, 2, 1, b'x']);

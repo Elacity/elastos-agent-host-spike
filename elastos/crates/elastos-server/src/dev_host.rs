@@ -93,7 +93,7 @@ const STORE_MARK: &str = ".elastos-preview-store";
 
 /// The preview's temporary store. It is deleted only while the folder at its
 /// place still carries its own mark.
-struct PreviewStore(Option<tempfile::TempDir>);
+struct PreviewStore(Option<PathBuf>);
 
 impl PreviewStore {
     /// A new store, named after this process. It first removes the stores that
@@ -109,13 +109,18 @@ impl PreviewStore {
             .prefix(&format!("{STORE_PREFIX}{}-", std::process::id()))
             .rand_bytes(24)
             .tempdir_in(root)?;
-        let name = store.path().file_name().unwrap_or_default();
-        std::fs::write(store.path().join(STORE_MARK), name.as_encoded_bytes())?;
-        Ok(Self(Some(store)))
+        // Without its mark nothing deletes the store, except as an empty folder.
+        let path = store.keep();
+        let name = path.file_name().unwrap_or_default();
+        if let Err(error) = std::fs::write(path.join(STORE_MARK), name.as_encoded_bytes()) {
+            let _ = std::fs::remove_dir(&path);
+            return Err(error);
+        }
+        Ok(Self(Some(path)))
     }
 
     fn path(&self) -> &std::path::Path {
-        self.0.as_ref().expect("an open store").path()
+        self.0.as_ref().expect("an open store")
     }
 
     fn close(mut self) -> std::io::Result<()> {
@@ -123,13 +128,12 @@ impl PreviewStore {
     }
 
     fn end(&mut self) -> std::io::Result<()> {
-        let Some(store) = self.0.take() else {
+        let Some(path) = self.0.take() else {
             return Ok(());
         };
-        if carries_own_mark(store.path()) {
-            return store.close();
+        if carries_own_mark(&path) {
+            return std::fs::remove_dir_all(path);
         }
-        let path = store.keep();
         Err(std::io::Error::other(format!(
             "{} is no longer this preview's folder, so it was not deleted",
             path.display()
