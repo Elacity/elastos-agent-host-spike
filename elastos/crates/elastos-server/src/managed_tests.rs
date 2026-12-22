@@ -83,7 +83,8 @@ const DID: &str = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
 fn localhost_messages_reject_unknown_fields() {
     let (runtime, home) = peers();
     let mut request = serde_json::json!({"home": home, "profile": "CheckedHelper"});
-    let mut reply = serde_json::json!({"runtime": runtime, "did": DID, "helper_cid": null});
+    let mut reply =
+        serde_json::json!({"runtime": runtime, "did": DID, "helper_cid": null, "library": false});
     let check: CheckLocalhost = serde_json::from_value(request.clone()).unwrap();
     assert_eq!(check.home, home);
     assert_eq!(check.profile, LocalhostProfile::CheckedHelper);

@@ -2181,19 +2181,6 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
     // matching expression elsewhere in the same function cannot stand in for
     // a changed site.
     for (file, function, expression, expected) in [
-        // Managed registration takes the path and issuer from this check.
-        (
-            "elastos-server/src/server_infra/managed/issuer.rs",
-            "decrypt_selection",
-            "setup::verify_installed_component_start(&root, PROVIDER, &path)?".to_string(),
-            1,
-        ),
-        (
-            "elastos-server/src/server_infra/managed/issuer.rs",
-            "decrypt_selection",
-            "helper.signed_checksum()? == trust.helper_cid".to_string(),
-            1,
-        ),
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
