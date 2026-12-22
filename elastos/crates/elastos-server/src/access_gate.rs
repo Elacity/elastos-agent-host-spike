@@ -81,16 +81,21 @@ impl AccessDenial {
     /// The code at the front of Runtime's answer, if a rights check refused.
     pub(crate) fn code_of(answer: &str) -> Option<&'static str> {
         let code = answer.split_once(": ")?.0;
+        Self::from_code(code).map(|denial| denial.code())
+    }
+
+    /// The refusal a code names. A code does not carry the unsupported chain
+    /// or why a check was unavailable.
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
         [
             Self::NotConfigured,
             Self::PrincipalRequired,
             Self::NoVerifiedWallet,
             Self::OwnershipDenied,
-            Self::Unavailable(String::new()),
+            Self::Unavailable("try again".into()),
         ]
-        .iter()
-        .map(Self::code)
-        .find(|known| *known == code)
+        .into_iter()
+        .find(|known| known.code() == code)
     }
 }
 

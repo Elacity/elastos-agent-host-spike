@@ -922,6 +922,20 @@ fn runtime_launch_refusal(
     launch: Option<&GatewayRuntimeLaunchOutcome>,
 ) -> Option<(StatusCode, &'static str, String)> {
     let launch = launch?;
+    // A rights check that refused is told in its own words, not by its code.
+    let denial = launch
+        .detail
+        .as_deref()
+        .filter(|_| launch.status == "failed")
+        .and_then(crate::access_gate::AccessDenial::from_code);
+    if let Some(denial) = denial {
+        let status = if crate::runtime::access_check_unavailable(&denial) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return Some((status, denial.code(), denial.to_string()));
+    }
     match launch.status.as_str() {
         "launched" => None,
         "unconfirmed" => Some(home_launch_unconfirmed()),
@@ -2389,6 +2403,40 @@ mod tests {
             detail: None,
         };
         assert!(runtime_launch_refusal(Some(&launched)).is_none());
+    }
+
+    #[test]
+    fn catalog_launch_keeps_the_words_of_a_paid_refusal() {
+        use crate::access_gate::AccessDenial;
+        for (denial, status) in [
+            (AccessDenial::PrincipalRequired, StatusCode::FORBIDDEN),
+            (AccessDenial::NoVerifiedWallet, StatusCode::FORBIDDEN),
+            (AccessDenial::OwnershipDenied, StatusCode::FORBIDDEN),
+            (AccessDenial::NotConfigured, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                AccessDenial::Unavailable("try again".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let launch = GatewayRuntimeLaunchOutcome {
+                status: "failed".into(),
+                capsule_id: None,
+                detail: Some(denial.code().into()),
+            };
+            assert_eq!(
+                runtime_launch_refusal(Some(&launch)),
+                Some((status, denial.code(), denial.to_string()))
+            );
+        }
+        let agent = GatewayRuntimeLaunchOutcome {
+            status: "failed".into(),
+            capsule_id: None,
+            detail: Some(crate::runtime::PAID_AGENT_REFUSAL.into()),
+        };
+        assert_eq!(
+            runtime_launch_refusal(Some(&agent)).unwrap().2,
+            "a paid app does not start as an agent"
+        );
     }
 
     #[test]
