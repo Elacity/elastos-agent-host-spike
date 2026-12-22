@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use elastos_common::{CapsuleManifest, ProviderAuthority};
 use elastos_runtime::provider::CheckedExecutable;
 
@@ -57,6 +58,61 @@ pub fn checked_running_runtime(data_dir: &Path) -> anyhow::Result<AdmittedRuntim
         || Ok(crate::running_executable::RunningExecutable::current()?.sha256),
         || Ok(std::env::current_exe()?),
     )
+}
+
+/// What became of each early check that a Home began.
+#[cfg(all(test, unix))]
+pub(crate) mod early_steps {
+    use std::path::{Path, PathBuf};
+
+    static STEPS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn note(data_dir: &Path, step: &'static str) {
+        STEPS.lock().unwrap().push((data_dir.into(), step));
+    }
+
+    pub(crate) fn of(data_dir: &Path) -> Vec<&'static str> {
+        let steps = STEPS.lock().unwrap();
+        let of_this_home = steps.iter().filter(|(home, _)| home == data_dir);
+        of_this_home.map(|(_, step)| *step).collect()
+    }
+}
+
+/// The same check, started while a launch still does its other work, because
+/// reading the whole running program takes a while. It says nothing before it
+/// has ended: whoever needs a Runtime waits for [`Self::finish`] first.
+pub(crate) struct EarlyAdmission {
+    data_dir: PathBuf,
+    check: tokio::task::JoinHandle<anyhow::Result<AdmittedRuntime>>,
+}
+
+impl EarlyAdmission {
+    pub(crate) fn begin(data_dir: &Path) -> EarlyAdmission {
+        EarlyAdmission::begin_with(data_dir, checked_running_runtime)
+    }
+
+    pub(crate) fn begin_with(
+        data_dir: &Path,
+        check: impl FnOnce(&Path) -> anyhow::Result<AdmittedRuntime> + Send + 'static,
+    ) -> EarlyAdmission {
+        #[cfg(all(test, unix))]
+        early_steps::note(data_dir, "begun");
+        let home = data_dir.to_path_buf();
+        EarlyAdmission {
+            data_dir: data_dir.to_path_buf(),
+            check: tokio::task::spawn_blocking(move || check(&home)),
+        }
+    }
+
+    pub(crate) async fn finish(self, data_dir: &Path) -> anyhow::Result<AdmittedRuntime> {
+        anyhow::ensure!(
+            self.data_dir == data_dir,
+            "the running program was checked for another Home"
+        );
+        #[cfg(all(test, unix))]
+        early_steps::note(data_dir, "used");
+        self.check.await.context("check the running program")?
+    }
 }
 
 fn admit_runtime(

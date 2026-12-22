@@ -843,6 +843,7 @@ async fn dispatch_capsule_launch_affordance(
         target_summary.target.as_str(),
         context,
         None,
+        None,
     )
     .await
     .map_err(|err| {
