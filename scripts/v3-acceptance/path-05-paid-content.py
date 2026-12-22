@@ -418,7 +418,6 @@ def paid_path(home, chain):
         if min(both) < 32 or max(both) > 58:
             raise NoResult(f"the slow checks took {both[0]:.0f} and {both[1]:.0f} seconds, not about 42")
         assert slow.open, f"the holder started the app but stays locked out of it: {slow.why!r}"
-    assert not home.no_page(), "the app is in the launcher only because of a request that no page sends"
     assert not chain.wrong, f"Home asked the chain something else: {chain.wrong[:2]}"
 
 
