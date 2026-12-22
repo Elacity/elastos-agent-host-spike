@@ -103,6 +103,18 @@ pub(super) fn run_hermetic_cargo(
     )
 }
 
+/// Cargo ends with 101 when the app does not compile: that is not the
+/// computer's fault. Any other failure on a computer that is not x86-64 may
+/// mean that it cannot run the builder at all.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn amd64_hint(code: Option<i32>, arch: &str) -> &'static str {
+    if code == Some(101) || arch == "x86_64" {
+        return "";
+    }
+    ". The builder is an amd64 image, so this computer must be able to run amd64 programs: \
+     Rosetta in a virtual machine on a Mac, or QEMU"
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use platform::{run_hermetic_cargo, stage_hermetic_source};
 
@@ -361,9 +373,12 @@ directory = "/vendor"
             .args(["image", "inspect", image])
             .stdin(Stdio::null())
             .output()?;
+        let engine = runtime.file_name().unwrap_or_default().to_string_lossy();
         ensure!(
             output.status.success(),
-            "cannot inspect the local builder image digest for {image}"
+            "cannot inspect the local builder image digest for {image}. \
+             Start {engine} if it is not running. If the image is missing, fetch it: \
+             {engine} pull --platform=linux/amd64 {image}"
         );
         let data: Vec<serde_json::Value> =
             serde_json::from_slice(&output.stdout).context("cannot verify builder image digest")?;
@@ -607,7 +622,11 @@ directory = "/vendor"
             ])
             .stdout(Stdio::null())
             .status()?;
-        ensure!(status.success(), "hermetic cargo build failed ({status})");
+        ensure!(
+            status.success(),
+            "hermetic cargo build failed ({status}){}",
+            super::amd64_hint(status.code(), std::env::consts::ARCH)
+        );
         Ok(build::Core {
             wasm: read_core(&target, &name)?,
             forbidden_paths: forbidden,
@@ -643,6 +662,18 @@ mod tests {
         let named = format!("builder@sha256:{}", "a".repeat(64));
         let named = super::builder_image(Some(named.parse().unwrap())).unwrap();
         assert!(named.wasm_std.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hermetic_failure_names_amd64_only_when_the_computer_may_be_the_cause() {
+        // Exec format error (1, 126 or 255), a crash of the emulator (139) or a signal.
+        for code in [Some(1), Some(126), Some(139), Some(255), None] {
+            assert!(super::amd64_hint(code, "aarch64").contains("run amd64 programs"));
+            assert_eq!(super::amd64_hint(code, "x86_64"), "");
+        }
+        // The app itself does not compile.
+        assert_eq!(super::amd64_hint(Some(101), "aarch64"), "");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
