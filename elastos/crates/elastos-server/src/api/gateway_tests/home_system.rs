@@ -21545,6 +21545,20 @@ async fn web_access_an_updated_home_says_so_once() -> anyhow::Result<()> {
     assert_eq!(shown, 1);
     assert!(unread >= 1, "the notice counts in the badge");
     assert_eq!(cards(&guest_inbox).await.0, 0);
+    // Wallet asks for its price address itself. Only the other refusal is here.
+    store_wallet_price_http_policy(home, "owner", 1)?;
+    for url in [WALLET_PRICE_API_URL, "https://publisher.example/"] {
+        assert!(crate::carrier_www::check_allowed(home, &url.parse()?).is_err());
+    }
+    let (_, inbox) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &owner_inbox, "null").await;
+    let entries = inbox["notifications"]["entries"].as_array().unwrap();
+    let refused = entries
+        .iter()
+        .filter(|e| e["kind"] == "carrier_www_refusal");
+    let refused: Vec<_> = refused.map(|e| e["body"].as_str().unwrap()).collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("publisher.example"), "{refused:?}");
     let act = async |token: &str| {
         let body = json!({"action_id": format!("notification-dismiss:{NOTICE_ID}")});
         ai_provider_raw(&app, "POST", "/api/apps/inbox/actions", token, Some(body)).await

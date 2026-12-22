@@ -131,7 +131,12 @@ pub(super) async fn append_inbox_requests(
                 notifications.attention_count += 1;
                 notifications.entries.push(card);
             }
-            for (host, reason, created_at) in crate::carrier_www::recent_refusals(&state.data_dir) {
+            let mut refusals = crate::carrier_www::recent_refusals(&state.data_dir);
+            if !refusals.is_empty() {
+                let asked = super::gateway_web_access::asked_in_apps(state).await;
+                refusals.retain(|(host, ..)| !asked.contains(host));
+            }
+            for (host, reason, created_at) in refusals {
                 use crate::carrier_www::WwwRefusal::*;
                 let why = match reason {
                     WwwOff => format!("www is off. Home blocked {host}."),

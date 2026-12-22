@@ -82,6 +82,16 @@ async fn needs(state: &GatewayState, app: &str) -> Vec<Need> {
     needs
 }
 
+/// The hosts Wallet and Marketplace ask for on their own pages, with a button.
+/// Inbox does not repeat them, so the one notice there stays in sight.
+pub(super) async fn asked_in_apps(state: &GatewayState) -> Vec<String> {
+    let mut asked = needs(state, WALLET_CAPSULE_ID).await;
+    asked.extend(needs(state, MARKETPLACE_CAPSULE_ID).await);
+    // A publisher's address is Home's own need: its refusal stays in Inbox.
+    let hosts = asked.into_iter().filter(|need| need.purpose != "apps");
+    hosts.map(|need| need.host).collect()
+}
+
 fn is_owner(home: &FsPath, context: &HomeLaunchTokenContext) -> bool {
     context.root().kind() == Some(crate::auth::PrincipalKind::Human)
         && ensure_admin_context(home, context).is_ok()
