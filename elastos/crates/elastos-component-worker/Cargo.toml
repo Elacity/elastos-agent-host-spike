@@ -12,7 +12,7 @@ sha2 = "0.10"
 
 [features]
 # Test-only. A release worker leaves this off. See README.md.
-stop-target-fuel = ["elastos-compute/stop-target-fuel"]
+stop-test-fuel = ["elastos-compute/stop-test-fuel"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_check)"] }

@@ -33,7 +33,7 @@ tracing = "0.1"
 test-fixtures = []
 test-hooks = []
 # Test-only. The component worker README owns the rule.
-stop-target-fuel = []
+stop-test-fuel = []
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0.0", default-features = false }

@@ -124,20 +124,20 @@ impl WorkerStop {
     }
 }
 
-/// Shipped v1 fuel matches a local activation. `stop-target-fuel` is a
+/// Shipped v1 fuel matches a local activation. `stop-test-fuel` is a
 /// test-only build: the separate stop-target worker uses the same ceiling
 /// `prepare_stop_target_for_test` sets on a local entry. A release worker
 /// leaves the feature off. See the component-worker README.
-#[cfg(not(feature = "stop-target-fuel"))]
+#[cfg(not(feature = "stop-test-fuel"))]
 fn v1_fuel() -> u64 {
     super::COMPONENT_FUEL
 }
 
-#[cfg(feature = "stop-target-fuel")]
+#[cfg(feature = "stop-test-fuel")]
 fn v1_fuel() -> u64 {
     // Names this build. The acceptance test refuses a program that holds it.
     #[used]
-    static MARK: [u8; 31] = *b"elastos-worker-stop-target-fuel";
+    static MARK: [u8; 29] = *b"elastos-worker-stop-test-fuel";
     u64::MAX
 }
 

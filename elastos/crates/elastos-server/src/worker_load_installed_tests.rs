@@ -17,7 +17,7 @@ use std::{
 const WORKER: &str = "elastos-component-worker";
 
 // A server-only test run also needs the worker from this checkout.
-// The shared bytes match a release build. `stop-target-fuel` stays off.
+// The shared bytes match a release build. `stop-test-fuel` stays off.
 pub(crate) fn worker_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| build_worker(None)).as_slice()
@@ -28,7 +28,7 @@ pub(crate) fn worker_binary() -> &'static [u8] {
 pub(super) fn stop_target_worker_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES
-        .get_or_init(|| build_worker(Some("stop-target-fuel")))
+        .get_or_init(|| build_worker(Some("stop-test-fuel")))
         .as_slice()
 }
 
@@ -71,7 +71,7 @@ fn stop_target_worker_is_not_the_release_worker() {
     assert_ne!(
         worker_binary(),
         stop_target_worker_binary(),
-        "stop-target-fuel must stay off the shared worker"
+        "stop-test-fuel must stay off the shared worker"
     );
 }
 

@@ -70,7 +70,7 @@ class InstalledHome(unittest.TestCase):
         # One marker per test feature: the last two change the worker's limits.
         for program in ("elastos", WORKER):
             for marker in (b"injected v2 task panic", b"elastos-worker-stop-grace",
-                           b"elastos-worker-stop-target-fuel"):
+                           b"elastos-worker-stop-test-fuel"):
                 self.assertNotIn(marker, (BIN / program).read_bytes(),
                                  f"{program} was built with test features")
         fixture = load("holder-canary-fixture")

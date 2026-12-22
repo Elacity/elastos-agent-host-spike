@@ -424,10 +424,6 @@ impl Loaded {
         Ok(())
     }
 
-    pub fn run_bus(&self, body: &[u8], chunks: u64) -> Result<u64, WireError> {
-        Ok(self.run_mode(body, chunks)?.0)
-    }
-
     /// The bus of a Run, and whether Home answers this app's calls.
     pub fn run_mode(&self, body: &[u8], chunks: u64) -> Result<(u64, bool), WireError> {
         let fields = record(body, "run")?;
@@ -796,7 +792,7 @@ mod tests {
             let mut frames = Vec::new();
             ack().write_run(&mut frames, 1, &manifest).unwrap();
             let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
-            assert_eq!(ack().run_bus(&run, 1).unwrap(), bus);
+            assert_eq!(ack().run_mode(&run, 1).unwrap().0, bus);
         }
         for chunks in [0, MAX_TOTAL_BYTES + 1] {
             let mut frames = Vec::new();
@@ -890,7 +886,7 @@ mod tests {
         let mut frames = Vec::new();
         ack().write_run(&mut frames, 1, &manifest).unwrap();
         let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
-        assert_eq!(ack().run_bus(&run, 1).unwrap(), 2);
+        assert_eq!(ack().run_mode(&run, 1).unwrap().0, 2);
 
         let mut pinned = manifest.clone();
         pinned.bus_contract = None;
@@ -984,8 +980,8 @@ mod tests {
         assert!(home.write_stop(&mut frames).is_err());
         let mut input = frames.as_slice();
         let run = read_frame(&mut input).unwrap().unwrap();
-        assert_eq!(ack().run_bus(&run, 2).unwrap(), 1);
-        assert!(ack().run_bus(&run, 1).is_err());
+        assert_eq!(ack().run_mode(&run, 2).unwrap().0, 1);
+        assert!(ack().run_mode(&run, 1).is_err());
         let stop = read_frame(&mut input).unwrap().unwrap();
         assert_eq!(screen_body(&stop).unwrap(), ack().control("stop", 4));
         ack().check_stop(&stop, 2).unwrap();

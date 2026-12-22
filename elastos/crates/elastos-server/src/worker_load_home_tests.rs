@@ -534,7 +534,7 @@ async fn resident_escalation_before_guest_ready_is_a_start_error() -> Result<()>
         let ack = ack(receive(&mut peer).await);
         let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
         peer.write_all(&frame(ack)).await?;
-        assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, bus);
+        assert_eq!(receipt.run_mode(&control_frame(&mut peer).await, 1)?.0, bus);
         let at = Instant::now();
         stop.send(at).unwrap();
         receipt.check_stop(&control_frame(&mut peer).await, 1)?;
@@ -587,7 +587,7 @@ async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
             let ack = ack(receive(&mut peer).await);
             let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
             peer.write_all(&frame(ack)).await?;
-            assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, bus);
+            assert_eq!(receipt.run_mode(&control_frame(&mut peer).await, 1)?.0, bus);
             if send_stop {
                 control.send(Instant::now()).unwrap();
                 receipt.check_stop(&control_frame(&mut peer).await, 1)?;
@@ -638,7 +638,7 @@ async fn resident_guest_ready_after_home_stop_counts_as_running() -> Result<()> 
             let ack = ack(receive(&mut peer).await);
             let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
             peer.write_all(&frame(ack)).await?;
-            assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, bus);
+            assert_eq!(receipt.run_mode(&control_frame(&mut peer).await, 1)?.0, bus);
 
             // The worker decided Ready first, but Home sent Stop before seeing it.
             let at = Instant::now();
@@ -690,7 +690,7 @@ async fn finish_during_stop(outcome: Option<Outcome>, status: i32) -> Completion
     let ack = ack(receive(&mut stdin).await);
     let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
     stdout.write_all(&frame(ack)).await?;
-    assert_eq!(receipt.run_bus(&control_frame(&mut stdin).await, 1)?, 1);
+    assert_eq!(receipt.run_mode(&control_frame(&mut stdin).await, 1)?.0, 1);
     let mut bytes = Vec::new();
     receipt.write_event(&mut bytes, 2, GuestReady)?;
     stdout.write_all(&bytes).await?;
@@ -764,7 +764,7 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         let ack = ack(receive(&mut peer).await);
         let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
         peer.write_all(&frame(ack)).await?;
-        assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+        assert_eq!(receipt.run_mode(&control_frame(&mut peer).await, 1)?.0, 1);
         if case == "fast" {
             sender.send_replace(Some(0));
             // Paused time advances after the driver consumes the wait word.
@@ -960,7 +960,7 @@ async fn buffered_limit(force: bool, word: i32) -> Result<()> {
     let ack = ack(receive(&mut peer).await);
     let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
     peer.write_all(&frame(ack)).await?;
-    assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+    assert_eq!(receipt.run_mode(&control_frame(&mut peer).await, 1)?.0, 1);
     let mut bytes = Vec::new();
     receipt.write_event(&mut bytes, 2, GuestReady)?;
     peer.write_all(&bytes).await?;
@@ -1027,7 +1027,7 @@ async fn unvalidated_limited_end_is_a_failure_not_a_stop() -> Result<()> {
         let ack = ack(receive(&mut peer).await);
         let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
         peer.write_all(&frame(ack)).await?;
-        assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+        assert_eq!(receipt.run_mode(&control_frame(&mut peer).await, 1)?.0, 1);
         let mut bytes = Vec::new();
         receipt.write_event(&mut bytes, 2, Ended(Outcome::Limited))?;
         if trailing {
@@ -1103,7 +1103,7 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
             let ack = ack(receive(&mut peer).await);
             let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
             peer.write_all(&frame(ack)).await?;
-            assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+            assert_eq!(receipt.run_mode(&control_frame(&mut peer).await, 1)?.0, 1);
             Ok::<_, anyhow::Error>(receipt)
         } => receipt?,
     };
@@ -1201,7 +1201,7 @@ async fn ready_guest(peer: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result
     let ack = ack(Load::decode(&control_frame(peer).await).unwrap());
     let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
     peer.write_all(&frame(ack)).await?;
-    receipt.run_bus(&control_frame(peer).await, 1)?;
+    receipt.run_mode(&control_frame(peer).await, 1)?;
     let mut bytes = Vec::new();
     receipt.write_event(&mut bytes, 2, GuestReady)?;
     peer.write_all(&bytes).await?;
