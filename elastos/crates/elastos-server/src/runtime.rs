@@ -13080,8 +13080,8 @@ pub(crate) mod tests {
         paint(&id, "guest");
         let painted = Instant::now();
         assert_eq!(early.await.unwrap(), (200, 1, 1));
-        // Promptness only. The time from the click is the installed Home's to
-        // prove (scripts/perf-gate.py).
+        // Promptness only. The time from the click is for an installed Home to
+        // prove.
         assert!(painted.elapsed() < Duration::from_millis(500));
 
         // Signing out during the wait gets no frame, even once one exists.

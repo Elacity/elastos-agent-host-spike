@@ -1059,6 +1059,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     if (on === covered) return;
     covered = on;
     const doc = root.ownerDocument;
+    // An open confirmation is above the page and would not be covered.
+    if (on) for (const modal of painted.get(root)?.modals || []) modal.close();
     if (on) focused = doc && containsNode(root, doc.activeElement) ? doc.activeElement : null;
     root.inert = on;
     if (root.style) root.style.opacity = on ? "0" : "";

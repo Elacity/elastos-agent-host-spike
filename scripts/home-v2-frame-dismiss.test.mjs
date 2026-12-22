@@ -60,8 +60,8 @@ function host(frame = control("section")) {
     },
   });
   vm.runInContext('let shownV2App = ""; let refreshV2Frame = null;', context);
-  const count = hostSource.match(/^(?:let v2(?:Openings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
-  assert.equal(count.length, 3);
+  const count = hostSource.match(/^(?:let v2(?:Openings|Closings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
+  assert.equal(count.length, 4);
   vm.runInContext(count.join("\n"), context);
   vm.runInContext(
     ["showV2App", "homeV2CloseButton", "dismissHomeV2Frame", "acceptDesktopEscape", "onHomeV2FrameEscape", "bindHomeV2FrameDismiss"]
@@ -187,7 +187,7 @@ async function openings() {
   close.focus = () => { if (!panel.hidden) doc.activeElement = close; };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 2));
   const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
-  const page = { panel, doc, close, launches: [], asked: [], person: "ann" };
+  const page = { panel, doc, close, launches: [], asked: [], pressed: [], deadlines: [], person: "ann" };
   Object.assign(context, {
     launchedAppContexts: new Map(),
     HOME_GUI_SHELL_ID: "home-gui",
@@ -197,7 +197,16 @@ async function openings() {
     homeExternalLinkPrompt: { clear() {} },
     retireReview() {},
     createHomeBackgroundImageReader: () => null,
-    AbortSignal: { timeout: (ms) => ({ ms }) },
+    AbortSignal: { timeout(ms) {
+      const deadline = { ms, throwIfAborted() { if (deadline.over) throw new Error("too late"); } };
+      page.deadlines.push(deadline);
+      return deadline;
+    } },
+    homeAuthorityToken: "token",
+    fetch: async (url, init) => {
+      page.pressed.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 204 };
+    },
     // Documents may not be in the list yet; Library opens a window.
     shellState: { currentSummary: { targets: [{ target: "library", attach_kind: "iframe" }] } },
     targetById: (summary, id) => summary.targets.find((entry) => entry.target === id) || null,
@@ -219,7 +228,7 @@ async function openings() {
     },
   });
   context.window.location = { origin: "http://home" };
-  vm.runInContext(`async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("readHomeV2Frame")}\n${sourceFunction("clearLaunchedAppContexts")}`, context);
+  vm.runInContext(`async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("shownHomeV2App")}\n${sourceFunction("readHomeV2Frame")}\nasync ${sourceFunction("pressHomeV2Frame")}\n${sourceFunction("clearLaunchedAppContexts")}`, context);
 
   // The browser's own tab events, as startHomeFrame listens to them.
   const tab = { hidden: false, listeners: [] };
@@ -233,6 +242,7 @@ async function openings() {
     else delete globalThis.document;
   };
   startHomeFrame(panel, context.readHomeV2Frame, 2000, {
+    press: context.pressHomeV2Frame,
     checkAuthority: context.createHomeAuthorityCheck,
     setInterval: (tick) => { page.poll = tick; return 0; },
     setTimeout: () => 0,
@@ -394,6 +404,37 @@ opening("an opening without an answer holds up the next only until its deadline"
   await page.started(1, "too late");
   await page.started(2, "three");
   assert.equal(page.panel.dataset.opening, "three");
+});
+
+opening("a launch that waits for its turn is not sent after Close or its own deadline", async (page) => {
+  await page.request("localhost://Users/self/two.md");
+  await page.request("localhost://Users/self/three.md");
+  page.close.click();
+  await page.started(1, "two");
+  assert.equal(page.launches.length, 2, "closed: Home never hears of the third");
+  assert.equal(page.refused, "Closed before it opened");
+
+  // Its time runs from the click, not from its turn.
+  await page.request("localhost://Users/self/four.md");
+  const made = page.deadlines.length;
+  await page.request("localhost://Users/self/five.md");
+  assert.equal(page.deadlines.length, made + 1);
+  page.deadlines.at(-1).over = true;
+  await page.started(2, "four");
+  assert.equal(page.launches.length, 3);
+  assert.equal(page.refused, "too late");
+});
+
+opening("what a person presses goes to the document on screen, by its own id", async (page) => {
+  await page.open("two");
+  page.asked[1].resolve({ revision: 1, nodes: [
+    { kind: "button", action: "view.outline", spans: [{ style: "plain", text: "Outline" }], disabled: false },
+  ] });
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  const buttons = (item) => [item, ...(item.children || []).flatMap(buttons)];
+  buttons(page.panel).find((item) => item.dataset?.action === "view.outline").click();
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.deepEqual(page.pressed.map(({ body }) => body), [{ app: "two", revision: 1, action: "view.outline" }]);
 });
 
 opening("a field in the request takes no document out of the order", async (page) => {

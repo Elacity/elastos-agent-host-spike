@@ -295,8 +295,10 @@ const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 // The page counts what a person opens and closes in the panel. A launch answer
 // is used only while neither happened after it. Home gets the launches one
 // after the other, so the last one asked for is also the last one it starts.
-// None holds up the next for longer than the desktop itself waits.
+// Each has the time the desktop itself waits, from the click on, and one that
+// still waits for its turn when the panel is closed is not sent.
 let v2Openings = 0;
+let v2Closings = 0;
 let v2LaunchTurn = Promise.resolve();
 const V2_LAUNCH_DEADLINE_MS = 30_000;
 
@@ -307,7 +309,7 @@ function showV2App(id, opening = "") {
   const changed = next !== shownV2App ||
     (next !== "" && opening !== (homeV2Frame?.dataset.opening || ""));
   shownV2App = next;
-  if (!next) v2Openings += 1;
+  if (!next) v2Closings += 1;
   if (!homeV2Frame) return;
   if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   if (shownV2App) {
@@ -742,10 +744,14 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
   const panel = !renewHomeToken && ![HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID].includes(target) &&
     targetById(shellState.currentSummary, target)?.attach_kind !== "iframe";
   const number = panel ? ++v2Openings : 0;
+  const closings = v2Closings;
   if (panel) {
+    const deadline = AbortSignal.timeout(V2_LAUNCH_DEADLINE_MS);
     v2LaunchTurn = v2LaunchTurn.catch(() => {}).then(() => {
       if (!authorityCurrent()) throw new Error("Home session changed");
-      return send(AbortSignal.timeout(V2_LAUNCH_DEADLINE_MS));
+      if (closings !== v2Closings) throw new Error("Closed before it opened");
+      deadline.throwIfAborted();
+      return send(deadline);
     });
   }
   const launched = await (panel ? v2LaunchTurn : send());
@@ -770,7 +776,7 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     launched?.attach_kind === "component" &&
     capsuleId &&
     !renewHomeToken &&
-    (!panel || number === v2Openings) &&
+    (!panel || (number === v2Openings && closings === v2Closings)) &&
     authorityCurrent() &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
@@ -3351,14 +3357,20 @@ async function pressHomeV2Frame({ app, revision, action }) {
   const response = await fetch("/api/apps/home/press", {
     method: "POST",
     headers,
-    body: JSON.stringify({ app, revision, action }),
+    body: JSON.stringify({ app: shownHomeV2App() || app, revision, action }),
   });
   const text = response.status === 204 ? "" : await response.text().catch(() => "");
   return { ok: response.ok, status: response.status, text };
 }
 
+// The one running app that is on screen, for what is read from it and for what
+// is sent to it.
+function shownHomeV2App() {
+  return homeV2Frame?.dataset.opening || homeV2Frame?.dataset.app || "";
+}
+
 function readHomeV2Frame(signal) {
-  const app = homeV2Frame.dataset.opening || homeV2Frame.dataset.app || "";
+  const app = shownHomeV2App();
   if (!app) return Promise.resolve({ revision: 0, nodes: [] });
   return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
 }
@@ -3367,7 +3379,7 @@ if (homeV2Frame) {
   const sendFrameInput = (kind, body) => fetchJson("/api/apps/home/frame/" + kind, {
     method: "POST",
     headers: { "x-elastos-home-token": getHomeAuthorityToken() },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, app: shownHomeV2App() || body.app }),
     signal: AbortSignal.timeout(3000),
   });
   startHomeFrame(homeV2Frame, readHomeV2Frame, 2000, {

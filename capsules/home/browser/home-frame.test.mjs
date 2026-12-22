@@ -1468,6 +1468,37 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
   });
 }
 
+test("an open confirmation closes when the tab goes to the background", async () => {
+  const w = widgets();
+  const tab = { hidden: false, listeners: [] };
+  globalThis.document = {
+    get hidden() { return tab.hidden; },
+    addEventListener: (type, fn) => { if (type === "visibilitychange") tab.listeners.push(fn); },
+  };
+  let timer;
+  try {
+    timer = startHomeFrame(w.panel, () => Promise.resolve({ revision: 7, nodes: [confirmBlock] }), 60000, {
+      deadlineMs: 60000,
+      press: async (body) => { w.sent.push(body); return { ok: true, status: 204, text: "" }; },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const opener = w.find((n) => n["aria-haspopup"] === "dialog");
+    const dialog = w.find((n) => n.tag === "dialog");
+    opener.focus();
+    opener.onclick();
+    assert.equal(dialog.open, true);
+    tab.hidden = true;
+    for (const fn of tab.listeners) fn();
+    assert.equal(dialog.open, false);
+    assert.equal(w.panel.inert, true);
+    await w.find((n) => n.textContent === "Confirm").onclick();
+    assert.deepEqual(w.sent, []);
+  } finally {
+    clearInterval(timer);
+    delete globalThis.document;
+  }
+});
+
 for (const change of ["reorder", "remove earlier"]) {
   test(`a confirmation follows its action when openers change (${change})`, () => {
     const w = widgets();
