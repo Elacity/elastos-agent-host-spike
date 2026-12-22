@@ -1545,6 +1545,64 @@ mod tests {
             .is_empty());
     }
 
+    /// The System app opens while Home saves sign-in state, as after a restart,
+    /// when the person signs in and their windows reopen. The save happens
+    /// inside the check of the page, so no timing decides this test.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_system_page_opens_while_home_saves_sign_in_state() {
+        use tower::ServiceExt;
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/system");
+        let archive = crate::setup::tests::pack_tree(&source, "pkg");
+        let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+            "system", archive,
+        );
+        let auth = home.data.join("ElastOS/System/Auth");
+        fs::create_dir_all(&auth).unwrap();
+        let expected = fs::read(source.join("browser/index.html")).unwrap();
+        let router = crate::api::gateway::gateway_router(GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Default::default(),
+            cache_dir: home.data.join("cache"),
+            data_dir: home.data.clone(),
+        });
+        let page = || async {
+            let request = axum::http::Request::get("/apps/system/")
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let page = router.clone().oneshot(request).await.unwrap();
+            let status = page.status();
+            let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
+            (status, body.unwrap())
+        };
+        let state = auth.join("auth-state.json");
+        let saved = state.clone();
+        crate::setup::during_next_browser_check(&home.data, move || {
+            // Home saves by writing a temporary file and renaming it.
+            fs::write(saved.with_extension("tmp"), b"{}").unwrap();
+            fs::rename(saved.with_extension("tmp"), saved).unwrap();
+        });
+        let during = page().await;
+        assert!(state.exists(), "no save happened inside the check");
+        let good = (StatusCode::OK, axum::body::Bytes::from(expected));
+        // Without a save the page opens, so a refusal above is about the save.
+        assert_eq!(page().await, good);
+        assert_eq!(
+            during.0,
+            StatusCode::OK,
+            "a save during the check refused the page"
+        );
+        assert_eq!(during, good);
+    }
+
     /// Asset reads of an unchanged signed app reuse its signed closure judgment.
     /// The snapshot is cached once stamps leave the current coarse tick.
     #[cfg(unix)]

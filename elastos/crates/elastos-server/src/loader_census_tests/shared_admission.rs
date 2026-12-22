@@ -189,6 +189,18 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             DeveloperTool,
         ),
         (
+            "elastos-server/src/build_cmd/hermetic.rs",
+            "inspect",
+            "command",
+            DeveloperTool,
+        ),
+        (
+            "elastos-server/src/build_cmd/hermetic.rs",
+            "run_hermetic_cargo",
+            "command",
+            DeveloperTool,
+        ),
+        (
             "elastos-server/src/init.rs",
             "init_component_capsule_in",
             "command",

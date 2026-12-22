@@ -1,0 +1,773 @@
+"""An installed v3 Home for one acceptance test: install, start, sign in as the owner, stop.
+
+The test only does what a user or a developer can do: it runs the installed `elastos` command and
+sends the HTTP requests that Home's own pages send. The passkey is a real P-256 key held by openssl.
+
+Two ways to start Home, chosen for the whole run by V3_START:
+  gateway  (default) `elastos gateway` on a free port: quick, and many at a time. It closes no check.
+  home     `elastos home --browser --no-open`, as a person starts it. The update controller runs Home from a
+           private copy of its program, on port 8090. run.py lets one path at a time do this on a machine.
+Standard library only; macOS ships Python 3.9.
+"""
+import base64
+import contextlib
+import ctypes
+import errno
+import hashlib
+import http.cookiejar
+import importlib.util
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+if not __debug__:
+    raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
+
+ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # the tree under test
+LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wrong: running out is NO RESULT
+PAGES = ("home", "home-gui", "system", "inbox")
+PERSON = os.environ.get("V3_START", "gateway") == "home"
+PERSON_PORT = 8090  # fixed by the program for this start
+HOMES = []  # every Home of this test
+CURRENT = ["-"]  # the check that runs now
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def edit_manifest(folder, **changes):
+    """Change capsule.json of a project or a built app. None removes a key."""
+    path = folder / "capsule.json"
+    path.chmod(0o644)
+    manifest = dict(json.loads(path.read_text()), **changes)
+    path.write_text(json.dumps({key: value for key, value in manifest.items() if value is not None}, indent=2) + "\n")
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def one_line(text, limit=600):
+    text = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", str(text)).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def script(name):
+    """Another script of this repository, as a module."""
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class NotConnected(Exception):
+    """The feature is not in the installed program, or cannot be tested there yet."""
+
+
+class NoResult(Exception):
+    """The test could not find out: a wait ran out, or the test itself broke. Never a verdict on the product."""
+
+
+class Case:
+    """Collects one result for each check of a path and prints the lines the runner reads."""
+
+    def __init__(self, *checks):
+        self.open, self.homes, self.current, self.rows = list(checks), [], None, {}
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit("the runner stopped this test"))  # homes still stop
+
+    def say(self, check, state, reason):
+        if check in self.rows:  # a second block may not hide what the first one found, nor the other way round
+            state, reason = "NO RESULT", f"the test gave two results: {self.rows[check]} and {(state, reason)}"
+        self.rows[check] = (state, one_line(reason))
+        if check in self.open:
+            self.open.remove(check)
+
+    def used(self, digest, what):
+        """Record that an installed program did something, and which one. Without this a PASS does not count."""
+        with (Path(os.environ["V3_WORK"]) / "program-used").open("a") as log:
+            log.write(f"{self.current or '-'}\t{digest}\t{one_line(what, 80)}\n")
+
+    @contextlib.contextmanager
+    def check(self, check):
+        """One check. FAIL means the product did the wrong thing, so only a failed `assert` says it.
+
+        proven() only notes the proof: the PASS is given when the whole check has ended without an error."""
+        proofs, self.current, CURRENT[0] = [], check, check
+        try:
+            yield proofs.append
+            if len(proofs) == 1:
+                self.say(check, "PASS", proofs[0])
+            else:
+                self.say(check, "NO RESULT", "the test proved nothing" if not proofs else "the test gave two proofs")
+        except NotConnected as why:
+            self.say(check, "NOT CONNECTED", why)
+        except AssertionError as wrong:
+            self.say(check, "FAIL", wrong)
+        except Exception as error:  # noqa: BLE001 - a broken test or a wait that ran out still gets its row
+            self.say(check, "NO RESULT", f"{type(error).__name__}: {error}")
+        finally:
+            self.current, CURRENT[0] = None, "-"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, _trace):
+        for home in self.homes:
+            home.stop()
+        # An error outside the checks, such as a last look at the end, takes every PASS of this file back.
+        state = "FAIL" if kind and issubclass(kind, AssertionError) else "NO RESULT"
+        why = f"the test stopped outside a check: {kind.__name__}: {error}" if kind else "the test said nothing"
+        for check in list(self.open):
+            self.say(check, state, why)
+        for check, (found, reason) in self.rows.items():
+            found, reason = (state, one_line(why)) if kind and found == "PASS" else (found, reason)
+            print(f"RESULT\t{check}\t{found}\t{reason}", flush=True)
+        return kind is None or issubclass(kind, Exception)
+
+    def home(self, name="home"):
+        home = Home(Path(os.environ["V3_WORK"]) / name, self.used)
+        self.homes.append(home)
+        return home
+
+
+def said(text):
+    """What a command told the user: its Error line when it has one, without the log lines."""
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", line).strip() for line in str(text).splitlines()]
+    lines = [line for line in lines if line and not re.match(r"\d{4}-\d\d-\d\dT\S+ ", line)]
+    errors = [n for n, line in enumerate(lines) if re.match(r"(?i)error", line)]
+    return one_line(" ".join(lines[errors[-1]:] if errors else lines[-2:]))
+
+
+def table_of_processes():
+    """{pid: (parent, command)}."""
+    rows = {}
+    for line in subprocess.check_output(["ps", "-axwwo", "pid=,ppid=,command="], text=True).splitlines():
+        pid, parent, command = line.split(None, 2)
+        rows[int(pid)] = (int(parent), command)
+    return rows
+
+
+def port_is_free(port):
+    """Whether Home could listen on this port: the same question the program asks before it starts."""
+    for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        with contextlib.closing(socket.socket(family)) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((address, port))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    return False
+    return True
+
+
+def listeners(port):
+    """The processes that listen on this port. 0 stands for one that this user may not look at."""
+    if sys.platform == "darwin":
+        told = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"], capture_output=True, text=True)
+        return {int(line[1:]) for line in told.stdout.splitlines() if line.startswith("p")}
+    sockets = {}  # which processes hold each one; a program that Home just started can hold Home's for a moment
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with contextlib.suppress(OSError):
+            for row in map(str.split, Path(table).read_text().splitlines()[1:]):
+                if row[3] == "0A" and int(row[1].rsplit(":", 1)[1], 16) == port:
+                    sockets[f"socket:[{row[9]}]"] = set()
+    for held in Path("/proc").glob("[0-9]*/fd/*"):
+        with contextlib.suppress(OSError):
+            name = os.readlink(held)
+            if name in sockets:
+                sockets[name].add(int(held.parts[2]))
+    return set().union(*(holders or {0} for holders in sockets.values()))
+
+
+def not_passed_on(names):
+    """Which of these settings the person's start does not give to Home. The program's own list decides."""
+    source = ROOT / "elastos/crates/elastos-server/src/update_controller.rs"
+    found = re.search(r"const LAUNCH_ENVIRONMENT: &\[&str\] = &\[(.*?)\];", source.read_text(), re.S)
+    if not found:
+        raise NoResult("the program's list of settings for a person's start is not where this test looks for it")
+    return sorted(set(names) - set(re.findall(r'"([A-Z0-9_]+)"', found.group(1))))
+
+
+class Reply:
+    def __init__(self, status, body, headers):
+        self.status, self.body, self.headers = status, body, headers
+
+    @property
+    def text(self):
+        return self.body.decode("utf-8", "replace")
+
+    @property
+    def json(self):
+        return json.loads(self.body)
+
+    def __str__(self):
+        return f"{self.status} {one_line(self.text, 160)}"
+
+
+class Home:
+    def __init__(self, folder, record=lambda digest, what: None):
+        self.folder, self.record, self.digests = folder, record, {}
+        self.data = folder / ("Library/Application Support/elastos" if sys.platform == "darwin"
+                              else ".local/share/elastos")
+        self.elastos = self.data / "bin/elastos"
+        self.process = self.port = self.passkey = self.running = None
+        self.token = self.system_token = ""
+        self.jar = http.cookiejar.CookieJar()
+        self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
+        self.log, self.way = folder / "home.log", None
+        HOMES.append(self)
+
+    # -- install ----------------------------------------------------------------------------------
+    @property
+    def env(self):
+        real = os.environ.get("V3_REAL_HOME", os.environ["HOME"])
+        env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "LANG", "USER", "LOGNAME") if key in os.environ}
+        env.update(HOME=str(self.folder), ELASTOS_QUIET_RUNTIME_NOTICES="1",
+                   CARGO_HOME=os.environ.get("CARGO_HOME", f"{real}/.cargo"),
+                   RUSTUP_HOME=os.environ.get("RUSTUP_HOME", f"{real}/.rustup"),
+                   RUSTUP_AUTO_INSTALL="0", CARGO_NET_OFFLINE=os.environ.get("CARGO_NET_OFFLINE", "false"))
+        toolchain = re.search(r'channel\s*=\s*"([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())
+        if toolchain:
+            env["RUSTUP_TOOLCHAIN"] = toolchain.group(1)
+        if sys.platform != "darwin":
+            env["XDG_DATA_HOME"] = str(self.data.parent)
+        return env
+
+    def install(self, edit=None):
+        """Put the release files in a clean Home, with a manifest and a release a publisher signed.
+
+        `edit(home)` may change the data folder after the copy and before the release is signed."""
+        source = Path(os.environ["V3_BIN"])
+        self.data.mkdir(parents=True)
+        os.chmod(self.folder, 0o700)
+        os.chmod(self.data, 0o700)
+        (self.data / "bin").mkdir()
+        manifest = self.lay_out(source)
+        config = 'carrier_bind_addr = "127.0.0.1:0"\n'
+        (self.data / "config.toml").write_text(config)
+        for label in ("home", "identity", "chat"):  # Home's own managed Runtimes: a free port too
+            child = self.data / "managed-runtimes" / label / "home" / self.data.relative_to(self.folder)
+            child.mkdir(parents=True)
+            (child / "config.toml").write_text(config)
+        (self.data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+        if edit:
+            edit(self)
+        if PERSON:
+            self.complete()
+        self.sign_release()
+        return self
+
+    def complete(self):
+        """A person's start refuses a release in which a part is missing. These tests build no kubo, so
+        ipfs-provider gets a stand-in that starts and does nothing. The model catalogue would have to be fetched, so
+        it is left out."""
+        place = self.data / "components.json"
+        manifest = json.loads(place.read_text())
+        manifest.pop("model_catalog", None)
+        if "ipfs-provider" in manifest["external"] and "kubo" not in manifest["external"]:
+            program, folder = self.data / "bin/kubo", self.data / "capsules/kubo"
+            program.write_text('#!/bin/sh\ncase "$1" in\n'
+                               'init) mkdir -p "$IPFS_PATH" && echo "{}" > "$IPFS_PATH/config" ;;\n'
+                               'daemon) exec sleep 86400 ;;\nesac\n')
+            program.chmod(0o755)
+            folder.mkdir(parents=True)
+            shutil.copy(program, folder / "ipfs")
+            (folder / "capsule.json").write_text(json.dumps({
+                "schema": "elastos.capsule/v1", "name": "kubo", "version": "0.1.0", "role": "content", "type": "data",
+                "projections": ["content"], "entrypoint": "ipfs", "requires": []}))
+            key = self.platform_key()
+            # With a cid and a size the signer packs the folder and gives both rows the record of that archive.
+            row = {"release_path": "kubo.tar.gz", "extract_path": "kubo/ipfs", "install_path": "bin/kubo",
+                   "checksum": "sha256:" + sha(program), "size": program.stat().st_size,
+                   "cid": script("holder-canary-fixture").raw_cid(hashlib.sha256(program.read_bytes()).digest())}
+            manifest["external"]["kubo"] = {"platforms": {key: row}, "capsule_metadata": {
+                "role": "content", "type": "data", "install_path": "capsules/kubo",
+                "platforms": {key: dict(row, extract_path="kubo", install_path="capsules/kubo")}}}
+        place.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+        for path in self.data.rglob("*"):  # as an installer leaves them, whatever this checkout's own files allow
+            if not path.is_symlink():
+                path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o022)
+
+    @staticmethod
+    def platform_key():
+        return {"Linux-x86_64": "linux-amd64", "Linux-aarch64": "linux-arm64",
+                "Darwin-arm64": "darwin-arm64"}[f"{platform.system()}-{platform.machine()}"]
+
+    def lay_out(self, source):
+        """The files components.json says a Home gets, from built binaries. What it leaves out of
+        the manifest is not installed here either."""
+        shipped = json.loads((ROOT / "components.json").read_text())
+        key, kept = self.platform_key(), {}
+        shutil.copy2(source / "elastos", self.elastos)
+        for name, entry in shipped["external"].items():
+            place = entry.get("install_path", "")
+            if place != f"bin/{name}" or key not in entry.get("platforms", {}):
+                continue
+            if not (source / name).is_file():
+                if entry.get("provider_runtime"):
+                    self.missing.append(name)
+                continue
+            shutil.copy2(source / name, self.data / place)
+            os.chmod(self.data / place, 0o755)
+            entry["platforms"] = {key: dict(entry["platforms"][key], checksum="sha256:" + sha(source / name),
+                                            size=(source / name).stat().st_size)}
+            kept[name] = entry
+            for card in (ROOT / "capsules" / name / "capsule.json", ROOT / "elastos/capsules" / name / "capsule.json"):
+                if card.is_file() and entry.get("provider_runtime"):
+                    (self.data / "capsules" / name).mkdir(parents=True)
+                    shutil.copy2(card, self.data / "capsules" / name / "capsule.json")
+        for name in PAGES:
+            shutil.copytree(ROOT / "capsules" / name, self.data / "capsules" / name,
+                            ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
+            kept[name] = shipped["external"][name]
+        return dict(shipped, external=kept, capsules={}, profiles={})
+
+    def sign_release(self):
+        """Sign these files as one release, with a publisher key made for this Home and then deleted."""
+        helper = script("release-fixture-records").stage_bundle_helper(
+            Path(os.environ["V3_BIN"]) / "bundle-cid", parent=Path(os.environ["V3_SAFE"]))
+        script("holder-canary-fixture").sign_install(
+            self.folder, self.data, self.elastos, lambda _home: self.env, freeze_installed=True, bundle_cid_bin=helper)
+
+    def installed(self):
+        facts = self.elastos.stat()
+        key = (facts.st_ino, facts.st_size, facts.st_mtime_ns)
+        if key not in self.digests:
+            self.digests[key] = sha(self.elastos)
+        return self.digests[key]
+
+    # -- commands ---------------------------------------------------------------------------------
+    def command(self, *args, stdin=b"", timeout=LIMIT, cwd=None):
+        """Run the installed `elastos`: (exit code, output, errors)."""
+        program = self.installed()
+        done = subprocess.run([str(self.elastos), *map(str, args)], input=stdin, capture_output=True,
+                              env=self.env, cwd=cwd or self.folder, timeout=timeout)
+        out, err = done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+        self.record(program, f"command {' '.join(map(str, args[:2]))}")
+        # A crash is never an answer, least of all a correct refusal.
+        name = f"`elastos {' '.join(map(str, args[:2]))}`"
+        if done.returncode == -signal.SIGKILL:
+            raise NoResult(f"{name} was killed from outside, as a machine short of memory does")
+        assert done.returncode >= 0 and "panicked at" not in err, f"{name} crashed: {said(err)}"
+        return done.returncode, out, err
+
+    def run(self, *args, **options):
+        code, out, err = self.command(*args, **options)
+        assert code == 0, f"`elastos {' '.join(map(str, args[:3]))}` failed: {said(err or out)}"
+        return out
+
+    def has_command(self, *words):
+        """Whether the installed program knows this command at all."""
+        _, out, _ = self.command(*words, "--help")
+        return f"Usage: elastos {' '.join(words)}" in out
+
+    # -- the running Home -------------------------------------------------------------------------
+    @property
+    def origin(self):
+        return f"http://localhost:{self.port}"
+
+    def start(self, env=None):
+        """Start Home the way this run says, and wait until it answers. A test that needs a setting which a person's
+        Home never gets has `elastos gateway` instead, and the result says so. The person's start has one port, so
+        while such a Home runs, a second one of the same test uses the gateway too."""
+        way, lost = "gateway", not_passed_on(env or {}) if PERSON else []
+        if PERSON and any(home.process and home.way == "home" for home in HOMES if home is not self):
+            way = "second"
+        elif PERSON and not lost:
+            way = "home"
+        if way == "home":
+            self.port, arguments = PERSON_PORT, ("home", "--browser", "--no-open")
+            if not self.until(lambda: port_is_free(self.port), LIMIT):
+                rows = table_of_processes()
+                names = [rows.get(pid, (0, "a program of another user"))[1] for pid in listeners(self.port)]
+                raise NoResult(f"a person's start needs port {self.port}, and it is not free: "
+                               f"{names or 'nobody says who has it'}")
+        else:
+            with contextlib.closing(socket.socket()) as probe:
+                probe.bind(("127.0.0.1", 0))
+                self.port = probe.getsockname()[1]
+            arguments = "gateway", "--addr", f"127.0.0.1:{self.port}"
+        self.started_as(way, f"settings {', '.join(lost)}" if lost else "")
+        self.running = self.installed()  # an update may replace the file while this program goes on running
+        with (self.folder / "home.log").open("ab") as log:
+            self.process = subprocess.Popen([str(self.elastos), *arguments], stdout=log, stderr=log,
+                                            env=dict(self.env, **(env or {})), cwd=self.folder,
+                                            start_new_session=True)
+        with (Path(os.environ["V3_WORK"]) / "sessions").open("a") as sessions:  # what the runner must stop
+            sessions.write(f"{self.process.pid}\n")
+        deadline = time.monotonic() + LIMIT
+        while time.monotonic() < deadline:
+            assert self.process.poll() is None, f"Home stopped while starting: {self.last_log()}"
+            with contextlib.suppress(OSError):
+                if self.get("/healthz").status == 200:
+                    return self.checked() if way == "home" else self
+            time.sleep(0.2)
+        raise NoResult(f"Home did not answer in {LIMIT} s: {self.last_log()}")
+
+    def started_as(self, way, why=""):
+        """Tell the runner how this Home was started. It writes that into the result."""
+        self.way = way
+        with (Path(os.environ["V3_WORK"]) / "starts").open("a") as starts:
+            starts.write(f"{CURRENT[0]}\t{way}\t{self.folder.name}\t{why}\n")
+
+    def checked(self):
+        """The Home that answers is this one, and the update controller runs it from its private copy."""
+        host = self.host
+        if host == self.process.pid:
+            raise NoResult("Home did not go through the update controller, so this is not how a person's Home runs")
+        holders = listeners(self.port)
+        if host not in holders or holders - {host} - {pid for pid, _ in self.children()}:
+            raise NoResult(f"port {self.port} is not held by this Home alone, so nobody can tell which one answered")
+        self.log = self.data / "update-controller/runtime.log"  # Home writes there; home.log has the controller's words
+        return self
+
+    @property
+    def host(self):
+        """The process that is Home. After a person's start home.process is the update controller that runs it."""
+        if self.way != "home":
+            return self.process.pid
+        found = [pid for pid, (parent, command) in table_of_processes().items()
+                 if parent == self.process.pid and command.endswith(" home --browser")]
+        if len(found) != 1:
+            raise NoResult(f"the update controller runs {len(found)} Homes")
+        return found[0]
+
+    def last_log(self):
+        lines = []
+        for log in dict.fromkeys((self.folder / "home.log", self.data / "update-controller/runtime.log")):
+            if log.is_file():
+                lines += [line for line in log.read_text(errors="replace").splitlines() if line.strip()][-3:]
+        return one_line(" / ".join(lines))
+
+    def children(self):
+        """Every process this Home started: [(pid, command)]. Not Home itself, nor its update controller."""
+        rows = table_of_processes()
+        found = [self.process.pid] if self.process else []
+        for pid in found:
+            found += [child for child, (parent, _) in rows.items() if parent == pid]
+        itself = found[:1]
+        if self.way == "home":
+            itself += [pid for pid in found[1:]
+                       if rows[pid][0] == itself[0] and rows[pid][1].endswith(" home --browser")]
+        mine = str(self.data)
+        return [(pid, rows[pid][1]) for pid in rows if pid not in itself and pid != os.getpid() and
+                (pid in found or mine in rows[pid][1])]
+
+    def stop(self):
+        if not self.process:
+            return
+        left, rows = [pid for pid, _ in self.children()], table_of_processes()
+        # After a person's start Home itself has a process group of its own, which its controller ends.
+        hosts = {pid: rows[pid] for pid in rows if self.way == "home" and rows[pid][0] == self.process.pid}
+        for action, wait in ((signal.SIGTERM, 15), (signal.SIGKILL, 5)):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.process.pid, action)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.process.wait(wait)
+                break
+        rows = table_of_processes()
+        still = {pid for pid, _ in self.children()} & set(left)
+        still |= {pid for pid in hosts if pid in rows and rows[pid][1] == hosts[pid][1]}
+        for pid in still:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        self.process = self.way = None
+
+    # -- HTTP as Home's page sends it -------------------------------------------------------------
+    def send(self, path, body=None, token=None, page="/home/", headers=None):
+        if self.process and self.way is None:
+            self.started_as("own")  # the test started this Home itself, so nobody can say how
+        sent = {"Origin": self.origin, "Referer": self.origin + page, "Sec-Fetch-Site": "same-origin"}
+        if token is None:
+            token = self.token
+        if token:
+            sent["x-elastos-home-token"] = token
+        if body is not None:
+            sent["Content-Type"] = "application/json"
+        sent.update(headers or {})
+        sent = {name: value for name, value in sent.items() if value is not None}
+        request = urllib.request.Request(self.origin + path, headers=sent,
+                                         data=None if body is None else json.dumps(body).encode())
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             urllib.request.HTTPCookieProcessor(self.jar))
+        try:
+            answer = opener.open(request, timeout=LIMIT)
+        except urllib.error.HTTPError as error:
+            answer = error
+        except OSError:
+            assert not self.process or self.process.poll() is None, f"Home stopped: {self.last_log()}"
+            raise
+        with answer:
+            reply = Reply(answer.status, answer.read(), answer.headers)
+        self.record(self.running, f"request {path.split('?')[0]}")
+        return reply
+
+    def get(self, path, **options):
+        return self.send(path, **options)
+
+    def post(self, path, body=None, **options):
+        return self.send(path, {} if body is None else body, **options)
+
+    def until(self, sign, seconds=LIMIT):
+        """Wait until sign() is true: True, or False when the time ran out."""
+        deadline = time.monotonic() + seconds
+        while not sign():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.5)
+        return True
+
+    def app(self, path, body=None, token=None, headers=None):
+        """A request from an app's own page. Home shows apps in a sealed frame, which has no origin."""
+        sealed = {"Origin": "null", "Referer": None, "Sec-Fetch-Site": "cross-site"}
+        return self.send(path, body, token=token or self.system_token, headers=dict(sealed, **(headers or {})))
+
+    def ok(self, path, body=None, **options):
+        reply = self.send(path, body, **options)
+        assert reply.status == 200, f"{path} answered {reply}"
+        return reply.json
+
+    # -- the owner and the passkey ----------------------------------------------------------------
+    def enrol(self, name="Owner"):
+        """Create this person's passkey and sign in. The first person on a Home is its owner."""
+        self.passkey = Passkey(self.folder / f"passkey-{b64(os.urandom(6))}.pem")
+        intent = {"purpose": "create", "public_name": name}
+        begin = self.ok("/api/auth/passkey/register/begin", {"intent": intent})
+        done = self.ok("/api/auth/passkey/register/complete", {
+            "ceremony_id": begin["ceremony_id"], "intent": intent,
+            "response": self.passkey.create(begin["options"]["publicKey"], self.origin)})
+        self.token, self.system_token, self.principal = done["home_token"], done["system_token"], done["principal_id"]
+        return done
+
+    def step_up(self, operation, request, app_token=None):
+        """The fresh passkey approval Home asks for before an important change. For a change in an app,
+        `app_token` is what open_app(name) gave."""
+        begin = self.ok("/api/auth/passkey-step-up/begin", {
+            "schema": "elastos.auth.passkey-step-up.begin.request/v1", "app_token": app_token or self.token,
+            "operation": operation, "request": request})
+        return self.ok("/api/auth/passkey-step-up/complete", {
+            "schema": "elastos.auth.passkey-step-up.complete.request/v1", "ceremony_id": begin["ceremony_id"],
+            "response": self.passkey.sign(begin["options"]["publicKey"], self.origin)})["step_up_token"]
+
+    # -- apps -------------------------------------------------------------------------------------
+    def new_app(self, name="notes-demo", title=None):
+        """`elastos capsule init` and `capsule build`: (project folder, bundle folder). With a `title` of its own
+        the app's screen shows which app is running."""
+        self.run("capsule", "init", name)
+        project = self.folder / name
+        if title:
+            code = (project / "src/lib.rs").read_text()
+            if code.count('"Starter"') != 1:
+                raise NoResult("the new app's title is not where this test looks for it")
+            (project / "src/lib.rs").write_text(code.replace('"Starter"', json.dumps(title)))
+        self.build_app(project)
+        return project, project / "dist/bundle"
+
+    def build_app(self, project, *options):
+        return self.run("capsule", "build", project, *options, timeout=2 * LIMIT)
+
+    def sign(self, bundle):
+        out = bundle.parent / "bundle.sig.json"
+        with contextlib.suppress(FileNotFoundError):
+            out.unlink()
+        return json.loads(self.run("sign-bundle", bundle, "--out", out).splitlines()[-1]), out
+
+    def trust_publisher(self, signed, name="notes-demo"):
+        """The owner approves the publisher in Home with the passkey."""
+        secret = b64(os.urandom(32))
+        base = "/api/home/publisher-trust/"
+        asked = self.ok(base + "request", {"requester_secret": secret, "did": signed["signer_did"], "app_name": name})
+        waiting = {row["request_id"]: row for row in self.ok(base + "waiting", {})["requests"]}[asked["request_id"]]
+        token = self.step_up("home.publisher-trust.approve", {
+            "request_id": waiting["request_id"], "did": waiting["did"], "fingerprint": waiting["fingerprint"]})
+        self.ok(base + "approve", {"request_id": waiting["request_id"], "step_up_token": token})
+        self.trusted.add(signed["signer_did"])
+
+    def stage(self, bundle, signature):
+        """`elastos stage-bundle`: (accepted, cid or the refusal)."""
+        code, out, err = self.command("stage-bundle", bundle, "--signature", signature)
+        if code:
+            return False, said(err or out)
+        found = re.search(r"\b(baf[a-z2-7]{50,})\b", out)
+        return True, found.group(1) if found else one_line(out)
+
+    def install_app(self, bundle, name="notes-demo"):
+        """Sign, approve the publisher, install: (accepted, cid or the refusal). A refusal can come from any of
+        these steps; to prove one particular refusal use refused()."""
+        out = bundle.parent / "bundle.sig.json"
+        with contextlib.suppress(FileNotFoundError):
+            out.unlink()
+        code, said_out, err = self.command("sign-bundle", bundle, "--out", out)
+        if code:
+            return False, said(err or said_out)
+        signed = json.loads(said_out)
+        if signed["signer_did"] not in self.trusted:
+            self.trust_publisher(signed, name)
+        return self.stage(bundle, out)
+
+    def refused(self, bundle, signature, *codes, at_launch=False):
+        """Prove that Home itself refuses this app, for one of these reasons (its refusal codes)."""
+        accepted, why = self.stage(bundle, signature)
+        if accepted and at_launch:  # some conditions are only checked when the app starts
+            answer = self.launch(why)
+            accepted, why = answer.status == 200, str(answer)
+        assert not accepted, f"an app that must be refused ({' or '.join(codes)}) was let in"
+        found = re.findall(r"\bbundle_[a-z_]+\b", why)
+        assert set(found) & set(codes), f"refused, but not for {' or '.join(codes)}: {why}"
+
+    def launch(self, cid):
+        """Start an app by its content ID, as a developer does. A person opens it with open_from_launcher()."""
+        reply = self.post("/api/apps/home/launch/resident", {"cid": cid})
+        if reply.status == 200:
+            self.opened.add(reply.json["id"])
+        return reply
+
+    def run_approved(self, sentence, *args):
+        """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey."""
+        program, base, deadline = self.installed(), "/api/home/cli-mint/", time.monotonic() + LIMIT
+        waiting = subprocess.Popen([str(self.elastos), *map(str, args)], stdout=subprocess.PIPE, text=True,
+                                   stderr=subprocess.PIPE, env=self.env, cwd=self.folder)
+        while waiting.poll() is None and time.monotonic() < deadline:
+            asked = self.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+            if asked:
+                assert asked[0].get("summary") == sentence, f"the owner reads something else: {asked[0]}"
+                request = {"request_id": asked[0]["request_id"]}
+                begun = self.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
+                self.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
+                                               response=self.passkey.sign(begun["options"]["publicKey"], self.origin)))
+                break
+            time.sleep(0.2)
+        out, err = waiting.communicate(timeout=LIMIT)
+        self.record(program, f"command {' '.join(map(str, args[:2]))}")
+        assert waiting.returncode >= 0 and "panicked at" not in err, f"`elastos {args[0]}` crashed: {said(err)}"
+        return waiting.returncode, out, err
+
+    def add_app(self, bundle, cid):
+        """The owner adds a staged app to Home, with the command that a person has for it."""
+        if not self.has_command("capsule", "install"):
+            raise NotConnected("the installed program has no `elastos capsule install`, so a person cannot add an app "
+                               "to Home")
+        manifest = json.loads((bundle / "capsule.json").read_text())
+        code, out, err = self.run_approved(f"Install {manifest['name']} {manifest['version']}.", "capsule", "install", cid)
+        assert code == 0 and cid in out, f"the owner cannot add the app to Home: {said(err or out)}"
+
+    def open_from_launcher(self, name, cid):
+        """Open an app as a person does: find it among the apps that Home shows, and open that one. Its app id.
+        Check the screen afterwards: a name alone does not say which app was opened."""
+        shown = [entry for entry in self.ok("/api/apps/home/summary")["targets"]
+                 if entry.get("role") != "shell" and (entry["target"] == name or cid in json.dumps(entry))]
+        if not shown:
+            raise NotConnected("Home's launcher does not show the installed app, so a person cannot open it")
+        assert len(shown) == 1, f"Home's launcher shows the app {len(shown)} times"
+        opened = self.ok("/api/apps/home/launch", {"target": shown[0]["target"], "query": {"home_origin": self.origin}})
+        # What Home's page asks for before it shows the app (launchHomeTarget in home-shell-host.js).
+        app = opened.get("capsule_id")
+        assert app and opened.get("attach_kind") == "component" and \
+            opened.get("launch_status") in (None, "", "launched"), f"Home does not open the app: {one_line(opened)}"
+        if app in self.opened:
+            raise NoResult("the launcher answered with an app that was open before, so it shows nothing about opening one")
+        self.opened.add(app)
+        return app
+
+    def frame(self, app, want=None, seconds=LIMIT):
+        """The app's current screen, once `want` is in it."""
+        deadline, seen = time.monotonic() + seconds, ""
+        while time.monotonic() < deadline:
+            reply = self.get(f"/api/apps/home/frame?app={app}")
+            seen = str(reply)
+            if reply.status == 200 and reply.json.get("nodes") and (want is None or want in reply.text):
+                return reply.json
+            time.sleep(0.2)
+        raise NoResult(f"the app never showed {want or 'a screen'}: {seen}")
+
+
+    def settle(self, app, words, seconds=LIMIT):
+        """Wait until the app's screen holds one of the words, approving what it asks the owner for."""
+        deadline, seen, inbox = time.monotonic() + seconds, "", self.open_app("inbox")
+        while time.monotonic() < deadline:
+            asked = re.findall(r'"(capability-approve-request:[^"]+)"', self.app("/api/apps/inbox/summary", token=inbox).text)
+            for action in asked[:1]:
+                self.approved.append(str(self.app("/api/apps/inbox/actions", {"action_id": action}, token=inbox)))
+            nodes = self.ok(f"/api/apps/home/frame?app={app}")["nodes"]
+            seen = " ".join(span["text"] for node in nodes for span in node.get("spans", ()))
+            if any(word in seen for word in words):
+                return one_line(seen)
+            time.sleep(0.3)
+        raise NoResult(f"the app never finished: {one_line(seen)}")
+
+    def open_app(self, name):
+        """Open one of Home's own apps the way its icon does: the app's launch token."""
+        opened = self.ok("/api/apps/home/launch", {"target": name})
+        return re.search(r"home_token=([^&]+)", opened["route"]).group(1)
+
+    def press(self, app, action, revision):
+        reply = self.post("/api/apps/home/frame/press", {"app": app, "action": action, "revision": revision})
+        assert reply.status == 200, f"pressing {action} answered {reply}"
+        return reply
+
+    def allow_guests(self):
+        """The owner lets visitors make an account here."""
+        reply = self.app("/api/apps/system/access/guest-registration", {"enabled": True})
+        assert reply.status == 200, f"the owner cannot let visitors in: {reply}"
+
+
+class Passkey:
+    """A software passkey: one P-256 key, user present and verified."""
+
+    def __init__(self, path):
+        self.path, self.id, self.count = path, os.urandom(32), 0
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(path)],
+                       check=True, capture_output=True)
+        os.chmod(path, 0o600)
+        der = subprocess.run(["openssl", "ec", "-in", str(path), "-pubout", "-outform", "DER"],
+                             check=True, capture_output=True).stdout
+        self.x, self.y = der[-64:-32], der[-32:]
+
+    @staticmethod
+    def client(kind, challenge, origin):
+        return json.dumps({"type": kind, "challenge": challenge, "origin": origin, "crossOrigin": False}).encode()
+
+    def create(self, options, origin):
+        client = self.client("webauthn.create", options["challenge"], origin)
+        key = b"\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20" + self.x + b"\x22\x58\x20" + self.y
+        data = (hashlib.sha256(options["rp"]["id"].encode()).digest() + b"\x45" + bytes(4) + bytes(16)
+                + len(self.id).to_bytes(2, "big") + self.id + key)
+        attestation = (b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x59" + len(data).to_bytes(2, "big") + data)
+        return {"id": b64(self.id), "rawId": b64(self.id), "type": "public-key",
+                "response": {"clientDataJson": b64(client), "attestationObject": b64(attestation)}}
+
+    def sign(self, options, origin):
+        self.count += 1
+        client = self.client("webauthn.get", options["challenge"], origin)
+        data = hashlib.sha256(options["rpId"].encode()).digest() + b"\x05" + self.count.to_bytes(4, "big")
+        signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(self.path)], check=True,
+                                   input=data + hashlib.sha256(client).digest(), capture_output=True).stdout
+        return {"id": b64(self.id), "rawId": b64(self.id), "type": "public-key",
+                "response": {"clientDataJson": b64(client), "authenticatorData": b64(data),
+                             "signature": b64(signature), "userHandle": None}}
+
+
+def confined(pid):
+    """Whether the operating system confines this process: True, False, or None when it has gone."""
+    if sys.platform == "darwin":
+        library = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        library.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        answer = library.sandbox_check(pid, None, 0)
+        return None if answer < 0 else answer == 1
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return None
+    return bool(re.search(r"^Seccomp:\s*2$", status, re.M)) and bool(re.search(r"^NoNewPrivs:\s*1$", status, re.M))

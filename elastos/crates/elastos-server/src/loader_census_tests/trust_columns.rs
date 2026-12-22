@@ -439,6 +439,28 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/build_cmd/hermetic.rs",
+            function: "inspect",
+            call: "command",
+            class: "other",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(runtime)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/build_cmd/hermetic.rs",
+            function: "run_hermetic_cargo",
+            call: "command",
+            class: "other",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(&runtime)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/carrier.rs",
             function: "start_carrier_node_with_network",
             call: "spawn()",
@@ -2536,7 +2558,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
     // CORE-1 adds checked_host_tool, the pin of a program a provider starts.
-    assert_eq!(columns.len(), 146);
+    // Hermetic builds add two unchecked PATH commands in build_cmd/hermetic.rs.
+    // inspect checks the image and run_hermetic_cargo runs Docker or Podman.
+    // Both add to other, none, never, and to_gate on each platform.
+    assert_eq!(columns.len(), 148);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&3)
@@ -2546,7 +2571,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&75));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
@@ -2558,12 +2583,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&23));
+        assert_eq!(roots.get("none"), Some(&25));
         assert_eq!(roots.get("release-signature"), Some(&68));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&38));
+        assert_eq!(roots.get("none"), Some(&40));
         assert_eq!(roots.get("release-signature"), Some(&53));
     }
     assert_eq!(
@@ -2593,11 +2618,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&23));
+    assert_eq!(times.get("never"), Some(&25));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 15);
+    assert_eq!(to_gate, 17);
     #[cfg(windows)]
-    assert_eq!(to_gate, 21);
+    assert_eq!(to_gate, 23);
 }
 
 #[test]
