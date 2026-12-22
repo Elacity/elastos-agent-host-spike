@@ -167,7 +167,11 @@ impl Pump {
             return Ok(());
         };
         if let Some(job) = self.bus.receive(message)? {
-            ensure!(self.jobs.len() < MAX_CALLS, "too many app calls");
+            // Answers the worker has not read count as open calls, so it can
+            // never pile them up here. Beside its own calls there may be one
+            // event, and one answer it has read before this side marked it sent.
+            let open = self.jobs.len() + self.out.len();
+            ensure!(open < MAX_CALLS + 2, "too many app calls");
             let job: HomeJob = job;
             self.jobs.push(AssertUnwindSafe(job).catch_unwind().boxed());
         }
@@ -212,13 +216,21 @@ impl Pump {
     }
 
     /// End every call. Returns what must precede Stop on the pipe: the rest of
-    /// a frame the worker has begun to read, then events queued before the
-    /// stop. A message cut off between frames leaves no place for events.
+    /// a frame the worker has begun to read, then events accepted before the
+    /// stop, the one waiting here first. An answer cut off between frames
+    /// leaves no place for events.
     fn close(&mut self) -> Vec<u8> {
         let mut last = Vec::new();
-        if self.written > 0 {
+        let waiting = match self.out.front() {
+            Some(Outgoing::Message(event)) => Some(event),
+            _ => None,
+        };
+        if self.written > 0 || waiting.is_some() {
             last.extend_from_slice(&self.frame[self.written..]);
             self.sent = self.framed;
+        }
+        while let Some(event) = waiting.filter(|event| self.sent < event.len()) {
+            last.extend(next_frame(event, &mut self.sent));
         }
         let whole = self.out.front().map_or(0, |m| m.bytes().len());
         if self.sent == 0 || self.sent == whole {
@@ -564,3 +576,7 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
     ensure!(status == Some(0), DriverCause::AbnormalExit);
     finish(ended.context("unexpected worker EOF")?)
 }
+
+#[cfg(test)]
+#[path = "worker_resident_tests.rs"]
+mod tests;

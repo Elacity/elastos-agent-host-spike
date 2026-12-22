@@ -1480,6 +1480,10 @@ async fn ensure_managed_runtime(
                                 && coords.policy_sha256 == policy_sha256
                                 && coords.dependency_sha256 == dependency_sha256
                             {
+                                let child = managed_runtime_child_home_dir(data_dir, runtime_kind);
+                                if let Err(error) = repair_child_app_worker(data_dir, &child) {
+                                    eprintln!("Apps may not start: {error:#}");
+                                }
                                 terminate_sibling_managed_runtime_children(
                                     runtime_kind,
                                     coords.pid,
@@ -1969,24 +1973,39 @@ pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
     Ok(sha256_bytes(&bytes))
 }
 
+/// After `elastos setup` repaired the app worker, give the running child
+/// Runtime its copy again. The child checks its own manifest at every launch, so
+/// no restart is needed, and the apps that run in it keep running.
 #[cfg(unix)]
-fn managed_runtime_dependency_sha256() -> String {
-    dependency_sha256_of(crate::binaries::find_installed_provider_binary)
+fn repair_child_app_worker(data_dir: &Path, child_home: &Path) -> anyhow::Result<()> {
+    let child = managed_runtime_child_data_dir(child_home);
+    let named_by_child = |path: &Path| {
+        crate::binaries::verify_component_binary_with_data_dir(&child, APP_WORKER, path).is_ok()
+    };
+    let (from, to) = (
+        data_dir.join("bin").join(APP_WORKER),
+        child.join("bin").join(APP_WORKER),
+    );
+    if !child.join("components.json").is_file() || named_by_child(&to) || !named_by_child(&from) {
+        return Ok(());
+    }
+    // A launch sees the old file or the whole new one.
+    let whole = to.with_extension("new");
+    std::fs::copy(from, &whole)?;
+    std::fs::rename(whole, to)?;
+    Ok(())
 }
 
-/// The app worker counts too: after `elastos setup` repairs it, the next open
-/// starts a child Runtime that gets the repaired copy.
 #[cfg(unix)]
-fn dependency_sha256_of(find: impl Fn(&str) -> Option<PathBuf>) -> String {
+fn managed_runtime_dependency_sha256() -> String {
     let mut input = String::new();
     for name in MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS
         .iter()
         .chain(MANAGED_RUNTIME_REQUIRED_COMPONENTS.iter())
-        .chain([&APP_WORKER])
     {
         input.push_str(name);
         input.push('\n');
-        match find(name) {
+        match crate::binaries::find_installed_provider_binary(name) {
             Some(path) => {
                 input.push_str(&path.display().to_string());
                 input.push('\n');
@@ -2646,26 +2665,6 @@ mod tests {
         assert!(!child_data_dir.join("model-catalog.json").exists());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_missing_or_changed_app_worker_changes_the_child_runtimes_dependencies() {
-        let tmp = tempfile::tempdir().unwrap();
-        let worker = tmp.path().join(APP_WORKER);
-        let hash = || {
-            dependency_sha256_of(|name| {
-                (name == APP_WORKER && worker.is_file()).then(|| worker.clone())
-            })
-        };
-        let missing = hash();
-        std::fs::write(&worker, b"worker").unwrap();
-        let installed = hash();
-        std::fs::write(&worker, b"updated").unwrap();
-        assert_eq!(
-            std::collections::HashSet::from([missing, installed, hash()]).len(),
-            3
-        );
-    }
-
     /// Home opens apps in the child Runtime, so that one needs the app worker.
     /// A changed parent copy is not passed on, and an earlier copy goes.
     #[cfg(unix)]
@@ -2697,6 +2696,24 @@ mod tests {
         std::fs::remove_file(&parent).unwrap();
         sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
         assert!(!child.exists());
+
+        // The child runs on. Only a copy that its own manifest names repairs it.
+        let repair = || repair_child_app_worker(tmp.path(), &home).unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"changed").unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"worker").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&child, b"spoiled").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // A good copy stays, whatever becomes of the parent's.
+        std::fs::remove_file(&parent).unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
     }
 
     #[cfg(unix)]

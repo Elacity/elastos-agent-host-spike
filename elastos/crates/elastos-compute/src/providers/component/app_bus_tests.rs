@@ -325,6 +325,23 @@ async fn home_refuses_what_a_hostile_worker_claims() {
     assert!(bus.receive(message).is_err());
 }
 
+/// A v1 answer may be large and has no read hold, so it is counted: a worker
+/// that never reads one cannot ask for a third.
+#[tokio::test]
+async fn a_v1_worker_cannot_collect_unread_answers() {
+    let state = state();
+    let (mut bus, _events, _revoked) = home(state);
+    let mut ask = |id| {
+        let ask = Ask::<Block>::Line {};
+        bus.receive(pack(&FromWorker::Ask { id, ask }, b"{}").unwrap())
+    };
+    let first = ask(1).unwrap().unwrap().await;
+    let second = ask(2).unwrap().unwrap().await;
+    assert!(ask(3).is_err());
+    drop((first, second));
+    assert!(ask(4).is_ok());
+}
+
 /// Home answers after its own deadline even when the guest has gone on. That
 /// late answer ends nothing, and an answer nobody asked for ends the worker.
 #[tokio::test]

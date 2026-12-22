@@ -410,6 +410,7 @@ pub(super) fn open_result(
 pub struct HomeReply {
     pub message: Vec<u8>,
     _hold: Option<ReadHold>,
+    _line: Option<Arc<()>>,
 }
 
 pub type HomeJob = Pin<Box<dyn Future<Output = HomeReply> + Send>>;
@@ -420,6 +421,8 @@ pub struct WorkerBus {
     events: mpsc::UnboundedReceiver<Event>,
     revoked_all: watch::Receiver<u64>,
     last: u64,
+    /// Held by each Bus v1 line until its answer is written.
+    line: Arc<()>,
 }
 
 type Finished = (Answer, Vec<u8>, Option<ReadHold>);
@@ -435,6 +438,7 @@ impl WorkerBus {
             events,
             revoked_all,
             last: 0,
+            line: Arc::default(),
         }
     }
 
@@ -470,6 +474,12 @@ impl WorkerBus {
             return Err(WireError::Field("call"));
         }
         self.last = id;
+        // A v1 answer has no read hold, and a v1 guest waits for each one. The
+        // second may arrive before the first is marked written; a third never.
+        let line = matches!(ask, Ask::Line {}).then(|| self.line.clone());
+        if line.is_some() && Arc::strong_count(&self.line) > 3 {
+            return Err(WireError::Field("call"));
+        }
         let state = self.state.clone();
         // The bytes are here already. They count before any work starts.
         let input = {
@@ -492,6 +502,7 @@ impl WorkerBus {
             HomeReply {
                 message,
                 _hold: hold,
+                _line: line,
             }
         })))
     }

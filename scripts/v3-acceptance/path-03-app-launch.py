@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import urllib.request
 
 from v3home import Case, NotConnected, confined
 
@@ -41,6 +42,23 @@ def one_new(home, known):
     fresh = set(workers(home)) - set(known)
     assert len(fresh) == 1, f"one more app has {len(fresh)} more worker processes"
     return fresh.pop()
+
+
+def recorded(home, app):
+    """(status, cause) of one app, from the Runtime below the gateway that runs it."""
+    coords = json.loads((home.data / "home-runtime-coords.json").read_text())
+
+    def ask(path, body=None, token=None):
+        headers = {"Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})}
+        request = urllib.request.Request(coords["api_url"].rstrip("/") + path, headers=headers,
+                                         data=None if body is None else json.dumps(body).encode())
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=30) as reply:
+            return json.load(reply)
+
+    token = ask("/api/auth/attach", {"secret": coords["attach_secret"], "scope": "shell"})["token"]
+    row, = [row for row in ask("/api/capsules", token=token)["capsules"] if row["id"] == app]
+    return row["status"], row.get("cause")
 
 
 # `start()` runs `elastos gateway`, as people do.
@@ -88,8 +106,8 @@ with Case("CORE-3") as case:
             return reply.json["nodes"] == []
 
         assert home.until(ended, 60), "the app whose worker was killed still shows its screen"
-        refused = home.post("/api/apps/home/frame/press", {"app": first, "action": "increment", "revision": 2})
-        assert (refused.status, refused.text) == (409, "the app is not running"), f"a press on it answered {refused}"
+        assert recorded(home, first) == ("failed", "abnormal worker exit"), "Home does not record how the app ended"
+        assert recorded(home, second)[0] == "running", "the other app ended too"
         # The other app is alive: its guest answers one more press.
         press(second, screen, "Presses: 2")
         assert set(workers(home)) == {kept}, "the other app's worker process changed"

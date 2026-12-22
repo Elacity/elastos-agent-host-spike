@@ -12,7 +12,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import pty
 from pathlib import Path
 import shutil
 import signal
@@ -20,7 +19,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import urllib.error
@@ -52,7 +50,7 @@ def until(what, check, seconds=60):
 
 
 def processes():
-    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, check=True)
+    rows = subprocess.run(["ps", "-axwwo", "pid=,ppid=,command="], capture_output=True, text=True, check=True)
     return [(int(pid), int(parent), command) for pid, parent, command in
             (line.split(None, 2) for line in rows.stdout.splitlines() if len(line.split(None, 2)) == 3)]
 
@@ -145,37 +143,6 @@ class InstalledHome(unittest.TestCase):
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         self.addCleanup(self.end_host)
         self.attach("runtime-coords.json")
-
-    def open_home(self):
-        """`elastos home` in a terminal. It starts a child Runtime for its apps."""
-        ours, theirs = pty.openpty()
-        self.addCleanup(os.close, ours)
-        self.host = subprocess.Popen(
-            [str(self.runtime), "home"], env={**self.environment(), "TERM": "xterm"}, cwd=self.home,
-            stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True)
-        os.close(theirs)
-        self.addCleanup(self.end_host)
-        screen = open(self.home / "serve.log", "wb", buffering=0)
-        self.addCleanup(screen.close)
-
-        def drain():
-            try:
-                while True:
-                    screen.write(os.read(ours, 65536))
-            except (OSError, ValueError):
-                pass
-
-        threading.Thread(target=drain, daemon=True).start()
-        self.attach("home-runtime-coords.json")
-        self.addCleanup(self.end_child, self.child)
-        self.assertNotEqual(self.child, self.host.pid)
-
-    @staticmethod
-    def end_child(pid):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
 
     def attach(self, name):
         coords = self.data / name
@@ -357,19 +324,6 @@ class InstalledHome(unittest.TestCase):
         os.kill(self.host.pid, signal.SIGKILL)
         self.host.wait()
         until("the last worker to end", lambda: all(row[0] != last for row in processes()), 10)
-
-    def test_an_app_opened_from_home_runs_in_its_own_process(self):
-        # Under `elastos gateway` the child has a data folder of its own. That
-        # needs a signed-in person: documents-typed-frame-installed-smoke.mjs.
-        self.open_home()
-        status, opened = self.launch()
-        self.assertEqual(status, 200, f"{opened} {self.log()}")
-        self.running(opened["id"])
-        self.assertEqual(len(self.workers()), 1, self.family())
-        pid, = self.workers()
-        self.assert_key_free(pid, self.workers()[pid])
-        self.assert_no_guest_here()
-        self.one_loss_ends_one_app(opened["id"], pid)
 
     def refused(self, why=""):
         status, reply = self.launch()

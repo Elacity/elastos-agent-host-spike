@@ -75,6 +75,10 @@ const WORKER: &str = "elastos-component-worker";
 fn worker_binary() -> &'static [u8] {
     static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     BYTES.get_or_init(|| {
+        // The server's own tests build another worker to the same path.
+        let lock = std::env::current_exe().unwrap();
+        let lock = fs::File::create(lock.with_file_name("worker-build.lock")).unwrap();
+        lock.lock().unwrap();
         let built = Command::new(env!("CARGO"))
             .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .args(["build", "--locked", "--offline", "-p", WORKER])
