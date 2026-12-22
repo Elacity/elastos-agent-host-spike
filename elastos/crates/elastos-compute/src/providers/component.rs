@@ -6223,24 +6223,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        v2_pending_read(&provider, &handle).await;
         assert_eq!(
             provider.status(&handle).await.unwrap(),
             CapsuleStatus::Running
         );
         assert!(!provider.endings.read().await.contains_key(&handle.id));
         provider.stop(&handle).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
-                    assert_eq!(ending, "stopped");
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("closing the events stream must record stopped");
+        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7060,41 +7050,9 @@ mod tests {
         assert_eq!(response.status, "ok");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_an_idle_resident_stays_up_for_many_epochs() {
-        let provider = ComponentProvider::new();
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
-        ))
-        .unwrap();
-        let handle = load_v2_fixture(&provider, bytes).await;
-        provider
-            .instances
-            .write()
-            .await
-            .get_mut(&handle.id)
-            .unwrap()
-            .test_max_ticks = 2;
-        provider.start(&handle).await.unwrap();
-        for _ in 0..24 {
-            let sender = provider
-                .instances
-                .read()
-                .await
-                .get(&handle.id)
-                .and_then(|instance| instance.events.clone());
-            if let Some(sender) = sender {
-                let _ = sender.send(v2::elastos::bus::types::Event::Message(Vec::new()));
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            assert!(
-                !provider.endings.read().await.contains_key(&handle.id),
-                "an idle resident ended during the many epochs: {:?}",
-                provider.endings.read().await.get(&handle.id)
-            );
-        }
-        provider.stop(&handle).await.unwrap();
-        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
+    #[test]
+    fn v2_an_idle_resident_stays_up_for_many_epochs() {
+        check_resident_wakes(24, 15, 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7117,36 +7075,9 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
-    #[tokio::test]
-    async fn v2_event_wakes_do_not_spend_the_execution_budget() {
-        let provider = ComponentProvider::new();
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
-        ))
-        .unwrap();
-        let handle = load_v2_fixture(&provider, bytes).await;
-        provider
-            .instances
-            .write()
-            .await
-            .get_mut(&handle.id)
-            .unwrap()
-            .test_max_ticks = 8;
-        provider.start(&handle).await.unwrap();
-        for _ in 0..10 {
-            let sender = provider
-                .instances
-                .read()
-                .await
-                .get(&handle.id)
-                .and_then(|instance| instance.events.clone());
-            if let Some(sender) = sender {
-                let _ = sender.send(v2::elastos::bus::types::Event::Message(Vec::new()));
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        provider.stop(&handle).await.unwrap();
-        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
+    #[test]
+    fn v2_event_wakes_do_not_spend_the_execution_budget() {
+        check_resident_wakes(10, 15, 8);
     }
 
     /// Drive real epoch callbacks between fuel yields on an isolated engine.
@@ -10190,24 +10121,50 @@ mod tests {
         assert!(!read_room(&state.reads, host - result_len + 1));
     }
 
-    #[tokio::test]
-    async fn a_stop_wakes_every_parked_provider_wait() {
-        let wake = Arc::new(tokio::sync::Notify::new());
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (stop2, cancel2, wake2) = (stop.clone(), cancel.clone(), wake.clone());
-        let first = tokio::spawn(async move { wait_for_flag(&stop2, &cancel2, &wake2).await });
-        let stop_b = stop.clone();
-        let wake_b = wake.clone();
-        let second = tokio::spawn(async move { wait_for_flag(&stop_b, &cancel, &wake_b).await });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+    #[derive(Default)]
+    struct TaskWake(AtomicBool);
+
+    impl std::task::Wake for TaskWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    impl TaskWake {
+        fn poll_once<F: std::future::Future>(
+            self: &Arc<Self>,
+            task: Pin<&mut F>,
+        ) -> Poll<F::Output> {
+            let waker = std::task::Waker::from(Arc::clone(self));
+            let result = std::future::Future::poll(task, &mut Context::from_waker(&waker));
+            // Only count notifications from the next input, after this poll.
+            self.0.store(false, Ordering::Release);
+            result
+        }
+
+        fn was_woken(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn a_stop_wakes_every_parked_provider_wait() {
+        let wake = tokio::sync::Notify::new();
+        let stop = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let mut first = std::pin::pin!(wait_for_flag(&stop, &cancel, &wake));
+        let mut second = std::pin::pin!(wait_for_flag(&stop, &cancel, &wake));
+        let first_wake = Arc::new(TaskWake::default());
+        let second_wake = Arc::new(TaskWake::default());
+        assert!(first_wake.poll_once(first.as_mut()).is_pending());
+        assert!(second_wake.poll_once(second.as_mut()).is_pending());
         raise_flag(&stop, &wake);
-        tokio::time::timeout(Duration::from_millis(500), async {
-            first.await.expect("join");
-            second.await.expect("join");
-        })
-        .await
-        .expect("stop wakes both parked waits");
+        assert!(
+            first_wake.was_woken() && second_wake.was_woken(),
+            "stop wakes both parked waits"
+        );
+        assert!(first_wake.poll_once(first.as_mut()).is_ready());
+        assert!(second_wake.poll_once(second.as_mut()).is_ready());
     }
 
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
@@ -13797,86 +13754,117 @@ mod tests {
         provider.stop(&handle).await.expect("stop");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_resident_woken_every_5ms_lives() {
-        let provider = ComponentProvider::new();
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
-        ))
-        .unwrap();
-        let handle = load_v2_fixture(&provider, bytes).await;
-        provider
-            .instances
-            .write()
-            .await
-            .get_mut(&handle.id)
-            .unwrap()
-            .test_max_ticks = 30;
-        provider.start(&handle).await.expect("the resident starts");
-        for _ in 0..400 {
-            let sender = provider
-                .instances
-                .read()
-                .await
-                .get(&handle.id)
-                .and_then(|instance| instance.events.clone());
-            let Some(sender) = sender else {
-                panic!(
-                    "a 5 ms wake ended the resident: {:?}",
-                    provider.endings.read().await.get(&handle.id)
-                );
-            };
-            let _ = sender.send(v2::elastos::bus::types::Event::Message(Vec::new()));
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            provider.endings.read().await.get(&handle.id).is_none(),
-            "5 ms wakes ended the resident: {:?}",
-            provider.endings.read().await.get(&handle.id)
-        );
-        provider.stop(&handle).await.expect("stop");
-        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
+    #[test]
+    fn a_resident_woken_every_5ms_lives() {
+        check_resident_wakes(400, 5, 30);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_resident_lives_through_2000_short_wakes() {
-        let provider = ComponentProvider::new();
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
-        ))
-        .unwrap();
-        let handle = load_v2_fixture(&provider, bytes).await;
-        provider
-            .instances
-            .write()
-            .await
-            .get_mut(&handle.id)
-            .unwrap()
-            .test_max_ticks = 30;
-        provider.start(&handle).await.expect("the resident starts");
-        for _ in 0..2_000 {
-            let sender = provider
-                .instances
-                .read()
-                .await
-                .get(&handle.id)
-                .and_then(|instance| instance.events.clone());
-            let Some(sender) = sender else {
-                panic!(
-                    "the resident ended during the short wakes: {:?}",
-                    provider.endings.read().await.get(&handle.id)
+    #[test]
+    fn a_resident_lives_through_2000_short_wakes() {
+        check_resident_wakes(2_000, 12, 30);
+    }
+
+    fn assert_resident_stopped(ending: Poll<impl AsRef<str>>) {
+        let Poll::Ready(ending) = ending else {
+            panic!("resident still running after the events stream closed");
+        };
+        assert_eq!(ending.as_ref(), "stopped");
+    }
+
+    // V2_STOP_GRACE protects the worker join from an uncooperative guest.
+    // Here the only thing the guest awaits is its next event. Drive the real
+    // task on this thread, with one poll per input and no background ticker.
+    fn check_resident_wakes(wakes: usize, interval_ms: u64, max_ticks: u64) {
+        let engine = quiet_v2_engine();
+        let component = Component::new(&engine, v2_variant(&[])).expect("resident");
+        let state = ComponentState::new(None, "resident".into(), None);
+        let stop = state.stop_requested.clone();
+        let wake = state.wake.clone();
+        let pending = Arc::new(AtomicBool::new(false));
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let control = V2RunControl {
+            exit_order: None,
+            runtime_limit: Arc::new(AtomicBool::new(false)),
+            stop_requested: stop.clone(),
+            cancel_requested: state.cancel_requested.clone(),
+            stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
+            max_ticks,
+            fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
+            fuel_slice: V2_FUEL_SLICE,
+            pending_read: pending.clone(),
+            wall_clock: false,
+            delivered_ticks: Some(deliveries.clone()),
+            #[cfg(feature = "test-fixtures")]
+            observed_inputs: None,
+        };
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
+        let mut task = std::pin::pin!(ComponentProvider::run_v2(
+            engine.clone(),
+            component,
+            state,
+            receiver,
+            control,
+            ready_tx,
+        ));
+        let signal = Arc::new(TaskWake::default());
+        let mut expect_read = |count: usize| {
+            if count > 0 {
+                assert!(
+                    signal.was_woken(),
+                    "event {count} did not wake the resident"
                 );
-            };
-            let _ = sender.send(v2::elastos::bus::types::Event::Message(Vec::new()));
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            let result = signal.poll_once(task.as_mut());
+            assert!(
+                result.is_pending(),
+                "ended after {count} events: {result:?}"
+            );
+            // One event in flight. Every delivery must leave the guest's
+            // charged tick count at zero, even when several epochs passed.
+            let mut ticks = deliveries.lock().expect("deliveries");
+            assert_eq!(ticks.pop(), (count > 0).then_some(0), "event {count}");
+            assert!(ticks.is_empty(), "more than one event per wake");
+            assert!(
+                pending.swap(false, Ordering::AcqRel),
+                "missing events read after {count} deliveries"
+            );
+        };
+        expect_read(0);
+        ready_rx.try_recv().expect("ready signal").expect("start");
+
+        // Advance only while the guest is waiting. Carry the fraction of a
+        // tick between wakes. At 5, 12 or 15 ms this takes at most two ticks.
+        let mut elapsed = Duration::ZERO;
+        for count in 1..=wakes {
+            elapsed += Duration::from_millis(interval_ms);
+            while elapsed >= DEADLINE_TICK {
+                engine.increment_epoch();
+                elapsed -= DEADLINE_TICK;
+            }
+            sender
+                .send(v2::elastos::bus::types::Event::Message(Vec::new()))
+                .expect("resident accepts the wake");
+            expect_read(count);
         }
+
+        // Stop sends Closed before it drops the last sender. The guest reads
+        // again after Closed and must return when the stream reaches EOF.
+        raise_flag(&stop, &wake);
+        sender
+            .send(v2::elastos::bus::types::Event::Closed)
+            .expect("resident accepts Closed");
+        expect_read(wakes + 1);
+        drop(sender);
+        let woken_by_close = signal.was_woken();
+        let ending = signal
+            .poll_once(task.as_mut())
+            .map(|result| result.expect("stop"));
+        assert_resident_stopped(ending);
         assert!(
-            provider.endings.read().await.get(&handle.id).is_none(),
-            "2000 short wakes ended the resident: {:?}",
-            provider.endings.read().await.get(&handle.id)
+            woken_by_close,
+            "closing the stream did not wake the resident"
         );
-        provider.stop(&handle).await.expect("stop");
-        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
     }
 
     #[test]
