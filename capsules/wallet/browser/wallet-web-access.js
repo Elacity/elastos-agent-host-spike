@@ -57,6 +57,7 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
   const text = section.querySelector("p");
   const button = section.querySelector("button");
   let request = null;
+  let saves = 0;
 
   function render() {
     section.hidden = !request;
@@ -70,8 +71,12 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
       request = null;
       return render();
     }
+    const before = saves;
     try {
-      request = webAccessRequest(await fetchJson(PATH, { headers: shellHeaders() }), refused, prices.stale && !prices.unavailable);
+      const answer = await fetchJson(PATH, { headers: shellHeaders() });
+      // An answer from before the last saved yes still names what was allowed.
+      if (before !== saves) return;
+      request = webAccessRequest(answer, refused, prices.stale && !prices.unavailable);
     } catch (_) {
       // Keep the last answer: a failed read is not a permission.
     }
@@ -92,6 +97,7 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
       requireSaved(response);
       // Home saved it: the old refusal is over, even if the next reads fail.
       request = null;
+      saves += 1;
       render();
       await refresh();
     } catch (error) {
