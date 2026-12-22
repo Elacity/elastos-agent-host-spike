@@ -214,13 +214,12 @@ pub(super) async fn home_launch(
         );
     }
     if let Some(service) = state.collaboration_discovery_service.as_ref() {
-        if let Some(authority) =
-            super::gateway_home_system::load_configured_contact_authority_for_context(
-                &state.data_dir,
-                &context,
-                Some(service),
-            )
-            .map_err(gateway_internal_error)?
+        if let Some(authority) = super::gateway_home_system::contact_authority_to_open_home(
+            &state.data_dir,
+            &context,
+            Some(service),
+        )
+        .map_err(gateway_internal_error)?
         {
             super::gateway_home_system::register_configured_contact_sync_for_context(
                 service,

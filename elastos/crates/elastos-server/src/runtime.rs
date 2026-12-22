@@ -710,9 +710,8 @@ pub struct Runtime {
     host_state: Arc<elastos_compute::providers::HostState>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
     bridge_manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
-    /// The public identity of whoever each running app runs for, by its id: a
-    /// person's from their session, an agent's from its admission.
-    bridge_principal_dids: Arc<StdRwLock<HashMap<String, String>>>,
+    /// Whose identity and whose signature each running app has, by its id.
+    bridge_principal_dids: Arc<StdRwLock<HashMap<String, RunningIdentity>>>,
     /// Model-token ceiling for an admitted agent, by capsule id. A missing
     /// entry is not an admitted agent. Present, including 0, is the ceiling
     /// admission recorded and passed into the start. The manifest is not
@@ -1994,7 +1993,7 @@ struct ActivationContextHeld {
     component: Arc<ComponentProvider>,
     registry: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
     manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
-    principal_dids: Arc<StdRwLock<HashMap<String, String>>>,
+    principal_dids: Arc<StdRwLock<HashMap<String, RunningIdentity>>>,
     model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
     activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
     /// The launch contents, by capsule id: a content launch's program reads
@@ -2551,7 +2550,7 @@ struct ComponentBridgeTables {
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
     data_dir: PathBuf,
     manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
-    principal_dids: Arc<StdRwLock<HashMap<String, String>>>,
+    principal_dids: Arc<StdRwLock<HashMap<String, RunningIdentity>>>,
     model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
     model_budget: Arc<ModelBudget>,
     model_offer_bounds: Arc<StdRwLock<HashMap<String, crate::resource_bridge::ModelOfferBound>>>,
@@ -2565,15 +2564,37 @@ fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
     RwLock::new(Arc::new(crate::access_gate::DenyAllAccessGate))
 }
 
+/// Who asks for a permission, for the card in Inbox. Unknown parts are empty.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AskingApp {
+    #[serde(default)]
+    pub(crate) app: String,
+    #[serde(default)]
+    pub(crate) publisher_did: String,
+}
+
+/// What Home knows of a running app's people.
+#[derive(Clone, Default)]
+struct RunningIdentity {
+    /// The public identity of whoever it runs for: a person's from their
+    /// session, an agent's from its admission.
+    principal_did: Option<String>,
+    /// Who signed it, when it was started by its CID.
+    publisher_did: Option<String>,
+}
+
 struct LaunchIdentity {
     principal_id: Option<String>,
-    principal_did: Option<String>,
+    running: RunningIdentity,
 }
 
 impl From<BridgePrincipal> for LaunchIdentity {
     fn from(principal: BridgePrincipal) -> Self {
         Self {
-            principal_did: principal.public_did(),
+            running: RunningIdentity {
+                principal_did: principal.public_did(),
+                publisher_did: None,
+            },
             principal_id: Some(principal.into_bridge_principal_string()),
         }
     }
@@ -2585,7 +2606,7 @@ impl From<Option<String>> for LaunchIdentity {
     fn from(principal_id: Option<String>) -> Self {
         Self {
             principal_id,
-            principal_did: None,
+            running: RunningIdentity::default(),
         }
     }
 }
@@ -2761,7 +2782,24 @@ impl Runtime {
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .get(session_id)
-            .cloned()
+            .and_then(|who| who.principal_did.clone())
+    }
+
+    /// The name and the publisher of a running app, for the card that asks
+    /// something in its name.
+    pub(crate) async fn asking_app(&self, session_id: &str) -> AskingApp {
+        let publisher_did = self
+            .bridge_principal_dids
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(session_id)
+            .and_then(|who| who.publisher_did.clone())
+            .unwrap_or_default();
+        let row = self.get_capsule(session_id).await;
+        AskingApp {
+            app: row.map(|row| row.name).unwrap_or_default(),
+            publisher_did,
+        }
     }
 
     /// The ceiling and the launch content for one bridge call, looked up by
@@ -2783,7 +2821,7 @@ impl Runtime {
             .read()
             .unwrap_or_else(|it| it.into_inner())
             .get(capsule_id)
-            .cloned();
+            .and_then(|who| who.principal_did.clone());
         // The content this caller was launched with, if it is the program of
         // a content launch: looked up by its own id, as its ceiling is, and
         // nobody else's. A poisoned lock still holds the table. The read
@@ -5867,6 +5905,8 @@ impl Runtime {
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;
+        let mut principal = LaunchIdentity::from(principal);
+        principal.running.publisher_did = Some(accepted.signer_did.clone());
         let started = self.start_loaded(
             component,
             &mut handle,
@@ -6310,7 +6350,7 @@ impl Runtime {
     ) -> Result<()> {
         let LaunchIdentity {
             principal_id,
-            principal_did,
+            running,
         } = identity.into();
         let (model_admission, mut live_run) = match model_admission {
             Some((ceiling, live_run)) => (Some(ceiling), live_run),
@@ -6353,7 +6393,7 @@ impl Runtime {
         });
         drop(live_run);
         drop(carried);
-        self.hold_launch_context(handle, principal_id.clone(), principal_did, model_admission)
+        self.hold_launch_context(handle, principal_id.clone(), running, model_admission)
             .await;
 
         // Set args on handle before starting
@@ -6415,7 +6455,7 @@ impl Runtime {
         &self,
         handle: &CapsuleHandle,
         principal_id: Option<String>,
-        principal_did: Option<String>,
+        running: RunningIdentity,
         model_admission: Option<AgentModelCeiling>,
     ) {
         let mut ceiling = handle.manifest.resource_authority_bounds();
@@ -6432,12 +6472,10 @@ impl Runtime {
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
             bounds.insert(handle.id.0.clone(), ceiling);
         }
-        if let Some(did) = principal_did {
-            self.bridge_principal_dids
-                .write()
-                .unwrap_or_else(|err| err.into_inner())
-                .insert(handle.id.0.clone(), did);
-        }
+        self.bridge_principal_dids
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(handle.id.0.clone(), running);
         if let Some(admission) = model_admission {
             self.bridge_model_token_ceilings
                 .write()
@@ -13322,7 +13360,12 @@ pub(crate) mod tests {
             .unwrap();
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None, None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
@@ -13590,7 +13633,12 @@ pub(crate) mod tests {
         let handle = component.load_admitted(bytes, manifest).await.unwrap();
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None, None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
@@ -13749,7 +13797,12 @@ pub(crate) mod tests {
             .await;
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None, None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
@@ -13813,7 +13866,12 @@ pub(crate) mod tests {
         let hold = component.testing_hold_publish(&handle.id).await;
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None, None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {

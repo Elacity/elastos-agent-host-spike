@@ -759,11 +759,13 @@ impl CollaborationDiscoveryService {
             };
         let mut registered = 0usize;
         for principal in crate::auth::active_passkey_principals(data_dir)? {
-            let Some(profile) = crate::collaboration_profile_authority::load_profile_authority(
+            let found = crate::collaboration_profile_authority::load_profile_authority(
                 data_dir,
                 &principal.principal_id,
                 &principal.localhost_root,
-            )?
+            );
+            let Some(profile) =
+                crate::principal_did::or_skip_person(&principal.principal_id, found)?
             else {
                 continue;
             };

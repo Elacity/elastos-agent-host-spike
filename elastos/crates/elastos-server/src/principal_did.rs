@@ -66,6 +66,24 @@ pub(crate) fn bind_active(dir: &Path, session_id: &str) -> anyhow::Result<AuthSe
     bind(dir, grant)
 }
 
+/// One person's Profile, in work that Home does for everybody on it. A damaged
+/// one skips that person only. While Home is locked nobody's can be read, and
+/// that stays an error.
+pub(crate) fn or_skip_person<T>(
+    person: &str,
+    found: anyhow::Result<Option<T>>,
+) -> anyhow::Result<Option<T>> {
+    match found {
+        #[cfg(unix)]
+        Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => Err(error),
+        Err(error) => {
+            tracing::warn!(principal_id = %person, "skipped, their Profile cannot be read: {error:#}");
+            Ok(None)
+        }
+        found => found,
+    }
+}
+
 /// Whether `resource` is the right to know who the person is, in the
 /// `localhost://` or the older `elastos://` spelling.
 pub(crate) fn is_the_question(resource: &str) -> bool {
@@ -73,9 +91,76 @@ pub(crate) fn is_the_question(resource: &str) -> bool {
     canonicalize_resource_uri(resource) == PERSON_IDENTITY_URI
 }
 
-/// Why that question cannot be asked: it is put to the person themself, so
-/// there has to be one with an identity.
-pub(crate) fn nobody_to_ask(resource: &str, did: Option<&str>) -> Option<&'static str> {
-    (did.is_none() && is_the_question(resource))
+/// The rights that are only about the person an app runs for. That person
+/// answers for them, and nobody else. A new right belongs to the
+/// administrators until somebody puts it here on purpose.
+/// BUS-2 adds its two, to send and to receive a person's messages.
+const ONLY_ABOUT_THE_PERSON: [&str; 1] = [elastos_common::localhost::PERSON_IDENTITY_URI];
+
+/// The right on that list that a grant for `asked` would answer. Every way to
+/// write it counts, with a star, a dot or a spare slash too, because a grant
+/// written like that answers it as well.
+pub(crate) fn only_about_the_person(asked: &str) -> Option<&'static str> {
+    use elastos_common::localhost::canonicalize_resource_uri as spelled;
+    use elastos_runtime::capability::ResourceId;
+    let asked = ResourceId::new(spelled(asked));
+    ONLY_ABOUT_THE_PERSON
+        .into_iter()
+        .find(|name| ResourceId::new(spelled(name)).matches(&asked))
+}
+
+/// Why an app cannot ask for this. A right on that list has one name, so that
+/// the person always reads it as what it is. The question is put to them, so
+/// there has to be somebody with an identity.
+pub(crate) fn why_it_cannot_ask(resource: &str, did: Option<&str>) -> Option<&'static str> {
+    use elastos_common::localhost::canonicalize_resource_uri as spelled;
+    let name = only_about_the_person(resource)?;
+    if spelled(resource) != spelled(name) {
+        return Some("a right that is only about the person is asked by its exact name");
+    }
+    did.is_none()
         .then_some("this app runs for nobody with a public identity")
+}
+
+/// The other ways to write "who are you?" that a grant would still answer.
+#[cfg(test)]
+pub(crate) const ODD_SPELLINGS: [&str; 7] = [
+    "localhost://people/self/identity/",
+    "localhost://people//self/identity",
+    "localhost://people/./self/identity",
+    "elastos://people/self/identity/",
+    "localhost://people/self/*",
+    "elastos://people/self/*",
+    "localhost://people/*",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::why_it_cannot_ask;
+
+    #[test]
+    fn the_question_has_one_name() {
+        let person = Some("did:key:person");
+        for exact in [
+            "localhost://people/self/identity",
+            "elastos://people/self/identity",
+        ] {
+            assert_eq!(why_it_cannot_ask(exact, person), None);
+            assert!(why_it_cannot_ask(exact, None).unwrap().contains("nobody"));
+        }
+        for other in super::ODD_SPELLINGS {
+            for did in [person, None] {
+                let refused = why_it_cannot_ask(other, did).unwrap();
+                assert!(refused.contains("exact name"), "{other}: {refused}");
+            }
+        }
+        for unrelated in [
+            "localhost://people/self/identity/more",
+            "elastos://people",
+            "elastos://content/*",
+            "localhost://Users/self/Documents/*",
+        ] {
+            assert_eq!(why_it_cannot_ask(unrelated, None), None, "{unrelated}");
+        }
+    }
 }
