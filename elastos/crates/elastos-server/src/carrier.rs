@@ -18427,6 +18427,7 @@ pub(crate) mod tests {
     pub(crate) struct ReceiverIpfs {
         pub(crate) added: StdMutex<std::collections::BTreeMap<String, Vec<u8>>>,
         pub(crate) pinned: StdMutex<std::collections::BTreeSet<String>>,
+        wrapped: StdMutex<Option<String>>,
         pub(crate) imports: StdMutex<Vec<std::path::PathBuf>>,
     }
 
@@ -18458,6 +18459,23 @@ pub(crate) mod tests {
         ) -> Result<serde_json::Value, ProviderError> {
             let cid = request["cid"].as_str().unwrap_or_default().to_string();
             Ok(match request["op"].as_str() {
+                Some("add_bytes") if request["wrap"] == true => {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(request["data"].as_str().unwrap())
+                        .unwrap();
+                    let file = raw_bytes_cid(&bytes);
+                    *self.wrapped.lock().unwrap() = Some(file.clone());
+                    serde_json::json!({"status":"ok","data":{"cid":file,"stored_root":"fixture-root"}})
+                }
+                Some("runtime_remove_stored_copy") => {
+                    assert_eq!(request["shared"], false);
+                    assert_eq!(self.wrapped.lock().unwrap().take(), Some(cid.clone()));
+                    let deleted = !self.pinned.lock().unwrap().contains(&cid);
+                    if deleted {
+                        self.added.lock().unwrap().remove(&cid);
+                    }
+                    serde_json::json!({"status":"ok","data":deleted})
+                }
                 Some("add_path") => {
                     assert_eq!(request["pin"], false, "an import adds unpinned first");
                     assert!(request.get("data").is_none());
@@ -18473,7 +18491,8 @@ pub(crate) mod tests {
                     serde_json::json!({ "status": "ok", "data": {} })
                 }
                 Some("pin_status") => serde_json::json!({ "status": "ok", "data": {
-                    "pinned": self.pinned.lock().unwrap().contains(&cid)
+                    "pinned": self.pinned.lock().unwrap().contains(&cid) ||
+                        (request["include_indirect"] == true && self.wrapped.lock().unwrap().as_ref() == Some(&cid))
                 }}),
                 _ => serde_json::json!({ "status": "error", "code": "unsupported",
                     "message": "receiver fixture" }),

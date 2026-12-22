@@ -797,6 +797,83 @@ struct LoadedRuntimeCustodyPublishInput {
     pool_did: Option<String>,
 }
 
+/// Both the HTTP gateway and the resource bridge use this registration.
+/// Keep file access in the confined helper and coordinate its record writes
+/// with the Runtime's Publish, Repair, Chat attach and Unpublish.
+pub fn installed_object_provider(
+    bridge: Arc<elastos_runtime::provider::ProviderBridge>,
+) -> Arc<dyn Provider> {
+    Arc::new(InstalledObject(Arc::new(
+        elastos_runtime::provider::CapsuleProvider::with_scheme(bridge, "object"),
+    )))
+}
+
+struct InstalledObject(Arc<elastos_runtime::provider::CapsuleProvider>);
+
+#[async_trait::async_trait]
+impl Provider for InstalledObject {
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.0.handle(request).await
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        self.0.schemes()
+    }
+
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.0.scheme_refusal()
+    }
+
+    async fn shutdown(&self) -> Result<(), ProviderError> {
+        self.0.shutdown().await
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        self.send_raw_fenced(
+            request,
+            elastos_runtime::provider::dispatch::DispatchFence::current(),
+        )
+        .await
+    }
+
+    async fn send_raw_fenced(
+        &self,
+        request: &Value,
+        fence: Option<elastos_runtime::provider::dispatch::DispatchFence>,
+    ) -> Result<Value, ProviderError> {
+        if !matches!(
+            request["op"].as_str(),
+            Some(
+                "share"
+                    | "rename"
+                    | "move"
+                    | "trash"
+                    | "restore"
+                    | "delete_permanently"
+                    | "empty_trash"
+            )
+        ) {
+            return self.0.send_raw_fenced(request, fence).await;
+        }
+        // PUBLICATIONS precedes bridge I/O and the dispatch fence. No nested
+        // deadline. Only one admitted write can own the guard. If the caller
+        // leaves, keep it until the helper has finished and the reply drains.
+        let writer = PUBLICATIONS.lock().await;
+        let provider = self.0.clone();
+        let request = request.clone();
+        tokio::spawn(async move {
+            let _writer = writer;
+            provider.send_raw_fenced(&request, fence).await
+        })
+        .await
+        .map_err(|err| ProviderError::Provider(format!("object provider task failed: {err}")))?
+    }
+}
+
 pub struct ObjectProvider {
     data_dir: PathBuf,
     registry: Weak<ProviderRegistry>,
@@ -1265,14 +1342,17 @@ async fn handle_library_request_serialized(
             | ObjectProviderRequest::DeletePermanently { .. }
             | ObjectProviderRequest::EmptyTrash { .. }
     );
-    let _serialized = match touches_records {
+    let writer = match touches_records {
         true => Some(PUBLICATIONS.lock().await),
         false => None,
     };
-    tokio::task::spawn_blocking(move || handle_library_request(&data_dir, request))
-        .await
-        .map_err(|err| anyhow!("object provider task failed: {err}"))
-        .and_then(|result| result)
+    tokio::task::spawn_blocking(move || {
+        let _writer = writer;
+        handle_library_request(&data_dir, request)
+    })
+    .await
+    .map_err(|err| anyhow!("object provider task failed: {err}"))
+    .and_then(|result| result)
 }
 
 async fn handle_library_webspace_request(
@@ -13530,6 +13610,11 @@ pub(crate) mod publish_tests {
     #[cfg(unix)]
     use std::sync::Mutex;
 
+    #[cfg(unix)]
+    pub(crate) async fn hold_writer() -> tokio::sync::MutexGuard<'static, ()> {
+        PUBLICATIONS.lock().await
+    }
+
     /// This Home's Content: records each request; a publish answers the same
     /// CID for the same bytes.
     #[cfg(unix)]
@@ -14327,7 +14412,7 @@ pub(crate) mod publish_tests {
         home.publish("Documents/a.txt").await;
         let share = home.call("share", json!({"uri":home.uri("Documents/a.txt")}));
         tokio::pin!(share);
-        let writer = PUBLICATIONS.lock().await;
+        let writer = hold_writer().await;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut share)
                 .await

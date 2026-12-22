@@ -6545,8 +6545,26 @@ mod tests {
                 assert_eq!(payload_blocks(), if deleted { 0 } else { 2 });
             }
             assert_eq!(local(), initial);
-            // Interrupt after pin/rm and retry with the same verified graph.
+            // Another person receives the published file in Chat. Its own pin
+            // keeps the exact bytes even after the last directory goes away.
             let root = first["stored_root"].as_str().unwrap();
+            assert_eq!(
+                store.kubo_add_bytes(&payload, &a, true, true).unwrap()["stored_root"],
+                root
+            );
+            assert_eq!(
+                to_value(store.pin_status(cid)).unwrap()["data"]["pinned"],
+                false
+            );
+            assert_eq!(error_code(&store.pin(cid)), "ok");
+            assert_eq!(store.remove_stored_copy(root, cid, &a, false), Some(false));
+            assert_eq!(store.local_whole_bytes(cid, 300_000).unwrap(), payload);
+            assert_eq!(
+                to_value(store.pin_status(cid)).unwrap()["data"]["pinned"],
+                true
+            );
+            assert_eq!(error_code(&store.unpin(cid)), "ok");
+            // Interrupt after pin/rm and retry with the same verified graph.
             let again = store.kubo_add_bytes(&payload, &a, true, true).unwrap();
             assert_eq!(again["stored_root"], root);
             assert_eq!(error_code(&store.unpin(root)), "ok");

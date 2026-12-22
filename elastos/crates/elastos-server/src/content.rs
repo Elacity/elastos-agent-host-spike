@@ -3358,9 +3358,14 @@ impl SharedContentGet {
     }
 }
 
-/// Whether `cid` is pinned on this Home's backend now. A receipt alone is not
-/// enough: a failed pin can leave a `repair_needed` receipt with no bytes here.
+/// An incoming Chat file needs its own pin. A publication directory can
+/// disappear on Unpublish, so both Check and Get require the recursive pin.
 pub(crate) async fn content_pinned_here(registry: &ProviderRegistry, cid: &str) -> bool {
+    crate::carrier::local_cid_pinned(registry, cid).await == Some(true)
+}
+
+/// A source-less preview only asks whether the bytes are readable now.
+pub(crate) async fn content_readable_here(registry: &ProviderRegistry, cid: &str) -> bool {
     let request = json!({"op":"pin_status","cid":cid,"include_indirect":true});
     registry
         .send_raw("ipfs", &request)
@@ -14683,7 +14688,7 @@ mod tests {
     async fn chat_checks_indirect_pins_without_changing_pin_ownership() {
         let (_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
         *ipfs.pin_status.lock().await = Some(true);
-        assert!(content_pinned_here(&registry, TEST_CID).await);
+        assert!(content_readable_here(&registry, TEST_CID).await);
         assert_eq!(
             crate::carrier::local_cid_pinned(&registry, TEST_CID).await,
             Some(true)
@@ -14691,6 +14696,22 @@ mod tests {
         let calls = ipfs.requests.lock().await;
         assert_eq!(calls[0]["include_indirect"], true);
         assert!(calls[1].get("include_indirect").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_receive_requires_the_files_own_pin() {
+        let (_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        for pinned in [None, Some(false), Some(true)] {
+            *ipfs.pin_status.lock().await = pinned;
+            assert_eq!(
+                content_pinned_here(&registry, TEST_CID).await,
+                pinned == Some(true)
+            );
+            assert_eq!(
+                ipfs.requests.lock().await.pop().unwrap(),
+                json!({"op":"pin_status","cid":TEST_CID})
+            );
+        }
     }
 
     #[tokio::test]
