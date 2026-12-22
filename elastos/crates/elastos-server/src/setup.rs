@@ -29,8 +29,12 @@ pub(crate) use browser_config::linux_host_setup_message;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use browser_config::linux_host_setup_message_with_kvm;
 pub(crate) use browser_config::repair_browser_host_components_for_open;
+#[cfg(unix)]
+pub(crate) use catalogue_release_cache::catalogue_release_signers;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use catalogue_release_cache::verification_count as catalogue_release_verification_count;
+#[cfg(not(unix))]
+pub(crate) use installed_release_signers as catalogue_release_signers;
 #[cfg(unix)]
 mod browser_linux;
 #[cfg(windows)]
