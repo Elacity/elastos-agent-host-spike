@@ -221,6 +221,11 @@ with Case("SEC-AUD") as case:
         home.stop()
         older = tampering(home)
         _, end = accepted(home, "with every file put back")
+        # A start takes a missing end mark for an interrupted first save, so the owner is not locked out.
+        (home.data / "ElastOS/System/Auth/audit-chain-required.json").unlink()
+        refused(home, "end mark of the audit record is missing", "a record without its end mark")
+        home.start().stop()
+        assert accepted(home, "after a start without the end mark")[1] >= end, "the start lost a record"
         rotation(home)
         unsaved_key(home)
         assert accepted(home, "after all restarts")[1] > end, "the later events are not in the record"

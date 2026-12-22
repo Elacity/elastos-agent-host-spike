@@ -2,8 +2,9 @@
 //!
 //! It saves nothing, so it can run beside a running Home. It waits for Home's own
 //! lock only when the end mark is missing, because Home may be writing its first one.
-//! The verdict is the one Home itself uses at start. The sentences below only
-//! say in plain words what that verdict found.
+//! The verdict on the record is the one Home itself uses at start. The end mark is
+//! judged more strictly here: when only the mark is missing, a start takes that for
+//! a first save that was interrupted and writes a new mark, and this check refuses.
 
 use std::path::Path;
 
@@ -32,13 +33,20 @@ pub struct HomeAuditRecord {
 
 /// Check the record saved in `data_dir`.
 pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
+    saved_record(data_dir)?.ok_or_else(|| {
+        anyhow!("This Home has no audit record yet. Home writes the first record when its owner is set up.")
+    })
+}
+
+/// The checked record, or nothing when it is in order and has no entry yet.
+pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRecord>> {
     let (mark, state) = read_saved(data_dir)?;
     let Some(state) = state else {
         anyhow::ensure!(
             mark.is_none(),
             "The audit record is gone, but its signed end mark is still there."
         );
-        anyhow::bail!("This Home has no audit record yet. Home writes the first record when its owner is set up.");
+        return Ok(None);
     };
     if !matches!(
         observe_runtime_device_key_file_identity(data_dir),
@@ -84,18 +92,16 @@ pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
         state.audit_chain.last(),
         state.audit.last(),
     ) else {
-        anyhow::bail!(
-            "This Home's audit record is empty. Home writes the first record when its owner is set up."
-        );
+        return Ok(None);
     };
-    Ok(HomeAuditRecord {
+    Ok(Some(HomeAuditRecord {
         first: first.sequence,
         last: last.sequence,
         last_type: event.event_type.clone(),
         last_at: crate::rfc3339_utc(event.occurred_at),
         check_value: last.chain_hash.clone(),
         signer: last.signer_did.clone(),
-    })
+    }))
 }
 
 /// Whether any part of the audit record is there. An end mark without its record

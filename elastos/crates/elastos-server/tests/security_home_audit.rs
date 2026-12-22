@@ -440,6 +440,17 @@ fn a_rotation_needs_the_record_unless_the_owner_decides_otherwise() {
     refused("a damaged record");
     fs::remove_file(home.state()).unwrap();
     refused("a record that is gone");
+    fs::write(home.state(), &good).unwrap();
+    // A rotation makes neither a new end mark nor a new device key.
+    for part in [home.mark(), home.data.join("identity/device.key")] {
+        let away = home.dir.path().join("away");
+        fs::rename(&part, &away).unwrap();
+        refused("a missing part");
+        assert!(!part.exists());
+        fs::rename(&away, &part).unwrap();
+    }
+    home.accepted();
+    fs::remove_file(home.state()).unwrap();
     // A link to an empty folder does not make this a Home without a record.
     fs::create_dir(home.dir.path().join("empty")).unwrap();
     fs::rename(&folder, &kept).unwrap();

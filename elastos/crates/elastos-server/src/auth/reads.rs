@@ -7,8 +7,8 @@ use anyhow::anyhow;
 use super::*;
 
 mod audit_check;
-pub(crate) use audit_check::has_saved_state;
 pub use audit_check::{check_home_audit, HomeAuditRecord};
+pub(crate) use audit_check::{has_saved_state, saved_record};
 
 /// Auth state that has already passed the audit-chain and activation checks.
 pub(crate) struct VerifiedAuth {

@@ -216,6 +216,13 @@ The check refuses a record with a changed, removed, added or reordered entry, an
 older copy of the record, and a missing end mark. Home keeps the newest 512
 entries; a signed anchor ties them to the entries before.
 
+Home's own check at a start is the same with one exception. When only the end mark
+is missing, a start takes that for a first save that was interrupted, for example
+by a power cut, and writes a new end mark. Refusing there would lock the owner
+out. After such a start the command cannot tell that the end mark was missing. So
+run it before you start Home again when something looks wrong. A key rotation
+adds nothing to a record that the command refuses.
+
 The device key is on the same computer. Someone who can read that key can sign a
 new record, and someone who puts back an older copy of both files gets an older
 record that checks out. So write down the last record number and the check value

@@ -23,7 +23,8 @@ pub struct KeyRotation<'a> {
 /// Add a line about the rotation to the audit record: one before the first key
 /// changes, and one with the outcome. A start without an outcome means that the
 /// rotation was interrupted. A Home that has no record yet has no owner either:
-/// nothing is added, and the answer is false.
+/// nothing is added, and the answer is false. A record that the owner's check
+/// refuses gets no new line, which would make it look in order again.
 pub fn record_key_rotation(
     data_dir: &Path,
     rotation: &KeyRotation,
@@ -32,6 +33,7 @@ pub fn record_key_rotation(
     if !crate::auth::reads::has_saved_state(data_dir)? {
         return Ok(false);
     }
+    crate::auth::reads::saved_record(data_dir)?;
     let mut id = [0u8; 16];
     getrandom::getrandom(&mut id)
         .map_err(|error| anyhow::anyhow!("OS randomness unavailable: {error}"))?;
