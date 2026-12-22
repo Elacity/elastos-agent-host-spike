@@ -221,6 +221,10 @@ async fn stage_bundle_observed(
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
+    let (id, signer) = (cid.to_string(), &accepted.signer_did);
+    if crate::app_install::belongs_to_another_publisher(data_dir, &id, signer)? {
+        return Err(BundleRefusal::InstalledFromAnotherPublisher.into());
+    }
     let slot = bundle_slot(data_dir, &cid);
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does

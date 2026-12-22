@@ -2042,6 +2042,25 @@ impl AgentLiveRuns {
 }
 
 /// One agent's start and its end share this turn. Different agents do not.
+/// The owner installed these files as another publisher's app. They do not open
+/// as anybody else's.
+fn refuse_anothers_files(
+    dir: &Path,
+    signer: &str,
+    cid: &str,
+) -> std::result::Result<(), BundleRefusal> {
+    match crate::app_install::belongs_to_another_publisher(dir, cid, signer) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(BundleRefusal::InstalledFromAnotherPublisher),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the installed apps");
+            Err(BundleRefusal::StartFailed(
+                "installed app list unavailable".into(),
+            ))
+        }
+    }
+}
+
 /// The number of the installation this bundle opens, or `None` when no version
 /// of the app is installed. An installed app opens in its active version only.
 fn listed_installation(
@@ -2050,6 +2069,7 @@ fn listed_installation(
     name: &str,
     cid: &str,
 ) -> std::result::Result<Option<u64>, BundleRefusal> {
+    refuse_anothers_files(dir, signer, cid)?;
     match crate::app_install::active_app(dir, signer, name) {
         Ok(Some((active, _))) if active != cid => Err(BundleRefusal::NotActiveVersion),
         Ok(active) => Ok(active.map(|(_, number)| number)),
@@ -6145,7 +6165,9 @@ impl Runtime {
                 BundleRefusal::StartFailed("installed app list unavailable".into())
             })?;
         let listed = active.as_ref().map(|(_, number)| *number);
-        if active.is_some_and(|(active, _)| active != starts.cid().to_string()) {
+        let cid = starts.cid().to_string();
+        refuse_anothers_files(&shared_dir, &accepted.signer_did, &cid)?;
+        if active.is_some_and(|(active, _)| active != cid) {
             return Err(BundleRefusal::NotActiveVersion);
         }
         let bus_contract = starts.bus_contract();

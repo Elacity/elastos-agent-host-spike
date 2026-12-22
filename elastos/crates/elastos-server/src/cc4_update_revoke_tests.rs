@@ -806,6 +806,54 @@ async fn a_removal_takes_away_only_what_it_was_approved_for() -> Result<()> {
     Ok(())
 }
 
+/// Two publishers can sign the very same files. Installed as the app of one,
+/// they are not taken over by the other: not when they are stored again, and
+/// not if the stored signature changed in some other way.
+#[tokio::test]
+async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _, _) = homes(publisher.path(), data).await?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let (cid, files) = (&old.bundle_cid, publisher.path().join("0.1.0"));
+    // This Home's own key is approved here, and signs the same files.
+    let sig = data.join("other.sig.json");
+    let signed = crate::publisher_key::sign_bundle(data, &files, Some(&sig))?;
+    assert_eq!(&signed.cid, cid);
+    assert_ne!(signed.signer_did, key.did());
+    let refused = stage_bundle(&rt, data, &files, &sig).await.unwrap_err();
+    assert_eq!(refused, BundleRefusal::InstalledFromAnotherPublisher);
+    let user = || Some(BridgePrincipal::for_test("person:local:notes"));
+    let (running, accepted) = rt.start_resident_by_bundle(data, cid, user()).await?;
+    assert_eq!(accepted.signer_did, key.did());
+    rt.stop_capsule_by_id(running.id.as_str()).await?;
+
+    let stored = crate::bundle_admission::bundle_signature_path(data, &cid.parse()?);
+    let first = fs::read(&stored)?;
+    fs::write(&stored, fs::read(&sig)?)?;
+    let refused = rt.start_resident_by_bundle(data, cid, user()).await;
+    assert_eq!(
+        refused.unwrap_err(),
+        BundleRefusal::InstalledFromAnotherPublisher
+    );
+    fs::write(&stored, first)?;
+
+    // Once the app is removed, the files are free for the other publisher.
+    let app = list_installed_apps(data)?.remove(0);
+    let removal = Removal {
+        publisher_did: app.publisher_did,
+        app_name: app.app_name,
+        install_number: app.install_number,
+    };
+    begin_removal(data, &removal)?;
+    end_removal(data, &removal)?;
+    let staged = stage_bundle(&rt, data, &files, &sig).await?;
+    assert_eq!(staged.signer_did, signed.signer_did);
+    Ok(())
+}
+
 /// A list from an earlier test version is read. One that cannot be read leaves
 /// Home working, and Inbox says what is wrong.
 #[tokio::test]
