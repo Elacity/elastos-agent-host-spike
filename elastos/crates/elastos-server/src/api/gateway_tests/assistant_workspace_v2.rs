@@ -287,7 +287,7 @@ mod component {
         let before = std::fs::read(fixture.location(NEW_OBJECT).1).unwrap();
         let stale = guest_put(&ctx, dir, adopt(data, json!({"draft":"overwrite"}))).await;
         assert!(
-            stale.contains(r#"Conflict("assistant_workspace_revision_conflict: "#),
+            stale.contains("the app ended: conflict: assistant_workspace_revision_conflict: "),
             "{stale}"
         );
         assert!(std::fs::read(fixture.location(NEW_OBJECT).1).unwrap() == before);
