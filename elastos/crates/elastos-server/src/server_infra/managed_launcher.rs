@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use elastos_runtime::{
     capability::CapabilityManager,
     primitives::{audit::AuditLog, metrics::MetricsManager},
-    provider::{CapsuleProvider, ProviderRegistry},
+    provider::ProviderRegistry,
 };
 use elastos_server::{
     api::gateway::GatewayCollaborationContext,
@@ -189,6 +189,7 @@ impl StopSignals {
 struct Admitted {
     check: ManagedStartup,
     decrypt: Option<ManagedStartup>,
+    object: ManagedStartup,
     chain: ManagedStartup,
     did: ManagedStartup,
     carrier: ManagedStartup,
@@ -219,6 +220,7 @@ async fn admit(local: Peer, links: Links, install: VerifiedInstall<'_>) -> Resul
             decrypt: protected_content_enabled(&root)
                 .then(|| admit(links.decrypt))
                 .transpose()?,
+            object: admit(links.object)?,
             chain: admit(links.chain)?,
             did: admit(links.did)?,
             carrier: admit(links.carrier)?,
@@ -284,6 +286,7 @@ async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
     let Admitted {
         check,
         decrypt,
+        object,
         chain,
         did,
         carrier,
@@ -292,6 +295,7 @@ async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
         life,
     } = admitted;
     let checked = check_home(check, decrypt, localhost, &home_addr()).await?;
+    let library = checked.check.library;
     let registry = Arc::new(ProviderRegistry::new());
     let audit = Arc::new(AuditLog::new());
     let store = super::serve_capability_store(root).await?;
@@ -315,6 +319,7 @@ async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
     };
     let helpers = async {
         tokio::join!(
+            async { optional("Library", object.serve_object(library, &registry).await) },
             async { optional("chain", chain.serve_chain(&registry).await) },
             async { optional("identity helper", did.serve_did(&registry).await) },
             async {
@@ -394,11 +399,11 @@ impl HomeStart {
     /// Runtime waits only briefly for Home to take the local files, so a slow
     /// optional helper must not delay that answer. `ready` tells when the
     /// optional helpers are up or have failed.
-    async fn follow(self, identity: AdmittedIdentity, ready: oneshot::Sender<()>) -> Result<()> {
+    async fn follow(self, ready: oneshot::Sender<()>) -> Result<()> {
         let (local, root, registry) = (self.local, self.root, self.registry);
         let (home, claims, decrypt) = (root.clone(), registry.clone(), self.decrypt);
         let helpers = async move {
-            start_helpers(decrypt, local, &home, &identity, &claims).await;
+            start_helpers(decrypt, local, &home, &claims).await;
             let _ = ready.send(());
         };
         let files =
@@ -426,17 +431,12 @@ async fn start_helpers(
     decrypt: Endpoint,
     local: Peer,
     root: &Path,
-    identity: &AdmittedIdentity,
     registry: &Arc<ProviderRegistry>,
 ) {
     if protected_content_enabled(root) {
         if let Err(error) = decrypt.register_decrypt_provider(local, registry).await {
             tracing::warn!("protected content stays off: {error:#}");
         }
-    }
-    // Only Runtime knows whether the folders and the recovery key are ready.
-    if identity.library() {
-        start_object(root, identity, registry).await;
     }
 }
 
@@ -477,7 +477,10 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
             tracing::warn!("{name} stopped: {error:#}");
         }
     }
-    followers.spawn(async move { keep("local files", home.follow(identity, ready).await) });
+    followers.spawn(async move { keep("local files", home.follow(ready).await) });
+    let claims = registry.clone();
+    followers
+        .spawn(async move { keep("Library", links.object.follow_object(local, &claims).await) });
     let claims = registry.clone();
     followers.spawn(async move { keep("chain", links.chain.follow_chain(local, &claims).await) });
     let claims = registry.clone();
@@ -532,39 +535,6 @@ fn watch_runtime(life: Endpoint, grace: Duration) -> Result<oneshot::Receiver<()
             end(Err(anyhow::anyhow!(RUNTIME_GONE)));
         })?;
     Ok(notice)
-}
-
-/// Home starts the object helper from the admitted public DID. Without the
-/// helper, Library requests stay refused and the rest of Home starts.
-async fn start_object(root: &Path, identity: &AdmittedIdentity, registry: &ProviderRegistry) {
-    const NAME: &str = "object-provider";
-    let start = async {
-        let Some(path) =
-            binaries::resolve_verified_native_provider_binary_with_data_dir(root, NAME)?
-        else {
-            anyhow::bail!("{NAME} is not installed");
-        };
-        let helper = binaries::checked_native_provider_with_data_dir(root, &path);
-        let bridge = super::spawn_allow_listed_provider(
-            NAME,
-            &helper,
-            root,
-            managed::object_config(root, identity)?,
-        )
-        .await?;
-        let claim = CapsuleProvider::with_scheme(bridge.clone(), "object");
-        if let Err(error) = registry
-            .register_sub_provider("object", Arc::new(claim))
-            .await
-        {
-            bridge.shutdown().await?;
-            return Err(error.into());
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    if let Err(error) = start.await {
-        tracing::warn!("Library stays off: {error:#}");
-    }
 }
 
 #[cfg(test)]
@@ -718,11 +688,7 @@ mod tests {
             claim.shutdown().await.unwrap();
         };
         let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
-            tokio::join!(
-                authority.run(),
-                peer.follow(identity, oneshot::channel().0),
-                session
-            )
+            tokio::join!(authority.run(), peer.follow(oneshot::channel().0), session)
         })
         .await
         .unwrap();
@@ -773,7 +739,7 @@ mod tests {
         let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
                 authority.unwrap().run(),
-                peer.follow(identity, oneshot::channel().0),
+                peer.follow(oneshot::channel().0),
                 read
             )
         })
@@ -868,8 +834,10 @@ mod tests {
             runtime(ours, install(root, &did)),
             home(theirs, home_root.path(), LIMIT)
         );
-        assert!(peer.unwrap().1.library());
-        drop(authority.unwrap());
+        peer.unwrap();
+        let authority = authority.unwrap();
+        assert!(authority.check.library);
+        drop(authority);
         let path = root.join("ElastOS/System/Auth/audit-chain-required.json.lock");
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -897,9 +865,9 @@ mod tests {
         drop(lock);
     }
 
-    // A recovery key that Runtime refuses keeps Library off in Home as well.
+    // A recovery key that Runtime refuses keeps Library's helper from starting.
     #[tokio::test]
-    async fn home_keeps_library_off_after_runtime_refuses_the_recovery_key() {
+    async fn library_stays_off_after_runtime_refuses_the_recovery_key() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let home_root = tempfile::tempdir().unwrap();
@@ -916,8 +884,10 @@ mod tests {
                 runtime(ours, install(root, &did)),
                 home(theirs, home_root.path(), LIMIT)
             );
-            assert_eq!(peer.unwrap().1.library(), expected, "{mode:o}");
-            drop(authority.unwrap());
+            peer.unwrap();
+            let authority = authority.unwrap();
+            assert_eq!(authority.check.library, expected, "{mode:o}");
+            drop(authority);
         }
     }
 
@@ -1034,7 +1004,7 @@ mod tests {
         let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
                 authority.unwrap().run(),
-                peer.follow(identity, oneshot::channel().0),
+                peer.follow(oneshot::channel().0),
                 session
             )
         })

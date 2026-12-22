@@ -239,7 +239,7 @@ use super::Endpoint;
 use elastos_runtime::provider::{
     dispatch::DispatchFence, Provider, ProviderError, ResourceRequest, ResourceResponse,
 };
-use elastos_server::managed::{ChainCall, ChainOpen, DidCall, DidOpen};
+use elastos_server::managed::{ChainCall, ChainOpen, DidCall, DidOpen, ObjectCall, ObjectOpen};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
@@ -259,7 +259,7 @@ pub(super) async fn send(
 struct Request<C> {
     call: C,
     fence: Option<DispatchFence>,
-    reply: oneshot::Sender<Result<ProviderResponse, ProviderError>>,
+    reply: oneshot::Sender<Result<Value, ProviderError>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -309,7 +309,7 @@ impl<C: Call> Provider for Proxy<C> {
             })
             .await
             .map_err(|_| lost())?;
-        serde_json::to_value(rx.await.map_err(|_| lost())??).map_err(|_| lost())
+        rx.await.map_err(|_| lost())?
     }
 }
 
@@ -337,6 +337,14 @@ impl Endpoint {
         #[cfg(test)]
         crate::server_infra::managed_tests::did::prepare_probe()?;
         self.follow::<DidCall>(home, registry).await
+    }
+
+    pub(in crate::server_infra) async fn follow_object(
+        self,
+        home: Peer,
+        registry: &ProviderRegistry,
+    ) -> Result<()> {
+        self.follow::<ObjectCall>(home, registry).await
     }
 
     async fn follow<C: Call>(self, home: Peer, registry: &ProviderRegistry) -> Result<()> {
@@ -416,7 +424,7 @@ pub(super) trait Call:
     type Reply: serde::de::DeserializeOwned;
 
     fn open(home: Peer) -> impl serde::Serialize;
-    fn response(reply: Self::Reply) -> Result<ProviderResponse, ProviderError>;
+    fn response(reply: Self::Reply) -> Result<Value, ProviderError>;
 }
 
 impl Call for ChainCall {
@@ -429,14 +437,15 @@ impl Call for ChainCall {
         ChainOpen::Chain { home }
     }
 
-    fn response(reply: ChainReply) -> Result<ProviderResponse, ProviderError> {
-        reply.map_err(|failure| {
+    fn response(reply: ChainReply) -> Result<Value, ProviderError> {
+        let reply = reply.map_err(|failure| {
             let code = match failure {
                 ChainFailure::ChainResolverChanged => "chain_resolver_changed",
                 ChainFailure::ChainCallFailed => "chain_call_failed",
             };
             ProviderError::Provider(code.into())
-        })
+        })?;
+        value(reply)
     }
 }
 
@@ -450,7 +459,28 @@ impl Call for DidCall {
         DidOpen::Did { home }
     }
 
-    fn response(reply: ProviderResponse) -> Result<ProviderResponse, ProviderError> {
+    fn response(reply: ProviderResponse) -> Result<Value, ProviderError> {
+        value(reply)
+    }
+}
+
+fn value(reply: ProviderResponse) -> Result<Value, ProviderError> {
+    serde_json::to_value(reply).map_err(|error| ProviderError::Provider(error.to_string()))
+}
+
+/// Library's answers keep their own code and text. They are written for the
+/// person who asked, and the helper sent them to Home directly before.
+impl Call for ObjectCall {
+    const NAME: &'static str = "object";
+    const LABEL: &'static str = "Library";
+    const EXPECTED: &'static str = "expected a Library call";
+    type Reply = Value;
+
+    fn open(home: Peer) -> impl serde::Serialize {
+        ObjectOpen::Object { home }
+    }
+
+    fn response(reply: Value) -> Result<Value, ProviderError> {
         Ok(reply)
     }
 }

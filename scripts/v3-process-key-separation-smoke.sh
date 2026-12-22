@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start an installed managed Home and watch, from outside, the files each
-# process opens. Only the Runtime process may open a key file. Home must not
+# process opens. Only Runtime and the helpers it starts may open a key file. Home must not
 # start when Runtime cannot take custody of the installed key.
 set -eu
 exec python3 -IB - "$0" "$@" <<'PY'
@@ -41,6 +41,7 @@ NEEDS_KEY = {"/api/auth/passkey/status", "/api/auth/passkey/register/begin"}
 REFUSED = b"local identity manager unavailable"
 
 WITNESS = r"""
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -48,17 +49,27 @@ WITNESS = r"""
 #include <string.h>
 #include <sys/param.h>
 #include <unistd.h>
+extern int open_nc(const char *, int, ...) __asm("_open$NOCANCEL");
+extern int openat_nc(int, const char *, int, ...) __asm("_openat$NOCANCEL");
+static int log = -1;
+__attribute__((constructor)) static void begin(void) {
+    const char *name = getenv("KEY_WITNESS_LOG");
+    if (!name || (log = open(name, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600)) < 0) _exit(97);
+}
+static __thread int busy;
 static void note(int dir, const char *path) {
-    static int log = -1;
+    // getcwd opens a folder itself. Do not record what the witness does.
+    if (busy || !path) return;
+    busy = 1;
+    int saved = errno;
     char base[MAXPATHLEN] = "", line[2 * MAXPATHLEN + 32];
-    if (log < 0) {
-        const char *name = getenv("KEY_WITNESS_LOG");
-        if (!name || (log = open(name, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600)) < 0) _exit(97);
-    }
+    if (log < 0) begin();
     if (path[0] != '/' && dir != AT_FDCWD) fcntl(dir, F_GETPATH, base);
     if (path[0] != '/' && dir == AT_FDCWD && !getcwd(base, sizeof base)) _exit(99);
     int n = snprintf(line, sizeof line, "%d %s/%s\n", getpid(), base, path);
-    if (write(log, line, n) != n) _exit(98);
+    if (n >= (int)sizeof line || write(log, line, n) != n) _exit(98);
+    errno = saved;
+    busy = 0;
 }
 static int w_open(const char *path, int flags, ...) {
     va_list a; va_start(a, flags); int mode = flags & O_CREAT ? va_arg(a, int) : 0; va_end(a);
@@ -69,7 +80,18 @@ static int w_openat(int dir, const char *path, int flags, ...) {
     int fd = openat(dir, path, flags, mode); note(dir, path); return fd;
 }
 #define SWAP(a, b) __attribute__((used, section("__DATA,__interpose"))) static struct { const void *n, *o; } s_##b = { (void *)a, (void *)b }
-SWAP(w_open, open); SWAP(w_openat, openat);
+static int w_open_nc(const char *path, int flags, ...) {
+    va_list a; va_start(a, flags); int mode = flags & O_CREAT ? va_arg(a, int) : 0; va_end(a);
+    int fd = open_nc(path, flags, mode); note(AT_FDCWD, path); return fd;
+}
+static int w_openat_nc(int dir, const char *path, int flags, ...) {
+    va_list a; va_start(a, flags); int mode = flags & O_CREAT ? va_arg(a, int) : 0; va_end(a);
+    int fd = openat_nc(dir, path, flags, mode); note(dir, path); return fd;
+}
+static int w_creat(const char *path, mode_t mode) { int fd = creat(path, mode); note(AT_FDCWD, path); return fd; }
+static FILE *w_fopen(const char *path, const char *mode) { FILE *f = fopen(path, mode); note(AT_FDCWD, path); return f; }
+SWAP(w_open, open); SWAP(w_openat, openat); SWAP(w_open_nc, open_nc); SWAP(w_openat_nc, openat_nc);
+SWAP(w_creat, creat); SWAP(w_fopen, fopen);
 """
 
 
@@ -99,12 +121,17 @@ def process(args, **options):
                     os.kill(pid, signal.SIGKILL)
 
 
-# Opens four key files, each in another way. The witness must see all of them.
+# Opens key files, each in another way. The witness must see all of them.
 PROBE = r"""
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <unistd.h>
+#ifdef __APPLE__
+extern int other_open(const char *, int, ...) __asm("_open$NOCANCEL");
+#else
+#define other_open open
+#endif
 static char full[4096], inside[4096];
 static void *thread(void *arg) { return (void *)(long)(open(inside, O_RDONLY) < 0); }
 int main(int argc, char **argv) {
@@ -113,6 +140,8 @@ int main(int argc, char **argv) {
     snprintf(inside, sizeof inside, "%s/thread.key", argv[1]);
     if (dir < 0 || open(full, O_RDONLY) < 0 || openat(dir, "folder.key", O_RDONLY) < 0) return 1;
     if (chdir(argv[1]) || open("relative.key", O_RDONLY) < 0) return 2;
+    if (open("./sub/../dots.key", O_RDONLY) < 0 || open("harmless", O_RDONLY) < 0) return 4;
+    if (!fopen("stream.key", "r") || creat("created.key", 0600) < 0 || other_open("other.key", O_RDONLY) < 0) return 5;
     if (pthread_create(&id, 0, thread, 0) || pthread_join(id, &failed) || failed) return 3;
     return 0;
 }
@@ -136,15 +165,17 @@ class Witness:
         if mac:
             env = dict(env, DYLD_INSERT_LIBRARIES=str(self.library), KEY_WITNESS_LOG=str(self.log))
             return args, env
-        return ["strace", "-f", "-qq", "-y", "-e", "trace=open,openat,openat2,clone,clone3,fork,vfork", "-o", str(self.log), *args], env
+        return ["strace", "-f", "-qq", "-y", "-e", "trace=open,openat,openat2,?creat,clone,clone3,fork,vfork", "-o", str(self.log), *args], env
 
     def prove(self, env):
         """A witness that misses one way to open a file proves nothing."""
         source, probe, folder = self.work / "probe.c", self.work / "probe", self.work / "probe-keys"
         source.write_text(PROBE)
         subprocess.run(["cc", "-o", probe, source, "-lpthread"], check=True)
-        folder.mkdir()
-        names = ["folder.key", "full.key", "relative.key", "thread.key"]
+        (folder / "sub").mkdir(parents=True)
+        (folder / "harmless").symlink_to("linked.key")
+        names = ["created.key", "dots.key", "folder.key", "full.key", "linked.key", "other.key", "relative.key",
+                 "stream.key", "thread.key"]
         for name in names:
             (folder / name).write_bytes(b"x")
         args, env = self.start([str(probe), str(folder)], env)
@@ -152,7 +183,7 @@ class Witness:
         (paths,) = self.opens().values()
         assert keys(paths, folder) == [str(folder / name) for name in names], paths
         assert keys(paths, self.work / "elsewhere") == []
-        print("witness: sees a key opened by full path, relative path, open folder and thread")
+        print(f"witness: sees a key opened in {len(names)} ways: {' '.join(n[:-4] for n in names)}")
 
     def opens(self):
         """pid -> the paths it tried to open, including refused opens."""
@@ -184,7 +215,10 @@ class Witness:
 
 
 def keys(paths, data):
-    return sorted({p for p in paths if p.startswith((str(data), str(data.resolve()))) and KEYS.search(p)})
+    """The key files among these opens, whatever name or link led to them."""
+    roots = (f"{data}/", f"{data.resolve()}/")
+    real = {q for p in paths for q in (os.path.normpath(p), os.path.realpath(p))}
+    return sorted(p for p in real if p.startswith(roots) and KEYS.search(p))
 
 
 def listening():
@@ -387,6 +421,12 @@ def ask_pages(witness, data, pid, managed):
     assert reached == (set() if managed else NEEDS_KEY), reached
 
 
+def started_nothing(home_pid):
+    """A helper of Home could open a key for it. So Runtime starts them all, and Home none."""
+    children = [row for row in tree() if row[1] == home_pid]
+    assert not children, f"Home started a program: {children}"
+
+
 def managed_start(witness, binary, data, home):
     args, env = witness.start([str(binary), "home", "--browser", "--no-open"], environment(home))
     with logged(home / "managed.log") as log, process(
@@ -396,13 +436,15 @@ def managed_start(witness, binary, data, home):
         pair = home_children(binary)
         (runtime_pid, home_pid), = [(parent, pid) for pid, parent in pair.items() if parent in pair]
         page_belongs_to(home_pid)
-        helper_runs("object-provider", data, home_pid)
+        helper_runs("object-provider", data, runtime_pid)
         helper_runs("localhost-provider", data, runtime_pid)
         known = {fixture["sha"](p) for p in (data / "bin").iterdir()}
         others = [row for row in tree() if row[1] in (runtime_pid, home_pid) and row[0] != home_pid
                   and program(row[0], row[2]) not in known]
         assert not others, f"an unlisted program runs: {others}"
+        started_nothing(home_pid)
         ask_pages(witness, data, home_pid, managed=True)
+        started_nothing(home_pid)
         opened = witness.opens()
         if not mac:
             # A thread the witness cannot place would hide what it opened.
@@ -410,6 +452,8 @@ def managed_start(witness, binary, data, home):
             assert not (threads - {runtime_pid, home_pid}) & set(opened), "the witness lost track of a thread"
         assert any(p.endswith("/identity/device.key") for p in opened[runtime_pid]), \
             "the witness did not see Runtime open the key"
+        assert any(p.endswith("/recovery-archive.key") for p in opened[runtime_pid]), \
+            "Runtime did not check the recovery key"
         assert opened.get(home_pid), "the witness did not see Home"
         assert keys(opened[home_pid], data) == [], f"Home opened {keys(opened[home_pid], data)}"
         yield runtime_pid, home_pid
@@ -484,12 +528,16 @@ with tempfile.TemporaryDirectory(dir=root) as work:
 
     # Real key files, so that only the refusal can keep Home away from them.
     mask = os.umask(0o077)
-    for name in ["shares/signing.key", "publisher/signing.key", "providers/model-provider/secrets/model_hosted-a"]:
+    raw, text = os.urandom(32), os.urandom(32).hex()
+    for name, content in {
+            "shares/signing.key": text.encode(), "publisher/signing.key": text.encode(),
+            "providers/model-provider/secrets/model_hosted-a": text.encode(),
+            "ElastOS/System/Auth/recovery-archive.key": raw,
+            "ElastOS/SystemServices/Wallet/wallet-key.hex": text.encode()}.items():
         path = data / name
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not path.exists():
-            # Signing keys are stored as text, a service key as it is.
-            path.write_text(os.urandom(32).hex())
+            path.write_bytes(content)
             path.chmod(0o600)
     os.umask(mask)
     marker = data / "managed-install"

@@ -929,6 +929,32 @@ impl Provider for ObjectProvider {
     }
 }
 
+/// What Home of a managed install may ask the object helper that Runtime
+/// started: files and archives of one person. Sharing, publishing and buying
+/// are not on this list, nor is anything that configures or ends the helper.
+pub const OBJECT_HELPER_OPERATIONS: &[&str] = &[
+    "roots",
+    "list",
+    "stat",
+    "read",
+    "write",
+    "mkdir",
+    "rename",
+    "move",
+    "copy",
+    "trash",
+    "restore",
+    "delete_permanently",
+    "empty_trash",
+    "status",
+    "events",
+    "extract_archive",
+    "archive_entries",
+    "archive_preview_entry",
+    "archive_extract_entries",
+    "compress_archive",
+];
+
 /// Handle one raw object provider request inside an isolated provider process.
 ///
 /// The standalone provider owns principal-root object storage and Library event
@@ -10987,6 +11013,29 @@ mod tests {
     /// shelf named here must be reachable from the sidebar -- an item filed
     /// into a folder that is not a Library root is an item the creator cannot
     /// get to.
+    // Each name is one the helper knows, and the others stay out.
+    #[test]
+    fn a_managed_home_asks_only_for_files_and_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let ask = |op: &str| {
+            let request =
+                serde_json::json!({"op": op, "principal_id": "p", "uri": "u", "uris": []});
+            handle_object_provider_raw_request(dir.path(), &request)["message"].to_string()
+        };
+        let named = ask("no_such_operation");
+        let known: Vec<_> = named.split('`').skip(3).step_by(2).collect();
+        assert!(known.len() > OBJECT_HELPER_OPERATIONS.len(), "{named}");
+        for op in OBJECT_HELPER_OPERATIONS {
+            assert!(known.contains(op), "{op}");
+        }
+        for op in ["init", "shutdown"] {
+            assert!(!known.contains(&op) && !OBJECT_HELPER_OPERATIONS.contains(&op));
+        }
+        for op in ["publish", "buy", "open_viewer", "share", "sync", "download"] {
+            assert!(known.contains(&op) && !OBJECT_HELPER_OPERATIONS.contains(&op));
+        }
+    }
+
     #[test]
     fn minted_items_are_filed_by_kind_onto_reachable_shelves() {
         for (mime, expected) in [

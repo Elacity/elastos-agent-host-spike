@@ -51,19 +51,11 @@ pub enum StartupResult {
 }
 
 /// Public identity from the checked Runtime response for this startup.
-pub struct AdmittedIdentity {
-    did: String,
-    library: bool,
-}
+pub struct AdmittedIdentity(String);
 
 impl AdmittedIdentity {
     pub fn did(&self) -> &str {
-        &self.did
-    }
-
-    /// Runtime checked the folders and the recovery key: Library may start.
-    pub fn library(&self) -> bool {
-        self.library
+        &self.0
     }
 }
 
@@ -80,11 +72,7 @@ impl StartupRequest {
 
 impl StartupResult {
     pub fn admitted_identity(self, expected: Peer) -> Result<AdmittedIdentity> {
-        let did = self.public_did(expected)?;
-        Ok(AdmittedIdentity {
-            did,
-            library: false,
-        })
+        self.public_did(expected).map(AdmittedIdentity)
     }
 
     pub fn public_did(self, expected: Peer) -> Result<String> {
@@ -118,8 +106,6 @@ pub struct LocalhostChecking {
     pub runtime: Peer,
     pub did: String,
     pub helper_cid: Option<String>,
-    /// The folders and the recovery key are ready. Only this decision crosses.
-    pub library: bool,
 }
 
 impl LocalhostChecking {
@@ -128,7 +114,7 @@ impl LocalhostChecking {
         expected: Peer,
         profile: LocalhostProfile,
     ) -> Result<(AdmittedIdentity, Option<String>)> {
-        let mut identity = StartupResult::Identity {
+        let identity = StartupResult::Identity {
             runtime: self.runtime,
             did: self.did,
         }
@@ -141,7 +127,6 @@ impl LocalhostChecking {
                 }) => {}
             _ => anyhow::bail!("wrong localhost selection"),
         }
-        identity.library = self.library;
         Ok((identity, self.helper_cid))
     }
 }
@@ -487,6 +472,31 @@ struct ChainNetwork {
 struct ChainTransaction {
     network: String,
     hash: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ObjectOpen {
+    Object { home: Peer },
+}
+
+/// One request to Library's helper. Runtime owns its start and its end, so
+/// only the helper's own operations pass. The helper checks every field.
+#[derive(Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct ObjectCall(serde_json::Value);
+
+impl TryFrom<serde_json::Value> for ObjectCall {
+    type Error = &'static str;
+
+    fn try_from(request: serde_json::Value) -> Result<Self, Self::Error> {
+        let op = request.get("op").and_then(serde_json::Value::as_str);
+        if op.is_some_and(|op| crate::library::OBJECT_HELPER_OPERATIONS.contains(&op)) {
+            Ok(Self(request))
+        } else {
+            Err("not an operation of Library")
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

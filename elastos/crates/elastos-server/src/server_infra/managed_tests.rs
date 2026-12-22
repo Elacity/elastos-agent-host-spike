@@ -2688,7 +2688,7 @@ pub(super) fn observe_object_key(_: &[u8; 32]) {
 }
 
 // S07 server_infra.rs:1825, after the device key load at :1589.
-// To falsify, restore this load and call inside managed::object_config.
+// To falsify, restore this load and call inside object_config_for_did.
 fn legacy_object_config(root: &Path) -> anyhow::Result<super::provider::BridgeProviderConfig> {
     let key = elastos_identity::load_or_create_device_key(root)?;
     super::object::object_provider_bridge_config(root, &key)
@@ -2704,7 +2704,7 @@ fn home_object_probe() {
     let config = if root.join("control").exists() {
         legacy_object_config(&root)
     } else {
-        super::managed::object_config(&root, &identity)
+        super::object::object_config_for_did(&root, identity.did())
     };
     let extra = config.as_ref().ok().map(|c| c.extra.clone());
     if let Ok(config) = config {

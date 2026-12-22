@@ -88,7 +88,7 @@ impl AdmittedRights {
     /// Narrow a file helper to the folders in its own configuration. The
     /// operating system then refuses every other folder, also through a link.
     pub(super) fn only_roots(mut self, named: &[String]) -> Result<Self, String> {
-        if !named.is_empty() && !named.iter().any(|root| root == "*") {
+        if !named.iter().any(|root| root == "*") {
             self.roots = Some(named.to_vec());
         }
         let known = elastos_common::localhost::FILE_BACKED_ROOTS;

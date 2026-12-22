@@ -220,6 +220,7 @@ fn refuse_publisher_key_custody() -> anyhow::Result<PublisherKey> {
 
 #[cfg(unix)]
 fn open_publisher_key_unix(data_dir: &Path) -> anyhow::Result<PublisherKey> {
+    elastos_identity::ensure_key_access()?;
     let path = publisher_key_path(data_dir);
     let directory = open_publisher_dir(data_dir)?;
     let signing_key = load_or_create_publisher_key(&directory, &path)?;

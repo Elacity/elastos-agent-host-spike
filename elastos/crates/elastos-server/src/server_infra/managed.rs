@@ -27,6 +27,7 @@ mod did;
 mod events;
 mod issuer;
 pub(super) mod localhost;
+mod object;
 pub(super) mod proxy;
 
 pub(super) struct VerifiedInstall<'a> {
@@ -101,13 +102,6 @@ pub(super) async fn session_registry(
     let registry = Arc::new(SessionRegistry::new(audit));
     registry.set_default_owner(identity.did().to_owned()).await;
     registry
-}
-
-pub(super) fn object_config(
-    root: &Path,
-    identity: &AdmittedIdentity,
-) -> Result<super::provider::BridgeProviderConfig> {
-    super::object::object_config_for_did(root, identity.did())
 }
 
 pub(super) struct ManagedStartup {

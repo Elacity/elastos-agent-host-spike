@@ -17,7 +17,7 @@ use std::{
 };
 
 const INHERITED: &str = "ELASTOS_MANAGED_HOME_CHANNEL";
-const COUNT: usize = 8;
+const COUNT: usize = 9;
 
 /// One stream per claim. Each operation consumes its own stream, so none can
 /// be reused for another request or generation.
@@ -25,6 +25,7 @@ pub(super) struct Links {
     pub check: Endpoint,
     pub localhost: Endpoint,
     pub decrypt: Endpoint,
+    pub object: Endpoint,
     pub chain: Endpoint,
     pub did: Endpoint,
     pub carrier: Endpoint,
@@ -37,12 +38,13 @@ impl Links {
         let streams: [UnixStream; COUNT] = streams
             .try_into()
             .map_err(|_| anyhow::anyhow!("wrong number of Home streams"))?;
-        let [check, localhost, decrypt, chain, did, carrier, credentials, life] =
+        let [check, localhost, decrypt, object, chain, did, carrier, credentials, life] =
             streams.map(|stream| Endpoint { peer, stream });
         Ok(Self {
             check,
             localhost,
             decrypt,
+            object,
             chain,
             did,
             carrier,
@@ -56,6 +58,7 @@ impl Links {
             &self.check,
             &self.localhost,
             &self.decrypt,
+            &self.object,
             &self.chain,
             &self.did,
             &self.carrier,
@@ -70,6 +73,7 @@ impl Links {
             &mut self.check,
             &mut self.localhost,
             &mut self.decrypt,
+            &mut self.object,
             &mut self.chain,
             &mut self.did,
             &mut self.carrier,

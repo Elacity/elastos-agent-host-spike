@@ -166,6 +166,8 @@ pub(in crate::server_infra) struct InitialCheck {
     key: Zeroizing<[u8; 32]>,
     pub helper: Option<CheckedExecutable>,
     cid: Option<String>,
+    /// The folders and the recovery key are ready for Library's helper.
+    pub library: bool,
 }
 
 #[cfg(test)]
@@ -203,8 +205,7 @@ impl ManagedStartup {
         let prepared = self.prepare_guarded(role, addr)?;
         let (roots, completed_marker, key) = prepared.recheck()?;
         let startup = Arc::new(prepared.startup);
-        // Home's object helper reads this key itself. Home must not open it,
-        // so Home starts that helper only after this check.
+        // Library's helper reads an existing recovery key, so check it first.
         // A deferred check leaves the folders unmade, so Library waits too.
         let library = matches!(expected, LocalhostProfile::CheckedHelper)
             && matches!(roots, LocalRoots::Ready(_))
@@ -235,12 +236,12 @@ impl ManagedStartup {
             key,
             helper,
             cid: helper_cid.clone(),
+            library,
         };
         startup.endpoint.send(LocalhostChecking {
             runtime: startup.runtime,
             did: startup.did.clone(),
             helper_cid,
-            library,
         })?;
         Ok(check)
     }

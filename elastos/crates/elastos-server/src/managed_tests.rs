@@ -83,8 +83,7 @@ const DID: &str = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
 fn localhost_messages_reject_unknown_fields() {
     let (runtime, home) = peers();
     let mut request = serde_json::json!({"home": home, "profile": "CheckedHelper"});
-    let mut reply =
-        serde_json::json!({"runtime": runtime, "did": DID, "helper_cid": null, "library": false});
+    let mut reply = serde_json::json!({"runtime": runtime, "did": DID, "helper_cid": null});
     let check: CheckLocalhost = serde_json::from_value(request.clone()).unwrap();
     assert_eq!(check.home, home);
     assert_eq!(check.profile, LocalhostProfile::CheckedHelper);
@@ -105,7 +104,7 @@ fn localhost_messages_reject_unknown_fields() {
             .err()
             .unwrap()
             .to_string(),
-        "unknown field `path`, expected one of `runtime`, `did`, `helper_cid`, `library`"
+        "unknown field `path`, expected one of `runtime`, `did`, `helper_cid`"
     );
 }
 
@@ -117,7 +116,6 @@ fn localhost_checking_binds_runtime_identity() {
             runtime: peer,
             did: did.into(),
             helper_cid: None,
-            library: false,
         }
         .verify(expected, LocalhostProfile::NoHelper)
     };
@@ -162,7 +160,6 @@ fn localhost_checking_requires_canonical_helper_selection() {
             runtime,
             did: DID.into(),
             helper_cid,
-            library: false,
         }
         .verify(runtime, profile)
     };

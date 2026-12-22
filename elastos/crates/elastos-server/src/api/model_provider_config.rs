@@ -1140,6 +1140,7 @@ pub(crate) fn stage_hosted_key(
             "hosted instance provider does not match"
         );
     }
+    elastos_identity::ensure_key_access()?;
     let dir = model_provider_secrets_dir(data_dir);
     crate::auth::create_owner_only_dir_all(data_dir, &dir)?;
     write_model_provider_config_atomic(
@@ -1211,6 +1212,7 @@ pub(crate) fn write_hosted_secret(
     offer_id: &str,
     api_key: &str,
 ) -> anyhow::Result<()> {
+    elastos_identity::ensure_key_access()?;
     let dir = model_provider_secrets_dir(data_dir);
     crate::auth::create_owner_only_dir_all(data_dir, &dir)?;
     let path = hosted_secret_path(data_dir, offer_id)?;
