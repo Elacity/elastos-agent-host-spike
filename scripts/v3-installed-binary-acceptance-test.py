@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """The installed-program table must never turn a missing, silent, broken or hanging test into a PASS, nor
 give a PASS that the installed program did not earn."""
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -26,6 +30,26 @@ def install(case, program="elastos"):
 """
 CHECK = USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as proven:\n  '
 RAN = CHECK + 'install(c).run("version")\n  '
+# A stand-in for the installed program: a Home that answers, and an update controller that runs it for a person.
+# The files "alone" and "beside" in the Home's folder make it do without the controller, or without this Home's port.
+PROGRAM = """#!{python}
+import http.server, os, signal, socket, subprocess, sys
+from pathlib import Path
+words = sys.argv[1:]
+if words == ["home", "--browser", "--no-open"] and not Path("alone").exists():
+    child = subprocess.Popen([sys.executable, __file__, "home", "--browser"], start_new_session=False, process_group=0)
+    signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+    Path("update-words").write_text("the controller")
+    sys.exit(child.wait())
+class Server(http.server.HTTPServer):
+    address_family = socket.AF_INET
+class Answer(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"fine")
+    log_message = lambda *_: None
+port = int(words[2].rsplit(":", 1)[1]) if words[0] == "gateway" else int(Path(os.environ["HOME"], "port").read_text())
+Server(("127.0.0.1", port), Answer).serve_forever()
+"""
 # A stand-in for a Home: what its launcher shows, and what it answers when an app is opened.
 LAUNCHER = RAN + """home = c.homes[0]; home.port = 1
   home.opened.add("open-before")
@@ -378,12 +402,12 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         paths = []
         for number, (platform, states, changes, *row) in enumerate(results):
             rows = [dict({"check": check, "path": numbers[check], "state": states.get(check) or "NOT CONNECTED",
-                          "ran": states.get(check) is not None, "test": "branch",
+                          "ran": states.get(check) is not None, "test": "branch", "start": changes.get("start") or "home",
                           "test_file": f"scripts/v3-acceptance/path-{numbers[check]:02d}-x.py",
                           "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
-                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform,
+                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home",
                 "program_sha256": "e" * 64, "rows": rows,
                 "passed": sorted(row["check"] for row in rows if row["state"] == "PASS")}, **changes)))
         done = subprocess.run([sys.executable, str(self.run_py.with_name("combine.py")), *map(str, paths), "--out",
@@ -423,6 +447,27 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         every = [(system, one, {}) for system in systems]
         self.assertEqual(self.combine(*every)[1]["CC-4"], "PASS")
         self.assertEqual(self.combine(*every, ("Linux-aarch64", {"CC-4": "FAIL"}, {}))[1]["CC-4"], "FAIL")
+        # With the quick start a pass is shown and counts for nothing. A failure counts, and a pass with the person's
+        # start beside it counts too.
+        quick, system = {"start": "gateway"}, "Linux-aarch64"
+        rest = [result for result in every if result[0] != system]
+        gateway = (system, one, quick, quick)
+        done, rows = self.combine(*rest, gateway)
+        self.assertEqual(rows["CC-4"], "NO RESULT", done.stderr)
+        self.assertRegex(done.stdout, r"(?m)^CC-4 +NO RESULT +PASS +gateway only +PASS +Linux ARM64: not started as a person")
+        self.assertEqual(self.combine(*every, gateway)[1]["CC-4"], "PASS")
+        self.assertEqual(self.combine(*rest, (system, {"CC-4": "FAIL"}, quick, quick))[1]["CC-4"], "FAIL")
+        self.assertEqual(self.combine(*every, (system, {"CC-4": "FAIL"}, quick, quick))[1]["CC-4"], "FAIL")
+        # A path that needs two Homes at once may have the second one that way, and the table says which. No other may.
+        beside = {"start": "home+second"}
+        done, rows = self.combine(*rest, (system, one, {}, beside))
+        self.assertEqual(rows["CC-4"], "PASS", done.stderr)
+        self.assertIn("CC-4: the publisher's Home was started with `elastos gateway`", done.stdout)
+        three = {"CORE-3": "PASS"}
+        self.assertEqual(self.combine(*((name, three, {}) for name in systems if name != system),
+                                      (system, three, {}, beside))[1]["CORE-3"], "NO RESULT")
+        # A check that uses no Home at all.
+        self.assertEqual(self.combine(*rest, (system, one, {}, {"start": "none"}))[1]["CC-4"], "PASS")
         # A check that no result names is not closed.
         self.assertEqual(self.combine(*every, options=["--require-all"])[0].returncode, 1)
         self.assertEqual(self.combine(*((system, {}, {}) for system in systems),
@@ -443,6 +488,9 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 "a word for true": ("Linux-x86_64", one, {}, {"ran": "false"}),
                 "rows missing": ("Linux-x86_64", one, {"rows": [row]}),
                 "another system": ("Windows-x86_64", one, {}),
+                "no word about the start": ("Linux-x86_64", one, {"start": None}),
+                "no word about one start": ("Linux-x86_64", one, {}, {"start": None}),
+                "a person's start in a quick run": ("Linux-x86_64", one, {"start": "gateway"}, {"start": "home"}),
                 "another kind of Mac": ("Darwin-x86_64", one, {})}.items():
             with self.subTest(name):
                 self.assertIn("refused", self.combine(("Darwin-arm64", one, {}), result)[0].stderr)
@@ -639,6 +687,101 @@ esac
                     self.assertIn(wanted, private)
                     self.assertIn("if this computer lost its builder in the middle, repeat the run", private)
 
+    def start(self, code, start="home"):
+        """One path test with Homes of the stand-in program: (state, how they were started, the private file, table)."""
+        (self.root / "elastos").write_text(PROGRAM.replace("{python}", sys.executable))
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        source = self.root / "tree/elastos/crates/elastos-server/src/update_controller.rs"
+        if not source.exists():
+            source.parent.mkdir(parents=True)
+            source.write_text('const LAUNCH_ENVIRONMENT: &[&str] = &[\n    "HOME",\n    "KNOWN",\n];\n')
+            self.commit = self.save()
+        done, rows, result = self.table({"path-04-a.py": CHECK + f"""import socket, v3home
+  v3home.PERSON_PORT, v3home.LIMIT = {port}, 5
+  def home(name):
+      home = case_home(name)
+      home.elastos.parent.mkdir(parents=True)
+      shutil.copy2(Path(os.environ["V3_BIN"]) / "elastos", home.elastos)
+      (home.folder / "port").write_text("{port}")
+      return home
+  case_home = c.home
+  one = home("one")
+  {code}
+  proven("it answers")
+"""}, "--path", "4", extra={"V3_START": start})
+        self.assertEqual(result["start"], start)
+        return rows["CC-4"]["state"], rows["CC-4"]["start"], self.private.read_text(), done.stdout
+
+    def test_home_is_started_as_a_person_does_and_the_result_says_so(self):
+        for name, code, start, wanted in (
+                ("as a person", "one.start(); assert one.port == v3home.PERSON_PORT and one.host != one.process.pid",
+                 "home", ("PASS", "home")),
+                ("the quick way", "one.start(); assert one.port != v3home.PERSON_PORT and one.host == one.process.pid",
+                 "gateway", ("PASS", "gateway")),
+                ("again after a stop", "one.start(); one.stop(); one.start()", "home", ("PASS", "home")),
+                ("a setting that a person's Home gets", "one.start(env=dict(KNOWN='1'))", "home", ("PASS", "home")),
+                ("a setting that it never gets", "one.start(env=dict(OTHER='1'))", "home", ("PASS", "gateway")),
+                ("a second Home beside it", "two = home('two'); one.start(); two.start(); "
+                 "assert two.port != one.port", "home", ("PASS", "home+second")),
+                ("one Home after the other", "two = home('two'); one.start(); one.stop(); two.start()", "home",
+                 ("PASS", "home")),
+                ("a start of the test's own", "one.port = v3home.PERSON_PORT; one.running = one.installed(); "
+                 "one.process = subprocess.Popen([str(one.elastos), 'home', '--browser'], cwd=one.folder, env=one.env); "
+                 "one.until(lambda: not v3home.port_is_free(one.port)); time.sleep(1); one.get('/healthz')", "home",
+                 ("PASS", "gateway")),
+                ("without the update controller", "(one.folder / 'alone').touch(); one.start()", "home",
+                 ("NO RESULT", "home")),
+                ("a port that somebody has", "held = socket.create_server(('127.0.0.1', v3home.PERSON_PORT)); one.start()",
+                 "home", ("NO RESULT", "none"))):
+            with self.subTest(name):
+                state, way, private, table = self.start(code, start)
+                self.assertEqual((state, way), wanted, private)
+                self.assertIn(f"Home was started with `elastos {'home --browser' if start == 'home' else 'gateway'}`", table)
+                self.assertEqual("closes no check" in table, start == "gateway")
+                self.assertEqual("Not every Home of these checks was started so: CC-4" in table,
+                                 start == "home" and way not in ("home", "none"))
+        self.assertIn("V3_START", subprocess.run(
+            [sys.executable, str(self.run_py), "--out", str(self.root / "out")], capture_output=True, text=True,
+            env=dict(os.environ, V3_BIN=str(self.root), V3_START="door")).stderr)
+
+    def test_the_start_is_told_for_each_check(self):
+        """A second Home that one check needs says nothing about the others of its path."""
+        text = USE + """with Case("CORE-2", "SEC-CON-2") as c:
+  c.home("one").started_as("home")
+  with c.check("CORE-2"): raise NotConnected("no")
+  with c.check("SEC-CON-2"):
+      c.home("two").started_as("second")
+      raise NotConnected("no")
+"""
+        rows = self.table({"path-01-a.py": text}, "--path", "1", extra={"V3_START": "home"})[1]
+        self.assertEqual((rows["CORE-2"]["start"], rows["SEC-CON-2"]["start"]), ("home", "home+second"))
+
+    def test_only_what_home_started_counts_as_its_child(self):
+        """Neither the update controller nor Home itself, and nothing is left after a stop."""
+        state, _, private, _ = self.start("""one.start()
+  assert one.children() == [], one.children()
+  host = one.host
+  one.stop()
+  assert v3home.port_is_free(one.port) and host not in v3home.table_of_processes()""")
+        self.assertEqual(state, "PASS", private)
+
+    def test_one_path_at_a_time_has_the_persons_port(self):
+        turn = (self.root / "elastos-v3-acceptance/port-8090.lock")
+        turn.parent.mkdir(mode=0o700, exist_ok=True)
+        code = RAN + 'proven("fine")\n'
+        for start, waits in (("home", True), ("gateway", False)):
+            with self.subTest(start), turn.open("a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                threading.Timer(2, lambda: fcntl.flock(held, fcntl.LOCK_UN)).start()
+                began = time.monotonic()
+                # The path has less time than the wait takes: waiting for the turn is not part of it.
+                state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
+                self.assertEqual((state, "waiting: another run" in done.stderr), ("PASS", waits), done.stderr)
+                self.assertTrue(not waits or time.monotonic() - began >= 2)
+                time.sleep(0 if waits else 2.2)
+
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
         for change in ({"commit": "d" * 40}, {"schema": "elastos.v3-acceptance/v1"}, {"harness": "b" * 64}):
@@ -666,7 +809,7 @@ esac
 
         def every(main="main", again=True, systems=3, **changes):
             if again:
-                self.table({}, "--path", "4", extra={"V3_TREE": str(tree)})
+                self.table({}, "--path", "4", extra={"V3_TREE": str(tree), "V3_START": "home"})
             result = json.loads((self.root / "out/v3-acceptance.json").read_text())
             paths = []
             for system in ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")[:systems]:

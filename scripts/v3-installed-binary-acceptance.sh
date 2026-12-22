@@ -18,12 +18,14 @@
 #                  them, so the table names no commit and closes no check (default: build them with cargo)
 #   --out DIR      where v3-acceptance.json and v3-acceptance.txt go (default: target/v3-acceptance)
 #   --private FILE what the tests saw, in full. Never commit or upload it; refused in CI
+#   V3_START=home  in front of the command starts Home as a person does, with `elastos home --browser`. Only that
+#                  closes a check; one path at a time on a machine. Without it: `elastos gateway`, the quick way
 #   --require-all  exit 1 unless every check passes. Without it the table only reports: exit 0.
 set -euo pipefail
 umask 077
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bin="" built=0 tree="$root" out="$root/target/v3-acceptance" paths=() require=()
-usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 while (( $# )); do
   case "$1" in
     --tree) tree="$(cd "$2" && pwd)"; shift 2 ;;
