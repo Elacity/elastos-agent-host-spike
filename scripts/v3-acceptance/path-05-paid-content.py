@@ -14,6 +14,7 @@ import re
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from v3home import LIMIT, ROOT, Case, NoResult
 
@@ -160,17 +161,31 @@ def allow_chain(home):
 
 
 def add_app(home, program):
-    """Put the paid app among the apps this Home's own release brings, before that release is signed."""
+    """Put the paid app in this Home as a folder, with an icon. Its publisher signs the app with a key made here."""
     folder = home.data / "capsules" / INSTALLED
     write_app(folder, INSTALLED, program)
+    key = home.folder / "app-publisher.key"
+    key.write_text(os.urandom(32).hex())
+    key.chmod(0o600)
+    home.run("sign", folder, "--key", key)
     path = home.data / "components.json"
     release = json.loads(path.read_text())
-    place = f"capsules/{INSTALLED}"
-    release["external"][INSTALLED] = {
-        "install_path": place, "description": "A paid test app", "platforms": {"*": {
-            "cid": "", "checksum": "", "size": 0, "release_path": f"{INSTALLED}.tar.gz",
-            "extract_path": INSTALLED, "install_path": place}}}
+    release["external"][INSTALLED] = {"install_path": f"capsules/{INSTALLED}", "description": "A paid test app"}
     path.write_text(json.dumps(release, sort_keys=True) + "\n")
+
+
+def accept_app(home):
+    """The owner approves that publisher, and Home accepts the exact bytes of the folder."""
+    folder = home.data / "capsules" / INSTALLED
+    cid = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    signed = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key",
+                                 home.folder / "app-publisher.key", stdin=cid.encode()))
+    home.trust_publisher(signed, INSTALLED)
+    signature = home.folder / f"{INSTALLED}.sig.json"
+    signature.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
+    accepted, why = home.stage(folder, signature)
+    assert accepted, f"the app folder is not accepted: {why}"
 
 
 def open_installed(home):
@@ -203,11 +218,7 @@ def app_bundle(home, name, wasm, item="7"):
     """The paid app as its publisher ships it: a folder and its signature."""
     folder = home.folder / name
     write_app(folder, name, wasm, item)
-    return sign_app(home, folder)
-
-
-def sign_app(home, folder):
-    signature = home.folder / f"{folder.name}.sig.json"
+    signature = home.folder / f"{name}.sig.json"
     signed = json.loads(home.run("sign-bundle", folder, "--out", signature).splitlines()[-1])
     return folder, signature, signed
 
@@ -259,10 +270,7 @@ def paid_path(home, chain):
         accepted, other = home.stage(*app_bundle(home, "paid-other", program, item="8")[:2])
         assert accepted, f"the second paid app cannot be installed: {other}"
 
-        # An app of this Home's release starts from its folder only when Home accepted those exact bytes. A download
-        # records that. This Home has no place to download from, so its owner stages the same folder, signed.
-        accepted, why = home.stage(*sign_app(home, home.data / "capsules" / INSTALLED)[:2])
-        assert accepted, f"the app of this Home's release is not accepted: {why}"
+        accept_app(home)
 
         # 1. Nobody holds the item yet, and a chain that does not answer is not a yes.
         denied = DENIED
@@ -356,7 +364,7 @@ def paid_path(home, chain):
         chain.sell_after = None
         assert sold.press("again").open, "the item came back and the app stays locked"
 
-        # 8. The other way to start an app: its icon, from the folder this Home's release installed. The chain is
+        # 8. The other way to start an app: its icon, from its installed folder. The chain is
         # slow now, and Home must not report a failure while the rights check still runs.
         chain.delay = 2
         status, why, app = open_installed(home)
