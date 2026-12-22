@@ -1228,7 +1228,10 @@ async fn provider_probe(
     // The provider and engine share probe code, not an executable inode.
     // Landlock grants execution to the provider's own inode.
     let provider_path = base.join("providers/model-provider/authority-probe");
-    fs::copy(&offer.engine.path, &provider_path).unwrap();
+    crate::provider::bridge::write_executable_closed(
+        &provider_path,
+        fs::read(&offer.engine.path).unwrap(),
+    );
     let (stdin, to_child) = pipe().unwrap();
     let (from_child, stdout) = pipe().unwrap();
     let spec = child::ChildSpec {

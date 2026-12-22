@@ -1027,7 +1027,6 @@ mod tests {
     #[test]
     fn browser_catalogue_reuses_only_the_unchanged_verified_release() {
         use sha2::{Digest, Sha256};
-        use std::os::unix::fs::PermissionsExt;
 
         let mut fixture = crate::installed_release::tests::Fixture::new();
         let data_root = fixture.data.clone();
@@ -1045,8 +1044,7 @@ mod tests {
         let supervisor = data.join("bin/browser-vz-engine-supervisor");
         fs::create_dir_all(supervisor.parent().unwrap()).unwrap();
         let script = b"#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"elastos.browser.vm-host-capabilities/v1\",\"available\":true}'\n";
-        fs::write(&supervisor, script).unwrap();
-        fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_from_child(&supervisor, script, 0o755);
         let components_path = data.join("components.json");
         let mut components: serde_json::Value =
             serde_json::from_slice(&fs::read(&components_path).unwrap()).unwrap();
@@ -1151,11 +1149,11 @@ mod tests {
         assert_eq!(ready_catalogue(), ready);
         assert_eq!(reads(), 8);
 
-        fs::write(&supervisor, b"#!/bin/sh\nexit 1\n").unwrap();
+        crate::test_support::write_from_child(&supervisor, b"#!/bin/sh\nexit 1\n", 0o755);
         assert_eq!(catalogue(), crate::setup::BROWSER_SETUP_MESSAGE);
         assert_eq!(reads(), 8, "the executable check still runs on cache hits");
 
-        fs::write(&supervisor, script).unwrap();
+        crate::test_support::write_from_child(&supervisor, script, 0o755);
         let source_target = data.join("sources-target.json");
         fs::rename(&sources_path, &source_target).unwrap();
         std::os::unix::fs::symlink(&source_target, &sources_path).unwrap();

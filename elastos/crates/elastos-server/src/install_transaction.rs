@@ -2515,7 +2515,15 @@ pub(crate) mod tests {
                     assert_eq!(fs::read(path).unwrap(), previous(id));
                 }
             }
-            let output = std::process::Command::new(&writer.binary)
+            // Recovery can publish an inode written by this test process.
+            let probe = tempfile::tempdir().unwrap();
+            let previous = probe.path().join("elastos");
+            crate::test_support::write_from_child(
+                &previous,
+                fs::read(&writer.binary).unwrap(),
+                fs::metadata(&writer.binary).unwrap().mode() & 0o777,
+            );
+            let output = std::process::Command::new(&previous)
                 .arg("--version")
                 .output()
                 .unwrap();
@@ -3940,7 +3948,15 @@ pub(crate) mod tests {
         for (id, bytes) in next {
             assert_eq!(fs::read(&resumed.destinations[&id]).unwrap(), bytes);
         }
-        let version = std::process::Command::new(&fixture.binary)
+        // Recovery can publish an inode written by this test process.
+        let probe = tempfile::tempdir().unwrap();
+        let updated = probe.path().join("elastos");
+        crate::test_support::write_from_child(
+            &updated,
+            fs::read(&fixture.binary).unwrap(),
+            fs::metadata(&fixture.binary).unwrap().mode() & 0o777,
+        );
+        let version = std::process::Command::new(&updated)
             .arg("--version")
             .output()
             .unwrap();

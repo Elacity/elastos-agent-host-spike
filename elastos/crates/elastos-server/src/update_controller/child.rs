@@ -347,7 +347,6 @@ pub(crate) fn watch_parent() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
 
@@ -650,8 +649,11 @@ mod tests {
     async fn loader_failure_returns_without_an_owned_child() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("invalid-executable");
-        std::fs::write(&binary, b"#!/elastos-test-missing-loader/interpreter\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_from_child(
+            &binary,
+            b"#!/elastos-test-missing-loader/interpreter\n",
+            0o700,
+        );
         assert!(OwnedChild::spawn(&mut Command::new(binary)).is_err());
     }
 

@@ -81,8 +81,7 @@ fn start_fixture() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
     let marker = fixture.data.join("ran");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let script = b"#!/bin/sh\nif [ $# -gt 0 ]; then printf ran > \"$1\"; else read -r _; printf '{\"status\":\"ok\"}\\n'; read -r _; printf '{\"status\":\"ok\"}\\n'; fi\n";
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_from_child(&path, script, 0o755);
     fs::write(fixture.data.join("components.json"), serde_json::to_vec(&json!({
         "schema":"elastos.components/v1", "external":{"shell":{
             "install_path":"bin/shell", "platforms":{(crate::setup::detect_platform()):{
@@ -105,6 +104,25 @@ fn start_in(data: &Path, path: &Path, marker: &Path) -> Result<()> {
     prepared.attach_std(&mut command, false)?;
     anyhow::ensure!(command.status()?.success());
     Ok(())
+}
+
+// A successful exec alone cannot tell whether a sibling fork could have
+// inherited the writer. Check the two builders, not the swap decoys.
+#[test]
+fn shell_fixtures_leave_the_executable_writer_to_a_child() {
+    let source = include_str!("tests.rs");
+    let child = "crate::test_support::write_from_child(&path,";
+    let direct = "fs::write(&path,";
+    let safe = |body: &str| body.contains(child) && !body.contains(direct);
+    for name in ["start_fixture", "source_home"] {
+        let signature = format!("fn {name}(");
+        let (_, rest) = source.split_once(&signature).expect("shell fixture");
+        let (body, _) = rest.split_once("\n}").expect("end of shell fixture");
+        assert!(safe(body), "{name} must let a child write the shell");
+        assert!(!safe(&body.replace(child, direct)), "{name} direct write");
+        assert!(!safe(&body.replace(child, "")), "{name} missing writer");
+        assert!(!safe(&format!("{body}{direct}")), "{name} second writer");
+    }
 }
 
 #[test]
@@ -332,8 +350,7 @@ fn source_home(
     let data = fs::canonicalize(root.path()).unwrap();
     let path = data.join("bin/shell");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, b"#!/bin/sh\nprintf ran > \"$1\"\n").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_from_child(&path, b"#!/bin/sh\nprintf ran > \"$1\"\n", 0o755);
     if let Some(config) = config {
         fs::write(data.join("config.toml"), config).unwrap();
     }

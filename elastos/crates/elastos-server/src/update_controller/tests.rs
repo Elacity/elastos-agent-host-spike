@@ -31,7 +31,9 @@ impl PrivateFixture {
             directory,
             binary,
         };
-        fixture.file(&fixture.binary, b"signed fixture Runtime", 0o755);
+        // Later scripts can replace these bytes in place. Keep even the
+        // first writable descriptor out of the parallel test process.
+        crate::test_support::write_from_child(&fixture.binary, b"signed fixture Runtime", 0o755);
         // Until a fixture Home reports its listener, readiness uses port zero
         // instead of probing the operator's Home port.
         write_private(&fixture.data.join("readiness-port"), &0u16).unwrap();
@@ -4989,7 +4991,7 @@ fn installed_home_low_space_retry_fixture() {
     let did = elastos_identity::derive_did(&key).1;
     fixture.file(&fixture.data.join("legacy-key-before"), &key_bytes, 0o600);
     require_legacy_home_launch(&fixture.data).unwrap();
-    fs::write(
+    crate::test_support::write_from_child(
         &fixture.binary,
         br#"#!/bin/sh
 set -eu
@@ -5003,8 +5005,8 @@ root="${3%/*/*}"
 cmp "$root/legacy-key-before" "$root/identity/device.key"
 printf '\ncontroller started with receipt\n'
 "#,
-    )
-    .unwrap();
+        0o755,
+    );
     let source = fixture.publish_installed_release();
     let launch = |low_space| {
         enter_browser_home_controller(
@@ -9300,7 +9302,7 @@ if [ "$running_dir" != "$installed_dir" ] ||
 fi
 exit 0
 "#;
-    fs::write(&fixture.binary, wrapper).unwrap();
+    crate::test_support::write_from_child(&fixture.binary, wrapper, 0o755);
     let mut controller = download_progress_controller(&fixture);
     let expected = digest(wrapper);
     let (generation, purpose) = ("a".repeat(32), "legacy rollback test");
@@ -9470,7 +9472,7 @@ fn macos_controller_run_holds_and_cleans_private_exec_copy() {
     let fixture = PrivateFixture::new();
     let started = fixture.data.join("home-started");
     let script = b"#!/bin/sh\n: > home-started\nexec sleep 60\n";
-    fs::write(&fixture.binary, script).unwrap();
+    crate::test_support::write_from_child(&fixture.binary, script, 0o755);
     let capsule = fixture.data.join("capsules/home");
     fs::create_dir_all(capsule.join("web")).unwrap();
     let manifest = json!({

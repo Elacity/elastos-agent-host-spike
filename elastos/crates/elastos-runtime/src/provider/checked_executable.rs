@@ -854,8 +854,10 @@ int main(void) {
     async fn owner_keeps_copy_lock_until_provider_is_reaped() {
         let home = tempfile::tempdir().unwrap();
         let binary = home.path().join("provider");
-        std::fs::write(&binary, b"#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::provider::bridge::write_executable_closed(
+            &binary,
+            b"#!/bin/sh\nexec /bin/sleep 30\n",
+        );
         let checksum = format!(
             "sha256:{:x}",
             Sha256::digest(std::fs::read(&binary).unwrap())

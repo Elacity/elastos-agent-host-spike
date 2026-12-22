@@ -170,7 +170,13 @@ mod tests {
         let source = std::env::current_exe().unwrap();
         let target = dir.path().join("target");
         let link = dir.path().join("link");
-        std::fs::copy(&source, &target).unwrap();
+        // Let cp own the writer without buffering the full debug image.
+        assert!(Command::new("/bin/cp")
+            .arg(&source)
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success());
         let launch = if replace {
             &target
         } else {

@@ -2681,10 +2681,7 @@ mod tests {
             ("did-provider", "elastos://did/*"),
         ] {
             let path = bin_dir.join(name);
-            std::fs::write(&path, script).unwrap();
-            // Same mode as installed_release::tests::start_fixture. Linux
-            // fexecve refuses a script with no execute bit.
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_from_child(&path, script, 0o755);
             external.insert(
                 name.to_string(),
                 serde_json::json!({
@@ -2751,6 +2748,21 @@ mod tests {
         let prepared = crate::setup::verify_installed_component_start(data, name, &path)
             .expect("signed release admission");
         let checksum = prepared.signed_checksum().unwrap().to_string();
+        // Sync copied the program in this process. On Linux, run a fresh
+        // inode with the same verified bytes and projected permissions.
+        #[cfg(target_os = "linux")]
+        let prepared = {
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join(name);
+            crate::test_support::write_from_child(
+                &copy,
+                std::fs::read(prepared.exec_path()).unwrap(),
+                projected_mode(&path),
+            );
+            // The held descriptor survives removal of the temporary path.
+            crate::setup::verified_executable::VerifiedExecutable::prepare(&copy, &checksum)
+                .unwrap()
+        };
         let marker = data.join(format!(".{name}.started"));
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);

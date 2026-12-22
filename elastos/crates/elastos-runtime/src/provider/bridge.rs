@@ -3562,6 +3562,30 @@ impl Provider for CapsuleProvider {
     }
 }
 
+// `cat` holds the writer and exits before the rename. A writer fd in this
+// process is inherited by any fork, and Linux exec of that inode returns
+// ETXTBSY until that child reaches exec.
+#[cfg(all(test, unix))]
+pub(super) fn write_executable_closed(path: &Path, body: impl AsRef<[u8]>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let staged = path.with_extension("writing");
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\"", "sh"])
+        .arg(&staged)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, body.as_ref()).unwrap();
+    drop(stdin);
+    assert!(
+        child.wait().unwrap().success(),
+        "executable fixture write failed"
+    );
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(&staged, path).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     async fn check_spawn_progress(route: &str) {
@@ -3733,8 +3757,7 @@ mod tests {
     #[cfg(unix)]
     fn write_provider_script(tempdir: &TempDir, name: &str, script: &str) -> std::path::PathBuf {
         let path = tempdir.path().join(name);
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&path, script);
         path
     }
 
@@ -5007,29 +5030,6 @@ mod tests {
         assert!(matches!(result, Err(BridgeError::ProcessExited)));
     }
 
-    // `cat` holds the writer and exits before the rename. A writer fd in this
-    // process is inherited by any fork, and Linux exec of that inode returns
-    // ETXTBSY until that child reaches exec.
-    #[cfg(unix)]
-    fn write_executable_closed(path: &Path, body: &str) {
-        let staged = path.with_extension("writing");
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "cat > \"$1\"", "sh"])
-            .arg(&staged)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        std::io::Write::write_all(&mut stdin, body.as_bytes()).unwrap();
-        drop(stdin);
-        assert!(
-            child.wait().unwrap().success(),
-            "executable fixture write failed"
-        );
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::rename(&staged, path).unwrap();
-    }
-
     #[tokio::test]
     async fn attached_bridge_shutdown_delivers_protocol_shutdown_once_and_is_idempotent() {
         let (client_reader, server_writer) = tokio::io::duplex(4096);
@@ -5071,7 +5071,7 @@ mod tests {
             shutdown_response,
             shutdown_exit
         );
-        write_executable_closed(&binary, &script);
+        write_executable_closed(&binary, script);
         (binary, pid_file)
     }
 
@@ -5496,7 +5496,7 @@ mod tests {
             grandchild_pid_path.display(),
         );
         let script_path = temp.join("group-provider.sh");
-        write_executable_closed(&script_path, &script);
+        write_executable_closed(&script_path, script);
         let prepared = CheckedExecutable::for_test(&script_path)
             .verify_at_spawn()
             .expect("the provider script copies");
@@ -5579,10 +5579,6 @@ mod tests {
         .await
     }
 
-    /// Spawn a just-written mock provider script, tolerating Linux ETXTBSY:
-    /// a concurrently forking test can briefly hold the script's write fd
-    /// (fork duplicates open descriptors before exec closes them), and exec
-    /// then fails with ExecutableFileBusy until that window closes.
     #[cfg(unix)]
     async fn spawn_test_bridge(
         binary: &std::path::Path,
@@ -5598,64 +5594,26 @@ mod tests {
         init_timeout: std::time::Duration,
         shutdown_timeout: std::time::Duration,
     ) -> Result<ProviderBridge, BridgeError> {
-        let mut attempts = 0u32;
-        loop {
-            match launch_checked_test_provider(
-                &CheckedExecutable::for_test(binary),
-                config.clone(),
-                init_timeout,
-                shutdown_timeout,
-            )
-            .await
-            {
-                Err(BridgeError::Spawn(error))
-                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy =>
-                {
-                    attempts += 1;
-                    if attempts >= 40 {
-                        return Err(BridgeError::Spawn(error));
-                    }
-                    // Blocking sleep on purpose: the spawn syscall fails
-                    // synchronously on the first poll, so the whole retry
-                    // loop resolves within a single poll and stays correct
-                    // under start_paused tests, where an async sleep could
-                    // never fire while the test body polls for the pid file.
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                result => return result,
-            }
-        }
+        launch_checked_test_provider(
+            &CheckedExecutable::for_test(binary),
+            config,
+            init_timeout,
+            shutdown_timeout,
+        )
+        .await
     }
 
-    /// The same ETXTBSY retry as `spawn_test_bridge`, for a test that must keep
-    /// its own `CheckedExecutable` (a sibling, or a later refusal check).
     #[cfg(unix)]
     async fn spawn_checked_test_bridge(
         checked: &CheckedExecutable,
     ) -> Result<ProviderBridge, BridgeError> {
-        let mut attempts = 0u32;
-        loop {
-            match launch_checked_test_provider(
-                checked,
-                ProviderConfig::default(),
-                INIT_TIMEOUT,
-                SHUTDOWN_TIMEOUT,
-            )
-            .await
-            {
-                Err(BridgeError::Spawn(error))
-                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy =>
-                {
-                    attempts += 1;
-                    if attempts >= 40 {
-                        return Err(BridgeError::Spawn(error));
-                    }
-                    // Blocking on purpose, as in spawn_test_bridge_with_timeouts.
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                result => return result,
-            }
-        }
+        launch_checked_test_provider(
+            checked,
+            ProviderConfig::default(),
+            INIT_TIMEOUT,
+            SHUTDOWN_TIMEOUT,
+        )
+        .await
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5766,8 +5724,7 @@ mod tests {
             "#!/bin/sh\nIFS= read -r _init || exit 1\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nIFS= read -r _probe || exit 1\nself=missing\n[ -f \"$0\" ] && self=present\nsibling=missing\n[ -f \"$(dirname \"$0\")/cloudflared\" ] && sibling=present\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"$self\" \"$sibling\" > '{}'\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nIFS= read -r _shutdown || exit 0\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nexit 0\n",
             report.display()
         );
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&binary, script);
         let checked = CheckedExecutable::for_test(&binary).with_sibling("cloudflared");
         let bridge = spawn_checked_test_bridge(&checked).await.unwrap();
         let response = bridge
@@ -5798,12 +5755,10 @@ mod tests {
     async fn checked_executable_copy_goes_when_provider_exits_without_bridge_shutdown() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("short-provider");
-        std::fs::write(
+        write_executable_closed(
             &binary,
             b"#!/bin/sh\nIFS= read -r _init || exit 1\nprintf '%s\\n' '{\"status\":\"ok\"}'\nIFS= read -r _request || exit 1\nprintf '%s\\n' '{\"status\":\"ok\"}'\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let bridge = spawn_checked_test_bridge(&CheckedExecutable::for_test(&binary))
             .await
             .unwrap();
@@ -5840,12 +5795,10 @@ mod tests {
     async fn checked_executable_copy_goes_after_provider_is_killed() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("waiting-provider");
-        std::fs::write(
+        write_executable_closed(
             &binary,
             b"#!/bin/sh\nIFS= read -r _init || exit 1\nprintf '%s\\n' '{\"status\":\"ok\"}'\nwhile IFS= read -r _request; do :; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let bridge = spawn_checked_test_bridge(&CheckedExecutable::for_test(&binary))
             .await
             .unwrap();
@@ -6005,8 +5958,7 @@ int main(void) {
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let binary = temp.path().join("provider");
-        std::fs::write(&binary, bytes).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&binary, bytes);
         (temp, binary)
     }
 
@@ -6161,8 +6113,7 @@ int main(void) {
         script.push_str("IFS= read -r _shutdown || exit 0\n");
         script.push_str("printf '%s\\n' '{\"status\":\"ok\"}'\n");
         script.push_str("exit 0\n");
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&binary, script);
 
         let prepared = CheckedExecutable::for_test(&binary)
             .verify_at_spawn()
@@ -6199,8 +6150,7 @@ int main(void) {
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let binary = temp.path().join("provider");
-        std::fs::copy("/usr/bin/true", &binary).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&binary, std::fs::read("/usr/bin/true").unwrap());
         let prepared = CheckedExecutable::for_test(&binary)
             .verify_at_spawn()
             .unwrap();
@@ -6314,8 +6264,7 @@ int main(void) {
     async fn checked_executable_spawn_failure_removes_copy() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("unstartable-provider");
-        std::fs::write(&binary, b"#!/no/such/provider/interpreter\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&binary, b"#!/no/such/provider/interpreter\n");
         let prepared = CheckedExecutable::for_test(&binary)
             .verify_at_spawn()
             .unwrap();
@@ -6440,8 +6389,7 @@ int main(void) {
             r#"{"status":"ok"}"#,
             gate.display(),
         );
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&binary, script);
 
         let bridge = spawn_test_bridge(&binary, ProviderConfig::default())
             .await
@@ -6476,8 +6424,7 @@ int main(void) {
             entered.display(),
             gate.display(),
         );
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&binary, script);
         let payload = base64::engine::general_purpose::STANDARD.encode(vec![b'x'; 763]);
         let other_response = serde_json::json!({"status":"ok", "data":{"data":payload}});
         let other_script = format!(
@@ -6486,8 +6433,7 @@ int main(void) {
             other_response,
             r#"{"status":"ok"}"#,
         );
-        std::fs::write(&other_binary, other_script).unwrap();
-        std::fs::set_permissions(&other_binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_closed(&other_binary, other_script);
         let other_bridge = spawn_test_bridge(&other_binary, ProviderConfig::default())
             .await
             .unwrap();

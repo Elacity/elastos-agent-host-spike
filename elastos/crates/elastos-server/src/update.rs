@@ -6764,13 +6764,10 @@ mod tests {
 
     #[tokio::test]
     async fn installed_binary_version_check_times_out_with_injected_short_limit() {
-        use std::os::unix::fs::PermissionsExt;
-
         assert_eq!(INSTALLED_BINARY_VERSION_TIMEOUT.as_secs(), 5);
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("slow-version");
-        std::fs::write(&bin, b"#!/bin/sh\nsleep 60\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_from_child(&bin, b"#!/bin/sh\nsleep 60\n", 0o700);
         let error = verify_installed_binary_version(
             &bin,
             &format!(

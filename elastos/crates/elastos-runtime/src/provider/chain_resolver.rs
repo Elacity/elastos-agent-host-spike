@@ -1187,7 +1187,10 @@ mod tests {
             std::fs::create_dir(&data).unwrap();
             std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
             let copy = home.path().join("chain-copy");
-            std::fs::copy(chain_binary(), &copy).unwrap();
+            crate::provider::bridge::write_executable_closed(
+                &copy,
+                std::fs::read(chain_binary()).unwrap(),
+            );
             std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
             let resolv = home.path().join("resolv.conf");
             std::fs::write(&resolv, b"nameserver 127.0.0.1\n").unwrap();

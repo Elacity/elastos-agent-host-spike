@@ -240,7 +240,13 @@ fn binary_exits_nonzero_for_each_low_space_fault() {
     // This copy is that binary, and it is the process the six faults run.
     let binary_dir = tempfile::tempdir().unwrap();
     let binary = binary_dir.path().join("elastos");
-    fs::copy(&source, &binary).unwrap();
+    // Let cp own the writer without buffering the full debug image.
+    assert!(Command::new("/bin/cp")
+        .arg(&source)
+        .arg(&binary)
+        .status()
+        .unwrap()
+        .success());
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     let binary = fs::canonicalize(&binary).unwrap();
     let metadata = fs::symlink_metadata(&binary).unwrap();

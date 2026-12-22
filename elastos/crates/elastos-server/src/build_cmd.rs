@@ -1105,7 +1105,7 @@ mod tests {
             "build_cmd::tests::host_remaps_and_scan_cover_links_and_their_targets",
             || {
                 use std::fs;
-                use std::os::unix::fs::{symlink, PermissionsExt};
+                use std::os::unix::fs::symlink;
                 let root = tempfile::tempdir().unwrap();
                 let dir = root.path().canonicalize().unwrap();
                 let mut paths = Vec::new();
@@ -1124,8 +1124,11 @@ mod tests {
                     paths.extend([(link, to), (real, to)]);
                 }
                 let rustc = dir.join("rustc");
-                fs::write(&rustc, "#!/bin/sh\necho \"$SYSROOT\"\n").unwrap();
-                fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+                crate::test_support::write_from_child(
+                    &rustc,
+                    "#!/bin/sh\necho \"$SYSROOT\"\n",
+                    0o755,
+                );
                 std::env::set_var("PATH", &dir);
                 fs::create_dir(dir.join("project")).unwrap();
                 let target = dir.join("real-TMPDIR/.tmpUnique");
@@ -1292,7 +1295,11 @@ keys = ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_PROFILE_
 with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") as f:
     json.dump({k: os.getenv(k) for k in keys}, f)
 "#;
-                    std::fs::write(fake.join("cargo"), format!("{recorder}{FAKE_CARGO}")).unwrap();
+                    crate::test_support::write_from_child(
+                        &fake.join("cargo"),
+                        format!("{recorder}{FAKE_CARGO}"),
+                        0o755,
+                    );
                     let result = run(dir.clone());
                     for step in ["metadata", "build"] {
                         let env: serde_json::Value = serde_json::from_slice(
@@ -1593,10 +1600,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     fn install_fake_cargo(core: &[u8]) -> FakeCargo {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("cargo");
-        std::fs::write(&script, FAKE_CARGO).unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
+        crate::test_support::write_from_child(&script, FAKE_CARGO, 0o755);
         let core_path = dir.path().join("core.wasm");
         std::fs::write(&core_path, core).unwrap();
         let mut path = std::ffi::OsString::from(dir.path());

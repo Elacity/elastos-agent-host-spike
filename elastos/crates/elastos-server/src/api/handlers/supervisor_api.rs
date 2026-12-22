@@ -1240,11 +1240,7 @@ mod tests {
     fn f35_stage_component(data_dir: &Path, name: &str, source: &Path) -> serde_json::Value {
         let dest = data_dir.join("bin").join(name);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(source, &dest).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = std::fs::metadata(&dest).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&dest, perms).unwrap();
+        crate::test_support::write_from_child(&dest, std::fs::read(source).unwrap(), 0o755);
         serde_json::json!({
             "checksum": f35_sha256(&dest),
             "size": std::fs::metadata(&dest).unwrap().len(),

@@ -3782,8 +3782,7 @@ mod tests {
             built.display()
         );
         let object = data.join("bin/object-provider");
-        fs::copy(&built, &object).unwrap();
-        fs::set_permissions(&object, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_from_child(&object, fs::read(&built).unwrap(), 0o755);
         use sha2::Digest as _;
         let checksum = format!(
             "sha256:{}",
@@ -3969,8 +3968,7 @@ mod tests {
             built.display()
         );
         let object = data.join("bin/object-provider");
-        fs::copy(&built, &object).unwrap();
-        fs::set_permissions(&object, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_from_child(&object, fs::read(&built).unwrap(), 0o755);
         let checksum = format!(
             "sha256:{}",
             hex::encode(sha2::Sha256::digest(fs::read(&object).unwrap()))

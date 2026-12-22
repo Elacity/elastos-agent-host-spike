@@ -1974,10 +1974,7 @@ mod tests {
     fn macos_helper_does_not_see_parent_environment() {
         let temp = tempfile::tempdir().unwrap();
         let launcher = temp.path().join("launcher.sh");
-        std::fs::write(&launcher, b"#!/bin/sh\n/usr/bin/env\n").unwrap();
-        let mut permissions = std::fs::metadata(&launcher).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&launcher, permissions).unwrap();
+        crate::provider::bridge::write_executable_closed(&launcher, b"#!/bin/sh\n/usr/bin/env\n");
         let marker = "ELASTOS_MACOS_PROVIDER_PARENT_ONLY_1750";
         std::env::set_var(marker, "private-parent-value");
         let output = macos_sandbox_command(
