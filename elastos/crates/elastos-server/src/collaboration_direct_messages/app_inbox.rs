@@ -843,6 +843,45 @@ mod tests {
         assert_eq!(sent["message"], NOT_VERIFIED.1);
     }
 
+    /// Two people of one Home. An app gets the messages of the person it was
+    /// opened for, and none of the other one, whatever launch it names.
+    #[tokio::test]
+    async fn an_app_gets_only_the_messages_of_its_own_person() {
+        let (_root, a, b) = crate::did_route_resolver::tests::contacts::crossed_pair().await;
+        let direct = b.service.direct_message_service();
+        for person in [&a, &b] {
+            let (store, profile) = (person.store.clone(), person.identity.profile.clone());
+            direct
+                .register_verified_context_for_test(store, profile)
+                .unwrap();
+        }
+        let (alice, bob) = (a.store.local_profile_did(), b.store.local_profile_did());
+        for (to, from) in [(bob, alice), (alice, bob)] {
+            let message = json!({"kind": "received", "message_id": "m-1", "from": from});
+            let mut inboxes = direct.app_inboxes();
+            let inbox = inboxes.entry(to.into()).or_default();
+            inbox.messages.push_back(message);
+        }
+        let ask = async |person: &str, launch: &str| {
+            readers_here().insert(launch.to_string());
+            let request = json!({
+                "op": APP_NEXT_EVENT_OP, "principal_id": person, "app": "chat", "launch": launch,
+                "body": {},
+            });
+            local_call(&direct.inner.registry, APP_NEXT_EVENT_OP, request)
+                .await
+                .unwrap()
+        };
+        for (person, other, launch) in [
+            (a.store.principal_id(), bob, "two-people-a"),
+            (b.store.principal_id(), alice, "two-people-b"),
+        ] {
+            assert_eq!(ask(person, launch).await["data"]["from"], other);
+            let second = format!("{launch}-second");
+            assert_eq!(ask(person, &second).await["status"], "empty");
+        }
+    }
+
     /// `read` is believed only from the recipient's verified device, for a
     /// message sent to them, and once. It carries `delivered` with it when it
     /// overtakes the answer to `send`. Only the sending app hears either.
