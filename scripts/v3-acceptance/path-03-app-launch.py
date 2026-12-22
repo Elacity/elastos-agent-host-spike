@@ -14,10 +14,10 @@ import signal
 import sys
 import urllib.request
 
-from v3home import ROOT, Case, NotConnected, confined, edit_manifest
+from v3home import ROOT, Case, NoResult, NotConnected, confined, edit_manifest
 
 WORKER = "elastos-component-worker"
-look = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app_worker_facts.py"))["look"]
+facts = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app_worker_facts.py"))
 
 
 def workers(home):
@@ -135,8 +135,10 @@ with Case("CORE-3") as case:
         digest = hashlib.sha256((home.data / "bin" / WORKER).read_bytes()).hexdigest()
         for pid in (lost, kept):
             assert confined(pid) is True, "an app's worker process is not confined by the operating system"
-            seen, unseen = look(pid, home.data, digest)
-        noted = "seen in both: " + ", ".join(seen) + "".join(f"; {fact}: {why}" for fact, why in unseen.items())
+        try:
+            seen = facts["look"]({"the first app": lost, "the second app": kept}, home.data, digest)
+        except facts["NotSeen"] as unseen:
+            raise NoResult(f"not seen: {unseen}") from unseen
 
         os.kill(lost, signal.SIGKILL)
         assert home.until(lambda: lost not in dict(home.children()), 60), "the killed worker is still there"
@@ -158,4 +160,4 @@ with Case("CORE-3") as case:
         assert home.get("/healthz").status == 200, "Home stopped when an app's worker was killed"
         # The second app pins its interfaces one by one, the first names a whole contract.
         proven("each app runs in its own confined worker under elastos gateway; killing one app's worker "
-               "ends that app only, and the other app still answers a press; " + noted)
+               "ends that app only, and the other app still answers a press. Seen: " + facts["report"](seen))

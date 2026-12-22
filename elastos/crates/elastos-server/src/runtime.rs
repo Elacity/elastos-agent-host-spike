@@ -74,6 +74,13 @@ fn take_planted_host_panic() -> bool {
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
 pub const CAPSULE_STARTING: &str = "starting";
+/// How long a launch waits for an app's worker to be ready. Home's page asks
+/// with a limit of five seconds, and gets an answer before that.
+const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Answers with the cause if an activation fails before it runs, and closes
+/// without one when it runs or is stopped.
+struct FailedStart(tokio::sync::oneshot::Receiver<String>);
 /// Dock and Launcher name the Documents capsule. A document open names a file.
 pub(crate) const DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT: &str =
     "documents launch requires a selected document";
@@ -6438,13 +6445,24 @@ impl Runtime {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
             drop(register_hold);
-            self.watch_activation(
-                id,
+            let compiles_at_start = component.compiles_at_start();
+            let FailedStart(failed) = self.watch_activation(
+                id.clone(),
                 handle.clone(),
                 component,
                 held.expect("detached context"),
             );
             drop(_documents_guard);
+            // Nobody is told that an app started when its worker could not
+            // compile it. A slow start is still "starting" after this wait.
+            if compiles_at_start {
+                if let Ok(Ok(cause)) = tokio::time::timeout(OPENING_WAIT, failed).await {
+                    self.running_capsules.write().await.remove(&id.0);
+                    return Err(ElastosError::Compute(format!(
+                        "the app did not start: {cause}"
+                    )));
+                }
+            }
             return Ok(());
         }
 
@@ -6721,9 +6739,11 @@ impl Runtime {
         handle: CapsuleHandle,
         component: Arc<ComponentProvider>,
         held: ActivationContextHeld,
-    ) {
+    ) -> FailedStart {
         use elastos_compute::providers::ActivationOutcome;
 
+        let (opened, failed) = tokio::sync::oneshot::channel();
+        let mut opened = Some(opened);
         let registry = self.running_capsules.clone();
         tokio::spawn(async move {
             // A stop that arrived while the activation was still starting: the
@@ -6764,6 +6784,7 @@ impl Runtime {
                     if let Some(info) = registry.write().await.get_mut(&id.0) {
                         info.status = CAPSULE_RUNNING.to_string();
                     }
+                    opened = None;
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
                     Ok(activation.ended().await)
@@ -6816,7 +6837,11 @@ impl Runtime {
                 },
             };
             held.end_instance(status, &cause).await;
+            if let Some(opened) = opened.filter(|_| status == CAPSULE_FAILED) {
+                let _ = opened.send(cause);
+            }
         });
+        FailedStart(failed)
     }
 
     /// Check that all providers required by a capsule are registered
