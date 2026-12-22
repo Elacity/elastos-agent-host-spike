@@ -337,6 +337,7 @@ def web_access(case):
     allowed, other = WebServer("127.0.0.1"), WebServer("localhost")
     home = web_home(case, allowed, other)
 
+    assert not notices(home), "a new Home shows the notice for updated Homes"
     first = read_list(home)
     for network in ADDRESS:
         reply = balance(home, network)
@@ -486,27 +487,27 @@ def signed_gateways(home):
     assert gateway_list(home)[1] == [GATEWAY], "an updated Home lost a gateway that its owner already allowed"
 
 
+def notices(home):
+    reply = home.app("/api/apps/inbox/summary", token=home.open_app("inbox"))
+    assert reply.status == 200, f"the owner cannot read Inbox: {reply}"
+    return [entry["id"] for entry in reply.json["notifications"]["entries"] if entry["kind"] == "web_access_notice"]
+
+
 def updated_home_says_so_once(home):
     """A Home from before owners were asked has an owner and no list. Its owner gets one notice, and can put it away."""
-    def notices():
-        reply = home.app("/api/apps/inbox/summary", token=home.open_app("inbox"))
-        assert reply.status == 200, f"the owner cannot read Inbox: {reply}"
-        return [entry["id"] for entry in reply.json["notifications"]["entries"] if entry["kind"] == "web_access_notice"]
-
-    assert not notices(), "a Home that was new with this version shows the notice for updated Homes"
     home.stop()
     for file in ("web-access-notice.json", "carrier/www-policy.json"):
         (home.data / file).unlink()
     home.start(env=home.addresses)
     sign_in(home)
-    shown = notices()
+    shown = notices(home)
     assert len(shown) == 1, f"an updated Home does not tell its owner that apps wait for permission: {shown}"
     put_away = home.app("/api/apps/inbox/actions", {"action_id": f"notification-dismiss:{shown[0]}"}, token=home.open_app("inbox"))
     assert put_away.status == 200, f"the notice cannot be put away: {put_away}"
     home.stop()
     home.start(env=home.addresses)
     sign_in(home)
-    assert not notices(), "the notice came back after the owner put it away"
+    assert not notices(home), "the notice came back after the owner put it away"
 
 
 def hosted_model(home, allowed, other):

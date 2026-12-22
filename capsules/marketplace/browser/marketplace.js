@@ -791,6 +791,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     state.webAccess = await webAccess.load().catch(() => state.webAccess);
   }
 
+  async function allowWebAccess() {
+    await webAccess.allow(state.webAccess.hosts);
+    // Home saved it: the old refusal is over, even if the next reads fail.
+    state.webAccess = null;
+    await Promise.all(!state.protectedContent
+      ? [readWebAccess()]
+      : state.mediaTab === "shops"
+        ? [loadShopsData()]
+        : [loadMediaData(), loadCatalogItems(), loadPayTokens()]);
+  }
+
   function webAccessNotice() {
     if (!state.webAccess) {
       return "";
@@ -4292,12 +4303,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         }
         if (action === "allow-web-access" && state.webAccess) {
           target.disabled = true;
-          webAccess.allow(state.webAccess.hosts)
-            .then(() => Promise.all(!state.protectedContent
-              ? [readWebAccess()]
-              : state.mediaTab === "shops"
-                ? [loadShopsData()]
-                : [loadMediaData(), loadCatalogItems(), loadPayTokens()]))
+          allowWebAccess()
             .then(render)
             .catch((error) => {
               target.disabled = false;

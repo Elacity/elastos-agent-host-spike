@@ -21426,12 +21426,15 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     // A publisher's address is asked for only after Home refused it.
     const PUBLISHER: &str = "publisher.example";
     const INCOMPLETE: &str = "incomplete.example";
+    // This publisher's incomplete entry shares its host with the items.
+    let shared = market["needs"][0]["host"].as_str().unwrap();
     elastos_identity::load_or_create_did(home)?;
     let node = iroh::SecretKey::from_bytes(&[46; 32]).public().to_string();
     let mut trusted = crate::sources::TrustedSourcesConfig::empty();
     for (name, host, node) in [
         ("Whole", PUBLISHER, node.as_str()),
         ("Part", INCOMPLETE, ""),
+        ("Shared", shared, ""),
     ] {
         trusted.sources.push(serde_json::from_value(json!({
             "name":name, "gateways":[format!("https://{host}/")], "publisher_node_id":node
@@ -21439,7 +21442,7 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     }
     crate::sources::save_trusted_sources(home, &trusted)?;
     assert_eq!(read(MARKET, &owner_marketplace).await.1, market);
-    for host in [PUBLISHER, INCOMPLETE] {
+    for host in [PUBLISHER, INCOMPLETE, shared] {
         let url = format!("https://{host}").parse()?;
         assert!(crate::carrier_www::check_allowed(home, &url).is_err());
     }
@@ -21454,8 +21457,10 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
         let texts = cards.iter().filter_map(|card| card["body"].as_str());
         texts.filter(|text| text.contains(host)).collect::<Vec<_>>()
     };
-    assert_eq!(body(INCOMPLETE).len(), 1);
-    assert!(body(INCOMPLETE)[0].contains("its entry for this publisher is incomplete"));
+    for host in [INCOMPLETE, shared] {
+        assert_eq!(body(host).len(), 1, "{host}");
+        assert!(body(host)[0].contains("its entry for this publisher is incomplete"));
+    }
     assert!(!body(PUBLISHER)[0].contains("incomplete"));
 
     let allow = async |path, actor: &str, token: &str, host: &str| {

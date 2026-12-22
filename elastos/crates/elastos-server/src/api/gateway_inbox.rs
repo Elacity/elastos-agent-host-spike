@@ -135,13 +135,15 @@ pub(super) async fn append_inbox_requests(
             use crate::carrier::web_gateway_policy::gateways_on;
             let home = &state.data_dir;
             // What an owner has allowed since is not waiting for anybody.
-            // An incomplete publisher stays: no owner's yes repairs that.
+            // An incomplete publisher stays: no owner's yes repairs that, not
+            // even one that an app asks for at the same host.
+            let incomplete = |host: &str| gateways_on(home, host).incomplete;
             refusals.retain(|(host, ..)| {
-                !crate::carrier_www::allows_host(home, host) || gateways_on(home, host).incomplete
+                !crate::carrier_www::allows_host(home, host) || incomplete(host)
             });
             if !refusals.is_empty() {
                 let asked = super::gateway_web_access::asked_in_apps(state).await;
-                refusals.retain(|(host, ..)| !asked.contains(host));
+                refusals.retain(|(host, ..)| !asked.contains(host) || incomplete(host));
             }
             for (host, reason, created_at) in refusals {
                 use crate::carrier_www::WwwRefusal::*;
@@ -155,7 +157,7 @@ pub(super) async fn append_inbox_requests(
                         format!("The www policy is unavailable. Home blocked {host}.")
                     }
                 };
-                let body = if gateways_on(home, &host).incomplete {
+                let body = if incomplete(&host) {
                     format!("Home cannot get apps from {host}, because its entry for this publisher is incomplete. Add the publisher again on the computer that runs Home.")
                 } else {
                     format!("{why} Open System > Models > Web access.")

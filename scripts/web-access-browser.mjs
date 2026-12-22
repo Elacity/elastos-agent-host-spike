@@ -4,6 +4,7 @@
 // scripts/v3-acceptance/path-09-messages-and-web.py starts the installed Home and calls this.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { openInstalledApp } from "./ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, item, picture] = process.argv.slice(2);
@@ -102,17 +103,7 @@ try {
     && document.body.dataset.homeAuthority === "signed", null, wait);
 
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
-  await shell.locator("#setup-sheet-close").click({ timeout: 8000 }).catch(() => {}); // when Home shows its first steps
-  await shell.getByRole("button", { name: /^Marketplace\. \d+ window/ }).first().click(wait);
-  let frame;
-  for (let tries = 0; tries < 300 && !frame; tries += 1) {
-    for (const found of page.frames().filter((each) => each.url().includes("/apps/marketplace/"))) {
-      if (await (await found.frameElement()).isVisible().catch(() => false)) frame = found;
-    }
-    if (!frame) await page.waitForTimeout(200);
-  }
-  assert(frame, "Marketplace did not open");
+  const frame = await openInstalledApp(page, "marketplace");
   await frame.locator('[data-destination="media"]').first().click(wait);
 
   const ask = frame.locator(".store-web-access");

@@ -90,6 +90,9 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
         body: JSON.stringify({ hosts, step_up_token: stepUpToken }),
       });
       requireSaved(response);
+      // Home saved it: the old refusal is over, even if the next reads fail.
+      request = null;
+      render();
       await refresh();
     } catch (error) {
       showStatus(notAllowedText(error), "error");

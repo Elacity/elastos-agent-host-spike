@@ -26,36 +26,45 @@ test("Wallet asks only for the balances it was refused, and names each address",
 });
 
 // The page's own functions, with nothing around them but what they draw into.
-function drawn(state) {
+async function drawn(state, saved = false) {
   const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
   const cut = (name) => {
-    const start = source.indexOf(`  function ${name}(`);
+    const start = source.search(new RegExp(`^  (async )?function ${name}\\(`, "m"));
     assert.ok(start > 0, `${name} is in marketplace.js`);
     return source.slice(start, source.indexOf("\n  }\n", start) + 5);
   };
-  return new Function("state", `
+  return new Function("state", "saved", `return (async () => {
+    // Home saves the yes, and after that nothing answers.
+    const webAccess = { allow: async () => {}, load: async () => { throw new Error("unavailable"); } };
+    const loadShopsData = () => readWebAccess(), loadMediaData = loadShopsData, loadCatalogItems = loadShopsData, loadPayTokens = loadShopsData;
     const els = { storeSections: {} }, icons = {};
     const emptyState = (title) => title, escapeHtml = (text) => text;
     const bindAppActions = () => {}, renderExploreChips = () => {};
-    ${["webAccessNotice", "renderShopsSections", "renderMarketPending"].map(cut).join("\n")}
+    ${["readWebAccess", "allowWebAccess", "webAccessNotice", "renderShopsSections", "renderMarketPending"].map(cut).join("\n")}
+    if (saved) await allowWebAccess();
     renderShopsSections();
     const shops = els.storeSections.innerHTML;
     renderMarketPending();
     return { shops, market: els.storeSections.innerHTML };
-  `)(state);
+  })()`)(state, saved);
 }
 
-test("a failed read can be tried again unless it is the one that waits for permission", () => {
+test("a failed read can be tried again unless it is the one that waits for permission", async () => {
   const items = { host: "index.example", purpose: "items" };
   const purchases = { host: "a.example", purpose: "purchases" };
-  const page = (...needs) => drawn({
-    catalogFailed: true, shopsUnavailable: true, webAccess: market({ needs, can_allow: true }),
+  const state = (needs, more = {}) => ({
+    catalogFailed: true, shopsUnavailable: true, webAccess: market({ needs, can_allow: true }), ...more,
   });
+  const page = (...needs) => drawn(state(needs));
   for (const [answer, retry, allow] of [
-    [page(), true, false],
-    [page(purchases), true, true],
-    [page(items), false, true],
-    [page(items, purchases), false, true],
+    [await page(), true, false],
+    [await page(purchases), true, true],
+    [await page(items), false, true],
+    [await page(items, purchases), false, true],
+    // The owner allowed it, and then the next reads failed.
+    [await drawn(state([items], { protectedContent: true, mediaTab: "shops" }), true), true, false],
+    [await drawn(state([items], { protectedContent: true, mediaTab: "explore" }), true), true, false],
+    [await drawn(state([items]), true), true, false],
   ]) {
     assert.equal(answer.shops.includes('data-action="retry-shops"'), retry);
     assert.equal(answer.market.includes('data-action="retry-market"'), retry);
@@ -181,4 +190,28 @@ test("Wallet asks Home whenever prices are old, not only when there are none", a
   assert.equal(section.hidden, false);
   assert.equal(parts.button.hidden, false);
   assert.match(parts.p.textContent, /get new prices from prices\.example/);
+});
+
+test("Wallet's old request is gone once Home saved the yes, even if nothing answers after it", async () => {
+  const parts = { p: {}, button: { addEventListener: (_, listener) => { parts.press = listener; } } };
+  const section = { querySelector: (name) => parts[name] };
+  const said = [];
+  let answers = true;
+  const access = bindWebAccess({
+    section, shellHeaders: () => ({}), showStatus: (text) => said.push(text),
+    requestPasskeyStepUp: async () => "token",
+    fetchJson: async () => {
+      if (!answers) throw new Error("unavailable");
+      return { needs: [{ host: "prices.example", purpose: "prices" }], can_allow: true };
+    },
+    refresh: () => access.update([], { stale: true, unavailable: false }),
+  });
+  await access.update([], { stale: true, unavailable: false });
+  assert.equal(section.hidden, false);
+  answers = false;
+  const before = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  try { await parts.press(); } finally { globalThis.fetch = before; }
+  assert.equal(section.hidden, true);
+  assert.deepEqual(said, []);
 });
