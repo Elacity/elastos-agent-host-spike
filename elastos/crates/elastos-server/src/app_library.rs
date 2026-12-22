@@ -76,21 +76,24 @@ fn own_files() -> impl Iterator<Item = (&'static str, &'static str)> {
     FILES.into_iter().chain([(WIT_FILE, WIT)])
 }
 
-fn own_digest() -> String {
-    digest(own_files().map(|(path, text)| (path, text.as_bytes())))
+/// This program's library, as an elastos of `version` would have recorded it.
+fn own_digest(version: &str) -> String {
+    let files = own_files().map(|(path, text)| (path, text.as_bytes()));
+    digest(
+        [(VERSION_FILE, version.as_bytes())]
+            .into_iter()
+            .chain(files),
+    )
 }
 
 /// The rest of `lib/VERSION`. A project keeps the text of the elastos that wrote
-/// it, so when this text changes, `recorded` has to know the earlier one too.
+/// it, so when this text changes, `renew` has to know the earlier one too.
 const VERSION_TAIL: &str =
     "This is the app library of the version above. To replace it with the one of\n\
      your elastos: elastos capsule renew\n";
 
-fn version_text() -> String {
-    format!(
-        "elastos {ELASTOS_VERSION}\n{}\n{VERSION_TAIL}",
-        own_digest()
-    )
+fn version_text(version: &str, digest: &str) -> String {
+    format!("{version}\n{digest}\n{VERSION_TAIL}")
 }
 
 /// Write the library and the interface into a new project.
@@ -98,7 +101,9 @@ pub(crate) fn write(dir: &Path) -> Result<()> {
     for (path, text) in own_files() {
         write_new(&dir.join(path), text)?;
     }
-    write_new(&dir.join(VERSION_FILE), &version_text())
+    let version = format!("elastos {ELASTOS_VERSION}");
+    let text = version_text(&version, &own_digest(&version));
+    write_new(&dir.join(VERSION_FILE), &text)
 }
 
 fn write_new(path: &Path, text: &str) -> Result<()> {
@@ -111,52 +116,66 @@ fn write_new(path: &Path, text: &str) -> Result<()> {
     Ok(file.write_all(text.as_bytes())?)
 }
 
-/// The version and digest a project's copy was written with, and whether the
-/// file is exactly as an elastos wrote it. None: the project has no copy.
-fn recorded(dir: &Path) -> Result<Option<(String, String, bool)>> {
-    let text = match std::fs::read_to_string(dir.join(VERSION_FILE)) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context(VERSION_FILE),
-    };
-    let mut lines = text.splitn(3, '\n');
-    let (Some(version), Some(digest)) = (lines.next(), lines.next()) else {
-        anyhow::bail!("{VERSION_FILE} is damaged");
-    };
-    let unchanged = lines.next() == Some(VERSION_TAIL);
-    Ok(Some((version.to_string(), digest.to_string(), unchanged)))
+/// What `lib/VERSION` says about a project's copy. The digest covers the version
+/// too, so with it the whole text is known.
+struct Recorded {
+    text: Vec<u8>,
+    version: String,
+    digest: String,
+}
+
+/// None: the project has no copy.
+fn recorded(dir: &Path) -> Result<Option<Recorded>> {
+    let missing = std::fs::symlink_metadata(dir.join(VERSION_FILE))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if missing {
+        return Ok(None);
+    }
+    let text = read_file(dir, VERSION_FILE)?;
+    let damaged = || format!("{VERSION_FILE} is damaged");
+    let words = std::str::from_utf8(&text).with_context(damaged)?;
+    let mut lines = words.lines().map(str::to_string);
+    let (version, digest) = lines.next().zip(lines.next()).with_context(damaged)?;
+    Ok(Some(Recorded {
+        text,
+        version,
+        digest,
+    }))
 }
 
 /// One line for `capsule build` when this program has another library.
 pub fn renewal_hint(dir: &Path) -> Result<Option<String>> {
     Ok(recorded(dir)?
-        .filter(|(_, digest, _)| *digest != own_digest())
-        .map(|(version, ..)| {
+        .filter(|copy| copy.digest != own_digest(&copy.version))
+        .map(|copy| {
             format!(
-                "This app uses the app library of {version}; yours is elastos {ELASTOS_VERSION}. \
-                 To renew the app's copy: elastos capsule renew"
+                "This app uses the app library of {}; yours is elastos {ELASTOS_VERSION}. \
+                 To renew the app's copy: elastos capsule renew",
+                copy.version
             )
         }))
 }
 
-/// Every file that `renew` replaces, except `capsule.json`, in the order of the
-/// digest. `lib/VERSION` is not part of the digest that it holds.
+/// Every file that `renew` replaces, except `capsule.json` and `lib/VERSION`,
+/// in the order of the digest.
 fn library_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
     for folder in FOLDERS {
         read_tree(dir, folder, &mut files)?;
     }
     files.sort();
-    let wit = std::fs::read(dir.join(WIT_FILE)).context(WIT_FILE)?;
-    files.push((WIT_FILE.to_string(), wit));
+    files.push((WIT_FILE.to_string(), read_file(dir, WIT_FILE)?));
     Ok(files)
 }
 
-fn digest_of(files: &[(String, Vec<u8>)]) -> String {
+fn digest_of(version: &str, files: &[(String, Vec<u8>)]) -> String {
+    let files = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), &bytes[..]));
     digest(
-        files
-            .iter()
-            .map(|(path, bytes)| (path.as_str(), &bytes[..])),
+        [(VERSION_FILE, version.as_bytes())]
+            .into_iter()
+            .chain(files),
     )
 }
 
@@ -171,21 +190,21 @@ pub fn renew(dir: &Path) -> Result<Option<String>> {
 
 fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<String>> {
     let dir = dir.canonicalize()?;
-    let (version, digest_then, version_unchanged) = recorded(&dir)?
+    let copy = recorded(&dir)?
         .context("this folder has no app library to renew; `elastos capsule init` writes one")?;
-    if digest_then == own_digest() {
-        return Ok(None);
-    }
     let old = library_files(&dir)?;
     ensure!(
-        version_unchanged && digest_of(&old) == digest_then,
+        copy.text == version_text(&copy.version, &copy.digest).as_bytes()
+            && digest_of(&copy.version, &old) == copy.digest,
         "lib/ or {WIT_FILE} was changed by hand, and renewing would lose that. \
          Move your change to src/, or keep this copy"
     );
-    let old_version = std::fs::read(dir.join(VERSION_FILE))?;
+    if copy.digest == own_digest(&copy.version) {
+        return Ok(None);
+    }
 
     // The manifest names the interface by its digest.
-    let manifest = std::fs::read_to_string(dir.join(MANIFEST))?;
+    let manifest = String::from_utf8(read_file(&dir, MANIFEST)?).context(MANIFEST)?;
     let old_wit = &old.last().context("missing interface")?.1;
     let [old_pin, new_pin] =
         [&old_wit[..], WIT.as_bytes()].map(|wit| hex::encode(Sha256::digest(wit)));
@@ -220,8 +239,8 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
         );
     }
     let same = library_files(&aside).is_ok_and(|now| now == old)
-        && std::fs::read(aside.join(MANIFEST)).is_ok_and(|now| now == manifest.as_bytes())
-        && std::fs::read(aside.join(VERSION_FILE)).is_ok_and(|now| now == old_version);
+        && read_file(&aside, MANIFEST).is_ok_and(|now| now == manifest.as_bytes())
+        && read_file(&aside, VERSION_FILE).is_ok_and(|now| now == copy.text);
     if !same {
         let kept = work.keep();
         anyhow::bail!(
@@ -230,33 +249,51 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
             kept.join("old").display()
         );
     }
-    Ok(Some(version))
+    Ok(Some(copy.version))
 }
 
-/// Every file under `folder`, without following a link.
+/// Every file under `folder`. A link, an empty folder and whatever else elastos
+/// does not write are errors, because renewing would take them away unseen.
 fn read_tree(dir: &Path, folder: &str, files: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
-    for entry in std::fs::read_dir(dir.join(folder)).with_context(|| folder.to_string())? {
+    let place = dir.join(folder);
+    let meta = std::fs::symlink_metadata(&place).with_context(|| folder.to_string())?;
+    ensure!(meta.is_dir(), "{folder} is not a folder of its own");
+    ensure!(folder.matches('/').count() < 8, "{folder} is too deep");
+    let before = files.len();
+    for entry in std::fs::read_dir(&place)? {
         let entry = entry?;
         let name = entry.file_name();
-        let path = format!("{folder}/{}", name.to_string_lossy());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            ensure!(path.matches('/').count() < 8, "{path} is too deep");
+        let name = name
+            .to_str()
+            .with_context(|| format!("{folder} holds a file that elastos did not write"))?;
+        let path = format!("{folder}/{name}");
+        if entry.file_type()?.is_dir() {
             read_tree(dir, &path, files)?;
         } else {
-            ensure!(kind.is_file(), "{path} is not a regular file");
             ensure!(
                 files.len() < 64,
                 "{folder} holds files that elastos did not write"
             );
-            ensure!(
-                entry.metadata()?.len() <= 1024 * 1024,
-                "{path} is larger than any file that elastos writes"
-            );
-            files.push((path, std::fs::read(entry.path())?));
+            files.push((path.clone(), read_file(dir, &path)?));
         }
     }
+    ensure!(
+        files.len() > before,
+        "{folder} is empty; elastos did not make it"
+    );
     Ok(())
+}
+
+/// One file of the size elastos writes, never through a link.
+fn read_file(dir: &Path, path: &str) -> Result<Vec<u8>> {
+    let place = dir.join(path);
+    let meta = std::fs::symlink_metadata(&place).with_context(|| path.to_string())?;
+    ensure!(meta.is_file(), "{path} is not a regular file");
+    ensure!(
+        meta.len() <= 1024 * 1024,
+        "{path} is larger than any file that elastos writes"
+    );
+    std::fs::read(place).with_context(|| path.to_string())
 }
 
 #[cfg(test)]
@@ -283,9 +320,9 @@ mod tests {
         let manifest = fs::read_to_string(dir.join("capsule.json")).unwrap();
         let [new, old] = [WIT, "// earlier\n"].map(|wit| hex::encode(Sha256::digest(wit)));
         fs::write(dir.join("capsule.json"), manifest.replace(&new, &old)).unwrap();
-        let digest = digest_of(&library_files(&dir).unwrap());
-        let version = format!("elastos 1.0\n{digest}\n{VERSION_TAIL}");
-        fs::write(dir.join(VERSION_FILE), version).unwrap();
+        let digest = digest_of("elastos 1.0", &library_files(&dir).unwrap());
+        let text = version_text("elastos 1.0", &digest);
+        fs::write(dir.join(VERSION_FILE), text).unwrap();
         (temp, dir)
     }
 
@@ -367,15 +404,60 @@ mod tests {
     }
 
     #[test]
-    fn words_added_to_the_version_file_stop_renewing() {
+    fn any_change_to_the_version_file_stops_renewing() {
         let (_temp, dir) = earlier_project();
-        let text = fs::read_to_string(dir.join(VERSION_FILE)).unwrap() + "my note\n";
-        fs::write(dir.join(VERSION_FILE), &text).unwrap();
-        assert!(renew(&dir)
-            .unwrap_err()
-            .to_string()
-            .contains("changed by hand"));
-        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE)).unwrap(), text);
+        let text = fs::read_to_string(dir.join(VERSION_FILE)).unwrap();
+        for changed in [
+            text.clone() + "my note\n",
+            text.replacen("elastos 1.0", "elastos 1.0 my note", 1),
+            text.replacen("elastos 1.0", "elastos 1.1", 1),
+            text.replace("the version above", "my version"),
+            text.replace('\n', "\r\n"),
+        ] {
+            fs::write(dir.join(VERSION_FILE), &changed).unwrap();
+            let said = renew(&dir).unwrap_err().to_string();
+            assert!(said.contains("changed by hand"), "{said}");
+            let now = fs::read_to_string(dir.join(VERSION_FILE)).unwrap();
+            assert_eq!(now, changed);
+        }
+    }
+
+    #[test]
+    fn a_changed_copy_of_this_elastos_is_not_called_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::init::init_bus2_capsule_in(temp.path(), "hello").unwrap();
+        let dir = temp.path().join("hello");
+        assert_eq!(renew(&dir).unwrap(), None);
+        fs::write(dir.join(FILES[1].0), "// mine").unwrap();
+        assert!(renew(&dir).unwrap_err().to_string().contains("changed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_an_empty_folder_stops_renewing() {
+        use std::os::unix::fs::symlink;
+        for path in [
+            FOLDERS[0],
+            "lib/elastos-capsule-os/src/ui.rs",
+            WIT_FILE,
+            MANIFEST,
+            VERSION_FILE,
+        ] {
+            let (temp, dir) = earlier_project();
+            let real = temp.path().join("real");
+            fs::rename(dir.join(path), &real).unwrap();
+            symlink(&real, dir.join(path)).unwrap();
+            renew(&dir).unwrap_err();
+            assert!(dir.join(path).is_symlink(), "{path}");
+            let changes = fs::read_dir(&dir).unwrap().flatten();
+            let work = changes.filter(|e| e.file_name().to_string_lossy().starts_with(".renew-"));
+            assert_eq!(work.count(), 0, "{path}");
+        }
+        let (_temp, dir) = earlier_project();
+        let empty = dir.join("lib/elastos-frame-rules/mine");
+        fs::create_dir(&empty).unwrap();
+        assert!(renew(&dir).unwrap_err().to_string().contains("is empty"));
+        assert!(empty.is_dir());
     }
 
     #[test]
@@ -390,7 +472,7 @@ mod tests {
             let error = renew(&dir).unwrap_err().to_string();
             assert!(error.contains("changed by hand"), "{path}: {error}");
             assert_eq!(fs::read_to_string(dir.join(path)).unwrap(), "// mine");
-            assert_eq!(recorded(&dir).unwrap().unwrap().0, "elastos 1.0");
+            assert_eq!(recorded(&dir).unwrap().unwrap().version, "elastos 1.0");
         }
         let temp = tempfile::tempdir().unwrap();
         assert!(renew(temp.path())

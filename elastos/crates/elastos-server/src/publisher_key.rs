@@ -798,9 +798,12 @@ fn record_step(
     else {
         return Ok((RecordStep::Keep, false));
     };
-    let Some(module) = bundle.entry(&manifest.entrypoint) else {
-        return Ok((RecordStep::Keep, false));
-    };
+    let module = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
+        SignBundleError::Record(format!(
+            "the app's program {} is missing; build the app again",
+            manifest.entrypoint
+        ))
+    })?;
     if record_is_inside(
         module,
         bundle.entry(MODULE_RECORD_FILE).is_some(),
@@ -1707,6 +1710,10 @@ mod tests {
             assert!(!out.exists() && !beside.exists());
         }
         fs::remove_dir_all(folder.join("modules")).unwrap();
+        fs::remove_file(&entry).unwrap();
+        let said = sign().unwrap_err().to_string();
+        assert!(said.contains(&parsed.entrypoint) && said.contains("is missing"));
+        assert!(!out.exists() && !beside.exists());
         fs::write(&entry, &plain).unwrap();
         sign().unwrap();
 

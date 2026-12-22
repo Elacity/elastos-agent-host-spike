@@ -529,8 +529,10 @@ runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
 A Bus v2 app can bring parts: core WebAssembly modules without imports, one
 file `modules/<name>.wasm` each, up to 2 MiB a part, 8 MiB together and 32
 parts. They come from `parts/<name>/`, a crate that `build` compiles, or from
-`modules/<name>.wasm`, a file that is ready. Use one of the two for a name. Both
-are checked before anything is signed.
+`modules/<name>.wasm`, a file that is ready. Use one of the two for a name.
+`build` checks that Home could run each of them before it signs. When a ready
+part carries a signed record of its own, `sign` and Home check that record;
+`build` does not.
 
 ```bash
 elastos capsule build

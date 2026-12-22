@@ -160,7 +160,7 @@ def write_version(project, version):
     """lib/VERSION as an earlier elastos wrote it for the files that lie there now."""
     paths = sorted(str(path.relative_to(project)) for folder in ("elastos-capsule-os", "elastos-frame-rules")
                    for path in (project / "lib" / folder).rglob("*") if path.is_file()) + ["wit/elastos-bus-v2.wit"]
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(b"lib/VERSION\0" + hashlib.sha256(version.encode()).digest())
     for path in paths:
         digest.update(path.encode() + b"\0" + hashlib.sha256((project / path).read_bytes()).digest())
     file = project / "lib/VERSION"
@@ -184,7 +184,8 @@ def renew(program, project):
     code, _, err = program.command(project, "capsule", "build", "--replace")
     hint(err)
     assert code == 0, f"an app with an older library does not build: {err}"
-    for path, mine in ((lib, now[lib] + b"// mine\n"), (version, earlier.encode() + b"my note\n")):
+    for path, mine in ((lib, now[lib] + b"// mine\n"), (version, earlier.encode() + b"my note\n"),
+                       (version, earlier.replace("elastos 1.0", "elastos 1.0 my note", 1).encode())):
         before = path.read_bytes()
         path.write_bytes(mine)
         code, _, err = program.command(project, "capsule", "renew")

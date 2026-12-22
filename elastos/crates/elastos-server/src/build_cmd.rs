@@ -3328,7 +3328,7 @@ fail("unexpected cargo command " + command)
     }
 
     /// A part that Home would run, with a mark that makes its bytes differ.
-    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[cfg(unix)]
     fn real_part(mark: &str) -> Vec<u8> {
         use wasm_encoder::Section;
         let mut part = wat::parse_str(
