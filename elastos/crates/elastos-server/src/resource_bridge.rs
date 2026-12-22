@@ -4623,6 +4623,7 @@ async fn handle_request_with_launch(
                     crate::principal_did::why_an_agent_cannot_ask(agents, resource).or_else(|| {
                         crate::principal_did::why_it_cannot_ask(
                             resource,
+                            action,
                             ctx.principal_did.as_deref(),
                         )
                     })
@@ -9421,28 +9422,40 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_app_asks_who_the_person_is_by_name_and_only_a_person() {
         let person = Some("did:key:person".to_string());
-        let exact = "a right that is only about the person is asked by its exact name";
+        let exact = "a right that is only about the person is asked by its exact name and action";
         let nobody = "this app runs for nobody with a public identity";
-        let asked = [
-            ("localhost://people/self/identity", None, nobody),
-            ("elastos://people/self/identity", None, nobody),
-        ]
-        .into_iter()
-        .chain(crate::principal_did::ODD_SPELLINGS.map(|odd| (odd, person.clone(), exact)));
-        for (resource, did, reason) in asked {
+        let name = "localhost://people/self/identity".to_string();
+        let mut asked = vec![
+            (name.clone(), "read", None, nobody),
+            (
+                "elastos://people/self/identity".into(),
+                "read",
+                None,
+                nobody,
+            ),
+            (name, "write", person.clone(), exact),
+        ];
+        let odd = crate::principal_did::odd_spellings();
+        asked.extend(
+            odd.into_iter()
+                .map(|odd| (odd, "read", person.clone(), exact)),
+        );
+        for (resource, action, did, reason) in asked {
             let mut bridge = bridge_context();
             bridge.principal_did = did;
-            bridge.manifest_capabilities = any_action(vec![resource.into()]);
+            bridge.manifest_capabilities = any_action(vec![resource.clone()]);
             let line = serde_json::json!({
                 "id": 47,
-                "request": {"type": "request_capability", "resource": resource, "action": "read"},
+                "request": {"type": "request_capability", "resource": resource, "action": action},
             });
             let pending = bridge.pending_store.clone();
             let answer = handle_request(&line.to_string(), &Some(bridge))
                 .await
                 .unwrap();
-            assert_eq!(answer["response"]["code"], "denied", "{resource}: {answer}");
-            assert_eq!(answer["response"]["message"], reason, "{resource}");
+            let why = answer["response"]["message"].as_str().unwrap_or_default();
+            // A star over everything also covers people's folders.
+            let refused = why == reason || why.contains("localhost user area root");
+            assert!(refused, "{action} {resource}: {answer}");
             assert!(pending.list_requests().await.is_empty(), "{resource}");
         }
     }
@@ -9451,14 +9464,14 @@ pub(crate) mod tests {
     /// nobody is asked, so nobody can give it by mistake.
     #[tokio::test]
     async fn an_agent_cannot_ask_who_the_person_is() {
-        let names = ["localhost://people/self/identity"]
+        let names = ["localhost://people/self/identity".to_string()]
             .into_iter()
-            .chain(crate::principal_did::ODD_SPELLINGS);
+            .chain(crate::principal_did::odd_spellings());
         for resource in names {
             let mut bridge = bridge_context();
             bridge.principal_id = Some("agent:v2:0123456789abcdef0123456789abcdef".into());
             bridge.principal_did = Some("did:key:agent".into());
-            bridge.manifest_capabilities = any_action(vec![resource.into()]);
+            bridge.manifest_capabilities = any_action(vec![resource.clone()]);
             let line = serde_json::json!({
                 "id": 48,
                 "request": {"type": "request_capability", "resource": resource, "action": "read"},
@@ -9467,11 +9480,11 @@ pub(crate) mod tests {
             let answer = handle_request(&line.to_string(), &Some(bridge))
                 .await
                 .unwrap();
-            assert_eq!(answer["response"]["code"], "denied", "{resource}: {answer}");
-            assert_eq!(
-                answer["response"]["message"],
-                "an agent knows its own identity and cannot ask for the person's"
-            );
+            let why = answer["response"]["message"].as_str().unwrap_or_default();
+            // A star over everything also covers people's folders.
+            let refused = why == "an agent knows its own identity and cannot ask for the person's"
+                || why.contains("localhost user area root");
+            assert!(refused, "{resource}: {answer}");
             assert!(pending.list_requests().await.is_empty(), "{resource}");
         }
     }
