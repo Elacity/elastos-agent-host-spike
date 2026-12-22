@@ -107,6 +107,8 @@ class Preview:
             frame, seen = json.loads(body), body.decode()
             if frame["revision"] > after and all(text in seen for text in wanted):
                 return frame
+            log = (self.tmp.parent / f"{self.tmp.name}.log").read_text(errors="replace")
+            assert "run ended" not in log, f"the app stopped by itself: {one_line(log[log.index('run ended'):])}"
             time.sleep(0.1)
         raise TimeoutError(f"the preview never showed {wanted}: {one_line(seen)}")
 
@@ -191,17 +193,24 @@ def preview(program, project, data, built, signed):
 
 def in_browser(program, project, signed, script):
     """A real browser opens the preview's page, presses the button and sends a text, at desktop and phone size.
-    False when this machine has no browser for tests."""
+    False when no browser for tests starts here. The script finds one as every product smoke does: first
+    ELASTOS_PLAYWRIGHT_MODULE, then what scripts/test-behaviour.sh installs. After that the lab's own copy is tried."""
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
-    module = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE", f"{real}/.local/pw/node_modules/playwright-core/index.js")
     node = shutil.which("node") or shutil.which("node", path=f"{real}/.local/bin:/opt/homebrew/bin")
-    if not node or not Path(module).is_file():
+    if not node:
         return False
+    env = dict(os.environ, HOME=str(real))  # where the browser is; the program keeps the empty HOME
+    lab = real / ".local/pw/node_modules/playwright-core/index.js"
+    tries = [env]
+    if "ELASTOS_PLAYWRIGHT_MODULE" not in env and lab.is_file():
+        tries.append(dict(env, ELASTOS_PLAYWRIGHT_MODULE=str(lab)))
     with Preview(program, project) as shown:
-        # The browser finds its own files in the real HOME; the program keeps the empty one.
-        done = subprocess.run([node, str(script), shown.url, signed["cid"]], capture_output=True, text=True, timeout=LIMIT,
-                              env=dict(os.environ, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=module))
-        if "BROWSER DID NOT START" in done.stderr:
+        for env in tries:
+            done = subprocess.run([node, str(script), shown.url, signed["cid"]], env=env, capture_output=True, text=True,
+                                  timeout=LIMIT)
+            if "BROWSER DID NOT START" not in done.stderr:
+                break
+        else:
             return False
         assert done.returncode == 0, f"the preview's page in a browser: {one_line(done.stderr)}"
         assert done.stdout.count("PASS desktop") == done.stdout.count("PASS phone") == 1, one_line(done.stdout)

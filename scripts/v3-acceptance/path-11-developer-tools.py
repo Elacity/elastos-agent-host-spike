@@ -46,9 +46,10 @@ with Case("CC-1", "CC-2") as case:
         app_journey.change(program, project)
         took = time.monotonic() - began
         assert took < 600, f"the journey took {took:.0f} s; the limit is 10 minutes"
+        tried = app_journey.record_refusal(program, project, home.data)
         if not seen:
             raise NoResult("this machine has no browser for tests, so nobody looked at the preview's page")
-        if not app_journey.record_refusal(program, project, home.data):
+        if not tried:
             raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app whose "
                                "built-in record was changed cannot be tried, because this program builds none (KIT-2)")
         proven(f"with only the installed program, a new app was created, built, signed, previewed, seen in a browser, "
