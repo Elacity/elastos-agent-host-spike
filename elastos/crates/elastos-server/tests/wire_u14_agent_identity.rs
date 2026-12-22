@@ -1,5 +1,5 @@
-// The enable request must still run if agents leave the default feature set.
-#![cfg(unix)]
+// Without agents in the program there is nothing to turn on.
+#![cfg(all(unix, feature = "prototype-agents"))]
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;

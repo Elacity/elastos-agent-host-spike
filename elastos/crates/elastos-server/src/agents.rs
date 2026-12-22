@@ -2242,19 +2242,30 @@ pub(crate) fn opening_agent_count(data_dir: &Path, owner_id: &str) -> anyhow::Re
     Ok(count)
 }
 
+/// A Home without an agent file has no agents only when it never wrote one.
+/// Where its signed record names a file, a missing one is refused, so that no
+/// root key changes and no Recovery Kit is made as if there were no agents.
+fn refuse_a_missing_agent_file(data_dir: &Path) -> anyhow::Result<()> {
+    verify_agent_file_floor(data_dir, None)
+        .map(drop)
+        .map_err(|reason| Named(reason).into())
+}
+
 /// The agent file for a root-key decision in a build that has agents.
-/// `None` is a Home with no file.
+/// `None` is a Home that never wrote one.
 fn open_for_root_change(data_dir: &Path) -> anyhow::Result<Option<Opened>> {
     let path = agent_file_path(data_dir)?;
     if std::fs::symlink_metadata(&path)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
+        refuse_a_missing_agent_file(data_dir)?;
         return Ok(None);
     }
     Ok(Some(open(data_dir, false)?))
 }
 
-/// Owner ids in the agent file, read as plain JSON. `None` is no file.
+/// Owner ids in the agent file, read as plain JSON. `None` is a Home that
+/// never wrote one.
 /// The read uses the same mode checks as a load, and stops at
 /// `MAX_AGENT_FILE_BYTES`. An unreadable file refuses with its own reason.
 /// This path opens no key, so a build without agents can decide.
@@ -2262,7 +2273,10 @@ fn plain_owner_names(data_dir: &Path) -> anyhow::Result<Option<Vec<(String, bool
     let path = agent_file_path(data_dir)?;
     let bytes = match read_agent_file_capped(data_dir, &path, Some(MAX_AGENT_FILE_BYTES)) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            refuse_a_missing_agent_file(data_dir)?;
+            return Ok(None);
+        }
         Err(_) => return Err(Refused(AGENTS_FILE_UNREADABLE.to_string()).into()),
     };
     match owners_in_plain_json(&bytes) {

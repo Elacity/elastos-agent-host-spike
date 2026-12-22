@@ -2,21 +2,29 @@
 
 The Home runs `elastos gateway`, so the person's app runs in Home's second process. One small program is built
 twice: as an app that the owner opens, and as an agent's program. Each says who Home tells it that it is.
+An app learns the person's public identity only after the person allows it, and forgets it when they take it back.
 Agents are off in a new Home. The owner turns them on, makes one and starts it with the passkey.
 """
+import copy
 import base64
 import hashlib
+import http.cookiejar
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, one_line, script
 
 AGENTS, SUBMIT = "/api/apps/system/agents", "elastos://inspect/submit_agent_plan"
+PERSON = "localhost://people/self/identity"
+NOT_OFFERED = "not-offered"
+SHARED = "everyones-app"  # the app that is in this Home's release, so that every person here can open it
 RECORDS = "ElastOS/System/Auth/agent-records.json"
 OFF = "agents are not turned on for this Home"
 CHANGED = "agents are unavailable: the agent file does not match this Home's signed record"
@@ -29,31 +37,44 @@ struct Capsule;
 fn who() -> String {
     let me = elastos::bus::identity::context();
     let none = || "none".to_string();
-    format!("principal={} identity={} device={}", me.principal.unwrap_or_else(none), IDENTITY,
-        me.device.unwrap_or_else(none))
+    format!("principal={} identity={} device={} end", me.principal.unwrap_or_else(none),
+        IDENTITY, me.device.unwrap_or_else(none))
+}
+async fn show(when: &str) -> Result<(), BusError> {
+    elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(format!("{when} {}", who()))])]).await
+}
+async fn ask(name: &str, action: &str) -> Result<String, BusError> {
+    let grant = elastos::bus::capabilities::request(
+        name.to_string(), vec![action.to_string()], "say who I am".to_string()).await?;
+    Ok(grant.id)
 }
 async fn submit(said: &str) -> Result<(), BusError> {
     let content: Vec<String> = said.bytes().map(|byte| byte.to_string()).collect();
-    let grant = elastos::bus::capabilities::request(
-        "SUBMIT".to_string(), vec!["write".to_string()], "hand in a plan".to_string()).await?;
+    let grant = ask("SUBMIT", "write").await?;
     let plan = format!(r#"{{"steps":[{{"scheme":"localhost","operation":"write","request":{{"path":"localhost://UsersAI/self/Documents/who.txt","content":[{}]}}}}]}}"#, content.join(","));
     let (_, body, trailer) = elastos::bus::providers::invoke(InvokeRequest {
         resource: "SUBMIT".to_string(), operation: "submit_agent_plan".to_string(),
-        grant: Some(grant.id), params: plan.into_bytes(),
+        grant: Some(grant), params: plan.into_bytes(),
     }, None).await?;
     body.collect().await;
     trailer.await
 }
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let said = who();
         if AGENT {
-            submit(&said).await?;
+            let person = ask("PERSON", "read").await.is_ok();
+            submit(&format!("{} person={}", who(), if person { "given" } else { "refused" })).await?;
         } else {
-            elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(said)])]).await?;
+            show("before").await?;
+            let allowed = ask("PERSON", "read").await.is_ok();
+            show(if allowed { "allowed" } else { "refused" }).await?;
         }
         while let Some(event) = events.next().await {
-            if matches!(event, Event::StopRequested) { break; }
+            match event {
+                Event::GrantRevoked(_) => show("withdrawn").await?,
+                Event::StopRequested => break,
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -121,13 +142,18 @@ def build(home, name, agent):
     """The program above, built with the installed `elastos`: its bundle folder."""
     home.run("capsule", "init", name)
     project = home.folder / name
-    told = "principal-did" in (project / "wit/elastos-bus-v2.wit").read_text()
-    code = PROGRAM.replace("IDENTITY", "me.principal_did.unwrap_or_else(none)" if told else '"not-offered"')
-    (project / "src/lib.rs").write_text(code.replace("SUBMIT", SUBMIT).replace("AGENT", str(agent).lower()))
+    # KIT-1 brings the interface's field for the identity. Without it the program can only say that it is not there.
+    offered = "principal-did" in (project / "wit/elastos-bus-v2.wit").read_text()
+    code = PROGRAM.replace("IDENTITY", "me.principal_did.unwrap_or_else(none)" if offered else f'"{NOT_OFFERED}"')
+    code = code.replace("SUBMIT", SUBMIT).replace("PERSON", PERSON).replace("AGENT", str(agent).lower())
+    (project / "src/lib.rs").write_text(code)
     if agent:
         edit_manifest(project, agent={"kind": "agent"}, asks=[
             {"resource": SUBMIT, "actions": ["write"]},
+            {"resource": PERSON, "actions": ["read"]},
             {"resource": "localhost://UsersAI/self/Documents/*", "actions": ["write"]}])
+    else:
+        edit_manifest(project, asks=[{"resource": PERSON, "actions": ["read"]}])
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -139,6 +165,8 @@ def install(home):
         rows = home.data / "components.json"
         manifest = json.loads(rows.read_text())
         manifest["external"]["agent-probe"] = {"install_path": "capsules/agent-probe", "platforms": {"*": {}}}
+        shutil.copytree(build(home, SHARED, False), home.data / "capsules" / SHARED)
+        manifest["external"][SHARED] = {"install_path": f"capsules/{SHARED}", "platforms": {home.platform_key(): {}}}
         people = json.loads((ROOT / "components.json").read_text())["external"]["people"]
         manifest["external"]["people"] = people
         shutil.copytree(ROOT / "capsules/people", home.data / "capsules/people",
@@ -152,18 +180,31 @@ def install(home):
         def with_program(data, **options):
             # The publisher's key exists only while the release is signed.
             home.run("sign", data / "capsules/agent-probe", "--key", data / ".ci-publisher.key")
+            shutil.copy(data / ".ci-publisher.key", home.folder / "release.key")
             prepare(data, **options)
         signer.prepare_installed_components = with_program
         pinned = helper.stage_bundle_helper(Path(os.environ["V3_BIN"]) / "bundle-cid", parent=Path(os.environ["V3_SAFE"]))
         signer.sign_install(home.folder, home.data, home.elastos, lambda _home: home.env,
                             freeze_installed=True, bundle_cid_bin=pinned)
     home.sign_release = sign_release
-    return home.install(add_program)
+    home.install(add_program)
+    # Home records the exact bytes it downloads. This Home has no place to download from, so it is given the same
+    # folder as a bundle that the release's key signed.
+    folder, key, note = home.data / "capsules" / SHARED, home.folder / "release.key", home.folder / "shared.sig.json"
+    cid = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    signed = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", key,
+                                 stdin=cid.encode()))
+    note.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
+    key.unlink()
+    accepted, why = home.stage(folder, note)
+    assert accepted, f"the shared app was refused: {why}"
+    return home
 
 
 # -- what Home says ---------------------------------------------------------------------------------
 def who(said):
-    found = re.search(r'principal=([^\s"]+) identity=([^\s"]+) device=([^\s"]+)', said)
+    found = re.search(r"principal=(\S+) identity=(\S+) device=(\S+) end", said)
     assert found, f"the program did not say who it is: {one_line(said)}"
     return dict(zip(("principal", "identity", "device"), found.groups()))
 
@@ -174,13 +215,32 @@ def in_token(token):
     return json.loads(base64.urlsafe_b64decode(envelope["payload_b64"] + "=="))
 
 
-def identities(home):
-    """This computer's identity, and the owner's as the People app shows it."""
-    computer = re.search(DID, home.run("identity", "show"))
-    assert computer, "the Home shows no identity of its own"
+def computer_of(home):
+    """This computer's identity."""
+    shown = re.search(DID, home.run("identity", "show"))
+    assert shown, "the Home shows no identity of its own"
+    return shown.group(0)
+
+
+def person_of(home):
+    """The identity that People shows the signed-in person."""
     person = home.app("/api/apps/people/summary", token=home.open_app("people")).json.get("profile_id")
-    assert person != computer.group(0), "the owner's identity is the computer's"
-    return computer.group(0), person or "the owner's own"
+    assert person and re.fullmatch(DID, person), f"People does not show the person their identity: {person}"
+    return person
+
+
+def runtime(home, path, method="GET"):
+    """Ask the process that runs the apps, as Home's own shell does."""
+    coords = json.loads((home.data / "home-runtime-coords.json").read_text())
+
+    def call(path, method, body=None, token=None):
+        sent = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+        request = urllib.request.Request(coords["api_url"] + path, method=method, headers=sent,
+                                         data=None if body is None else json.dumps(body).encode())
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as answer:
+            return json.loads(answer.read())
+    shell = call("/api/auth/attach", "POST", {"secret": coords["attach_secret"], "scope": "shell"})["token"]
+    return call(path, method, token=shell)
 
 
 def approve_until(home, sign, what, seconds=300):
@@ -206,27 +266,148 @@ def start_agent(home, agent):
     return home.app(f"{AGENTS}/launch", {"agent_id": agent, "step_up_token": proof}, token=system)
 
 
-def person_half(home, done, computer, person, look):
-    """The person's identity, from sign-in to the app that they open."""
-    look("People shows the owner their own identity", re.sub(DID, "shown", person), "shown")
-    look("sign-in answers with the person's identity", done.get("principal_did"), person)
-    look("Home's signed launch token carries it", in_token(home.token).get("principal_did"), person)
-    accepted, cid = home.install_app(build(home, "person-probe", False), "person-probe")
+def asked_for(person):
+    """The Inbox of this person, when an app asks something there."""
+    summary = person.app("/api/apps/inbox/summary", token=person.open_app("inbox"))
+    assert summary.status == 200, f"the person cannot read their Inbox: {summary}"
+    return re.search(r'"capability-approve-request:([^"]+)"', summary.text) and summary.text
+
+
+def answer_probe(person, app, name, answer, owner=None):
+    """Read what the app says before the person answers it, give the answer, read what it says after:
+    (before, after, the request's id). With an `owner`, somebody else must not see or answer the request."""
+    inbox, asked = person.open_app("inbox"), None
+    before = who(json.dumps(person.frame(app, "before principal=" if answer else "refused principal=")))
+    if answer:
+        if not person.until(lambda: asked_for(person), 120):
+            raise NoResult(f"the person was never asked; the app shows {one_line(person.frame(app))}")
+        text = asked_for(person)
+        assert "wants to know your public identity" in text, f"the card does not say what is asked: {one_line(text)}"
+        assert json.dumps(json.dumps(name))[1:-1] in text, f"the card does not name the app: {one_line(text)}"
+        asked = re.search(r'"capability-approve-request:([^"]+)"', text).group(1)
+        action = {"action_id": f"capability-{answer}-request:{asked}"}
+        if owner:
+            assert not asked_for(owner), "the owner sees what another person's app asks that person"
+            taken = owner.app("/api/apps/inbox/actions", action, token=owner.open_app("inbox"))
+            assert taken.status == 403, f"the owner answered for another person: {taken}"
+        done = person.app("/api/apps/inbox/actions", action, token=inbox)
+        assert done.status == 200, f"the person's answer was not taken: {done}"
+    after = "allowed" if answer == "approve" else "refused"
+    return before, who(json.dumps(person.frame(app, f"{after} principal="))), asked
+
+
+def open_probe(home, bundle, name, answer, **changes):
+    """The owner adds a copy of the app, opens it and answers it: (app id, what it said before, after, the request)."""
+    folder = home.folder / name / "copy"
+    shutil.copytree(bundle, folder)
+    edit_manifest(folder, name=name, **changes)
+    accepted, cid = home.install_app(folder, name)
     assert accepted, f"the app was refused: {cid}"
     launched = home.launch(cid)
     assert launched.status == 200, f"the app does not start: {launched}"
-    told = who(json.dumps(home.frame(launched.json["id"], "principal=")))
-    look("an app learns which account opened it", told["principal"], home.principal)
-    look("an app learns the person's identity", told["identity"], person)
-    look("an app learns this computer's identity", told["device"], computer)
+    app = launched.json["id"]
+    return app, *answer_probe(home, app, name, answer)
 
 
-def agent_half(home, computer, person, look):
+def person_half(case, home, done, bundle, look):
+    """The person's identity, from sign-in to the app that they open."""
+    computer, person = computer_of(home), person_of(home)
+    look("the person's identity is not the computer's", person != computer, True)
+    look("sign-in answers with the person's identity", done.get("principal_did"), person)
+    look("Home's signed launch token carries it", in_token(home.token).get("principal_did"), person)
+
+    # Allowed, then taken back.
+    app, before, after, asked = open_probe(home, bundle, "asks", "approve")
+    look("an app learns which account opened it", before["principal"], home.principal)
+    look("an app learns this computer's identity", before["device"], computer)
+    look("before the person says yes, an app does not learn who they are", before["identity"], "none")
+    look("after the person says yes, it does", after["identity"], person)
+    held = runtime(home, "/api/capability/list?scope=all_sessions_live")["capabilities"]
+    look("the approval belongs to that person", [row.get("principal_did") for row in held
+                                                 if row["request_id"] == asked], [person])
+    runtime(home, f"/api/capability/{asked}", "DELETE")
+    look("once it is taken back, the app no longer learns it",
+         who(json.dumps(home.frame(app, "withdrawn principal=")))["identity"], "none")
+
+    # A no, and an app whose manifest never asked.
+    _, _, after, _ = open_probe(home, bundle, "gets-no", "deny")
+    look("after a no, an app does not learn it", after["identity"], "none")
+    _, _, after, _ = open_probe(home, bundle, "never-asks", None, asks=None)
+    look("an app that did not declare it cannot ask", after["identity"], "none")
+
+    # Another person on the same Home is somebody else.
+    home.allow_guests()
+    guest = copy.copy(home)
+    guest.jar, guest.token = http.cookiejar.CookieJar(), ""
+    other_person = guest.enrol("Guest").get("principal_did")
+    look("another person has another identity", other_person in (None, person, computer), False)
+    opened = guest.ok("/api/apps/home/launch", {"target": SHARED, "query": {"home_origin": guest.origin}})
+    assert opened.get("capsule_id"), f"a guest cannot open an app of this Home: {one_line(opened)}"
+    before, after, _ = answer_probe(guest, opened["capsule_id"], SHARED, "approve", owner=home)
+    look("their app learns their account", before["principal"], guest.principal)
+    look("before they say yes, it does not learn who they are", before["identity"], "none")
+    look("after they say yes, it learns them, not the owner", after["identity"], other_person)
+
+    # The same person on another Home.
+    system = home.open_app("system")
+    status = home.app("/api/auth/recovery/status", token=system)
+    assert status.status == 200, f"System does not say how this person can recover: {status}"
+    kit = {"principal_id": status.json["principal_id"], "localhost_root": status.json["localhost_root"],
+           "label": "Recovery Kit"}
+    proof = home.step_up("auth.full-recovery-bundle.export", dict(kit, download_password=None), app_token=system)
+    saved = home.app("/api/auth/recovery/full-export", dict(
+        kit, schema="elastos.full-recovery-bundle.export.request/v1", step_up_token=proof), token=system)
+    assert saved.status == 200, f"the person cannot save their Recovery Kit: {saved}"
+    other = case.home("other").install().start()
+    other.enrol("Somebody")
+    system = other.open_app("system")
+    here = other.app("/api/auth/recovery/status", token=system)
+    assert here.status == 200, f"System does not say who recovers here: {here}"
+    moved = other.app("/api/auth/recovery/full-import", {
+        "schema": "elastos.full-recovery-bundle.import.request/v1", "principal_id": here.json["principal_id"],
+        "localhost_root": here.json["localhost_root"], "reassign_to_current_principal": True,
+        "bundle": saved.json.get("bundle") or saved.json}, token=system)
+    assert moved.status == 200, f"the Recovery Kit is refused on another Home: {moved}"
+    other.token, other.system_token, other.principal = (moved.json[key] for key in (
+        "home_token", "system_token", "principal_id"))
+    theirs = computer_of(other)
+    look("the other Home is another computer", theirs != computer, True)
+    look("the same person has the same identity there", in_token(other.token).get("principal_did"), person)
+    _, before, after, _ = open_probe(other, bundle, "asks", "approve")
+    look("an app there learns the same person", (before["identity"], after["identity"]), ("none", person))
+    look("and the other computer's identity", after["device"], theirs)
+    none_yet = other.app(f"{AGENTS}/apps")
+
+    # Their Profile is damaged there. Home and System still open, so that they can bring it back.
+    records = list((other.data / "Users").rglob("profile-authority.json"))
+    assert records, "the other Home has no Profile to damage"
+    for record in records:
+        record.write_bytes(b"not a Profile")
+    opened = other.ok("/api/apps/home/launch", {"target": "system"})
+    token = re.search(r"home_token=([^&]+)", opened["route"]).group(1)
+    look("with a damaged Profile, Home and System still open",
+         (other.get("/api/apps/home/summary").status, opened.get("launch_status") == "failed",
+          other.app("/api/auth/recovery/status", token=token).status), (200, False, 200))
+    other.stop()
+    return computer, person, none_yet
+
+
+def agent_half(home, computer, person, none_yet, look):
     """The agent's identity, from the owner's choice to a signed plan, and what Home refuses."""
     records = home.data / RECORDS
     answer = home.app(AGENTS)
+    if "not built" in answer.text:
+        raise NotConnected("a person has an identity of their own; agents are not built into the shipped program yet")
     assert answer.status == 409 and answer.text == OFF, f"agents are not off in a new Home: {answer}"
+    assert none_yet.status == 200 and none_yet.json == {"apps": []}, f"a new Home has an agent app: {none_yet}"
+    installed = home.app(f"{AGENTS}/apps")
+    assert installed.json == {"apps": ["agent-probe"]}, f"Home does not name the agent app it has: {installed}"
     answer = home.app(f"{AGENTS}/enable", {})
+    assert 400 <= answer.status < 500, f"agents go on without the owner's passkey: {answer}"
+    assert home.app(AGENTS).text == OFF, "agents are on, and the owner did not confirm it"
+    system = home.open_app("system")
+    proof = home.step_up("agents.enable", {"enabled": True}, app_token=system)
+    answer = home.app(f"{AGENTS}/enable", {"step_up_token": proof}, token=system)
     assert answer.status == 200, f"the owner cannot turn agents on: {answer}"
     made = home.app(f"{AGENTS}/create", {"display_name": "Scout", "agent_host": "agent-probe", "request_id": "path-6"})
     assert made.status == 200, f"the owner cannot make an agent: {made}"
@@ -246,10 +427,40 @@ def agent_half(home, computer, person, look):
     signed = signed_by(record["agent_envelope"], did, "elastos.agent.plan.v1")
     assert (signed["owner_id"], signed["requester_id"], signed["session_id"], signed["plan"]["steps"]) == \
         (home.principal, agent, started.json["session_id"], [record["request"]]), f"another plan was signed: {signed}"
-    told = who(bytes(record["request"]["request"]["content"]).decode())
+    said = bytes(record["request"]["request"]["content"]).decode()
+    told = who(said)
+    look("an agent cannot ask who the person is", said.rpartition("person=")[2], "refused")
     look("an agent's program learns which agent it is", told["principal"], agent)
     look("an agent's program learns the agent's identity", told["identity"], did)
     look("an agent's program learns this computer's identity", told["device"], computer)
+
+    def written():
+        return home.app(f"{AGENTS}/document", {"agent_id": agent, "path": "Documents/who.txt"})
+    assert written().status == 409, f"the agent's file is there before the owner's yes: {written()}"
+
+    # Someone with the disk changes the signature. The owner cannot approve the plan until the right one is back.
+    def approve():
+        inbox = home.open_app("inbox")
+        cards = home.app("/api/apps/inbox/summary", token=inbox).json["notifications"]["entries"]
+        action = f"agent-plan-approve-request:{record['request_id']}"
+        card = next(card for card in cards if (card.get("action_ref") or {}).get("action_id") == action)
+        proof = home.step_up("agent_plan.approve", {"request_id": record["request_id"]}, app_token=inbox)
+        return home.app("/api/apps/inbox/actions", {"action_id": action, "request_binding": card["request_binding"],
+                                                    "step_up_token": proof}, token=inbox)
+    plan, forged = kept.read_bytes(), json.loads(kept.read_text())
+    first = forged["agent_envelope"]["signatures"][0]
+    first["sig"] = ("1" if first["sig"][0] == "0" else "0") + first["sig"][1:]
+    kept.write_text(json.dumps(forged))
+    answer = approve()
+    assert answer.status == 403 and "not signed by its agent" in answer.text, f"a forged plan is approved: {answer}"
+    assert json.loads(kept.read_text())["status"] == "pending", "a forged plan is no longer pending"
+    kept.write_bytes(plan)
+    answer = approve()
+    assert answer.status == 200, f"the owner cannot approve the plan that the agent signed: {answer}"
+    ended = json.loads(kept.read_text())
+    look("the plan that the agent signed runs once the owner approves it", ended["status"], "completed")
+    answer = written()
+    look("the agent's file is there, with what the plan said", answer.status == 200 and answer.json["content"], said)
 
     # Someone puts an older list of agents back, or takes it away: Home refuses until the right one returns.
     newest = records.read_bytes()
@@ -268,31 +479,34 @@ def agent_half(home, computer, person, look):
 
     answer = home.app(f"{AGENTS}/retire", {"agent_id": agent})
     assert answer.status == 200, f"the owner cannot retire the agent: {answer}"
-    begun = home.send("/api/auth/passkey-step-up/begin", {
-        "schema": "elastos.auth.passkey-step-up.begin.request/v1", "app_token": home.open_app("system"),
-        "operation": "agent.start", "request": {"agent_id": agent}})
-    answer = begun if begun.status != 200 else start_agent(home, agent)
-    assert answer.status != 200, "a retired agent starts"
+    answer = start_agent(home, agent)
+    assert answer.status == 409 and answer.text == "agent is already retired", f"a retired agent's start: {answer}"
 
 
 with Case("ID-1") as case:
     with case.check("ID-1") as proven:
-        wrong, home = [], case.home()
+        wrong, later, home = [], [], case.home()
 
         def look(what, seen, want):
             """Note every link before judging, so that one run shows all that is missing."""
-            print(f"LOOK {'ok  ' if seen == want else 'NOT '} {what}: {seen} (expected {want})", file=sys.stderr, flush=True)
+            if NOT_OFFERED in str(seen):
+                print(f"LOOK LATER {what}: the app interface has no field for it", file=sys.stderr, flush=True)
+                later.append(what)
+                return
+            print(f"LOOK {'ok  ' if seen == want else 'NOT '} {what}: {seen} (expected {want})",
+                  file=sys.stderr, flush=True)
             if seen != want:
                 wrong.append((what, seen))
         install(home).start()
         done = home.enrol()
-        computer, person = identities(home)
-        person_half(home, done, computer, person, look)
-        agent_half(home, computer, person, look)
+        computer, person, none_yet = person_half(case, home, done, build(home, "person-probe", False), look)
+        assert not wrong, f"a person's identity: {'; '.join(what for what, _ in wrong)}"
+        agent_half(home, computer, person, none_yet, look)
         swapped = [what for what, seen in wrong if re.fullmatch(DID, str(seen))]
         assert not swapped, f"Home gives another identity in its place: {'; '.join(swapped)}"
-        if wrong:
-            raise NotConnected("; ".join(what for what, _ in wrong) + ": not yet")
-        proven("the owner and an agent each have an identity of their own, apart from the computer's: sign-in, the "
-               "app's launch and its program carry the owner's, the agent signs its plan with its own, and an older "
-               "or missing agent record and a retired agent are refused")
+        if wrong or later:
+            raise NotConnected("; ".join([*(what for what, _ in wrong), *later]) + ": not yet")
+        proven("a person and an agent each have an identity of their own, apart from the computer's: an app learns the "
+               "person's only while they allow it, it is the same on another Home, the agent signs its plan with its "
+               "own, a plan with another signature is not approved, and an older or missing agent record and a "
+               "retired agent are refused")
