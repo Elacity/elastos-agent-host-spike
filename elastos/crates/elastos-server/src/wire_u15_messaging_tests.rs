@@ -429,7 +429,7 @@ mod live_two_homes {
         out
     }
 
-    /// Bus v2 sender component: optionally requests `elastos://messaging/inbox/send`
+    /// Sender component: optionally requests `elastos://messaging/inbox/send`
     /// (`message`), calls `elastos:messaging/inbox.send(to, body, attachments)`,
     /// and presents `ok:<message-id>` or `err:<tag>:<msg>` via `ui.present`.
     fn sender_component_bytes(
@@ -455,7 +455,7 @@ mod live_two_homes {
         let pages = ((att_off + att_len + 65536) / 65536).max(2);
         let wat = format!(
             r#"(component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $grant (record (field "id" string) (field "resource" string)
       (field "actions" (list string)) (field "expires-at-ms" (option u64))))
     (export "grant" (type (eq $grant)))
@@ -477,7 +477,7 @@ mod live_two_homes {
   (alias export $types "event" (type $event))
   (type $grant-result (result $grant (error $error)))
   (type $cap-req (func async (param "resource" string) (param "actions" (list string)) (param "reason" string) (result $grant-result)))
-  (import "elastos:bus/capabilities@2.0.0" (instance $caps
+  (import "elastos:core/capabilities@0.1.0" (instance $caps
     (export "grant" (type (eq $grant)))
     (export "bus-error" (type (eq $error)))
     (export "request" (func (type $cap-req)))))
@@ -514,7 +514,7 @@ mod live_two_homes {
     (export "inbox-event" (type (eq $ievt)))
     (export "send" (func (type $send-fn)))))
   (alias export $inbox "send" (func $send-f))
-  (import "elastos:bus/ui@2.0.0" (instance $ui
+  (import "elastos:ui/ui@0.2.0" (instance $ui
     (type $span-record (variant
       (case "plain" string) (case "strong" string)
       (case "emphasis" string) (case "code" string)))
@@ -548,17 +548,10 @@ mod live_two_homes {
     (export "tab" (type $tab (eq $tab-record)))
     (type $confirmation-record (record (field "opener" $button) (field "prompt" $spans)))
     (export "confirmation" (type $confirmation (eq $confirmation-record)))
-    (type $table-record (record (field "headers" (list string)) (field "rows" (list (list string)))))
-    (export "table" (type $table (eq $table-record)))
-    (type $card-record (record (field "title" string) (field "body" string)))
-    (export "card" (type $card (eq $card-record)))
-    (type $badge-record (record (field "label" string) (field "state" string)))
-    (export "status-badge" (type $badge (eq $badge-record)))
     (type $block-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
       (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button) (case "composer" $button)
-      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)
-      (case "table" $table) (case "card" $card) (case "status-badge" $badge)))
+      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)))
     (export "block" (type $block (eq $block-record)))
     (type $document (list $block))
     (export "bus-error" (type $ui-error (eq $error)))
@@ -595,13 +588,13 @@ mod live_two_homes {
     (export "cap-req" (func $s0)) (export "send" (func $s1)) (export "present" (func $s2))
     (export "eread" (func $s3)) (export "done" (func $s4)) (export "new-set" (func $s5)) (export "join" (func $s6)))
   (core module $guest
-    (import "elastos:bus/types@2.0.0" "cap-req" (func $cap-req (param i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "send" (func $send (param i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "present" (func $present (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "eread" (func $eread (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
-    (import "elastos:bus/types@2.0.0" "new-set" (func $new-set (result i32)))
-    (import "elastos:bus/types@2.0.0" "join" (func $join (param i32 i32)))
+    (import "elastos:core/types@0.1.0" "cap-req" (func $cap-req (param i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "send" (func $send (param i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "present" (func $present (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "eread" (func $eread (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:core/types@0.1.0" "new-set" (func $new-set (result i32)))
+    (import "elastos:core/types@0.1.0" "join" (func $join (param i32 i32)))
     (memory (export "memory") {pages})
     (data (i32.const 64) "elastos://messaging/inbox/send")
     (data (i32.const 104) "message")
@@ -721,7 +714,7 @@ mod live_two_homes {
       if call $begin-event return end
       i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done
       i32.const 0))
-  (core instance $guest-i (instantiate $guest (with "elastos:bus/types@2.0.0" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:core/types@0.1.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $cap-req (canon lower (func $cap-req-f) (memory $memory) (realloc $realloc) string-encoding=utf8 async))
@@ -752,7 +745,7 @@ mod live_two_homes {
   (func $run (type $run)
     (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))"#,
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))"#,
             to_esc = wat_escape(to),
             body_esc = wat_escape(body),
             out_buf = att_off + att_len + 64,
@@ -762,12 +755,12 @@ mod live_two_homes {
         wat::parse_str(&wat).expect("parse sender wat")
     }
 
-    /// Bus v2 receiver component: requests `elastos://messaging/inbox/next_event`
+    /// Receiver component: requests `elastos://messaging/inbox/next_event`
     /// (`message`), calls `elastos:messaging/inbox.next-event()`, and presents
     /// `received|<id>|<from>|<body>|<att_count>` or `err:<tag>:<msg>` via `ui.present`.
     fn receiver_component_bytes() -> Vec<u8> {
         let wat = r#"(component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $grant (record (field "id" string) (field "resource" string)
       (field "actions" (list string)) (field "expires-at-ms" (option u64))))
     (export "grant" (type (eq $grant)))
@@ -789,7 +782,7 @@ mod live_two_homes {
   (alias export $types "event" (type $event))
   (type $grant-result (result $grant (error $error)))
   (type $cap-req (func async (param "resource" string) (param "actions" (list string)) (param "reason" string) (result $grant-result)))
-  (import "elastos:bus/capabilities@2.0.0" (instance $caps
+  (import "elastos:core/capabilities@0.1.0" (instance $caps
     (export "grant" (type (eq $grant)))
     (export "bus-error" (type (eq $error)))
     (export "request" (func (type $cap-req)))))
@@ -826,7 +819,7 @@ mod live_two_homes {
     (export "inbox-event" (type (eq $ievt)))
     (export "next-event" (func (type $next-fn)))))
   (alias export $inbox "next-event" (func $next-f))
-  (import "elastos:bus/ui@2.0.0" (instance $ui
+  (import "elastos:ui/ui@0.2.0" (instance $ui
     (type $span-record (variant
       (case "plain" string) (case "strong" string)
       (case "emphasis" string) (case "code" string)))
@@ -860,17 +853,10 @@ mod live_two_homes {
     (export "tab" (type $tab (eq $tab-record)))
     (type $confirmation-record (record (field "opener" $button) (field "prompt" $spans)))
     (export "confirmation" (type $confirmation (eq $confirmation-record)))
-    (type $table-record (record (field "headers" (list string)) (field "rows" (list (list string)))))
-    (export "table" (type $table (eq $table-record)))
-    (type $card-record (record (field "title" string) (field "body" string)))
-    (export "card" (type $card (eq $card-record)))
-    (type $badge-record (record (field "label" string) (field "state" string)))
-    (export "status-badge" (type $badge (eq $badge-record)))
     (type $block-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
       (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button) (case "composer" $button)
-      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)
-      (case "table" $table) (case "card" $card) (case "status-badge" $badge)))
+      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)))
     (export "block" (type $block (eq $block-record)))
     (type $document (list $block))
     (export "bus-error" (type $ui-error (eq $error)))
@@ -908,13 +894,13 @@ mod live_two_homes {
     (export "cap-req" (func $s0)) (export "next" (func $s1)) (export "present" (func $s2))
     (export "eread" (func $s3)) (export "done" (func $s4)) (export "new-set" (func $s5)) (export "join" (func $s6)))
   (core module $guest
-    (import "elastos:bus/types@2.0.0" "cap-req" (func $cap-req (param i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "next" (func $next (param i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "present" (func $present (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "eread" (func $eread (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
-    (import "elastos:bus/types@2.0.0" "new-set" (func $new-set (result i32)))
-    (import "elastos:bus/types@2.0.0" "join" (func $join (param i32 i32)))
+    (import "elastos:core/types@0.1.0" "cap-req" (func $cap-req (param i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "next" (func $next (param i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "present" (func $present (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "eread" (func $eread (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:core/types@0.1.0" "new-set" (func $new-set (result i32)))
+    (import "elastos:core/types@0.1.0" "join" (func $join (param i32 i32)))
     (memory (export "memory") 2)
     (data (i32.const 64) "elastos://messaging/inbox/next_event")
     (data (i32.const 112) "message")
@@ -1023,7 +1009,7 @@ mod live_two_homes {
       if call $begin-event return end
       i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done
       i32.const 0))
-  (core instance $guest-i (instantiate $guest (with "elastos:bus/types@2.0.0" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:core/types@0.1.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $cap-req (canon lower (func $cap-req-f) (memory $memory) (realloc $realloc) string-encoding=utf8 async))
@@ -1054,7 +1040,7 @@ mod live_two_homes {
   (func $run (type $run)
     (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))"#;
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))"#;
         wat::parse_str(wat).expect("parse receiver wat")
     }
 
@@ -1086,10 +1072,23 @@ mod live_two_homes {
         .unwrap();
     }
 
-    fn write_bus2_capsule(dir: &Path, name: &str, wasm: &[u8], capability: &str) -> PathBuf {
+    fn write_message_capsule(dir: &Path, name: &str, wasm: &[u8], capability: &str) -> PathBuf {
         let cap_dir = dir.join(name);
         std::fs::create_dir_all(&cap_dir).unwrap();
         std::fs::write(cap_dir.join("app.wasm"), wasm).unwrap();
+        let pins: serde_json::Map<_, _> = [
+            "elastos:core@0.1",
+            "elastos:ui@0.2",
+            "elastos:messaging@0.1",
+        ]
+        .into_iter()
+        .map(|pin| {
+            (
+                pin.to_string(),
+                json!(elastos_common::wit_interface_sha256(pin)),
+            )
+        })
+        .collect();
         let manifest_val = json!({
             "schema": "elastos.capsule/v1",
             "name": name,
@@ -1098,8 +1097,7 @@ mod live_two_homes {
             "type": "wasm",
             "execution": "component",
             "runtime_abi": "elastos.component/v1",
-            "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-            "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+            "wit_interfaces": pins,
             "entrypoint": "app.wasm",
             "capabilities": [capability],
         });
@@ -1569,51 +1567,51 @@ mod live_two_homes {
         .unwrap();
 
         let caps_dir = tempfile::tempdir().unwrap();
-        let receiver_dir = write_bus2_capsule(
+        let receiver_dir = write_message_capsule(
             caps_dir.path(),
             "u15-receiver",
             &receiver_component_bytes(),
             "elastos://messaging/inbox/next_event",
         );
-        let receiver_stop_dir = write_bus2_capsule(
+        let receiver_stop_dir = write_message_capsule(
             caps_dir.path(),
             "u15-receiver-stop",
             &receiver_component_bytes(),
             "elastos://messaging/inbox/next_event",
         );
-        let sender_dir = write_bus2_capsule(
+        let sender_dir = write_message_capsule(
             caps_dir.path(),
             "u15-sender",
             &sender_component_bytes(&owner_b_profile_did, "hi", None, true),
             "elastos://messaging/inbox/send",
         );
-        let no_cap_dir = write_bus2_capsule(
+        let no_cap_dir = write_message_capsule(
             caps_dir.path(),
             "u15-nocap",
             &sender_component_bytes(&owner_b_profile_did, "hi", None, false),
             "elastos://messaging/inbox/send",
         );
         let stranger_did = crate::crypto::encode_signing_key_did(&generate_keypair().0);
-        let stranger_dir = write_bus2_capsule(
+        let stranger_dir = write_message_capsule(
             caps_dir.path(),
             "u15-stranger",
             &sender_component_bytes(&stranger_did, "hi", None, true),
             "elastos://messaging/inbox/send",
         );
-        let removed_dir = write_bus2_capsule(
+        let removed_dir = write_message_capsule(
             caps_dir.path(),
             "u15-removed",
             &sender_component_bytes(&owner_b_profile_did, "after removal", None, true),
             "elastos://messaging/inbox/send",
         );
         let big_body = "x".repeat(32 * 1024 + 1);
-        let big_dir = write_bus2_capsule(
+        let big_dir = write_message_capsule(
             caps_dir.path(),
             "u15-oversize",
             &sender_component_bytes(&owner_b_profile_did, &big_body, None, true),
             "elastos://messaging/inbox/send",
         );
-        let bad_att_dir = write_bus2_capsule(
+        let bad_att_dir = write_message_capsule(
             caps_dir.path(),
             "u15-badatt",
             &sender_component_bytes(

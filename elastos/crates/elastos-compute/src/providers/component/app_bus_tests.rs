@@ -502,7 +502,7 @@ async fn a_late_answer_is_dropped_and_an_unknown_one_is_fatal() {
         let answer = Answer::Presented {};
         pack(&FromHome::Answer { id, answer }, &[]).unwrap()
     };
-    let waiting = port.begin(Ask::Line {}, b"{}").unwrap();
+    let (_, waiting) = port.begin(Ask::Line {}, b"{}").unwrap();
     drop(waiting);
     port.receive(answer(1)).unwrap();
     assert!(port.receive(answer(1)).is_err());
@@ -546,4 +546,204 @@ async fn a_revoke_ends_the_workers_hold_before_the_guest_polls() {
     revoked.send_modify(|count| *count += 1);
     port.receive(bus.next_event().await).unwrap();
     assert!(!held("two") && !held("three"));
+}
+
+/// One app that pins messages and holds both grants for them. Its bridge
+/// answers `next_event` from `events`, and waits when there is none.
+fn messenger(
+    seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    events: Arc<Mutex<Vec<serde_json::Value>>>,
+    waits: Arc<()>,
+) -> Home {
+    let mut state = ComponentState::new(None, "app".into(), Some("person".into()));
+    state.async_hostcall = Some(Arc::new(move |line, _, _| {
+        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+        let asked = line["request"].clone();
+        seen.lock().unwrap().push(asked.clone());
+        let (events, wait) = (events.clone(), waits.clone());
+        Box::pin(async move {
+            let data = if asked["operation"] == "send" {
+                match asked["body"]["body"].as_str().unwrap() {
+                    "lost" => return Err("timeout".into()),
+                    _ => json!({"message_id": asked["body"]["message_id"]}),
+                }
+            } else {
+                let next = events.lock().unwrap().pop();
+                match next {
+                    Some(event) => event,
+                    None => {
+                        let _wait = wait;
+                        std::future::pending().await
+                    }
+                }
+            };
+            let result = json!({"status": "ok", "data": data});
+            let response =
+                json!({"type": "resource_result", "uri": "", "operation": "", "result": result});
+            Ok(json!({"id": 1, "response": response}).to_string())
+        })
+    }));
+    {
+        let mut grants = state.grants.lock().unwrap();
+        grants.hold("may-send", MESSAGING_SEND_URI, "message");
+        grants.hold("may-read", MESSAGING_NEXT_EVENT_URI, "message");
+    }
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let revoked = watch::Sender::new(0);
+    let mut manifest = manifest(true);
+    manifest.bus_contract = None;
+    manifest.wit_world_sha256 = None;
+    for pin in ["elastos:core@0.1", MESSAGING_PIN] {
+        let digest = elastos_common::wit_interface_sha256(pin).unwrap();
+        manifest.wit_interfaces.insert(pin.into(), digest);
+    }
+    let bus = WorkerBus::new(
+        state,
+        &manifest,
+        Arc::default(),
+        receiver,
+        revoked.subscribe(),
+    );
+    (bus, sender, revoked)
+}
+
+fn message_to(to: &str) -> Ask<Block> {
+    Ask::SendMessage {
+        to: to.into(),
+        attachments: Vec::new(),
+    }
+}
+
+/// Home names a message, not the worker. The app hears the name, also when
+/// nobody knows whether the message arrived.
+#[tokio::test]
+async fn home_names_a_message_and_says_what_became_of_it() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (mut bus, _events, _revoked) = messenger(seen.clone(), Arc::default(), Arc::default());
+    let (answer, _) = asked(&mut bus, 1, message_to("bob"), b"hello").await;
+    let sent = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        (&sent["body"]["to"], &sent["body"]["body"]),
+        (&json!("bob"), &json!("hello"))
+    );
+    let named = sent["body"]["message_id"].as_str().unwrap().to_owned();
+    assert_eq!(answer, Answer::MessageSent { id: named });
+
+    let (answer, _) = asked(&mut bus, 2, message_to("bob"), b"lost").await;
+    let sent = seen.lock().unwrap().pop().unwrap();
+    let expected = Answer::MessageRefused {
+        why: Undelivered::Timeout,
+        message: sent["body"]["message_id"].as_str().unwrap().into(),
+    };
+    assert_eq!(answer, expected);
+
+    let huge = vec![b'x'; V2_MESSAGING_BODY_MAX + 1];
+    for (id, body, why) in [
+        (3, &huge[..], Undelivered::PayloadTooLarge),
+        (4, b"\xff", Undelivered::Rejected),
+    ] {
+        let (answer, _) = asked(&mut bus, id, message_to("bob"), body).await;
+        assert!(matches!(&answer, Answer::MessageRefused { why: found, .. } if *found == why));
+    }
+    let gone = |why, message: &str| Answer::MessageRefused {
+        why,
+        message: message.into(),
+    };
+    bus.state
+        .lock()
+        .unwrap()
+        .grants
+        .lock()
+        .unwrap()
+        .revoke_all_held();
+    let (answer, _) = asked(&mut bus, 5, message_to("bob"), b"hello").await;
+    let missing = "missing message capability for send";
+    assert_eq!(answer, gone(Undelivered::NoCapability, missing));
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a refused message left Home"
+    );
+}
+
+/// The loan of an event goes to the app with it, and back with its next wait.
+/// An app waits once at a time, and a wait it gave up ends in Home.
+#[tokio::test]
+async fn one_wait_at_a_time_and_a_wait_given_up_ends_in_home() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let event = json!({"kind": "delivered", "message_id": "m", "loan": 7});
+    let events = Arc::new(Mutex::new(vec![event.clone()]));
+    let waits = Arc::new(());
+    let (mut bus, _events, _revoked) = messenger(seen.clone(), events.clone(), waits.clone());
+    let next = |finished| Ask::<Block>::NextMessage { finished };
+    let (answer, bytes) = asked(&mut bus, 1, next(None), &[]).await;
+    assert_eq!(answer, Answer::MessageEvent {});
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        event
+    );
+
+    let idle = Arc::strong_count(&waits);
+    let ask = |id, ask| pack(&FromWorker::Ask { id, ask }, &[]).unwrap();
+    let wait = bus.receive(ask(2, next(Some(7)))).unwrap().unwrap();
+    let mut wait = tokio::spawn(wait);
+    within(async {
+        while seen.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(seen.lock().unwrap()[0]["body"], json!({}));
+    assert_eq!(seen.lock().unwrap()[1]["body"], json!({"finished": 7}));
+    assert!(Arc::strong_count(&waits) > idle && !wait.is_finished());
+    // The worker lets its app wait once. A second wait is a broken worker.
+    assert!(bus.receive(ask(3, next(None))).is_err());
+    // A number that is not the wait's own changes nothing.
+    let gave_up = |id| pack(&FromWorker::<Block>::GaveUp { id }, &[]).unwrap();
+    assert!(bus.receive(gave_up(1)).unwrap().is_none());
+    assert!(bus.receive(ask(4, next(None))).is_err());
+    assert!(bus.receive(gave_up(2)).unwrap().is_none());
+    within(&mut wait).await.unwrap();
+    assert_eq!(
+        Arc::strong_count(&waits),
+        idle,
+        "Home still waits for an event"
+    );
+    events.lock().unwrap().push(event);
+    let (answer, _) = asked(&mut bus, 5, next(None), &[]).await;
+    assert_eq!(answer, Answer::MessageEvent {});
+}
+
+/// The worker tells Home once that nobody waits, and only then.
+#[tokio::test]
+async fn a_worker_says_when_its_app_gave_up_a_wait() {
+    let start = home(state()).0.start_message().unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let port = AppPort::new(start, {
+        let sent = sent.clone();
+        move |message| sent.lock().unwrap().push(message)
+    })
+    .unwrap();
+    drop(GiveUp {
+        port: &port,
+        id: None,
+    });
+    assert!(sent.lock().unwrap().is_empty());
+    drop(GiveUp {
+        port: &port,
+        id: Some(4),
+    });
+    let message = sent.lock().unwrap().pop().unwrap();
+    let (message, _): (FromWorker<Block>, _) = unpack(message).unwrap();
+    assert_eq!(message, FromWorker::GaveUp { id: 4 });
+}
+
+/// The worker links messages only to an app that pins them. A worker that asks
+/// for them anyway is broken.
+#[tokio::test]
+async fn messages_need_their_pin_in_home_too() {
+    for ask in [message_to("bob"), Ask::NextMessage { finished: None }] {
+        let (mut bus, _events, _revoked) = home(state());
+        let message = pack(&FromWorker::Ask { id: 1, ask }, b"hello").unwrap();
+        assert!(bus.receive(message).is_err());
+    }
 }

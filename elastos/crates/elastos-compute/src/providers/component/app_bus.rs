@@ -8,7 +8,7 @@ use super::*;
 use crate::providers::bus2_stream::{ReadHold, WindowRead};
 use elastos_common::worker_load::app::{
     pack, unpack, Answer, Ask, Context as AppContext, FromHome, FromWorker, Input, Refusal,
-    MAX_CALLS, MAX_WORDS,
+    Undelivered, MAX_CALLS, MAX_WORDS,
 };
 use elastos_common::worker_load::WireError;
 use std::io;
@@ -16,6 +16,8 @@ use std::sync::OnceLock;
 use tokio::sync::OwnedSemaphorePermit;
 
 type Refused = (Refusal, String);
+/// A call that Home has not answered yet, by its number.
+type Waiting = (u64, oneshot::Receiver<(Answer, Vec<u8>)>);
 type Answered = std::result::Result<(Answer, Vec<u8>), Refused>;
 
 fn guest_error((why, message): Refused) -> V2BusError {
@@ -45,6 +47,57 @@ fn refused(err: V2BusError) -> Answer {
 
 fn unexpected() -> V2BusError {
     V2BusError::Internal("unexpected answer".into())
+}
+
+fn message_refused(err: V2MessagingError) -> Answer {
+    use V2MessagingError as E;
+    let (why, message) = match err {
+        E::Unreachable(message) => (Undelivered::Unreachable, message),
+        E::Busy(message) => (Undelivered::Busy, message),
+        E::Rejected(message) => (Undelivered::Rejected, message),
+        E::NoCapability(message) => (Undelivered::NoCapability, message),
+        E::Offline(message) => (Undelivered::Offline, message),
+        E::Timeout(message) => (Undelivered::Timeout, message),
+        E::PayloadTooLarge(message) => (Undelivered::PayloadTooLarge, message),
+    };
+    Answer::MessageRefused { why, message }
+}
+
+/// What a call for messages brought instead of its own answer. A call that
+/// never started, or that Home had no room for, sent nothing.
+fn message_error(answer: std::result::Result<Answer, Refused>) -> V2MessagingError {
+    use V2MessagingError as E;
+    match answer {
+        Ok(Answer::MessageRefused { why, message }) => match why {
+            Undelivered::Unreachable => E::Unreachable(message),
+            Undelivered::Busy => E::Busy(message),
+            Undelivered::Rejected => E::Rejected(message),
+            Undelivered::NoCapability => E::NoCapability(message),
+            Undelivered::Offline => E::Offline(message),
+            Undelivered::Timeout => E::Timeout(message),
+            Undelivered::PayloadTooLarge => E::PayloadTooLarge(message),
+        },
+        Ok(_) => E::Rejected("unexpected answer".into()),
+        Err((Refusal::Denied, _)) => E::Offline("this app is stopping".into()),
+        Err((Refusal::Invalid, message)) => E::PayloadTooLarge(message),
+        Err((_, message)) => E::Busy(message),
+    }
+}
+
+/// Tells Home that the app stopped waiting for this call, if it is dropped
+/// before its answer came.
+struct GiveUp<'a> {
+    port: &'a AppPort,
+    id: Option<u64>,
+}
+
+impl Drop for GiveUp<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let gave_up = FromWorker::<Block>::GaveUp { id };
+            (self.port.send)(pack(&gave_up, &[]).expect("a short record"));
+        }
+    }
 }
 
 /// The event and the bytes that travel beside it.
@@ -221,13 +274,9 @@ impl AppPort {
         (self.send)(pack(&read, &[]).expect("a fixed record"));
     }
 
-    fn begin(
-        &self,
-        ask: Ask<Block>,
-        bytes: &[u8],
-    ) -> std::result::Result<oneshot::Receiver<(Answer, Vec<u8>)>, Refused> {
+    fn begin(&self, ask: Ask<Block>, bytes: &[u8]) -> std::result::Result<Waiting, Refused> {
         let (tx, rx) = oneshot::channel();
-        let message = {
+        let (id, message) = {
             let mut calls = self.calls.lock().expect("app calls");
             if calls.events.is_none() {
                 self.cut.store(true, Ordering::Release);
@@ -242,10 +291,10 @@ impl AppPort {
                 .map_err(|_| (Refusal::Invalid, "the call is over its size limit".into()))?;
             calls.last = id;
             calls.open.insert(id, tx);
-            message
+            (id, message)
         };
         (self.send)(message);
-        Ok(rx)
+        Ok((id, rx))
     }
 
     fn answered(answer: Option<(Answer, Vec<u8>)>) -> Answered {
@@ -260,7 +309,7 @@ impl AppPort {
     pub(super) fn line(&self, line: &str) -> HostAnswer {
         let answer = self
             .begin(Ask::Line {}, line.as_bytes())
-            .and_then(|rx| Self::answered(rx.blocking_recv().ok()));
+            .and_then(|(_, rx)| Self::answered(rx.blocking_recv().ok()));
         match answer {
             Ok((Answer::Line {}, line)) => {
                 String::from_utf8(line).map_err(|_| "the answer is not text".into())
@@ -277,20 +326,65 @@ impl AppPort {
         ask: Ask<Block>,
         bytes: Vec<u8>,
     ) -> V2Result<(Answer, Vec<u8>)> {
+        let answer = Self::ask_home(accessor, port, ask, bytes).await;
+        answer.map_err(guest_error)
+    }
+
+    async fn ask_home(
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        port: &Self,
+        ask: Ask<Block>,
+        bytes: Vec<u8>,
+    ) -> Answered {
         let (opened, bucket) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             (opened, access.get().fuel_bucket.clone())
         });
         let _guard = arm_host_wait(opened, &bucket);
+        // Home must not keep an event for a wait that nobody waits for.
+        let waits = matches!(ask, Ask::NextMessage { .. });
         let answer = match port.begin(ask, &bytes) {
-            Ok(rx) => {
+            Ok((id, rx)) => {
                 drop(bytes);
-                Self::answered(rx.await.ok())
+                let id = waits.then_some(id);
+                let mut give_up = GiveUp { port, id };
+                let answer = rx.await;
+                give_up.id = None;
+                Self::answered(answer.ok())
             }
             Err(refusal) => Err(refusal),
         };
         accessor.with(|mut access| release_access(&mut access));
-        answer.map_err(guest_error)
+        answer
+    }
+
+    pub(super) async fn send_message(
+        &self,
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        to: String,
+        body: String,
+        attachments: Vec<String>,
+    ) -> std::result::Result<String, V2MessagingError> {
+        check_message(&body, &attachments)?;
+        let ask = Ask::SendMessage { to, attachments };
+        match Self::ask_home(accessor, self, ask, body.into_bytes()).await {
+            Ok((Answer::MessageSent { id }, _)) => Ok(id),
+            other => Err(message_error(other.map(|(answer, _)| answer))),
+        }
+    }
+
+    /// The event as Home's inbox wrote it, with the number of its loan.
+    pub(super) async fn next_message(
+        &self,
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        finished: Option<u64>,
+    ) -> std::result::Result<serde_json::Value, V2MessagingError> {
+        let ask = Ask::NextMessage { finished };
+        match Self::ask_home(accessor, self, ask, Vec::new()).await {
+            Ok((Answer::MessageEvent {}, event)) => serde_json::from_slice(&event)
+                .map_err(|_| V2MessagingError::Rejected("unexpected answer".into())),
+            other => Err(message_error(other.map(|(answer, _)| answer))),
+        }
     }
 
     pub(super) async fn request(
@@ -490,6 +584,8 @@ pub struct WorkerBus {
     last: u64,
     /// Held by each Bus v1 line until its answer is written.
     line: Arc<()>,
+    /// The app's one wait for a message. Dropping the sender ends it.
+    waiting: Option<(u64, oneshot::Sender<()>)>,
 }
 
 type Finished = (Answer, Vec<u8>, Option<ReadHold>);
@@ -513,6 +609,7 @@ impl WorkerBus {
             last: 0,
             line: Arc::default(),
             said: Arc::default(),
+            waiting: None,
         }
     }
 
@@ -553,6 +650,11 @@ impl WorkerBus {
     pub fn receive(&mut self, message: Vec<u8>) -> std::result::Result<Option<HomeJob>, WireError> {
         let (id, ask, bytes) = match unpack(message)? {
             (FromWorker::Ask { id, ask }, bytes) => (id, ask, bytes),
+            (FromWorker::GaveUp { id }, _) => {
+                // The answer may be on its way already. Then this is late.
+                self.waiting.take_if(|(waiting, _)| *waiting == id);
+                return Ok(None);
+            }
             (FromWorker::SelectorRead {}, _) => {
                 let state = self.state.lock().expect("app state");
                 state
@@ -576,6 +678,27 @@ impl WorkerBus {
         if matches!(ask, Ask::Line {}) == self.v2 {
             return Err(WireError::Field("ask"));
         }
+        // The worker links the messaging interface only to an app that pins it.
+        if matches!(ask, Ask::SendMessage { .. } | Ask::NextMessage { .. }) {
+            let pinned = |pins: &Vec<String>| pins.iter().any(|pin| pin == MESSAGING_PIN);
+            if !self.pins.as_ref().is_some_and(pinned) {
+                return Err(WireError::Field("ask"));
+            }
+        }
+        let mut given_up = None;
+        if matches!(ask, Ask::NextMessage { .. }) {
+            // The worker lets the app wait once, and says when it gave up.
+            if self
+                .waiting
+                .as_ref()
+                .is_some_and(|(_, wait)| !wait.is_closed())
+            {
+                return Err(WireError::Field("ask"));
+            }
+            let (wait, ended) = oneshot::channel();
+            self.waiting = Some((id, wait));
+            given_up = Some(ended);
+        }
         self.last = id;
         // A v1 answer has no read hold, and a v1 guest waits for each one. The
         // second may arrive before the first is marked written; a third never.
@@ -592,7 +715,18 @@ impl WorkerBus {
         };
         Ok(Some(Box::pin(async move {
             let (answer, bytes, hold) = match input {
-                Some(input) => answer(&state, &share, ask, bytes, input).await,
+                Some(input) => match given_up {
+                    None => answer(&state, &share, ask, bytes, input).await,
+                    Some(mut given_up) => tokio::select! {
+                        biased;
+                        // The app gave up, or it ended.
+                        _ = &mut given_up => {
+                            let why = "this app no longer waits".into();
+                            (refused(V2BusError::Denied(why)), Vec::new(), None)
+                        }
+                        answer = answer(&state, &share, ask, bytes, input) => answer,
+                    },
+                },
                 None => {
                     let why = "the host read cap is already in use".into();
                     (refused(V2BusError::Unavailable(why)), Vec::new(), None)
@@ -701,6 +835,14 @@ async fn answer(
             }
         }
         Ask::Present { blocks } => present(state, blocks).await,
+        Ask::SendMessage { to, attachments } => {
+            let sent = send_message(state, to, attachments, bytes, input).await;
+            Ok(sent.unwrap_or_else(|err| (message_refused(err), Vec::new(), None)))
+        }
+        Ask::NextMessage { finished } => {
+            let event = next_message(state, finished).await;
+            Ok(event.unwrap_or_else(|err| (message_refused(err), Vec::new(), None)))
+        }
     };
     result.unwrap_or_else(|err| (refused(err), Vec::new(), None))
 }
@@ -747,6 +889,37 @@ async fn line(
         .map_err(|_| V2BusError::Internal("the bridge call ended".into()))?
         .map_err(V2BusError::Internal)?;
     Ok((Answer::Line {}, answer.into_bytes(), None))
+}
+
+async fn send_message(
+    state: &Mutex<ComponentState>,
+    to: String,
+    attachments: Vec<String>,
+    body: Vec<u8>,
+    input: ReadHold,
+) -> std::result::Result<Finished, V2MessagingError> {
+    let body = String::from_utf8(body)
+        .map_err(|_| V2MessagingError::Rejected("the message is not text".into()))?;
+    drop(input);
+    let sent = locked(state).begin_send(&to, &body, &attachments)?;
+    let raw = await_v2_bridge(&sent.0.bridge, V2_MESSAGING_SEND_DEADLINE).await;
+    let id = locked(state).finish_send(sent, raw)?;
+    Ok((Answer::MessageSent { id }, Vec::new(), None))
+}
+
+async fn next_message(
+    state: &Mutex<ComponentState>,
+    finished: Option<u64>,
+) -> std::result::Result<Finished, V2MessagingError> {
+    let pending = locked(state).begin_next_event(finished)?;
+    let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_NEXT_EVENT_DEADLINE).await;
+    let event = locked(state).finish_messaging(pending, raw)?;
+    inbox_event(&event)?;
+    Ok((
+        Answer::MessageEvent {},
+        event.to_string().into_bytes(),
+        None,
+    ))
 }
 
 async fn grant(

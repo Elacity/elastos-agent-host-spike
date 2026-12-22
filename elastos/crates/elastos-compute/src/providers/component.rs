@@ -71,7 +71,7 @@ type V2MessagingError = v2_messaging::elastos::messaging::types::MessagingError;
 type V2InboxEvent = v2_messaging::elastos::messaging::types::InboxEvent;
 
 /// Nested deadlines for `elastos:messaging/inbox@0.1.0` hostcalls:
-/// - `send`: outer 10 s > inner peer route connect (2 s) + reply wait (5 s).
+/// - `send`: outer 10 s > 9 s at Home's door > 7.5 s for the whole delivery.
 /// - `next-event`: outer 30 s > inner inbox park (25 s).
 const V2_MESSAGING_SEND_DEADLINE: Duration = Duration::from_secs(10);
 const V2_MESSAGING_NEXT_EVENT_DEADLINE: Duration = Duration::from_secs(30);
@@ -82,6 +82,7 @@ const V2_MESSAGING_ATTACHMENT_BYTES_MAX: usize = 512;
 const OWN_INTERFACE: &str = "this service has its own interface; the app must pin it";
 const MESSAGING_SEND_URI: &str = "elastos://messaging/inbox/send";
 const MESSAGING_NEXT_EVENT_URI: &str = "elastos://messaging/inbox/next_event";
+const MESSAGING_PIN: &str = "elastos:messaging@0.1";
 
 mod modular {
     use super::v2_messaging::elastos::messaging;
@@ -164,8 +165,7 @@ fn link_v1(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
 }
 
 fn link_v2(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
-    v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(linker, |state| state)?;
-    v2_messaging::MessagingHost::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+    v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
 }
 
 pub(super) type V2BusError = v2::elastos::bus::types::BusError;
@@ -807,6 +807,10 @@ struct WakeProbe {
 struct ComponentState {
     /// Set only inside a worker process: Home answers this guest's calls.
     port: Option<Arc<app_bus::AppPort>>,
+    /// One wait for a message at a time, and the last loan the app received.
+    /// The next wait names it, and Home then knows the app is finished.
+    event_wait: Arc<AtomicBool>,
+    received_loan: Option<u64>,
     modular: Option<modular::PinnedPre<ComponentState>>,
     modules: Option<(Arc<ModuleBundle>, Arc<Semaphore>)>,
     #[cfg(test)]
@@ -4466,6 +4470,8 @@ impl ComponentState {
     ) -> Self {
         Self {
             port: None,
+            event_wait: Arc::default(),
+            received_loan: None,
             modular: None,
             modules: None,
             sealed: false,
@@ -4574,6 +4580,9 @@ impl ComponentState {
         }
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
+        }
+        if elastos_common::localhost::has_own_interface(&request.resource) {
+            return Err(V2BusError::Denied(OWN_INTERFACE.into()));
         }
         if request
             .resource
@@ -5992,6 +6001,12 @@ fn messaging_error_from_code(code: &str, message: String) -> V2MessagingError {
     }
 }
 
+/// Whether the bridge had taken the call and then gave no answer. A message
+/// may then have arrived.
+fn broke_off_on_its_way(raw: &HostAnswer) -> bool {
+    matches!(raw, Err(why) if why == "timeout" || why == "panicked")
+}
+
 struct PendingMessaging {
     bridge: OpenBridge,
     grant: String,
@@ -6134,145 +6149,215 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
         body: String,
         attachments: Vec<String>,
     ) -> std::result::Result<String, V2MessagingError> {
+        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
+            return port.send_message(accessor, to, body, attachments).await;
+        }
         let (opened, bucket, pending) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
-            // Home refuses every name that is no verified contact in the same
-            // words, an empty one too.
-            let pending = if body.len() > V2_MESSAGING_BODY_MAX {
-                Err(V2MessagingError::PayloadTooLarge(
-                    "message body exceeds 32 KiB".into(),
-                ))
-            } else if attachments.len() > V2_MESSAGING_ATTACHMENTS_MAX {
-                Err(V2MessagingError::PayloadTooLarge(
-                    "too many attachments (maximum 16)".into(),
-                ))
-            } else if attachments
-                .iter()
-                .any(|item| item.len() > V2_MESSAGING_ATTACHMENT_BYTES_MAX)
-            {
-                Err(V2MessagingError::PayloadTooLarge(
-                    "attachment reference exceeds 512 bytes".into(),
-                ))
-            } else if !access.get().may_read_attachments(&attachments) {
-                Err(V2MessagingError::NoCapability(
-                    "this app may not read an attachment".into(),
-                ))
-            } else {
-                access.get().begin_messaging(
-                    MESSAGING_SEND_URI,
-                    "send",
-                    serde_json::json!({
-                        "to": to,
-                        "body": body,
-                        "attachments": attachments,
-                    }),
-                )
-            };
+            let pending = access.get().begin_send(&to, &body, &attachments);
             (opened, bucket, pending)
         });
         let _guard = arm_host_wait(opened, &bucket);
-        let pending = match pending {
-            Ok(pending) => pending,
-            Err(err) => {
-                accessor.with(|mut access| release_access(&mut access));
-                return Err(err);
+        let raw = match &pending {
+            Ok((pending, _)) => await_v2_bridge(&pending.bridge, V2_MESSAGING_SEND_DEADLINE).await,
+            Err(_) => Err(String::new()),
+        };
+        accessor.with(|mut access| {
+            release_access(&mut access);
+            access.get().finish_send(pending?, raw)
+        })
+    }
+
+    async fn next_event(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+    ) -> std::result::Result<V2InboxEvent, V2MessagingError> {
+        let (one_wait, finished, port) = accessor.with(|mut access| {
+            let state = access.get();
+            let one_wait = EventWait::begin(&state.event_wait);
+            (one_wait, state.received_loan, state.port.clone())
+        });
+        let data = match (&one_wait, port) {
+            (Some(_), Some(port)) => port.next_message(accessor, finished).await?,
+            (one_wait, _) => {
+                let (opened, bucket, pending) = accessor.with(|mut access| {
+                    let opened = charge_access(&mut access);
+                    let state = access.get();
+                    let pending = match one_wait {
+                        Some(_) => state.begin_next_event(finished),
+                        None => Err(V2MessagingError::Busy(ONE_WAIT.into())),
+                    };
+                    (opened, state.fuel_bucket.clone(), pending)
+                });
+                let _guard = arm_host_wait(opened, &bucket);
+                let raw = match &pending {
+                    Ok(pending) => {
+                        await_v2_bridge(&pending.bridge, V2_MESSAGING_NEXT_EVENT_DEADLINE).await
+                    }
+                    Err(_) => Err(String::new()),
+                };
+                accessor.with(|mut access| {
+                    release_access(&mut access);
+                    access.get().finish_messaging(pending?, raw)
+                })?
             }
         };
-        let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_SEND_DEADLINE).await;
-        let data = accessor.with(|mut access| {
-            release_access(&mut access);
-            access.get().finish_messaging(pending, raw)
-        })?;
-        data.get("message_id")
+        let event = inbox_event(&data)?;
+        // The app has it from here on. Its next wait says so to Home.
+        let loan = data.get("loan").and_then(|v| v.as_u64());
+        accessor.with(|mut access| access.get().received_loan = loan);
+        Ok(event)
+    }
+}
+
+const ONE_WAIT: &str = "this app already waits for a message";
+
+/// What the interface allows in one message. A worker looks before it sends
+/// the text to Home, and Home looks again.
+fn check_message(body: &str, attachments: &[String]) -> std::result::Result<(), V2MessagingError> {
+    let too_large = if body.len() > V2_MESSAGING_BODY_MAX {
+        "message body exceeds 32 KiB"
+    } else if attachments.len() > V2_MESSAGING_ATTACHMENTS_MAX {
+        "too many attachments (maximum 16)"
+    } else if attachments
+        .iter()
+        .any(|item| item.len() > V2_MESSAGING_ATTACHMENT_BYTES_MAX)
+    {
+        "attachment reference exceeds 512 bytes"
+    } else {
+        return Ok(());
+    };
+    Err(V2MessagingError::PayloadTooLarge(too_large.into()))
+}
+
+impl ComponentState {
+    /// The message has its name before it leaves, so whoever stops waiting for
+    /// it can say which one it was.
+    fn begin_send(
+        &self,
+        to: &str,
+        body: &str,
+        attachments: &[String],
+    ) -> std::result::Result<(PendingMessaging, String), V2MessagingError> {
+        // Home refuses every name that is no verified contact in the same
+        // words, an empty one too.
+        check_message(body, attachments)?;
+        if !self.may_read_attachments(attachments) {
+            return Err(V2MessagingError::NoCapability(
+                "this app may not read an attachment".into(),
+            ));
+        }
+        let message_id = uuid::Uuid::new_v4().simple().to_string();
+        let message = serde_json::json!({
+            "message_id": message_id,
+            "to": to,
+            "body": body,
+            "attachments": attachments,
+        });
+        let pending = self.begin_messaging(MESSAGING_SEND_URI, "send", message)?;
+        Ok((pending, message_id))
+    }
+
+    fn finish_send(
+        &self,
+        (pending, message_id): (PendingMessaging, String),
+        raw: HostAnswer,
+    ) -> std::result::Result<String, V2MessagingError> {
+        let on_its_way = broke_off_on_its_way(&raw);
+        let answer = self.finish_messaging(pending, raw);
+        if on_its_way {
+            return Err(V2MessagingError::Timeout(message_id));
+        }
+        answer?
+            .get("message_id")
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty())
             .map(str::to_string)
             .ok_or_else(|| V2MessagingError::Rejected("messaging reply omitted message id".into()))
     }
 
-    async fn next_event(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-    ) -> std::result::Result<V2InboxEvent, V2MessagingError> {
-        let (opened, bucket, pending) = accessor.with(|mut access| {
-            let opened = charge_access(&mut access);
-            let bucket = access.get().fuel_bucket.clone();
-            let pending = access.get().begin_messaging(
-                MESSAGING_NEXT_EVENT_URI,
-                "next_event",
-                serde_json::json!({}),
-            );
-            (opened, bucket, pending)
-        });
-        let _guard = arm_host_wait(opened, &bucket);
-        let pending = match pending {
-            Ok(pending) => pending,
-            Err(err) => {
-                accessor.with(|mut access| release_access(&mut access));
-                return Err(err);
-            }
+    fn begin_next_event(
+        &self,
+        finished: Option<u64>,
+    ) -> std::result::Result<PendingMessaging, V2MessagingError> {
+        let request = match finished {
+            Some(loan) => serde_json::json!({ "finished": loan }),
+            None => serde_json::json!({}),
         };
-        let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_NEXT_EVENT_DEADLINE).await;
-        let data = accessor.with(|mut access| {
-            release_access(&mut access);
-            access.get().finish_messaging(pending, raw)
-        })?;
-        match data.get("kind").and_then(|v| v.as_str()) {
-            Some("received") => {
-                let message_id = data
-                    .get("message_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let from = data
-                    .get("from")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let body = data
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let attachments = data
-                    .get("attachments")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| item.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if message_id.is_empty() || from.is_empty() {
-                    return Err(V2MessagingError::Rejected(
-                        "received message is missing required identity fields".into(),
-                    ));
-                }
-                Ok(V2InboxEvent::Received((
-                    message_id,
-                    from,
-                    body,
-                    attachments,
-                )))
+        self.begin_messaging(MESSAGING_NEXT_EVENT_URI, "next_event", request)
+    }
+}
+
+/// The app's one place to wait. Dropping it frees the place, also when the
+/// app gives up the wait.
+struct EventWait(Arc<AtomicBool>);
+
+impl EventWait {
+    fn begin(place: &Arc<AtomicBool>) -> Option<Self> {
+        (!place.swap(true, Ordering::AcqRel)).then(|| Self(place.clone()))
+    }
+}
+
+impl Drop for EventWait {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn inbox_event(data: &serde_json::Value) -> std::result::Result<V2InboxEvent, V2MessagingError> {
+    match data.get("kind").and_then(|v| v.as_str()) {
+        Some("received") => {
+            let message_id = data
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let from = data
+                .get("from")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let body = data
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let attachments = data
+                .get("attachments")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if message_id.is_empty() || from.is_empty() {
+                return Err(V2MessagingError::Rejected(
+                    "received message is missing required identity fields".into(),
+                ));
             }
-            Some("delivered") => data
-                .get("message_id")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.is_empty())
-                .map(|id| V2InboxEvent::Delivered(id.to_string()))
-                .ok_or_else(|| {
-                    V2MessagingError::Rejected("delivered event omitted message id".into())
-                }),
-            Some("read") => data
-                .get("message_id")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.is_empty())
-                .map(|id| V2InboxEvent::Read(id.to_string()))
-                .ok_or_else(|| V2MessagingError::Rejected("read event omitted message id".into())),
-            _ => Err(V2MessagingError::Rejected(
-                "messaging reply carried an unknown inbox event".into(),
-            )),
+            Ok(V2InboxEvent::Received((
+                message_id,
+                from,
+                body,
+                attachments,
+            )))
         }
+        Some("delivered") => data
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(|id| V2InboxEvent::Delivered(id.to_string()))
+            .ok_or_else(|| V2MessagingError::Rejected("delivered event omitted message id".into())),
+        Some("read") => data
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(|id| V2InboxEvent::Read(id.to_string()))
+            .ok_or_else(|| V2MessagingError::Rejected("read event omitted message id".into())),
+        _ => Err(V2MessagingError::Rejected(
+            "messaging reply carried an unknown inbox event".into(),
+        )),
     }
 }
 
@@ -7570,13 +7655,17 @@ mod tests {
         ] {
             let grants = state.grants.clone();
             grants.lock().unwrap().hold("held", resource, "message");
-            let v2 = state.provider_invoke_grant(&v2::elastos::bus::types::InvokeRequest {
+            let mut request = v2::elastos::bus::types::InvokeRequest {
                 resource: resource.into(),
                 operation: "send".into(),
                 grant: Some("held".into()),
                 params: b"{}".to_vec(),
-            });
+            };
+            let v2 = state.provider_invoke_grant(&request);
             assert!(matches!(v2, Err(V2BusError::Denied(why)) if why == OWN_INTERFACE));
+            request.operation = "read".into();
+            let read = state.begin_read(&request, false).map(|_| ());
+            assert!(matches!(read, Err(V2BusError::Denied(why)) if why == OWN_INTERFACE));
             let v1 = elastos::bus::providers::Host::invoke(
                 &mut state,
                 elastos::bus::types::InvokeRequest {
@@ -7593,6 +7682,22 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 0);
         for resource in ["elastos://object/stat", "elastos://did/get_did"] {
             assert!(!elastos_common::localhost::has_own_interface(resource));
+        }
+    }
+
+    /// A bridge that took the call and gave no answer leaves the message on
+    /// its way. One that never ran it, or an app that stops, does not.
+    #[test]
+    fn a_call_without_an_answer_may_have_arrived() {
+        for (raw, on_its_way) in [
+            (Err("timeout"), true),
+            (Err("panicked"), true),
+            (Err("stopped"), false),
+            (Err("component bridge is not configured"), false),
+            (Ok("{}"), false),
+        ] {
+            let raw = raw.map(str::to_string).map_err(str::to_string);
+            assert_eq!(broke_off_on_its_way(&raw), on_its_way, "{raw:?}");
         }
     }
 

@@ -8,7 +8,7 @@ import {
   extractTable,
 } from "./check-elastos-bus-wit.mjs";
 
-// The eleven interfaces from the Bus v2 world and messaging package that both Rust
+// The nine interfaces from the Bus v2 world that both Rust
 // allowlists (componentize tool and runtime admission) must carry.
 const v2AuthorityTable = [
   "elastos:bus/types@2.0.0",
@@ -20,8 +20,6 @@ const v2AuthorityTable = [
   "elastos:bus/random@2.0.0",
   "elastos:bus/ui@2.0.0",
   "elastos:bus/modules@2.0.0",
-  "elastos:messaging/types@0.1.0",
-  "elastos:messaging/inbox@0.1.0",
 ].sort();
 
 const rustTableSource = (entries) => `

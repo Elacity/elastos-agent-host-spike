@@ -594,11 +594,11 @@ async fn replacing_the_source_after_admission_runs_the_admitted_bytes() {
     runtime.stop_capsule_by_id(&handle.id.0).await.unwrap();
 }
 
-/// Home admits the messaging interface, and the worker does not provide it
-/// yet. The launch is refused with its name, and no process starts.
+/// The worker does not provide every interface an app may name. The launch is
+/// refused with its name, and no process starts.
 #[tokio::test]
 async fn an_app_that_needs_an_interface_the_worker_lacks_is_refused_by_name() {
-    let name = "elastos:messaging/inbox@0.1.0";
+    let name = "elastos:access/proof@0.1.0";
     let app = wat::parse_str(format!(r#"(component (import "{name}" (instance)))"#)).unwrap();
     let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
     let data = home.path().canonicalize().unwrap();

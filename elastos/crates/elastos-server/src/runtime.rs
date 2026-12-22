@@ -2405,6 +2405,9 @@ impl ActivationContextHeld {
             }
         };
         self.release().await;
+        // The app makes no more calls: an event it held is free again.
+        #[cfg(unix)]
+        crate::collaboration_direct_messages::app_inbox::ended_here(&self.id.0);
         #[cfg(test)]
         let ended_key = self.live_run.is_some().then(|| self.plant_key.clone());
         let _turn = self.hold_launch_turn().await;

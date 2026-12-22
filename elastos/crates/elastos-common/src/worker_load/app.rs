@@ -88,6 +88,16 @@ pub enum Ask<Block> {
     Present {
         blocks: Vec<Block>,
     },
+    /// A message to a person. The bytes are its text. Home names it.
+    SendMessage {
+        to: String,
+        attachments: Vec<String>,
+    },
+    /// The next event of this person's messages. `finished` is the loan of the
+    /// last event that reached the app. One wait at a time.
+    NextMessage {
+        finished: Option<u64>,
+    },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -96,6 +106,11 @@ pub enum FromWorker<Block> {
     Ask {
         id: u64,
         ask: Ask<Block>,
+    },
+    /// The app no longer waits for this call of [`Ask::NextMessage`]. Its
+    /// answer still comes, and nobody reads it.
+    GaveUp {
+        id: u64,
     },
     /// The guest took one launch selector from its events.
     SelectorRead {},
@@ -118,6 +133,20 @@ pub enum Refusal {
     Internal,
 }
 
+/// What became of a call for messages, as the messaging interface names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Undelivered {
+    Unreachable,
+    Busy,
+    Rejected,
+    NoCapability,
+    Offline,
+    /// The message may have arrived. The text is its ID.
+    Timeout,
+    PayloadTooLarge,
+}
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Answer {
@@ -134,6 +163,15 @@ pub enum Answer {
         audit: Option<String>,
     },
     Presented {},
+    MessageSent {
+        id: String,
+    },
+    /// The bytes are the event, with the number of its loan.
+    MessageEvent {},
+    MessageRefused {
+        why: Undelivered,
+        message: String,
+    },
     Refused {
         why: Refusal,
         message: String,

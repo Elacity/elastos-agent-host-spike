@@ -58,6 +58,8 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "elastos:core/clock@0.1.0",
     "elastos:core/random@0.1.0",
     "elastos:ui/ui@0.2.0",
+    "elastos:messaging/types@0.1.0",
+    "elastos:messaging/inbox@0.1.0",
 ];
 
 struct V2Task {
@@ -764,7 +766,11 @@ mod tests {
             let error = super::super::modular::prepare(&app, |id| pins.contains(&id)).err();
             format!("{:#}", error.expect("an import that does not fit"))
         };
-        let pins = ["elastos:core@0.1", "elastos:ui@0.2"];
+        let pins = [
+            "elastos:core@0.1",
+            "elastos:ui@0.2",
+            "elastos:messaging@0.1",
+        ];
         for (interface, function) in [
             ("core/runtime@0.1.0", "info"),
             ("core/identity@0.1.0", "context"),
@@ -773,6 +779,8 @@ mod tests {
             ("core/clock@0.1.0", "now-ms"),
             ("core/random@0.1.0", "fill"),
             ("ui/ui@0.2.0", "present"),
+            ("messaging/inbox@0.1.0", "send"),
+            ("messaging/inbox@0.1.0", "next-event"),
         ] {
             let name = format!("elastos:{interface}");
             let missing = "implementation is missing";
@@ -789,12 +797,11 @@ mod tests {
         listed.retain(|name| !name.contains("/types@"));
         listed.sort_unstable();
         probed.sort_unstable();
+        probed.dedup();
         assert_eq!(probed, listed);
-        // This one is bound, but Home does not answer it for a worker yet.
-        // Until it does, an app that needs it is refused by its name.
+        // Messages come only with their own pin, never with the whole contract.
         let inbox = "elastos:messaging/inbox@0.1.0";
-        assert!(linked(true, inbox, "send"), "{inbox}");
-        assert!(!super::LINKED_INTERFACES.contains(&inbox), "{inbox}");
+        assert!(!linked(true, inbox, "send"), "{inbox}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -548,6 +549,109 @@ def hosted_model(home, allowed, other):
     ends_at_once(home, allowed, lambda: connect("openrouter"))
 
 
+# An app that sends a message to a person and waits for the next one. The test types one command at a time into it.
+MESSAGE_APP = r'''wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2", "wit/messaging-0.1"],
+    inline: "package test:chat; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:messaging/inbox@0.1.0; }",
+    world: "test:chat/app",
+    generate_all,
+});
+use elastos::core::types::{BusError, Event};
+use elastos::ui::ui::{present, Block, Button, Span};
+use elastos::messaging::inbox::{next_event, send};
+use elastos::messaging::types::{InboxEvent, MessagingError};
+struct Capsule;
+fn refusal(error: MessagingError) -> String {
+    let (kind, text) = match error {
+        MessagingError::Unreachable(text) => ("unreachable", text),
+        MessagingError::Busy(text) => ("busy", text),
+        MessagingError::Rejected(text) => ("rejected", text),
+        MessagingError::NoCapability(text) => ("no-capability", text),
+        MessagingError::Offline(text) => ("offline", text),
+        MessagingError::Timeout(text) => ("timeout", text),
+        MessagingError::PayloadTooLarge(text) => ("payload-too-large", text),
+    };
+    format!("refused|{kind}|{text}")
+}
+async fn answer(command: &str) -> String {
+    let mut words = command.splitn(3, '|');
+    match (words.next(), words.next(), words.next()) {
+        (Some("ask"), Some(verb), _) => {
+            let asked = elastos::core::capabilities::request(
+                format!("elastos://messaging/inbox/{verb}"), vec!["message".to_string()], "messages".to_string()).await;
+            match asked { Ok(_) => "granted".to_string(), Err(error) => format!("ask refused|{error:?}") }
+        }
+        (Some("ask to read"), Some(object), _) => {
+            let asked = elastos::core::capabilities::request(object.to_string(), vec!["read".to_string()], "attachments".to_string()).await;
+            match asked { Ok(_) => "granted".to_string(), Err(error) => format!("ask refused|{error:?}") }
+        }
+        (Some("crash"), _, _) => panic!("the test asked for it"),
+        (Some("send"), Some(to), Some(body)) => match send(to.to_string(), body.to_string(), Vec::new()).await {
+            Ok(id) => format!("sent|{id}"),
+            Err(error) => refusal(error),
+        },
+        (Some("send large"), Some(to), _) => match send(to.to_string(), "x".repeat(32 * 1024 + 1), Vec::new()).await {
+            Ok(id) => format!("sent|{id}"),
+            Err(error) => refusal(error),
+        },
+        (Some("attach"), Some(to), Some(object)) => match send(to.to_string(), "see this".to_string(), vec![object.to_string()]).await {
+            Ok(id) => format!("sent|{id}"),
+            Err(error) => refusal(error),
+        },
+        // Around the messaging interface, through the call for any other service.
+        (Some("invoke"), Some(verb), Some(grant)) => {
+            let asked = elastos::core::capabilities::request(
+                format!("elastos://messaging/inbox/{verb}"), vec!["message".to_string()], "messages".to_string()).await;
+            let id = match asked { Ok(held) => held.id, Err(_) => grant.to_string() };
+            let call = elastos::core::types::InvokeRequest {
+                resource: format!("elastos://messaging/inbox/{verb}"), operation: verb.to_string(), grant: Some(id), params: b"{}".to_vec() };
+            match elastos::core::providers::invoke(call, None).await {
+                Ok(_) => "invoked".to_string(),
+                Err(error) => format!("invoke refused|{error:?}"),
+            }
+        }
+        (Some("next"), _, _) => match next_event().await {
+            Ok(InboxEvent::Received((id, from, body, objects))) if objects.is_empty() => format!("received|{id}|{from}|{body}"),
+            Ok(InboxEvent::Received((id, from, body, objects))) => format!("received|{id}|{from}|{body}|{}", objects.join(" ")),
+            Ok(InboxEvent::Delivered(id)) => format!("delivered|{id}"),
+            Ok(InboxEvent::Read(id)) => format!("read|{id}"),
+            Err(error) => refusal(error),
+        },
+        _ => "unknown command".to_string(),
+    }
+}
+async fn show(text: String) -> Result<(), BusError> {
+    present(vec![
+        Block::Paragraph(vec![Span::Plain(text)]),
+        Block::Composer(Button { action: "command".to_string(), label: vec![Span::Plain("Command".to_string())], grant: None }),
+    ]).await
+}
+impl exports::elastos::core::lifecycle::Guest for Capsule {
+    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
+        let mut count = 0_u32;
+        show("#0 ready".to_string()).await?;
+        while let Some(event) = events.next().await {
+            match event {
+                Event::TextSubmitted((_, text)) => {
+                    count += 1;
+                    let text = answer(&text).await;
+                    show(format!("#{count} {text}")).await?;
+                }
+                Event::StopRequested => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+export!(Capsule);
+'''
+INBOX = "elastos://messaging/inbox/"
+PHOTO = "localhost://WebSpaces/Photos/holiday.png"  # an object that the message app asks to read
+DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes find each other on this machine only
+STRANGER = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"  # a valid key that belongs to no contact
+
+
 class Messenger:
     """The message app of one person, open in their Home."""
 
@@ -572,6 +676,37 @@ class Messenger:
     def finish(self):
         mark = f"#{self.count} "
         return self.home.settle(self.app, (mark,)).split(mark, 1)[1].removesuffix("Command").strip()
+
+    def answered(self):
+        """Whether the app has answered the last command."""
+        nodes = self.home.ok(f"/api/apps/home/frame?app={self.app}")["nodes"]
+        return any(f"#{self.count} " in span["text"] for node in nodes for span in node.get("spans", ()))
+
+    def crash(self):
+        """The app ends by a fault of its own, with whatever it holds."""
+        self.start("crash")
+        def ended():
+            frame = self.home.ok(f"/api/apps/home/frame?app={self.app}")
+            return frame["revision"] == 0 and not frame["nodes"]  # how Home shows an app that is gone
+        assert self.home.until(ended), "the app still runs after its fault"
+
+
+@contextlib.contextmanager
+def asleep(home):
+    """The Home's own process stands still for a while. Its connections stay open."""
+    home.process.send_signal(signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        home.process.send_signal(signal.SIGCONT)
+
+
+def reopened(messenger, cid):
+    """The person opens the app again after it failed. It has to ask again for what it may do."""
+    new = Messenger(messenger.home, cid)
+    assert new.app != messenger.app, "Home opened the failed app again instead of a new one"
+    assert new.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
+    return new
 
 
 def people_home(case, name):
@@ -639,6 +774,17 @@ def become_contacts(alice, bob):
             raise NoResult("the two people never became contacts")
 
 
+def the_old_contract_brings_no_messages(home):
+    """An app on the Bus v2 contract that also imports the messaging interface."""
+    _, plain = home.new_app("old-contract")
+    imports = wasm(10, wasm_name("elastos:messaging/inbox@0.1.0") + b"\x03\x01")
+    accepted, cid = home.install_app(variant(plain, "old-chat", program_of(plain) + imports), "old-chat")
+    launched = home.launch(cid) if accepted else cid
+    assert not accepted or launched.status != 200, "an app got messages from the Bus v2 contract"
+    assert re.search(r'component import \\?"elastos:messaging/inbox@0\.1\.0\\?" is not allowed', str(launched)), \
+        f"refused, but not because of messaging: {launched}"
+
+
 def message_app(home, name="people-chat"):
     """A developer's app that uses the messaging interface, built with the installed program: its bundle."""
     home.run("capsule", "init", name)
@@ -650,7 +796,8 @@ def message_app(home, name="people-chat"):
         (project / "wit" / name).mkdir()
         wit = shutil.copyfile(ROOT / "elastos/wit/packages" / name / "package.wit", project / "wit" / name / "package.wit")
         pins[f"elastos:{package}"] = sha(wit)
-    edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")])
+    edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")]
+                  + [{"resource": PHOTO, "actions": ["read"]}])
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -714,6 +861,7 @@ def messages_to_people(case):
     alice_did, bob_did = person(alice), person(bob)
     bundle = message_app(alice)
     messaging_must_be_pinned(alice, bundle)
+    the_old_contract_brings_no_messages(alice)
 
     socket_app = variant(bundle, "socket-chat", opens_a_connection(program_of(bundle)))
     accepted, cid = alice.install_app(socket_app, "socket-chat")
@@ -721,7 +869,8 @@ def messages_to_people(case):
     assert not accepted or launched.status != 200, "an app that opens its own connection started"
     assert "wasi:sockets/tcp@0.2.0" in str(launched), f"refused, but not because of the connection: {launched}"
 
-    sender = Messenger(alice, install(alice, bundle))
+    chat = install(alice, bundle)
+    sender = Messenger(alice, chat)
     program = install(bob, bundle)
     reply = sender.type(f"send|{bob_did}|too early")
     assert reply.startswith("refused|no-capability|"), f"the app sent a message before the owner allowed it: {reply}"
@@ -740,20 +889,90 @@ def messages_to_people(case):
 
     got = receiver.type("next")
     assert got == f"received|{early_id}|{alice_did}|{early}", f"Bob's app did not get the message sent while it was closed: {got}"
-    heard = [sender.type("next"), sender.type("next")]
-    assert heard == [f"delivered|{early_id}", f"read|{early_id}"], f"Alice's app was not told what became of it: {heard}"
+    reply = sender.type("next")
+    assert reply == f"delivered|{early_id}", f"Alice's app was not told that the message arrived: {reply}"
+    # Bob's app has the message and has not asked for another: nobody may say that it is read.
+    reply = sender.type("next")
+    assert reply.startswith("refused|timeout|"), f"Alice's app heard more than there is to say: {reply}"
 
-    # Bob's app is already waiting when Alice's app sends.
+    # Bob's app asks again, so it is finished with the first message. It waits when Alice's app sends.
     receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{early_id}", f"Alice's app was not told that Bob's app is finished: {reply}"
     body = f"from {STRANGER}: hello " + os.urandom(8).hex()
     reply = sender.type(f"send|{bob_did}|{body}")
     assert reply.startswith("sent|") and len(reply) > 5, f"the message to Bob was not sent: {reply}"
     got = receiver.finish()
     assert got == f"received|{reply[5:]}|{alice_did}|{body}", f"Bob's app did not get Alice's message under her name: {got}"
 
-    # The sending app hears what became of its message.
+    # Both apps fail, Bob's with this message in its hands. Alice's app hears what happened to it when she opens it
+    # again. Nobody says that it is read, because Bob's new app has not got it yet.
+    sent = reply[5:]
+    receiver.crash()
+    sender.crash()
+    receiver, sender = reopened(receiver, program), reopened(sender, chat)
+    assert sender.type("ask|send") == "granted", "the owner allowed sending again, but the app did not get it"
+    reply = sender.type("next")
+    assert reply == f"read|{early_id}", f"Alice's reopened app did not get the event back that it held when it failed: {reply}"
+    reply = sender.type("next")
+    assert reply == f"delivered|{sent}", f"Alice's reopened app was not told that its message arrived: {reply}"
+    reply = sender.type("next")
+    assert reply.startswith("refused|timeout|"), f"Alice's app heard more than there is to say: {reply}"
+    # The message is not lost: Bob's app gets it again.
+    again = receiver.type("next")
+    assert again == got, f"Bob's app did not get the message back that it held when it failed: {again}"
+    receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{sent}", f"Alice's app was not told that Bob's app is finished: {reply}"
+
+    # Two of Bob's apps wait. One of them gets the message, and it stays there while the other one asks again. That an
+    # old call cannot take it away needs calls that overtake each other, which only the program's own tests can force.
+    second = Messenger(bob, install(bob, variant(bundle, "second-chat"), "second-chat"))
+    assert second.type("ask|next_event") == "granted", "the owner allowed reading, but the second app did not get it"
+    nothing = receiver.finish()
+    assert nothing.startswith("refused|timeout|"), f"Bob's app got a message that nobody sent: {nothing}"
+    receiver.start("next")
+    second.start("next")
+    one = "only one of you gets this " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{one}")
+    assert reply.startswith("sent|"), f"a message to Bob's two apps was not sent: {reply}"
+    assert bob.until(lambda: receiver.answered() or second.answered()), "neither of Bob's apps got the message"
+    winner, other = (receiver, second) if receiver.answered() else (second, receiver)
+    got = winner.finish()
+    assert got == f"received|{reply[5:]}|{alice_did}|{one}", f"Bob's app got something else: {got}"
+    for nothing in (other.finish(), other.type("next")):
+        assert nothing.startswith("refused|timeout|"), f"both of Bob's apps got one message: {nothing}"
+    winner.start("next")
     heard = [sender.type("next"), sender.type("next")]
     assert heard == [f"delivered|{reply[5:]}", f"read|{reply[5:]}"], f"Alice's app was not told what became of it: {heard}"
+    nothing = winner.finish()
+    assert nothing.startswith("refused|timeout|"), f"Bob's app got a message that nobody sent: {nothing}"
+    second.crash()
+
+    # Bob's Home stands still, as on a computer that sleeps. It gets Alice's message and answers too late for her app,
+    # which hears that nobody knows, with the message's ID. When Bob's Home wakes up, that ID settles it. Bob has the
+    # message once.
+    late = "while your Home was asleep " + os.urandom(8).hex()
+    with asleep(bob):
+        reply = sender.type(f"send|{bob_did}|{late}")
+    unknown = re.fullmatch(r"refused\|timeout\|([0-9a-f]{32})", reply)
+    assert unknown, f"a message without an answer is not called unconfirmed, with its ID: {reply}"
+    reply = sender.type("next")
+    assert reply == f"delivered|{unknown[1]}", f"Alice's app was not told that the message arrived after all: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{unknown[1]}|{alice_did}|{late}", f"Bob's app got something else after his Home woke up: {got}"
+    receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{unknown[1]}", f"Alice's app was not told that Bob's app is finished: {reply}"
+    nothing = receiver.finish()
+    assert nothing.startswith("refused|timeout|"), f"Bob's app got a message twice: {nothing}"
+
+    # An attachment that the app may read arrives as a reference.
+    assert sender.type(f"ask to read|{PHOTO}") == "granted", "the owner allowed the object, but the app did not get it"
+    reply = sender.type(f"attach|{bob_did}|{PHOTO}")
+    assert reply.startswith("sent|"), f"an attachment that the app may read was not sent: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{reply[5:]}|{alice_did}|see this|{PHOTO}", f"Bob's app did not get the attachment: {got}"
 
     # Its own interface is the only way to messages, also for an app that may use them.
     for verb in ("send", "next_event"):
@@ -785,6 +1004,34 @@ def messages_to_people(case):
     reply = silent.type(f"send|{bob_did}|undeclared")
     assert reply.startswith("refused|no-capability|"), f"an app that never declared messaging sent a message: {reply}"
 
+    # Bob's computer is off, and then on again. While it is off nothing leaves, and Alice's app hears that. Her first
+    # message after that reaches him: Home does not use the connection from before.
+    bob.stop()
+    reply = sender.type(f"send|{bob_did}|your computer is off")
+    assert reply.startswith("refused|unreachable|"), f"a message to a computer that is off was not called unreachable: {reply}"
+    bob.start(env=DIRECT)
+    assert person(bob) == bob_did, "Bob is somebody else after his Home started again"
+    receiver = Messenger(bob, program)
+    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
+    back = "you are back " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{back}")
+    assert reply.startswith("sent|"), f"the first message after Bob's Home started again was not sent: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{reply[5:]}|{alice_did}|{back}", f"Bob's app got something else after his Home started again: {got}"
+
+    # Bob's computer starts again and nobody sent anything meanwhile. Alice's Home still remembers the connection from
+    # before, and her next message arrives all the same.
+    bob.stop()
+    bob.start(env=DIRECT)
+    assert person(bob) == bob_did, "Bob is somebody else after his Home started again"
+    receiver = Messenger(bob, program)
+    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
+    back = "you were quick " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{back}")
+    assert reply.startswith("sent|"), f"the next message after Bob's Home started again was not sent: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{reply[5:]}|{alice_did}|{back}", f"Bob's app got something else after his Home started again: {got}"
+
     # Bob removes Alice, so Alice is no longer a verified person for Bob.
     row = contacts_of(bob)[0]
     removed = bob.app("/api/apps/people/contacts/remove", {"contact_id": row["contact_id"]}, token=bob.open_app("people"))
@@ -793,7 +1040,7 @@ def messages_to_people(case):
     assert reply.startswith("refused|rejected|"), f"a removed person could still send: {reply}"
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
-    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered and taken, also when that app was closed at first; every name that "
+    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; a message whose answer comes too late is called unconfirmed, and its ID settles it; a computer that is off is unreachable, and the first message after it is on again arrives; an attachment the app may read arrives; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
             "large, and an attachment the app may not read")

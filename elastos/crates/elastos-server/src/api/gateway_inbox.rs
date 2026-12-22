@@ -718,14 +718,17 @@ async fn ensure_may_answer(
     request_id: &str,
 ) -> anyhow::Result<()> {
     use super::super::home_door::{show_card, Shown};
-    let Some(coords) = load_live_runtime_coords(data_dir).await else {
-        return Ok(());
-    };
+    let coords = load_live_runtime_coords(data_dir)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
     let open = read_pending(&coords).await?;
-    let request = open.iter().find(|request| request.request_id == request_id);
-    let shown = request.map(|request| show_card(data_dir, principal_id, &card_request(request)));
+    let request = open
+        .iter()
+        .find(|request| request.request_id == request_id)
+        .ok_or_else(|| anyhow::anyhow!("This request is no longer open."))?;
+    let shown = show_card(data_dir, principal_id, &card_request(request));
     anyhow::ensure!(
-        !matches!(shown, Some(Shown::Hidden)),
+        !matches!(shown, Shown::Hidden),
         "Only the person who opened this app can answer its request, as Inbox shows it."
     );
     Ok(())
@@ -1143,17 +1146,22 @@ async fn dispatch_inbox_action(
         #[cfg(unix)]
         ensure_may_answer(data_dir, context.principal_id(), request_id).await?;
         // Taken before the answer: once the child has it, the request is no
-        // longer open, and another look at Inbox forgets the card.
+        // longer open, and another look at Inbox forgets the card. An approval
+        // counts here first, because the app can use it at once.
         #[cfg(unix)]
-        let card = super::super::home_door::take_card(data_dir, request_id);
+        let person = context.principal_id();
+        #[cfg(unix)]
+        let card = super::super::home_door::take_card(data_dir, person, request_id)
+            .filter(|card| approve && super::super::home_door::allow(data_dir, card));
         let answered = match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
-        }?;
+        };
         #[cfg(unix)]
-        if let Some(card) = card.filter(|_| approve) {
-            super::super::home_door::allow(data_dir, card);
+        if let (Err(_), Some(card)) = (&answered, &card) {
+            super::super::home_door::disallow(data_dir, card);
         }
+        let answered = answered?;
         return Ok(answered);
     }
     if let Some(request_id) = action_id.strip_prefix("service-approve-request:") {

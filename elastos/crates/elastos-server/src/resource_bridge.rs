@@ -847,7 +847,7 @@ fn app_message_call(
     request.as_object_mut()?.remove("op");
     match dispatch.operation.as_str() {
         "send" => serde_json::from_value(request).ok().map(AppCall::Send),
-        "next_event" => Some(AppCall::NextEvent {}),
+        "next_event" => serde_json::from_value(request).ok().map(AppCall::NextEvent),
         _ => None,
     }
 }
@@ -858,7 +858,6 @@ async fn answer_message_call(
     ctx: &BridgeContext,
     dispatch: &ResourceInvokeDispatch,
 ) -> serde_json::Value {
-    use crate::collaboration_direct_messages::app_inbox;
     let call = app_message_call(dispatch);
     let Some(call) = call else {
         return serde_json::json!({
@@ -882,10 +881,16 @@ async fn answer_message_call(
         });
     }
     #[cfg(unix)]
+    use crate::collaboration_direct_messages::app_inbox;
+    #[cfg(unix)]
     app_inbox::invoke_for_app(
         &ctx.provider_registry,
-        ctx.principal_id.as_deref(),
-        &ctx.session_id,
+        &app_inbox::Asker {
+            person: ctx.principal_id.as_deref(),
+            app: &ctx.session_id,
+            launch: &ctx.session_id,
+            since: std::time::Instant::now(),
+        },
         &call,
         stopped,
     )
@@ -9640,7 +9645,9 @@ pub(crate) mod tests {
             super::app_message_call(&dispatch.unwrap())
                 .map(|call| serde_json::to_value(call).unwrap())
         };
-        let message = serde_json::json!({"to": "p", "body": "hi", "attachments": []});
+        let message = serde_json::json!({
+            "message_id": "m-1", "to": "p", "body": "hi", "attachments": [],
+        });
         for extra in ["from", "principal_id", "anything"] {
             let mut named = message.clone();
             named[extra] = "person:b".into();
@@ -9649,6 +9656,20 @@ pub(crate) mod tests {
         let expected = Some(serde_json::json!({"send": message}));
         assert_eq!(call(message), expected);
         assert_eq!(call(serde_json::json!({"to": "p", "body": "hi"})), None);
+        let request = |body| {
+            let request = serde_json::json!({
+                "uri": "elastos://messaging/inbox/next_event", "operation": "next_event",
+                "body": body,
+            });
+            let dispatch = resource_invoke_dispatch(&request, Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        for body in [serde_json::json!({}), serde_json::json!({"finished": 7})] {
+            let expected = Some(serde_json::json!({ "next_event": body }));
+            assert_eq!(request(body), expected);
+        }
+        assert_eq!(request(serde_json::json!({"principal_id": "b"})), None);
     }
 
     #[test]
