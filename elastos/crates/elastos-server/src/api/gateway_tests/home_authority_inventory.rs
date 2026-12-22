@@ -304,6 +304,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             AUTH,
+            "full_recovery_bundle_import_inner",
+            "require_carried_home_launch_token",
+            1,
+            "home-own:names the session this recovery just made, to bind it to the restored Profile",
+        ),
+        row(
+            AUTH,
             "refresh_session_inner",
             "require_home_token_context",
             1,

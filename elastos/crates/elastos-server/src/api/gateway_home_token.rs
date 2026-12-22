@@ -4364,9 +4364,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn wire_u14_launch_identity_must_match_the_stored_grant() {
+    fn a_launch_carries_the_identity_that_its_stored_session_has() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (_, did) = elastos_identity::load_or_create_did(data).unwrap();
         let child = tempfile::tempdir().unwrap();
         let verify = |token: &str| {

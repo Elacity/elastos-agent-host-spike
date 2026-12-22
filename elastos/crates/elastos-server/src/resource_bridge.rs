@@ -7687,7 +7687,8 @@ pub(crate) mod tests {
         // agent check and again in `LaunchInput::Selector` to bind delivery
         // to the admitted person for both new and reused residents.
         // `start_resident_by_bundle_observed` and supervisor each read it once.
-        // The two Runtime conversions below stay at the launch boundaries.
+        // Runtime converts it once, for both launch boundaries, together with
+        // the person's or agent's public identity.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
@@ -7700,7 +7701,7 @@ pub(crate) mod tests {
         assert_eq!(
             production_counts("into_bridge_principal_string"),
             expected_counts(&[
-                ("elastos-server/src/runtime.rs", 2),
+                ("elastos-server/src/runtime.rs", 1),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "into_bridge_principal_string uses"
@@ -14841,7 +14842,7 @@ fn after() {
             "the checks before the plan admit do not count the one-use grant"
         );
         assert!(
-            !checks.contains(".validate("),
+            !checks.contains(".validate"),
             "validate consumes a one-use grant and stays after admit"
         );
         assert_eq!(authorize.matches("spend_invoked_capability(").count(), 1);
@@ -14853,7 +14854,8 @@ fn after() {
         );
         let spend = function_body(&source, "spend_invoked_capability");
         let refusal_at = spend.find("plan_grant_spend_is_refused(").expect("refusal");
-        let validate_at = spend.find(".validate(").expect("validate");
+        assert_eq!(spend.matches(".validate").count(), 1);
+        let validate_at = spend.find(".validate_for_principal(").expect("validate");
         assert!(
             refusal_at < validate_at,
             "the refusal check runs before validate counts a use"

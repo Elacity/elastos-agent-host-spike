@@ -132,6 +132,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-runtime/src/capability/manager.rs",
+        "grant",
+        "capability_manager.grant",
+        1,
+        mark("runtime-own", "capsule capability", "capsule", "A grant that names no person or agent is the same grant with no identity"),
+    ),
+    row(
+        "elastos-runtime/src/capability/manager.rs",
         "generate_and_persist_key",
         "SigningKey::generate",
         1,
@@ -200,10 +207,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
-        "passkey_response_for_grant",
+        "bind_session",
         "issue_home_launch_token_for_auth_grant",
         2,
-        mark("delegated", "Home and System tokens", "person", "Sign-in mints Home and System tokens for the apps the grant names"),
+        mark("delegated", "Home and System tokens", "person", "Sign-in and recovery bind the session to its person and mint Home and System tokens for the apps the grant names"),
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
@@ -232,6 +239,13 @@ fn rows() -> Vec<HeldRow> {
         "require_carried_home_launch_token",
         1,
         mark("delegated", "passkey-add token", "person", "Adding a passkey requires the carried launch token"),
+    ),
+    row(
+        "elastos-server/src/api/auth_gateway.rs",
+        "full_recovery_bundle_import_inner",
+        "require_carried_home_launch_token",
+        1,
+        mark("delegated", "recovered Home token", "person", "Recovery reads which session it just made from that session's own token, to bind it to the restored Profile"),
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",

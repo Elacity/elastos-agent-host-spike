@@ -2722,16 +2722,26 @@ async fn full_recovery_bundle_import_inner(
         &restored_proof_binding_id,
     )
     .await;
-    // The new session began before the Profile was back.
+    // The new session began before the Profile was back. What was restored
+    // stays: without this, the session has no identity until it is refreshed.
     if let Some(token) = &recovery_response.home_token {
-        let dir = &state.data_dir;
-        let apps = &[HOME_CAPSULE_ID];
-        let verified = super::gateway::require_carried_home_launch_token(dir, token, apps)?;
-        let id = verified.context.session_id();
-        let grant = crate::auth::load_active_session_grant(dir, id, crate::auth::now_ts())?;
-        let (_, home, system) = bind_session(state, grant)?;
-        recovery_response.home_token = Some(home);
-        recovery_response.system_token = Some(system);
+        let bound = super::gateway::require_carried_home_launch_token(
+            &state.data_dir,
+            token,
+            &[HOME_CAPSULE_ID],
+        )
+        .and_then(|home| {
+            let id = home.context.session_id().to_string();
+            crate::auth::load_active_session_grant(&state.data_dir, &id, crate::auth::now_ts())
+        })
+        .and_then(|grant| bind_session(state, grant));
+        match bound {
+            Ok((_, home, system)) => {
+                recovery_response.home_token = Some(home);
+                recovery_response.system_token = Some(system);
+            }
+            Err(error) => tracing::warn!("the recovered session has no identity yet: {error:#}"),
+        }
     }
     let wallet_authority = if recovery_response.status == "reassigned" {
         replacement_wallet_authority(
@@ -11623,8 +11633,15 @@ mod tests {
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let current = local_profile_sign_in(root.path(), &credential);
-        let auth = std::fs::read(crate::auth::auth_state_path(root.path()).unwrap()).unwrap();
         let state = test_gateway_state(root.path());
+        // The first answer stores whose session this is. A retry writes nothing.
+        let session = current.session_id.clone();
+        passkey_response_for_grant(&state, current).unwrap();
+        let auth = std::fs::read(crate::auth::auth_state_path(root.path()).unwrap()).unwrap();
+        let now = crate::auth::now_ts();
+        let current = crate::auth::load_active_session_grant(root.path(), &session, now).unwrap();
+        let person = &initial.document().profile_did;
+        assert_eq!(current.principal_did.as_ref(), Some(person));
         passkey_response_for_grant(&state, current).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), bytes);
         assert_eq!(
