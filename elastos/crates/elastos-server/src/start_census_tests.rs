@@ -1339,7 +1339,7 @@ const ENGINE_FILES: &[&str] = &[
 ];
 
 /// The code without the white space that Rust allows around `::` and `as` and
-/// before `(` and `.`, so that a call split over lines reads like any other.
+/// before `(`, and around `.`, so that a call split over lines reads like any other.
 fn tight(code: &str) -> String {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::with_capacity(code.len());
@@ -1354,7 +1354,10 @@ fn tight(code: &str) -> String {
         let before_as = started.is_some_and(|after| !after.starts_with(word));
         if after_as || before_as {
             out.push(' ');
-        } else if !(out.ends_with("::") || ["::", "(", "."].iter().any(|s| next.starts_with(s))) {
+        } else if !(out.ends_with("::")
+            || out.ends_with('.')
+            || ["::", "(", "."].iter().any(|s| next.starts_with(s)))
+        {
             out.push_str(space);
         }
         rest = next;
@@ -1455,7 +1458,8 @@ fn listed_compiles() -> BTreeMap<(String, String, String), usize> {
 
 /// This census finds the ordinary ways to write a call. It is a search in the
 /// text and not every possible one: a call through a trait, or through `Self`
-/// in another `impl`, can escape it. What stops an app that was not admitted is
+/// in another `impl`, can escape it. (`let f = provider.prepare;` cannot: a
+/// method is no value in Rust.) What stops an app that was not admitted is
 /// the gate at each prepare, load and start, and these tests prove it:
 /// `only_an_admitted_app_is_compiled_ahead`,
 /// `an_offered_app_is_admitted_before_it_is_opened`,
@@ -1495,6 +1499,7 @@ fn an_added_way_to_a_compiler_is_found() {
             "let f = <dyn AppPreparer>::prepare; f(p, d, h, b, m);",
         ),
         ("runtime.rs", "provider.prepare (b, m);"),
+        ("runtime.rs", "provider.\n        prepare(b, m);"),
         (
             "worker_load_home.rs",
             "let f = compile; f(h, w, n, s, m, e);",
