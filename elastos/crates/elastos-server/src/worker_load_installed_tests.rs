@@ -968,6 +968,34 @@ async fn a_request_that_leaves_at_any_await_leaves_no_app() {
     assert_eq!(launch.opened().await, Ok("running"));
 }
 
+/// A request goes away when its app is loaded and not counted yet. Nothing of
+/// that app is held on: no waiting task, no bytes and no grant book.
+#[tokio::test]
+async fn a_request_that_leaves_a_loaded_app_leaves_nothing_of_it() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let (runtime, _told, folder) = slow_home(&data, true).await;
+    let component = runtime.component_guests().unwrap();
+    let pause = runtime.arm_live_run_await("loaded");
+    let request = tokio::spawn({
+        let (runtime, folder) = (runtime.clone(), folder.clone());
+        async move { press(&runtime, &folder).await.0 }
+    });
+    let within = std::time::Duration::from_secs(15);
+    let reached = tokio::time::timeout(within, pause.entered.notified());
+    reached.await.unwrap();
+    assert_eq!(component.testing_held().await, (1, 1));
+    assert!(runtime.list_capsules().await.is_empty());
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+    let gone = async {
+        while component.testing_held().await != (0, 0) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(within, gone).await.unwrap();
+}
+
 /// Two launches wait for an app that fails. The first takes the answer and the
 /// row, and another app is opened. The second still gets the failure.
 #[tokio::test]

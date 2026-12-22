@@ -60,7 +60,7 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 // GUI 315 s > Home 300 s > POST until second 299. Startup, health
 // (2 s each) and attach (5 s) spend the same Home budget. Runtime's
 // 30 s compiler-slot wait does not bound compilation or registration.
-const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
+pub(in crate::api) const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
 const HOME_REPLY_MARGIN: Duration = Duration::from_secs(1);
 const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
 
