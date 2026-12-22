@@ -248,7 +248,8 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     };
     check_wit(&inputs)?;
     for name in parts {
-        let part = parts::check(core(&Path::new("parts").join(&name))?);
+        // A part that does not compile is named too.
+        let part = core(&Path::new("parts").join(&name)).and_then(parts::check);
         let part = part.map_err(|error| error.context(format!("the part {name}")))?;
         modules.insert(name, part);
     }
@@ -1876,6 +1877,21 @@ exit 1
             "",
             "cannot inspect the local builder image digest for docker.io/library/rust@sha256:",
         );
+        // The refusal names the engine it found and the command that fetches this image.
+        refuse(
+            "",
+            "fetch it: docker pull --platform=linux/amd64 docker.io/library/rust@sha256:",
+        );
+        // The engine cannot start an amd64 program. Only a computer that is not x86-64 is told so.
+        fs::write(root.join("exec-format"), "").unwrap();
+        refuse(&image, "hermetic cargo build failed");
+        let said = String::from_utf8(invoke(&image).stderr).unwrap();
+        assert_eq!(
+            said.contains("must be able to run amd64 programs"),
+            std::env::consts::ARCH != "x86_64",
+            "{said}"
+        );
+        fs::remove_file(root.join("exec-format")).unwrap();
         refuse("builder:latest", "sha256");
         let link = project.join("src/link");
         symlink("lib.rs", &link).unwrap();
@@ -2024,6 +2040,8 @@ if args[:2] == ['image', 'inspect']:
     print(json.dumps([{'RepoDigests': [image + '0' if Path('wrong').exists() else image]}]))
     sys.exit()
 assert not Path('wrong').exists()
+if Path('exec-format').exists():
+    sys.exit(1)
 assert args[0] == 'run'
 for flag in ['--rm', '--pull=never', '--platform=linux/amd64', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges']:
     assert flag in args, flag

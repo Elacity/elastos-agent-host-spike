@@ -377,10 +377,14 @@ destination exists, choose a fresh path. The JSON result contains
 
 For cross-host builds, use Docker or Podman. The build runs in the official
 `linux/amd64` Rust image pinned in `tools/capsule-builder/builder-pin.json`.
-Apple Silicon needs support for running that platform, such as Rosetta in the
-Podman machine. The image has no `wasm32-unknown-unknown` library, so the CLI
-takes it from your own Rust 1.95.0 install and refuses it unless every file
-matches the pin. Fetch the image, the library and the locked crates first.
+A computer that is not x86-64 must be able to run amd64 programs: on a Mac with
+an Apple chip, use Rosetta in the virtual machine of Docker or Podman; on ARM
+Linux, an amd64 `binfmt` handler. We have not tested ARM Linux with QEMU alone,
+and the compiler may crash there.
+
+The image has no `wasm32-unknown-unknown` library, so the CLI takes it from your
+own Rust 1.95.0 install and refuses it unless every file matches the pin. Fetch
+the image, the library and the locked crates first.
 
 ```bash
 docker pull --platform=linux/amd64 "$(jq -r .builder_image tools/capsule-builder/builder-pin.json)"
