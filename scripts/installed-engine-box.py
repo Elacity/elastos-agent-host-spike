@@ -1286,8 +1286,12 @@ def kill_and_recover(server, engine_sha, provider_sha):
         wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
                    "the engine, the provider or a watcher outlived a killed Runtime")
         facts[ALL_ENDED] = GONE
-        require(all(folder.is_dir() for folder in folders),
-                "the killed Runtime left no folder, so recovery proves nothing", Unsure)
+        if not all(folder.is_dir() for folder in folders):
+            # This Home is down, so nobody but another Home can have taken the dead twin away as well.
+            for _ in range(20):
+                require(dead.exists(), "another Home cleaned up first, repeat", Unsure)
+                time.sleep(.1)
+            raise Unsure("the killed Runtime left no folder, so recovery proves nothing")
         facts["the killed Runtime left its folders"] = GONE
         server.start()
         wait_until(lambda: not any(folder.exists() for folder in folders),
