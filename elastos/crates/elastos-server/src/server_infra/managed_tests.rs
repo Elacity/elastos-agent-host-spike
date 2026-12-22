@@ -532,7 +532,25 @@ fn legacy_startup_still_bootstraps_its_own_root() {
     );
 }
 
-fn rollback(root: &Path) -> fs::File {
+/// The controller's lock. A child that another test is starting can hold this
+/// descriptor until exec, so closing it is not enough. Unlock like FileLock.
+struct Lease(fs::File);
+
+impl std::ops::Deref for Lease {
+    type Target = fs::File;
+
+    fn deref(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn rollback(root: &Path) -> Lease {
     let controller = root.join("update-controller");
     fs::create_dir(&controller).unwrap();
     let lease = fs::File::create(controller.join("controller.lock")).unwrap();
@@ -541,7 +559,7 @@ fn rollback(root: &Path) -> fs::File {
     assert!(elastos_server::update_controller::update_can_roll_back(
         root
     ));
-    lease
+    Lease(lease)
 }
 
 cli_only! {
@@ -875,6 +893,7 @@ fn managed_retry_reports_pending_update_after_identity_repair() {
     assert!(matches!(roots, LocalRoots::Deferred));
     assert_eq!(local_apps_refusal(root).as_deref(), pending);
     assert_eq!(fs::read(root.join(MARKER)).unwrap(), foreign);
+    let _inherited = lease.try_clone().unwrap();
     drop(lease);
     assert_unmade(root);
 }
@@ -2450,7 +2469,7 @@ enum StartCase {
 }
 
 #[cfg(target_os = "linux")]
-async fn record_parent(root: &Path) {
+pub(super) async fn record_parent(root: &Path) {
     use std::io::Write;
 
     let path = root.join("Public/spawn");

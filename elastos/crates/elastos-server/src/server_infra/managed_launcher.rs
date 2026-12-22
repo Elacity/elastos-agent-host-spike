@@ -58,6 +58,9 @@ pub(crate) async fn enter_managed_home(on_ready: fn(&str), no_open: bool) -> Res
     Box::pin(run_runtime(&root, no_open)).await
 }
 
+/// How long Home waits for a Runtime that is alive but still checking files.
+const CHECK_WAIT: Duration = Duration::from_secs(120);
+
 fn home_addr() -> String {
     format!("localhost:{BROWSER_HOME_PORT}")
 }
@@ -319,9 +322,10 @@ async fn prepare_home(
     decrypt: Endpoint,
     localhost: Endpoint,
     root: &Path,
+    wait: Duration,
 ) -> Result<(HomeStart, AdmittedIdentity)> {
     let (identity, registry, _) = check
-        .request_check(local, LocalhostProfile::CheckedHelper, root)
+        .request_check_within(local, LocalhostProfile::CheckedHelper, root, wait)
         .await?;
     if protected_content_enabled(root) {
         if let Err(error) = decrypt.register_decrypt_provider(local, &registry).await {
@@ -354,8 +358,15 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
     // This process refuses every key file before opening it.
     elastos_identity::enter_managed_home();
     links.check_peers(local)?;
-    let (home, identity) =
-        prepare_home(local, links.check, links.decrypt, links.localhost, root).await?;
+    let (home, identity) = prepare_home(
+        local,
+        links.check,
+        links.decrypt,
+        links.localhost,
+        root,
+        CHECK_WAIT,
+    )
+    .await?;
     elastos_identity::install_managed_home_did(identity.did())?;
     let registry = home.registry.clone();
     // Runtime leaves ElastOS unmade while the first check is deferred.
@@ -489,11 +500,18 @@ mod tests {
         .await
     }
 
-    async fn home(links: Links, root: &Path) -> Result<(HomeStart, String)> {
+    async fn home(links: Links, root: &Path, wait: Duration) -> Result<(HomeStart, String)> {
         links.check_peers(HOME)?;
-        prepare_home(HOME, links.check, links.decrypt, links.localhost, root)
-            .await
-            .map(|(home, identity)| (home, identity.did().to_owned()))
+        prepare_home(
+            HOME,
+            links.check,
+            links.decrypt,
+            links.localhost,
+            root,
+            wait,
+        )
+        .await
+        .map(|(home, identity)| (home, identity.did().to_owned()))
     }
 
     #[tokio::test]
@@ -506,7 +524,10 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let (_runtime, links) = pair();
-        let error = home(links, root.path()).await.err().unwrap();
+        // The blocking read must leave this one-thread executor free.
+        let mut request = std::pin::pin!(home(links, root.path(), Duration::ZERO));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let error = request.await.err().unwrap();
         use std::io::ErrorKind::{TimedOut, WouldBlock};
         assert!(matches!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
@@ -540,7 +561,7 @@ mod tests {
         let (ours, theirs) = pair();
         let (authority, peer) = tokio::join!(
             runtime(ours, install(root, &did)),
-            home(theirs, home_root.path())
+            home(theirs, home_root.path(), LIMIT)
         );
         assert!(authority.is_err());
         assert!(peer.is_err());
@@ -558,7 +579,7 @@ mod tests {
         let (ours, theirs) = pair();
         let (authority, peer) = tokio::join!(
             runtime(ours, install(root, &did)),
-            home(theirs, home_root.path())
+            home(theirs, home_root.path(), LIMIT)
         );
         let authority = authority.unwrap();
         assert!(matches!(
@@ -572,11 +593,20 @@ mod tests {
         assert!(!home_root.path().join("identity").exists());
         let registry = peer.registry.clone();
         let session = async {
+            #[cfg(target_os = "linux")]
+            crate::server_infra::managed_tests::record_parent(root).await;
             assert_eq!(
                 local_apps::await_local_apps_decision(home_root.path()).await,
                 None
             );
+            // The bytes exist only below the Runtime's root.
             let claim = registry.get("localhost").await.unwrap();
+            let read = serde_json::json!({"op":"read", "path":"localhost://Public/original"});
+            let answer = claim.send_raw(&read).await.unwrap();
+            assert_eq!(
+                answer["data"]["content"],
+                serde_json::json!(b"original bytes")
+            );
             claim.shutdown().await.unwrap();
         };
         let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
