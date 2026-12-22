@@ -106,7 +106,8 @@ bus_wit() {
 
 release() {
   bash scripts/managed-install-marker.test.sh
-  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs
+  # test-behaviour.sh runs ci-installed-home-navigation.test.mjs with Chromium.
+  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-home-launch.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs
   python3 scripts/holder-canary-fixture-test.py
   # Bounded-cargo fence: every cargo has a deadline; --self-test must run here.
   bash scripts/musl-helper-fence.sh --self-test

@@ -1,51 +1,113 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 
-export async function openInstalledApp(page, target, timeout = 30000) {
+// Home gives its launch request 30 s (home-gui-shell.js). Give the whole
+// dock launch 60 s, including restoration, that request and the app handoff.
+// Playwright treats zero as unlimited, so never pass it an expired budget.
+function launchBudget(timeout) {
+  const deadline = performance.now() + timeout;
+  return () => {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (!(remaining > 0 && Number.isFinite(remaining))) {
+      throw Object.assign(new Error("Installed Home launch deadline expired"), { name: "TimeoutError" });
+    }
+    return remaining;
+  };
+}
+
+export async function readyInstalledDesktop(page, remaining = launchBudget(60000)) {
   const shell = page.frameLocator("#active-shell-frame");
-  const [control, surface] = {
-    marketplace: ['.taskbar-item[data-target="marketplace"]', 'section.window[data-target="marketplace"] iframe.window-frame'],
-    assistant: ["#assistant-toggle", "#assistant-space-frame"],
-  }[target];
-  await shell.locator('body[data-home-status="ready"][data-home-authority="signed"]').waitFor({ state: "visible", timeout });
-  const iframe = shell.locator(surface).last();
-  // The dock hides an active window and brings an inactive window forward.
-  const activeMarketplace = shell.locator('section.window.window-active[data-target="marketplace"] iframe.window-frame').last();
-  if (!await iframe.isVisible() || (target === "marketplace" && !await activeMarketplace.isVisible())) {
-    await shell.locator(control).click({ timeout });
+  // #desktop exists before the signed summary sets up the sheet and restores windows.
+  await shell.locator('body[data-home-status="ready"][data-home-authority="signed"]:not([data-stage-reset])')
+    .waitFor({ state: "visible", timeout: remaining() });
+  await shell.locator("#desktop").waitFor({ state: "visible", timeout: remaining() });
+  const sheet = shell.locator("#setup-sheet");
+  if (await sheet.isVisible()) {
+    await shell.locator("#setup-sheet-close").click({ timeout: remaining() });
+    await sheet.waitFor({ state: "hidden", timeout: remaining() });
   }
-  await iframe.waitFor({ state: "visible", timeout });
-  const frame = await (await iframe.elementHandle()).contentFrame();
-  await frame.waitForURL(url => url.pathname.startsWith(`/apps/${target}/`), { timeout });
+  return shell;
+}
+
+// A later signed summary can open setup during Playwright's actionability
+// checks. Dismiss it once within half of the remaining 60 s launch budget
+// (at most 5 s). Playwright waits for it to hide before sending the click.
+async function clickLaunchControl(page, control, remaining) {
+  const shell = page.frameLocator("#active-shell-frame");
+  const sheet = shell.locator("#setup-sheet");
+  let dismissalError;
+  await page.addLocatorHandler(sheet, async () => {
+    // Playwright invokes the handler as an event. Surface errors on the launch.
+    try { await shell.locator("#setup-sheet-close").click({ timeout: Math.min(5000, remaining() / 2) }); }
+    catch (error) { dismissalError = error; }
+  }, { times: 1 });
+  try {
+    await control.click({ timeout: remaining() });
+  } finally {
+    await page.removeLocatorHandler(sheet);
+    if (dismissalError) throw dismissalError;
+  }
+}
+
+async function waitForInstalledAssistant(page, remaining) {
+  const iframe = page.frameLocator("#active-shell-frame").locator("#assistant-space-frame");
+  await iframe.waitFor({ state: "visible", timeout: remaining() });
+  const assistant = await (await iframe.elementHandle({ timeout: remaining() })).contentFrame();
+  await assistant.waitForURL(url => url.pathname.startsWith("/apps/assistant/"), { timeout: remaining() });
+  await assistant.locator('#agent-harness.is-visible[aria-hidden="false"]').waitFor({ state: "visible", timeout: remaining() });
+  return assistant;
+}
+
+export async function openAssistantFromMarketplace(page, button, setCheck, timeout = 60000) {
+  const remaining = launchBudget(timeout);
+  setCheck("open_assistant");
+  await clickLaunchControl(page, button, remaining);
+  setCheck("room");
+  const assistant = await waitForInstalledAssistant(page, remaining);
+  setCheck(null);
+  return assistant;
+}
+
+export async function openInstalledApp(page, target, timeout = 60000) {
+  assert(["marketplace", "assistant"].includes(target), "Unsupported installed Home app");
+  return launchInstalledApp(page, target, launchBudget(timeout));
+}
+
+async function launchInstalledApp(page, target, remaining) {
+  const shell = await readyInstalledDesktop(page, remaining);
+  if (target === "assistant") {
+    if (!await shell.locator("#assistant-space-frame").isVisible()) {
+      await clickLaunchControl(page, shell.locator("#assistant-toggle"), remaining);
+    }
+    return waitForInstalledAssistant(page, remaining);
+  }
+  // The dock hides an active window and brings an inactive window forward.
+  const active = 'section.window.window-active[data-target="marketplace"] iframe.window-frame';
+  if (!await shell.locator(active).last().isVisible()) {
+    await clickLaunchControl(page, shell.locator('.taskbar-item[data-target="marketplace"]'), remaining);
+  }
+  // The shell also reveals a slow frame on a timer. Only its load handler
+  // reports "load" after applying the window layout (shell-windows.js).
+  const iframe = shell.locator(active + '[data-frame-visible-cause="load"]').last();
+  await iframe.waitFor({ state: "visible", timeout: remaining() });
+  const frame = await (await iframe.elementHandle({ timeout: remaining() })).contentFrame();
+  await frame.waitForURL(url => url.pathname.startsWith("/apps/marketplace/"), { timeout: remaining() });
   return frame;
 }
 
 export async function openInstalledAssistant(page, homeUrl, timeout = 60000) {
-  assert((await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout })).ok(), "installed Home frontdoor responds successfully");
+  const remaining = launchBudget(timeout);
+  assert((await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: remaining() })).ok(), "installed Home frontdoor responds successfully");
   await page.waitForFunction(() =>
     (document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed") ||
     document.querySelector("#home-unlock")?.hidden === false,
-  null, { timeout });
+  null, { timeout: remaining() });
   assert.equal(await page.locator("#home-unlock").isVisible(), false, "second Home requires a refreshed signed session");
   await page.waitForFunction(() =>
     document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed" &&
     document.querySelector("#home-unlock")?.hidden !== false,
-  null, { timeout });
-  const shell = page.frameLocator("#active-shell-frame");
-  // Shell readiness includes saved-window restoration; a restore still running keeps an opened Assistant.
-  await shell.locator('body[data-home-status="ready"][data-home-authority="signed"]').waitFor({ state: "visible", timeout });
-  await shell.locator("#desktop").waitFor({ state: "visible", timeout });
-  if (await shell.locator("#setup-sheet").isVisible()) {
-    await shell.locator("#setup-sheet-close").click({ timeout });
-    await shell.locator("#setup-sheet").waitFor({ state: "hidden", timeout });
-  }
-  await shell.locator("#assistant-toggle").click({ timeout });
-  const iframe = shell.locator("#assistant-space-frame");
-  await iframe.waitFor({ state: "visible", timeout });
-  const assistant = await (await iframe.elementHandle()).contentFrame();
-  await assistant.waitForURL(url => url.pathname.startsWith("/apps/assistant/"), { timeout });
-  await assistant.locator('#agent-harness.is-visible[aria-hidden="false"]').waitFor({ state: "visible", timeout });
-  return assistant;
+  null, { timeout: remaining() });
+  return launchInstalledApp(page, "assistant", remaining);
 }
 
 // Crossing the phone boundary is one clean stage reset (shell-phone-stage.js):
