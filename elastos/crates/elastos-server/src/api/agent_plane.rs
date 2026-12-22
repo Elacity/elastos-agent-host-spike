@@ -389,8 +389,15 @@ pub(crate) fn listener_is_listening(data_dir: &Path) -> bool {
 
 #[derive(Default)]
 struct HomeSlot {
+    starting: Option<Arc<crate::runtime::Runtime>>,
     live: Option<AgentPlane>,
     retiring: Option<Arc<crate::runtime::Runtime>>,
+}
+
+impl HomeSlot {
+    fn occupied(&self) -> bool {
+        self.starting.is_some() || self.live.is_some() || self.retiring.is_some()
+    }
 }
 
 static HOMES: OnceLock<Mutex<HashMap<PathBuf, HomeSlot>>> = OnceLock::new();
@@ -451,7 +458,9 @@ pub(crate) async fn start(
     }
     #[cfg(unix)]
     {
-        start_owned(data_dir.to_path_buf(), providers, false).await
+        start_owned(data_dir.to_path_buf(), providers, false)
+            .await
+            .map(|(plane, _)| plane)
     }
     #[cfg(not(unix))]
     {
@@ -509,8 +518,13 @@ async fn keep_plane(
     release_or_refuse(data_dir).await?;
     #[cfg(unix)]
     {
-        let plane = start_owned(data_dir.to_path_buf(), providers, allow_off).await?;
-        homes_lock().entry(data_dir.to_path_buf()).or_default().live = Some(plane);
+        let (plane, _starting) = start_owned(data_dir.to_path_buf(), providers, allow_off).await?;
+        let old = homes_lock()
+            .entry(data_dir.to_path_buf())
+            .or_default()
+            .live
+            .replace(plane);
+        drop(old);
         Ok(())
     }
     #[cfg(not(unix))]
@@ -575,7 +589,7 @@ pub(crate) async fn release_idle_retiring(data_dir: &Path) {
             slot.retiring = None;
         }
     }
-    homes.retain(|_, slot| slot.live.is_some() || slot.retiring.is_some());
+    homes.retain(|_, slot| slot.occupied());
 }
 
 /// The agent Runtime this process is running for `data_dir`, when it has one.
@@ -588,7 +602,7 @@ pub(crate) fn plane_runtime(data_dir: &Path) -> Option<Arc<crate::runtime::Runti
         .or_else(|| slot.retiring.clone())
 }
 
-/// The live plane and the retiring plane for this Home. Another Home's planes
+/// The starting, live and retiring planes for this Home. Another Home's planes
 /// are not in the list: the map is keyed by the data folder. Moving a plane
 /// from live to retiring happens under this one lock, so a reader never sees
 /// neither.
@@ -600,6 +614,11 @@ pub(crate) fn watched_runtimes(data_dir: &Path) -> Vec<Arc<crate::runtime::Runti
     let mut found = Vec::new();
     if let Some(live) = &slot.live {
         found.push(Arc::clone(&live.runtime));
+    }
+    if let Some(starting) = &slot.starting {
+        if !found.iter().any(|live| Arc::ptr_eq(live, starting)) {
+            found.push(Arc::clone(starting));
+        }
     }
     if let Some(old) = &slot.retiring {
         found.push(Arc::clone(old));
@@ -887,7 +906,7 @@ pub(crate) async fn stop_running(data_dir: &Path) -> (Vec<EndedGuest>, anyhow::R
         if let Some(slot) = homes.get_mut(data_dir) {
             slot.retiring = None;
         }
-        homes.retain(|_, slot| slot.live.is_some() || slot.retiring.is_some());
+        homes.retain(|_, slot| slot.occupied());
     }
     let closed = crate::api::gateway::close_home_plans(&dir, "agents off").map(|_| ());
     crate::resource_bridge::notify_plan_waiters(Some(data_dir));
@@ -979,6 +998,15 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
     if crate::agents::build_allows() {
         capsules = capsules.route("/api/capsules/stop-agent", post(stop_and_settle));
     }
+    capsules = capsules
+        .route(
+            "/api/capsules/enforce-revocations",
+            post(crate::api::routes::enforce_revocations),
+        )
+        .route(
+            "/api/capsules/stop-app",
+            post(crate::api::routes::stop_app).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        );
     let capsules = capsules
         .layer(from_fn(shell_only_middleware))
         .layer(from_fn_with_state(api_state.clone(), auth_middleware))
@@ -1227,7 +1255,7 @@ async fn start_owned(
     data_dir: PathBuf,
     providers: Option<std::sync::Arc<elastos_runtime::provider::ProviderRegistry>>,
     allow_off: bool,
-) -> anyhow::Result<AgentPlane> {
+) -> anyhow::Result<(AgentPlane, StartingPlane)> {
     let owner = crate::host_lock::active_host_process(&data_dir)?;
     if owner.as_ref().map(|info| info.pid) != Some(std::process::id()) {
         anyhow::bail!("agent runtime starts for the owner of this data folder");
@@ -1271,7 +1299,7 @@ async fn listen(
     data_dir: PathBuf,
     providers: Option<std::sync::Arc<elastos_runtime::provider::ProviderRegistry>>,
     instance: u64,
-) -> anyhow::Result<AgentPlane> {
+) -> anyhow::Result<(AgentPlane, StartingPlane)> {
     let (loaded, _) = elastos_runtime::bootstrap::RuntimeConfig::load(&data_dir);
     let storage = std::sync::Arc::new(
         elastos_storage::providers::LocalFSProvider::new(data_dir.join("agent-runtime-storage"))
@@ -1362,23 +1390,29 @@ async fn listen(
         .await;
         if ready.ok() == Some(true) && health_probes(&format!("http://{addr}"), 50, || true).await {
             let api_url = format!("http://{addr}");
-            if let Err(error) = write_coords(&coords_path(&data_dir), &api_url, &attach_secret) {
-                running.stop().await;
-                return Err(error);
-            }
+            let starting = match publish_coords(&data_dir, &runtime, &api_url, &attach_secret) {
+                Ok(starting) => starting,
+                Err(error) => {
+                    running.stop().await;
+                    return Err(error);
+                }
+            };
             clear_fault(&data_dir);
             #[cfg(test)]
             note_registry(&data_dir, installed.clone());
             let _ = crate::api::gateway::reconcile_lost_plan_receipts(&data_dir);
-            return Ok(AgentPlane {
-                instance,
-                api_url: api_url.clone(),
-                server: running.server,
-                watcher: running.watcher,
-                coords_path: coords_path(&data_dir),
-                data_dir,
-                runtime,
-            });
+            return Ok((
+                AgentPlane {
+                    instance,
+                    api_url: api_url.clone(),
+                    server: running.server,
+                    watcher: running.watcher,
+                    coords_path: coords_path(&data_dir),
+                    data_dir,
+                    runtime,
+                },
+                starting,
+            ));
         }
         running.stop().await;
         failure = Some(anyhow::anyhow!("agent runtime did not become ready"));
@@ -1514,6 +1548,37 @@ pub(crate) async fn end_plane_guests_after_task_panic(data_dir: &Path) -> Vec<En
     ended
 }
 
+/// The Home gate serializes starts. Keep this watch until keep_plane has
+/// installed the live plane, including while startup reconciles receipts.
+#[cfg(unix)]
+pub(super) struct StartingPlane(PathBuf);
+
+#[cfg(unix)]
+impl Drop for StartingPlane {
+    fn drop(&mut self) {
+        let mut homes = homes_lock();
+        if let Some(slot) = homes.get_mut(&self.0) {
+            slot.starting = None;
+            if !slot.occupied() {
+                homes.remove(&self.0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn publish_coords(
+    data_dir: &Path,
+    runtime: &Arc<crate::runtime::Runtime>,
+    api_url: &str,
+    attach_secret: &str,
+) -> anyhow::Result<StartingPlane> {
+    let watch = StartingPlane(data_dir.to_path_buf());
+    homes_lock().entry(watch.0.clone()).or_default().starting = Some(Arc::clone(runtime));
+    write_coords(&coords_path(data_dir), api_url, attach_secret)?;
+    Ok(watch)
+}
+
 #[cfg(unix)]
 fn write_coords(path: &Path, api_url: &str, attach_secret: &str) -> anyhow::Result<()> {
     use std::io::Write;
@@ -1628,6 +1693,42 @@ fn read_owner_only(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     Some(data)
+}
+
+/// Another process's agent plane. A missing file, or a valid record whose pid
+/// is dead, is absent. This does not delete the file. A present file that is
+/// not an owner-only loopback agent record is an error.
+#[cfg(unix)]
+pub(crate) fn remote_plane_coords(
+    data_dir: &Path,
+) -> anyhow::Result<Option<crate::runtime_control::RuntimeCoords>> {
+    let path = coords_path(data_dir);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            anyhow::bail!("agent coordinates are not a regular file");
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_owner_only(&path)
+        .ok_or_else(|| anyhow::anyhow!("agent coordinates are not owner-only"))?;
+    let coords: crate::runtime_control::RuntimeCoords = serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!("agent coordinates are unreadable: {error}"))?;
+    anyhow::ensure!(
+        coords.runtime_kind == KIND,
+        "agent coordinates are not an agent runtime"
+    );
+    anyhow::ensure!(
+        !coords.attach_secret.is_empty()
+            && coords.api_url.starts_with("http://127.0.0.1:")
+            && crate::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url).is_ok(),
+        "agent coordinates are not a loopback runtime"
+    );
+    if !crate::runtime_control::pid_is_alive(coords.pid) {
+        return Ok(None);
+    }
+    Ok(Some(coords))
 }
 
 #[cfg(unix)]

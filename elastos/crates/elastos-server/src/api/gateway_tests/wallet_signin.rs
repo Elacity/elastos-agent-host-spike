@@ -3069,3 +3069,70 @@ async fn replacing_an_unarchived_root_key_drops_the_persons_frame_shells_when_it
         "the person kept a cached frame shell after the root key replaced"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_inbox_can_approve_wider_app_permissions() -> anyhow::Result<()> {
+    let f = wallet_fixture::fixture();
+    wallet_fixture::enabled(&f);
+    let session = wallet_fixture::signin(&f);
+    let data = f.data.path();
+    let (approver, credential) = install_real_approver(data, "person:local:alice", b"app-approver");
+    let (old, wide) = crate::bundle_start_tests::stage_wallet_app_update(data).await?;
+    let app = gateway_router(test_state(data));
+    let home = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &session)?;
+    let inbox = wallet_app_token(data, INBOX_CAPSULE_ID, &session);
+    let owner = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &f.actor)?;
+    let install_path = "/api/home/apps/install";
+    let install = |body| call(&app, install_path, Some(&owner), Some(body));
+    let current = || {
+        crate::app_install::list_installed_apps(data)
+            .unwrap()
+            .remove(0)
+    };
+    let (status, result) = install(json!({"cid":old})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let staged = install(json!({"cid":wide})).await;
+    assert_eq!(current().active_cid, old);
+    assert_eq!(current().pending_update.unwrap().cid, wide);
+    let direct = json!({"cid":wide,"approve_pending":true});
+    let (status, _) = call(&app, install_path, Some(&home), Some(direct.clone())).await;
+    assert!(status.is_client_error());
+    assert_eq!(current().active_cid, old);
+    let (status, _) = install(direct).await;
+    assert_eq!(current().active_cid, old);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(staged.0, StatusCode::FORBIDDEN);
+    let path = "/api/apps/inbox/actions";
+    let mut request = json!({"action_id":format!("app-update-approve:{wide}")});
+    for token in [&home, &inbox] {
+        let (status, result) = call(&app, path, Some(token), Some(request.clone())).await;
+        assert!(status.is_client_error(), "{result}");
+        if token == &inbox {
+            assert!(
+                result.to_string().contains("passkey") || result.to_string().contains("step-up"),
+                "{result}"
+            );
+        }
+        assert_eq!(current().active_cid, old);
+    }
+    let approval = real_step_up_for_launch(
+        &app,
+        &home,
+        &inbox,
+        "inbox.approve",
+        &request,
+        PasskeyApproval {
+            approver: &approver,
+            credential: &credential,
+            count: 1,
+        },
+    )
+    .await;
+    request["step_up_token"] = approval.into();
+    let (status, result) = call(&app, path, Some(&inbox), Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(current().active_cid, wide);
+    assert!(current().pending_update.is_none());
+    Ok(())
+}

@@ -80,6 +80,7 @@ pub(crate) fn require_home_runtime(data_dir: &Path, sign_in_store: &Path) -> any
 /// these bytes; it reads neither back from the folder.
 #[derive(Debug)]
 pub(crate) struct AdmissionContext {
+    pub(crate) members: crate::bundle_admission::SignedMembers,
     actor: String,
     actor_did: String,
     signer: Option<crate::runtime::Signer>,
@@ -118,9 +119,21 @@ impl AdmissionContext {
     /// sealed key and matches the recorded DID; later units bind it onto
     /// grants. Reading it here keeps the field live in non-test builds
     /// without panicking on the launch path.
-    pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        CapsuleManifest,
+        Vec<u8>,
+        Vec<u8>,
+        crate::bundle_admission::SignedMembers,
+    ) {
         let _ = self.actor_did();
-        (self.manifest, self.entrypoint, self.manifest_bytes)
+        (
+            self.manifest,
+            self.entrypoint,
+            self.manifest_bytes,
+            self.members,
+        )
     }
 
     pub(crate) fn signer(&self) -> Option<crate::runtime::Signer> {
@@ -148,6 +161,7 @@ impl AdmissionContext {
             actor_did: crate::crypto::encode_signing_key_did(&test_key),
             signer: None,
             bundle_cid: "test-cid".to_string(),
+            members: Vec::new(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
             manifest_bytes: manifest.into_bytes(),
             entrypoint: Vec::new(),
@@ -332,6 +346,7 @@ pub(crate) fn admit_launch(
         crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &[0u8; 32])?;
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
+        members: Vec::new(),
         actor: agent_id.to_string(),
         actor_did,
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
@@ -451,7 +466,7 @@ pub(crate) async fn close_walked_launch(
     data: &Path,
     mut walked: WalkedLaunch,
     runtime_trust: &SignatureVerifier,
-) -> anyhow::Result<WalkedLaunch> {
+) -> anyhow::Result<(WalkedLaunch, crate::bundle_admission::SignedMembers)> {
     use crate::bundle_admission::{admit_capsule, AdmissionPolicy, BundleRefusal, CapsuleSource};
     let LaunchProof::Walked(held) = walked.proof else {
         anyhow::bail!("agent walk already closed");
@@ -475,12 +490,14 @@ pub(crate) async fn close_walked_launch(
     };
     let source = CapsuleSource::HeldWalk(&walked.directory, held);
     let result = admit_capsule(data, source, policy, BUNDLE_WALK_BUDGET, data).await;
+    let mut members = Vec::new();
     let signer = match result {
         Err(BundleRefusal::SignatureNotAccepted) if pins.is_none() => {
             Err(BundleRefusal::SignatureNotAccepted.into())
         }
         Err(error) => return Err(error.into()),
         Ok(folder) => {
+            members = folder.members;
             let did = folder
                 .publisher
                 .ok_or(BundleRefusal::SignatureNotAccepted)?;
@@ -501,7 +518,7 @@ pub(crate) async fn close_walked_launch(
         }
     };
     walked.proof = LaunchProof::Closed(signer);
-    Ok(walked)
+    Ok((walked, members))
 }
 
 /// Checks the Agent Host named by a create request. See the module rules.
@@ -1028,7 +1045,8 @@ pub(crate) mod tests {
         let installed = home.data.join("capsules").join(AGENT_HOST);
         let copy = home.data.join("copy");
         crate::setup::copy_dir_recursive(&installed, &copy)?;
-        let original = close_walked_launch(&home.data, walk_launch(&installed)?, &trust).await?;
+        let (original, _) =
+            close_walked_launch(&home.data, walk_launch(&installed)?, &trust).await?;
         let walked = walk_launch(&copy)?;
         assert_eq!(walked.bundle_cid, original.bundle_cid);
         let error = close_walked_launch(&home.data, walked, &trust)
@@ -1132,6 +1150,7 @@ pub(crate) mod tests {
         ) -> Self {
             let test_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
             Self {
+                members: Vec::new(),
                 actor: "agent".to_string(),
                 actor_did: crate::crypto::encode_signing_key_did(&test_key),
                 signer: None,
@@ -1183,7 +1202,7 @@ pub(crate) mod tests {
         publish_agent_folders(&mut home);
         let walked = walk_launch(&dir).unwrap();
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-        let walked = close_walked_launch(&home.data, walked, &SignatureVerifier::new())
+        let (walked, _) = close_walked_launch(&home.data, walked, &SignatureVerifier::new())
             .await
             .unwrap();
         assert!(

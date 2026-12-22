@@ -206,6 +206,7 @@ use gateway_custody::*;
 use gateway_esp::*;
 use gateway_home_external_link::*;
 pub(crate) use gateway_home_runtime::is_wallet_connector_capsule_id;
+pub use gateway_home_runtime::record_home_revocations;
 use gateway_home_runtime::*;
 use gateway_home_shared_content::*;
 use gateway_onchain_directory::*;
@@ -293,7 +294,13 @@ pub(super) use gateway_home_system_ai_provider::{
     install_venice_validate_double, OpenRouterModelsDouble, VeniceAuthDouble,
 };
 
-pub use gateway_home_cli_mint::run_exported_home_cli_launch_grant;
+pub use gateway_home_cli_mint::{run_exported_home_cli_launch_grant, AppChange};
+
+/// Ask the running Home for a grant that covers this one change.
+#[cfg(unix)]
+pub async fn request_app_change_grant(url: &str, change: &AppChange) -> anyhow::Result<String> {
+    Ok(gateway_home_cli_mint::request_app_change_grant(url, change).await?)
+}
 
 #[cfg(unix)]
 pub async fn request_security_grant(url: &str) -> anyhow::Result<String> {
@@ -852,8 +859,249 @@ impl GatewayState {
     }
 }
 
+async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::Runtime> {
+    use crate::runtime::Runtime;
+    let config: elastos_runtime::bootstrap::ConfigFile =
+        toml::Value::Table(crate::config_file::read(dir)?).try_into()?;
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir).await?;
+    let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+    runtime
+        .configure_capsule_admission(dir, &config.trusted_keys.unwrap_or_default(), false)
+        .await?;
+    Ok(runtime)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogRefreshRequest {
+    publisher_did: String,
+    source: Option<String>,
+}
+
+async fn refresh_home_catalog(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<CatalogRefreshRequest>,
+) -> Response {
+    use crate::app_catalog_sync::{refresh_publisher_catalog, RefreshError};
+    if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+    let result = async {
+        let sources = crate::sources::load_trusted_sources(&dir)?;
+        let source = sources
+            .source_named(request.source.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("Unknown catalog source"))?;
+        let runtime = app_admission_runtime(&dir).await?;
+        refresh_publisher_catalog(&runtime, &dir, &request.publisher_did, source).await
+    }
+    .await;
+    match result {
+        Ok(sequence) => Json(serde_json::json!({"sequence": sequence})).into_response(),
+        Err(error) => {
+            let (status, reason) = match error.downcast_ref::<RefreshError>() {
+                Some(RefreshError::Download | RefreshError::Stage) => {
+                    (StatusCode::BAD_GATEWAY, error.to_string())
+                }
+                Some(RefreshError::Unavailable) => {
+                    tracing::warn!("catalog refresh unavailable: {error:#}");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        RefreshError::Unavailable.to_string(),
+                    )
+                }
+                None => {
+                    tracing::warn!("catalog refresh refused: {error:#}");
+                    (StatusCode::FORBIDDEN, "catalog_refresh_refused".into())
+                }
+            };
+            (status, Json(serde_json::json!({"error":reason}))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppInstallRequest {
+    cid: String,
+}
+
+async fn install_home_app(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<AppInstallRequest>,
+) -> Response {
+    use crate::app_install;
+    let change = AppChange::Install {
+        cid: request.cid.clone(),
+    };
+    if change.owner(&state.data_dir, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+    let result = async {
+        let runtime = app_admission_runtime(&dir).await?;
+        app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
+    }
+    .await;
+    match result {
+        // The ledger kept the active version. Only Inbox can approve the new asks.
+        Ok(record) if record.active_cid != request.cid => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "app_update_pending",
+                "error": "Review the new app permissions in Inbox."
+            })),
+        )
+            .into_response(),
+        Ok(record) => Json(record).into_response(),
+        Err(error) => {
+            let reason = error
+                .downcast_ref::<crate::bundle_admission::BundleRefusal>()
+                .map_or("App update refused", |e| e.code());
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error":reason})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppRemoveRequest {
+    publisher_did: String,
+    app_name: String,
+    #[serde(default)]
+    delete_saved_state: bool,
+}
+
+async fn remove_home_app(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(app): Json<AppRemoveRequest>,
+) -> Response {
+    let change = AppChange::Remove {
+        publisher_did: app.publisher_did.clone(),
+        app_name: app.app_name.clone(),
+        delete_saved_state: app.delete_saved_state,
+    };
+    let Ok(owner) = change.owner(&state.data_dir, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let (name, delete_saved_state) = (app.app_name.clone(), app.delete_saved_state);
+    // The task finishes the removal even when the caller goes away.
+    let removed = tokio::spawn(async move {
+        gateway_home_runtime::remove_home_app(
+            &state.data_dir,
+            owner.principal_id(),
+            &app.publisher_did,
+            &app.app_name,
+            app.delete_saved_state,
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    match removed {
+        Ok((record, deleted)) => {
+            let saved = match (delete_saved_state, deleted) {
+                (_, true) => "deleted",
+                (true, false) => "none",
+                (false, false) => "kept",
+            };
+            Json(serde_json::json!({"removed": record.active_cid, "saved_state": saved}))
+                .into_response()
+        }
+        Err(error) if error.to_string() == crate::app_install::SHARED_DATA => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "saved_state_shared",
+                "error": "Home cannot delete this app's data alone. Remove the app and keep its data."
+            })),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == crate::app_install::NOT_INSTALLED => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": "app_not_installed",
+                "error": "This app is not installed."
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, app = %name, "App removal did not finish");
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "app_not_removed",
+                    "error": "The app was not removed. Close it and try again."
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn list_home_apps(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match crate::app_install::list_installed_apps(&state.data_dir) {
+        Ok(apps) => Json(serde_json::json!({"apps":apps})).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot read installed apps",
+        )
+            .into_response(),
+    }
+}
+
 pub fn gateway_router(state: GatewayState) -> Router {
     gateway_router_with_api_url(state, "http://localhost".to_string())
+}
+
+async fn serve_app_catalog(
+    State(state): State<GatewayState>,
+    Extension(gate): Extension<ReleaseReadGate>,
+) -> Response {
+    let Ok(permit) = gate.blocking_reads.try_acquire_owned() else {
+        tracing::warn!("App catalog read limit reached");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bytes = crate::app_catalog::catalog_bytes(&state.data_dir)?;
+        if let Some(signed) = &bytes {
+            crate::app_catalog::verify_catalog_envelope(signed)?;
+        }
+        Ok::<_, anyhow::Error>(bytes)
+    })
+    .await
+    {
+        Ok(Ok(Some(bytes))) => (
+            [
+                (CONTENT_TYPE, "application/json"),
+                (CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(err)) => {
+            tracing::error!("Cannot read app catalog: {err:#}");
+            if let Some(limit) = err.downcast_ref::<crate::app_catalog::CatalogLimit>() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, limit.to_string()).into_response();
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(err) => {
+            tracing::error!("App catalog read task failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
@@ -1068,6 +1316,19 @@ fn gateway_routes(
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route(
+            "/api/home/catalog/refresh",
+            post(refresh_home_catalog).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route("/api/home/apps", get(list_home_apps))
+        .route(
+            "/api/home/apps/install",
+            post(install_home_app).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/home/apps/remove",
+            post(remove_home_app).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/home/publisher-trust/request",
             post(gateway_home_publisher_trust::request).layer(DefaultBodyLimit::max(8 * 1024)),
         )
@@ -1157,6 +1418,7 @@ fn gateway_routes(
             delete(gateway_library_upload_cancel),
         )
         .route("/api/provider/:scheme/:op", post(gateway_provider_proxy))
+        .route("/app-catalog.json", get(serve_app_catalog))
         .route("/release.json", get(serve_release_manifest))
         .route("/release-head.json", get(serve_release_head))
         .route("/install.sh", get(serve_install_script))
@@ -2105,11 +2367,40 @@ pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> a
     anyhow::anyhow!("Nothing ran. {next}")
 }
 
+fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
+    use crate::bundle_admission::BundleRefusal;
+    let mut chain = err.chain();
+    let refusal = chain.find_map(|cause| cause.downcast_ref::<BundleRefusal>())?;
+    let mut cause = refusal;
+    while let BundleRefusal::Requirement { refusal, .. } = cause {
+        cause = refusal;
+    }
+    let code = refusal.code();
+    let (status, message) = match cause {
+        BundleRefusal::Revoked { reason, .. } => (
+            StatusCode::FORBIDDEN,
+            format!("Revoked by publisher: {reason}"),
+        ),
+        BundleRefusal::Store(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "App update could not be verified; the Runtime log has the cause.".into(),
+        ),
+        _ => (
+            StatusCode::FORBIDDEN,
+            format!("This app update cannot be approved by this Home ({code})."),
+        ),
+    };
+    Some((status, message).into_response())
+}
+
 fn inbox_error_response(err: anyhow::Error) -> Response {
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }
     if let Some(response) = protected_record_kept_elsewhere_response(&err) {
+        return response;
+    }
+    if let Some(response) = bundle_refusal_inbox_response(&err) {
         return response;
     }
     let profile_required = gateway_home_system::profile_required_message(&err);
@@ -2290,6 +2581,8 @@ mod gateway_browser_tests;
 #[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 pub(in crate::api) mod gateway_tests;
 
+#[cfg(all(test, unix))]
+pub(crate) use gateway_home_token::issue_home_launch_token_for_auth_grant as test_app_token;
 #[cfg(all(test, unix))]
 pub(crate) use gateway_tests::provider_install::{
     approve_bundle_for_start_test, bundle_card_for_start_test, decide_bundle_for_start_test,

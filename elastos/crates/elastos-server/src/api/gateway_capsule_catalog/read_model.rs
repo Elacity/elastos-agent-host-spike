@@ -148,6 +148,28 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
             "unavailable"
         }
     };
+    match installed_apps(data_dir) {
+        Ok(mut apps) => {
+            // A name-only Home request cannot choose between two publishers
+            // or replace a built-in target with an installed bundle.
+            let mut names = BTreeMap::new();
+            for row in capsules.iter().chain(&apps) {
+                *names.entry(row.name.clone()).or_insert(0) += 1;
+            }
+            for row in &mut apps {
+                // A start refuses Home's own names, so do not offer one here.
+                if names[&row.name] > 1
+                    || launch_targets.contains_key(&row.name)
+                    || crate::runtime::reserved_resident_name(&row.name)
+                {
+                    row.launchable = false;
+                    row.launch_target = None;
+                }
+            }
+            capsules.extend(apps);
+        }
+        Err(error) => tracing::warn!(%error, "Installed app catalog unavailable"),
+    }
     capsules.sort_by(|left, right| {
         capsule_category_order(&left.category)
             .cmp(&capsule_category_order(&right.category))
@@ -275,6 +297,61 @@ pub(in crate::api::gateway) fn capsule_interface_registry_summary_from_catalog(
     }
 }
 
+// Installed apps have no name-based launch target or release component.
+fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSummary>> {
+    let apps = crate::app_install::list_installed_apps(data_dir)?;
+    if apps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    let revocations = crate::bundle_revocation::load_revocations(&dir)?;
+    let mut rows = Vec::with_capacity(apps.len());
+    for app in apps {
+        let mut row = catalog_capsule_summary(
+            app.catalog_manifest()?,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let notice = revocations.get(&(app.publisher_did.clone(), app.active_cid.clone()));
+        let revoked = notice.is_some();
+        row.launchable = !revoked;
+        if let Some((withdrawal, _)) = notice {
+            row.description = format!("Revoked by publisher: {}", withdrawal.reason);
+        } else {
+            row.launch_target = Some(app.app_name);
+            row.route = Some(String::new());
+            if let Some(update) = &app.pending_update {
+                row.description = format!(
+                    "Review the permissions for version {} in Inbox.",
+                    update.version
+                );
+            }
+        }
+        row.revoked = Some(revoked);
+        row.update_pending = Some(app.pending_update.is_some());
+        row.active_cid = Some(app.active_cid.clone());
+        row.cid = Some(app.active_cid);
+        row.publisher_did = Some(app.publisher_did);
+        row.source = "installed-app".into();
+        row.cid_state = "staged".into();
+        row.signature_state = "verified-at-install".into();
+        row.trust_state = if revoked {
+            "revoked"
+        } else {
+            "verified-at-install"
+        }
+        .into();
+        row.projection.audit_mirror.note = Some(format!(
+            "Runtime verified the staged bundle at installation. Publisher status for this CID is {}.",
+            if revoked { "revoked" } else { "not revoked" }
+        ));
+        row.icon.clear();
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 fn catalog_capsule_summary(
     manifest: CapsuleManifest,
     launch_targets: &BTreeMap<String, HomeTargetSummary>,
@@ -357,6 +434,9 @@ fn catalog_capsule_summary(
         model_memory_fit: None,
         publisher_did: None,
         content_size_bytes: None,
+        active_cid: None,
+        revoked: None,
+        update_pending: None,
         version: manifest.version,
         title: target
             .map(|target| target.title.clone())
@@ -1071,6 +1151,12 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) window_policy: Option<elastos_common::CapsuleWindowPolicy>,
     pub(in crate::api::gateway) version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api::gateway) active_cid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api::gateway) revoked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_pending: Option<bool>,
     pub(in crate::api::gateway) title: String,
     pub(in crate::api::gateway) description: String,
     pub(in crate::api::gateway) role: CapsuleRole,

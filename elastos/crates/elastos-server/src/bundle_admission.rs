@@ -129,6 +129,8 @@ pub enum BundleRefusal {
     StartFailed(String),
     /// The admitted resident name belongs to a first-party or installed component.
     ResidentNameReserved,
+    /// This app is installed, and another of its versions is the active one.
+    NotActiveVersion,
     /// A requirement's name has a character outside letters, digits, `.`,
     /// `_` and `-`, or is `.` or `..`.
     RequirementNameInvalid(String),
@@ -197,6 +199,7 @@ impl BundleRefusal {
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
             BundleRefusal::ResidentNameReserved => "resident_name_reserved",
+            BundleRefusal::NotActiveVersion => "bundle_not_active_version",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
@@ -260,6 +263,9 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
             BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
             BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
+            BundleRefusal::NotActiveVersion => {
+                write!(f, "{code}: Home has another version of this app installed")
+            }
             BundleRefusal::RequirementNameInvalid(name) => write!(f, "{code}: {name:?}"),
             BundleRefusal::RequirementUnpinned(name) => write!(f, "{code}: {name}"),
             BundleRefusal::RequirementMismatch(found) => {
@@ -454,6 +460,9 @@ pub struct AcceptedSignature {
     pub file: Vec<u8>,
 }
 
+/// The CID and verified signer of each member, root first.
+pub(crate) type SignedMembers = Vec<(String, String)>;
+
 pub(crate) type BundleTrust<'a> = (&'a SignatureVerifier, &'a RevocationSet);
 
 pub(crate) fn store_revocations(data_dir: &Path) -> Result<RevocationSet, BundleRefusal> {
@@ -491,8 +500,9 @@ pub(crate) fn check_bundle_not_revoked(
 /// the fingerprint the person approved, and it never stands alone: the check
 /// accepts only when the key both decoded and verified the signature, and
 /// either this Home trusts that key or that key's fingerprint is the one on
-/// an approved row for that same DID. This is the one place in the server
-/// that asks whether a key is trusted.
+/// an approved row for that same DID. Whether a key is trusted is asked in
+/// `publisher_key_is_accepted`, which this check calls after the signature
+/// is verified. A catalog refresh uses that same function.
 ///
 /// The three ways the last steps fail — a key that does not decode, a
 /// signature that does not verify, and a key the Home does not trust — give
@@ -560,9 +570,8 @@ fn check_signature_text(
     record_work("signature check");
     let verified = crate::crypto::verify_digest_uncached(&key, &digest, &signature).is_ok();
     record_work("trust scan");
-    let trusted = verifier.trusts(&key);
-    let approved = signer_fingerprint_is_approved(verifier, &parsed.signer_did, &key);
-    if !(named_key && verified && (trusted || approved)) {
+    let accepted_key = publisher_key_is_accepted(verifier, &parsed.signer_did, &key);
+    if !(named_key && verified && accepted_key) {
         return Err(not_accepted(&computed));
     }
     Ok(AcceptedSignature {
@@ -643,8 +652,9 @@ static REFUSAL_KEY: LazyLock<VerifyingKey> =
 /// Every approved row is read. The fingerprint is the one `keys publisher`
 /// prints for `key`. The row's DID and that fingerprint both have to be the
 /// signer's, and the approval time has to be set. A weak key is not an
-/// approval.
-fn signer_fingerprint_is_approved(
+/// approval. Catalog refresh asks this before it reads from the publisher, so
+/// a base key alone does not update an app.
+pub(crate) fn signer_fingerprint_is_approved(
     verifier: &SignatureVerifier,
     signer_did: &str,
     key: &VerifyingKey,
@@ -658,6 +668,20 @@ fn signer_fingerprint_is_approved(
         approved |= same_publisher && same_fingerprint && has_approval_time;
     }
     approved && !key.is_weak()
+}
+
+/// Whether this Home accepts `key` for `signer_did`.
+///
+/// Trust is read, and every approved row is read. A weak key is not an
+/// approval. The signature check calls this after the signature is verified.
+pub(crate) fn publisher_key_is_accepted(
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    key: &VerifyingKey,
+) -> bool {
+    let trusted = verifier.trusts(key);
+    let approved = signer_fingerprint_is_approved(verifier, signer_did, key);
+    trusted || approved
 }
 
 /// The one refusal, and the one log line, for a signer that is not a
@@ -993,6 +1017,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
         destination.unwrap_or(home),
     )
     .await
+    .map(|_| ())
 }
 
 pub(crate) struct VerifiedReleaseChild {
@@ -1143,12 +1168,17 @@ pub(crate) struct AdmittedFolder {
     #[cfg(unix)]
     pub(crate) publisher: Option<String>,
     pub(crate) provider: Option<AdmittedBundle>,
+    /// What a later withdrawal is checked against. A by-CID start lists its
+    /// own graph, so one node of it names nothing here.
+    #[cfg(unix)]
+    pub(crate) members: SignedMembers,
 }
 
 #[cfg(unix)]
 impl AdmittedFolder {
-    pub(crate) fn into_bundle(self) -> Option<AdmittedBundle> {
-        self.provider
+    /// One node of a by-CID start: its bundle and who signed it.
+    pub(crate) fn into_node(self) -> Option<(AdmittedBundle, String)> {
+        self.provider.zip(self.publisher)
     }
 }
 
@@ -1175,6 +1205,7 @@ pub(crate) async fn admit_capsule(
                 .to_vec(),
             publisher: Some(signer.to_owned()),
             provider,
+            members: SignedMembers::new(),
         })
     };
     let (pins, row) = match policy {
@@ -1216,7 +1247,10 @@ pub(crate) async fn admit_capsule(
             };
             let cid = walked.bundle.cid();
             use crate::runtime::FolderProof::{Recorded, SignedSlot};
-            let (Recorded(accepted) | SignedSlot(accepted)) = proof;
+            let (accepted, slot_signer) = match proof {
+                Recorded(accepted) => (accepted, None),
+                SignedSlot(accepted, signer) => (accepted, Some(signer)),
+            };
             if accepted != cid {
                 return Err(BundleRefusal::Unsigned);
             }
@@ -1230,6 +1264,10 @@ pub(crate) async fn admit_capsule(
                     .to_vec(),
                 publisher: Some(did.to_owned()),
                 provider: None,
+                members: slot_signer
+                    .map(|signer| (cid.to_string(), signer))
+                    .into_iter()
+                    .collect(),
             });
         }
         #[cfg(not(elastos_unsupported_os_check))]
@@ -1243,7 +1281,7 @@ pub(crate) async fn admit_capsule(
                 .bundle
                 .entry(MANIFEST_FILE)
                 .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
-            admit_pinned_closure(
+            let members = admit_pinned_closure(
                 &cid,
                 walked.bundle.manifest_name(),
                 manifest,
@@ -1269,6 +1307,7 @@ pub(crate) async fn admit_capsule(
                 manifest: manifest.to_vec(),
                 publisher: Some(did),
                 provider: None,
+                members,
             });
         }
         AdmissionPolicy::Release { pins, row } => (pins, row),
@@ -1299,7 +1338,7 @@ pub(crate) async fn admit_capsule(
                 .bundle
                 .entry(MANIFEST_FILE)
                 .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
-            close_release(
+            let members = close_release(
                 (&cid.to_string(), walked.bundle.manifest_name(), manifest),
                 (trust, &revocations),
                 budget_after(budget, &walked.report),
@@ -1314,6 +1353,7 @@ pub(crate) async fn admit_capsule(
                 manifest: manifest.to_vec(),
                 publisher: Some(signature.signer_did),
                 provider: None,
+                members,
             });
         }
     };
@@ -1483,7 +1523,7 @@ pub(crate) async fn admit_capsule(
             (manifest, budget_after(budget, &walked.report))
         }
     };
-    close_release(
+    let members = close_release(
         (&record.bundle_cid, name, &manifest),
         (&trust, &store_revocations(data_dir)?),
         left,
@@ -1498,6 +1538,7 @@ pub(crate) async fn admit_capsule(
         manifest,
         publisher: Some(publisher.clone()),
         provider: None,
+        members,
     })
 }
 
@@ -1537,7 +1578,7 @@ async fn admit_stored_bundle(
     let dependency_trust = pins
         .trust()
         .map_err(|error| release_refusal(name, &error))?;
-    close_release(
+    let members = close_release(
         (&record.bundle_cid, name, &manifest),
         (&dependency_trust, trust.1),
         budget,
@@ -1552,6 +1593,7 @@ async fn admit_stored_bundle(
         manifest,
         publisher: Some(accepted.signer_did.clone()),
         provider,
+        members,
     })
 }
 
@@ -1596,7 +1638,7 @@ pub(crate) async fn admit_pinned_closure(
     trust: BundleTrust<'_>,
     budget: Budget,
     store: &Path,
-) -> Result<(), BundleRefusal> {
+) -> Result<SignedMembers, BundleRefusal> {
     close_release(
         (&root_cid.to_string(), root_name, manifest),
         trust,
@@ -1902,7 +1944,7 @@ async fn staged_without_release(
         .entry(MANIFEST_FILE)
         .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
         .to_vec();
-    admit_pinned_closure(
+    let members = admit_pinned_closure(
         &bundle.cid(),
         bundle.manifest_name(),
         &manifest,
@@ -1912,7 +1954,7 @@ async fn staged_without_release(
     )
     .await?;
     #[cfg(not(unix))]
-    let _ = manifest;
+    let _ = (manifest, members);
     Ok(AdmittedFolder {
         #[cfg(unix)]
         cid: bundle.cid().to_string(),
@@ -1921,6 +1963,8 @@ async fn staged_without_release(
         #[cfg(unix)]
         publisher: Some(signed.accepted().signer_did.clone()),
         provider,
+        #[cfg(unix)]
+        members,
     })
 }
 
@@ -1932,7 +1976,7 @@ async fn close_release(
     release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: &Path,
-) -> Result<(), BundleRefusal> {
+) -> Result<SignedMembers, BundleRefusal> {
     let (root_pin, root_name, manifest) = root;
     // A release back-edge names the same archive pin as its root; it must
     // revisit the stored edges, not fetch and walk the root a second time.
@@ -1943,17 +1987,19 @@ async fn close_release(
         ),
         RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
     };
-    let check_record = |row: &crate::capsule_record::AdmittedRow| {
+    let mut members = SignedMembers::new();
+    let check_record = |row: &crate::capsule_record::AdmittedRow, members: &mut SignedMembers| {
         if let RequirementRelease::Pins(pins) = release {
             let record = pins
                 .record(row)
                 .map_err(|e| release_refusal(row.name(), &e))?;
             check_bundle_not_revoked(revocations, &record.bundle_cid, &record.signer_did)?;
+            members.push((record.bundle_cid.clone(), record.signer_did.clone()));
         }
         Ok::<_, BundleRefusal>(())
     };
     if let Some(row) = &release_root {
-        check_record(row)?;
+        check_record(row, &mut members)?;
     }
     let root_pin = release_root
         .as_ref()
@@ -1963,6 +2009,7 @@ async fn close_release(
     let state = tokio::sync::Mutex::new((
         budget,
         crate::release_closure::Session::new(destination, fetch),
+        members,
     ));
     let state_ref = &state;
     judge_closure_async(
@@ -1975,7 +2022,7 @@ async fn close_release(
         },
         move |_, name, pin, closed| async move {
             let mut state = state_ref.lock().await;
-            let (budget, session) = &mut *state;
+            let (budget, session, members) = &mut *state;
             // A payload that differs from the signed archive is reported as a
             // byte mismatch. The record's bundle CID is compared after that,
             // so a folder whose files match and whose CID does not is still
@@ -2000,7 +2047,7 @@ async fn close_release(
                             recorded_folder_cid_matches(pins, destination, &row)?;
                         }
                     }
-                    check_record(&row)?;
+                    check_record(&row, members)?;
                     return requirement_pins(&manifest, release, true);
                 };
                 // The explicit pin matched the signed record. Still walk the
@@ -2019,13 +2066,14 @@ async fn close_release(
                 if std::fs::symlink_metadata(&signature).is_ok() {
                     let accepted = check_bundle_signature(&signature, &pin, trust)?;
                     check_bundle_not_revoked(revocations, pin, &accepted.signer_did)?;
+                    members.push((expected, accepted.signer_did));
                 }
                 if fetch.is_none() {
                     if let RequirementRelease::Pins(pins) = release {
                         recorded_folder_cid_matches(pins, destination, &row)?;
                     }
                 }
-                check_record(&row)?;
+                check_record(&row, members)?;
                 (walked, release)
             } else {
                 let cid = LabCid::from_str(&pin)
@@ -2041,6 +2089,7 @@ async fn close_release(
                 let accepted =
                     check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
                 check_bundle_not_revoked(revocations, cid, &accepted.signer_did)?;
+                members.push((pin, accepted.signer_did));
                 // A store bundle is not a release member. An unpinned name
                 // inside it is refused even when the root has no records.
                 (walked, RequirementRelease::UnpinnedRefused)
@@ -2066,9 +2115,8 @@ async fn close_release(
         RequirementRelease::Pins(pins) => Some(pins),
         RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
     };
-    let published = state
-        .into_inner()
-        .1
+    let (_, session, members) = state.into_inner();
+    let published = session
         .publish(pins)
         .map_err(|error| publish_refusal(root_name, &error))?;
     if let Some(pins) = pins {
@@ -2076,7 +2124,7 @@ async fn close_release(
             recorded_folder_cid_matches(pins, destination, row)?;
         }
     }
-    Ok(())
+    Ok(members)
 }
 
 fn publish_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {

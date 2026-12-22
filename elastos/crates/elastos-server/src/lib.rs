@@ -10,6 +10,9 @@ pub(crate) mod agent_record_audit;
 pub(crate) mod agent_signing_key;
 pub(crate) mod agents;
 pub mod api;
+pub mod app_catalog;
+pub mod app_catalog_sync;
+pub mod app_install;
 pub mod audit_record;
 pub mod auth;
 pub(crate) mod auth_state_files;
@@ -28,6 +31,8 @@ pub mod carrier_service;
 pub(crate) mod carrier_www;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use carrier_www::set_policy as set_carrier_www_policy;
+#[cfg(test)]
+mod cc4_update_revoke_tests;
 pub mod collaboration_carrier;
 pub mod collaboration_config;
 pub(crate) mod collaboration_contact_store;

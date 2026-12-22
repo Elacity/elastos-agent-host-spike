@@ -120,13 +120,18 @@
         "provider install request is not pending": "This install request has changed. Refresh Inbox and review the current request.",
       };
       if (Object.hasOwn(installErrors, text)) return installErrors[text];
-      if (text.startsWith("Nothing ran.")) {
+      // The publisher's own reason can contain any word. Show it as written.
+      if (text.startsWith("Nothing ran.") || text.startsWith("Revoked by publisher: ")) {
         return text;
       }
       if (!text || /\b(runtime mirror|projection|schema|derived facts?|capsules?|providers?|capabilit(?:y|ies)|affordances?|authority boundary|provider boundary|gate preview|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(text)) {
         return fallback;
       }
       return text;
+    }
+
+    function isInstallOrUpdate(entry) {
+      return entry.kind === "provider_install_request" || entry.kind === "app_update_request";
     }
 
     function inboxEntryText(entry, field, fallback) {
@@ -149,9 +154,9 @@
         const date = new Date(entry.created_at * 1000).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"});
         return `${text.replace(/\.$/, "")} on ${date}.`;
       }
-      // Contact and service copy contains names chosen by people, which can
-      // include words used in technical messages. Render those names as text.
-      const namedRequest = entry.kind === "provider_install_request" || entry.kind === "contact_request"
+      // Names and requested permissions can include technical words. Keep
+      // the original wording and render it as text.
+      const namedRequest = isInstallOrUpdate(entry) || entry.kind === "contact_request"
         || entry.kind === "service_access_request"
         || entry.kind === "service_access_grant"
         || entry.kind === "hosted_route_decision"
@@ -535,6 +540,7 @@
 
     async function inboxAction(actionId, fields = {}) {
       const positive = [
+        "app-update-approve:", "app-update-deny:",
         "community-presence-always:", "community-presence-open:",
         "contact-accept-request:", "room-approve-request:",
         "capability-approve-request:", "service-approve-request:",
@@ -751,11 +757,11 @@
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
-      if (entry.kind === "provider_install_request") {
+      if (isInstallOrUpdate(entry)) {
         // The collapsed rail card exposes no approval action. Expand the complete
         // plain-text fact list first, including facts below the rail's line clamp.
         actions.appendChild(createButton("Show all", () => {
-          const facts = createFactList(inboxEntryText(entry, "body", "Review the install request."));
+          const facts = createFactList(inboxEntryText(entry, "body", "This request needs your review."));
           facts.classList.add("entry-body");
           card.replaceChildren(top, facts, actions);
           actions.replaceChildren();
@@ -926,6 +932,16 @@
         return;
       }
       const actionId = entry.action_ref && entry.action_ref.action_id;
+      if (entry.kind === "app_update_request") {
+        const cid = entry.request_binding?.cid;
+        if (typeof cid !== "string" || !cid || actionId !== "app-update-approve:" + cid) {
+          actions.textContent = "The update details do not match the request. Refresh Inbox.";
+          return;
+        }
+        actions.appendChild(createActionButton("Approve", actionId, "primary"));
+        actions.appendChild(createActionButton("Deny", "app-update-deny:" + cid, "danger"));
+        return;
+      }
       if (PUBLIC_METADATA_KINDS.includes(entry.kind)) {
         fillPublicMetadataActions(actions, entry);
         return;
@@ -1145,7 +1161,7 @@
       const custodyRequest = isCustodyRequest(entry) ? custodyStepUpRequest(entry) : null;
       const body = custodyRequest
         ? createCustodyFacts(custodyRequest, !custodyApprovalBegan(entry), !custodyDeclineOnly(entry))
-        : entry.kind === "provider_install_request" || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
+        : isInstallOrUpdate(entry) || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
         ? createFactList(bodyText) : document.createElement("p");
       body.classList.add("entry-body");
       if (body.tagName === "P") body.textContent = bodyText;
@@ -1485,6 +1501,7 @@
       const unreadIds = state.entries
         .filter((entry) => entry && entry.id && !entry.read
           && entry.kind !== "wallet_approval_request"
+          && entry.kind !== "app_update_request"
           && entry.kind !== "browser_internet_request"
           && entry.kind !== "walletconnect_internet_request"
           && entry.kind !== "contact_request" && entry.kind !== "service_access_request"

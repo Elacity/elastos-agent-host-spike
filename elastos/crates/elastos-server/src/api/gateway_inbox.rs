@@ -148,6 +148,41 @@ pub(super) async fn append_inbox_requests(
                 });
             }
         }
+        let apps = crate::app_install::list_installed_apps(&state.data_dir).unwrap_or_else(|err| {
+            tracing::warn!(%err, "App updates unavailable");
+            Vec::new()
+        });
+        for app in apps {
+            let Some(update) = app.pending_update else {
+                continue;
+            };
+            let cid = &update.cid;
+            let publisher = app.publisher_did;
+            let mut body = format!("Publisher: {publisher}\nBundle: {cid}\nRequested permissions");
+            for ask in &update.asks {
+                let actions = ask.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>();
+                let resource = ask.resource.escape_debug();
+                body.push_str(&format!("\n{} on {resource}", actions.join(", ")));
+            }
+            notifications.entries.push(HomeNotificationEntrySummary {
+                id: format!("app-update-request:{cid}"),
+                source_app: "inbox".into(),
+                kind: "app_update_request".into(),
+                title: format!("Update {} to {}", app.app_name, update.version),
+                body,
+                action_ref: Some(HomeNotificationActionSummary {
+                    app: "inbox".into(),
+                    action_id: format!("app-update-approve:{cid}"),
+                }),
+                request_binding: serde_json::to_value(&update).ok(),
+                severity: "attention".into(),
+                read: false,
+                created_at: app.updated_at,
+                ..Default::default()
+            });
+            notifications.unread_count += 1;
+            notifications.attention_count += 1;
+        }
         let entries =
             crate::provider_install::pending_cards(&state.data_dir).unwrap_or_else(|error| {
                 tracing::warn!(%error, "install requests could not be read");
@@ -778,6 +813,29 @@ fn parse_inbox_action_request(
     }
 }
 
+fn app_update_approval_error(cid: &str, error: anyhow::Error) -> anyhow::Error {
+    const CHANGED: &str =
+        "Review the current app update. The request changed before Inbox approval.";
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::bundle_admission::BundleRefusal>())
+    {
+        tracing::warn!(%error, cid, "App update approval refused");
+        return error;
+    }
+    if matches!(
+        error.to_string().as_str(),
+        "Cannot downgrade an installed app"
+            | "This version already has an active bundle"
+            | "Pending app update changed"
+            | "This app has no pending update"
+    ) {
+        return error.context(CHANGED);
+    }
+    tracing::warn!(%error, cid, "App update approval failed");
+    error
+}
+
 async fn dispatch_inbox_action(
     state: &GatewayState,
     launch: &RequiredHomeLaunchToken,
@@ -787,8 +845,12 @@ async fn dispatch_inbox_action(
 ) -> anyhow::Result<String> {
     let action_id = action.action_id.as_str();
     // Each positive permission decision from a wallet session uses the account's
-    // passkey. Existing action-specific consumers keep their own exact intent.
+    // passkey. Denying an app update does too, so a wallet session alone cannot
+    // drop an update. Existing action-specific consumers keep their own exact
+    // intent.
     let positive = [
+        "app-update-approve:",
+        "app-update-deny:",
         "community-presence-always:",
         "community-presence-open:",
         "contact-accept-request:",
@@ -836,6 +898,26 @@ async fn dispatch_inbox_action(
             action.step_up_token.as_deref(),
         )
         .await;
+    }
+    if let Some(cid) = action_id.strip_prefix("app-update-approve:") {
+        provider_install_owner(&state.data_dir, launch)?;
+        let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+        let runtime = app_admission_runtime(&dir).await?;
+        provider_install_owner(&state.data_dir, launch)?;
+        crate::app_install::approve_pending_app_update(&runtime, &dir, cid)
+            .await
+            .map_err(|error| app_update_approval_error(cid, error))?;
+        return Ok("App updated.".into());
+    }
+    if let Some(cid) = action_id.strip_prefix("app-update-deny:") {
+        provider_install_owner(&state.data_dir, launch)?;
+        let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+        let cid = cid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::app_install::clear_pending_app_update(&dir, &cid)
+        })
+        .await??;
+        return Ok("Kept the current version.".into());
     }
     if let Some(cid) = action_id.strip_prefix("provider-install-approve:") {
         return provider_install_answer(state, launch, cid, true, action.step_up_token.as_deref());

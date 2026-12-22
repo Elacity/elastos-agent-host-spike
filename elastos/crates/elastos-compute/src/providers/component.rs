@@ -2119,6 +2119,42 @@ impl ComponentProvider {
         Ok((engine, component))
     }
 
+    /// Whether the loader could open these Bus v2 bytes: they compile, link,
+    /// export the lifecycle call and finish opening within a run's memory,
+    /// table and fuel limits. The app's `run` is never called. A start function
+    /// it carries does run, as at every launch, but sealed: it reaches nothing.
+    pub async fn check_v2_startable(bytes: Vec<u8>) -> Result<()> {
+        if bytes.len() > COMPONENT_MAX_BYTES {
+            return Err(ElastosError::Compute(format!(
+                "component is larger than the {COMPONENT_MAX_BYTES} byte limit"
+            )));
+        }
+        let (engine, component) =
+            tokio::task::spawn_blocking(move || Self::compile_component(&bytes, true))
+                .await
+                .map_err(|err| {
+                    ElastosError::Compute(format!("Component check task join error: {err}"))
+                })??;
+        let refused = |err| run_error("Component does not match the v2 contract", err);
+        let ready = Self::v2_linker(&engine)?
+            .instantiate_pre(&component)
+            .and_then(v2::ProductCapsuleV2Pre::new)
+            .map_err(refused)?;
+        let mut state = ComponentState::new(None, String::new(), None);
+        state.sealed = true;
+        let mut store = Store::new(&engine, state);
+        store.limiter(|state| &mut state.guest_memory);
+        store
+            .set_fuel(super::fuel_bucket::V2_BUCKET_CAPACITY)
+            .map_err(refused)?;
+        store.set_epoch_deadline(u64::from(u32::MAX));
+        ready
+            .instantiate_async(&mut store)
+            .await
+            .map(|_| ())
+            .map_err(refused)
+    }
+
     fn instantiate_component(
         engine: &Engine,
         component: &Component,
@@ -2181,6 +2217,14 @@ impl ComponentProvider {
         Ok(())
     }
 
+    /// What a Bus v2 app can reach. The install check and a run use the same.
+    fn v2_linker(engine: &Engine) -> Result<Linker<ComponentState>> {
+        let mut linker = Linker::new(engine);
+        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        Ok(linker)
+    }
+
     async fn run_v2(
         engine: Engine,
         component: Component,
@@ -2189,9 +2233,7 @@ impl ComponentProvider {
         control: V2RunControl,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
-        let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        let linker = Self::v2_linker(&engine)?;
         let end = Self::run_v2_linked(
             engine,
             component,

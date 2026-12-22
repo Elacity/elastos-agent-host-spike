@@ -102,7 +102,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |
 | mapped | legacy | 2026-12-03 v1 compatibility; provider liveness | webspace | Read | ping |
 | mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 reads use the rooted file gate | localhost | Read | read list stat exists resolve ping |
-| mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 supports read only | localhost | Write | write mkdir |
+| mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 writes only to the signed-in person's own sealed folder | localhost | Write | write mkdir |
 | mapped | legacy | 2026-12-03 v1 compatibility; Localhost owner; v2 supports read only | localhost | Delete | delete |
 | mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Read | read digest |
 | mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Write | write |
