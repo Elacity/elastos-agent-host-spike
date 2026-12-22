@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-first-paint-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,

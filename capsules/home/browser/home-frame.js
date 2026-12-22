@@ -1043,6 +1043,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   let failures = 0;
   let busy = false;
   let again = false;
+  // The read in flight, so opening another app does not wait behind it.
+  let reading = null;
   let lastApp = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const hidden = () => {
     if (typeof options.hidden === "function") return options.hidden();
@@ -1058,6 +1060,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     if (hidden()) return;
     if (busy) {
       again = true;
+      const now = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+      if (reading && reading.app !== now) reading.drop();
       return;
     }
     tick();
@@ -1129,10 +1133,16 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     }
     const authorized =
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
+    let dropped = false;
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
         new Promise((_, reject) => {
+          reading = { app, drop() {
+            dropped = true;
+            if (controller) controller.abort();
+            reject(new Error("another app opened"));
+          } };
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
             reject(new Error("deadline"));
@@ -1145,13 +1155,15 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
-      failures += 1;
-      if (failures >= 2) {
+      // Home did not fail: this page stopped asking about the app it left.
+      if (!dropped) failures += 1;
+      if (!dropped && failures >= 2) {
         paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
       }
     } finally {
       clearDeadline(timer);
       busy = false;
+      reading = null;
       if (again && !hidden()) {
         again = false;
         tick();
