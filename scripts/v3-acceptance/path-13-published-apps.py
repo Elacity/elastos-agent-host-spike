@@ -8,7 +8,7 @@ import subprocess
 import v3home
 from notes_app import APP, SAVE, SHOW, build
 from two_homes import DIRECT, fixed_home, join_homes, publish
-from v3home import Case, NoResult, NotConnected, one_line
+from v3home import Case, NoResult, NotConnected, Outside, one_line
 
 LIST = "/api/apps/marketplace/capsules"
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "marketplace")))
@@ -73,11 +73,11 @@ def click_through(home, offer):
     """The same journey in a real browser: every step is a click on the page of this person's installed Home. It needs
     `node` and, in ELASTOS_PLAYWRIGHT_MODULE, a browser library. Without them there is no result, never a pass."""
     if not os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"):
-        raise NoResult("no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
+        raise Outside("tool", "no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
     real = os.environ.get("V3_REAL_HOME", os.path.expanduser("~"))
     node = shutil.which("node") or os.path.join(real, ".local/bin/node")
     if not os.path.isfile(node):
-        raise NoResult("no node here, so nobody clicked through the page")
+        raise Outside("tool", "no node here, so nobody clicked through the page")
     done = subprocess.run(
         [node, os.path.join(v3home.ROOT, "scripts/marketplace-installed-home-browser.mjs"), home.origin,
          json.dumps({"name": APP, "key": offer["publisher_fingerprint"], "shown": "Your note is saved."})],

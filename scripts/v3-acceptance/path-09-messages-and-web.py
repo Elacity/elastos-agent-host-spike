@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import v3home
-from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, script, sha
+from v3home import ROOT, Case, NoResult, NotConnected, Outside, edit_manifest, script, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
 WALLET_NEEDS = "/api/apps/wallet/web-access"
@@ -219,7 +219,8 @@ def web_home(case, allowed, other):
     home.addresses = {"BITCOIN_REST_URL": other.url, "ELASTOS_ONCHAIN_GRAPHQL_URL": f"{allowed.url}/graphql"}
     home.compared = []
     base_address(home, allowed)
-    start_web(home)
+    # From the first start on: a request for Bitcoin that Home must not send would otherwise go where nobody here looks.
+    start_web(home, "BITCOIN_REST_URL")
     home.enrol()
     open_apps(home)
     return home
@@ -326,7 +327,7 @@ def in_a_browser(home, item, hosts, gone=False):
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
     node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
     if not node:
-        raise NoResult("this machine has no node, so nobody pressed Allow")
+        raise Outside("tool", "this machine has no node, so nobody pressed Allow")
     # The repository's own loader finds Playwright: where `scripts/test-behaviour.sh inputs` installs it, or where
     # ELASTOS_PLAYWRIGHT_MODULE says.
     names = ("ELASTOS_PLAYWRIGHT_MODULE", "BEHAVIOUR_INPUTS", "BROWSER_OPERATOR_PLAYWRIGHT_CORE", "RUNNER_TEMP", "BRAVE_BIN")
@@ -401,8 +402,10 @@ def public(what, body, good):
                                          headers={"Content-Type": "application/json", "User-Agent": "v3-acceptance"})
         with urllib.request.urlopen(request, timeout=30) as answer:
             found = good(json.load(answer))
-    except (OSError, ValueError, LookupError, TypeError) as error:
-        raise NoResult(f"not proven: the public service at {PUBLIC[what]} gives no answer: {error}") from error
+    except OSError as error:
+        raise Outside("service", f"not proven: the public service at {PUBLIC[what]} gives no answer: {error}") from error
+    except (ValueError, LookupError, TypeError) as error:
+        raise NoResult(f"not proven: the public service at {PUBLIC[what]} answers something else: {error}") from error
     if found is None:
         raise NoResult(f"not proven: the public service at {PUBLIC[what]} has nothing to show")
     return found
@@ -520,8 +523,10 @@ def public_gateway():
             told = json.load(reply)
         assert re.fullmatch(r"[0-9a-f]{64}", told["node_id"])
         return told["node_id"], told["ticket"].strip()
-    except (OSError, ValueError, LookupError, AssertionError) as error:
-        raise NoResult(f"not proven: the public gateway at {PUBLISHER} gives no answer: {error}") from error
+    except OSError as error:
+        raise Outside("service", f"not proven: the public gateway at {PUBLISHER} gives no answer: {error}") from error
+    except (ValueError, LookupError, AssertionError) as error:
+        raise NoResult(f"not proven: the public gateway at {PUBLISHER} answers something else: {error}") from error
 
 
 def out_of_date(node):
@@ -633,7 +638,7 @@ def own_servers(case):
     save_list(home, True, ["127.0.0.1"], route="/api/home/system/carrier-www")
     another_app_cannot_save(home)
     home.stop()
-    start_web(home)
+    start_web(home, "BITCOIN_REST_URL")
     sign_in(home)
     kept = read_list(home)
     assert kept["enabled"] and kept["allowed_hosts"] == ["127.0.0.1"], f"the list did not survive a restart: {kept}"
@@ -657,7 +662,7 @@ def own_servers(case):
     save_list(home, True, ["127.0.0.1"])
     closed_page_ends_too(home, allowed)
     home.stop()
-    start_web(home, "BITCOIN_REST_URL")  # from here a second address can be watched, and can answer
+    start_web(home, "BITCOIN_REST_URL")
     sign_in(home)
     save_list(home, True, ["127.0.0.1"])
     reply = balance(home, "btc-mainnet")

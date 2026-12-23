@@ -45,6 +45,10 @@ NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "FAIL": "the acceptance test does not pass; its owner has the details",
            "NOT CONNECTED": "the installed program does not offer this yet, or no full test exists",
            "NO RESULT": "the test could not find out, for example on a busy machine; run it again"}
+# The only reasons for NO RESULT that lie outside Home, by the word a test gives (v3home.Outside). combine.py may set such a
+# run aside when another one passes; any other NO RESULT keeps the check open, as a failure does.
+OUTSIDE = {"port": "another program had Home's port before the start", "service": "a public service could not be reached",
+           "tool": "a test tool is missing on that machine"}
 TIME_LIMIT = int(os.environ.get("V3_PATH_SECONDS", 3600))
 TURN_LIMIT = int(os.environ.get("V3_TURN_SECONDS", 2 * TIME_LIMIT))
 # The 12 paths of the wiring map, three more for CC-3, SEC-CON-1 and KIT-1, and the checks each one proves.
@@ -149,6 +153,22 @@ def start_of(work, check):
     if not ways:
         return "none"  # no Home was used
     return "home" if ways == {"home"} else "home+second" if ways == {"home", "second"} else "gateway"
+
+
+def outside(state, reason):
+    """The kinds in OUTSIDE of a NO RESULT that the test itself gave for such a reason, else none."""
+    kind = re.match(r"\[(\w+)\] ", reason) if state == "NO RESULT" else None
+    return [kind[1]] if kind and kind[1] in OUTSIDE else []
+
+
+def all_outside(check, found):
+    """The kinds when every part of this check that gave no result has a reason outside Home and the others passed, else
+    none: a half that is not connected, or fails, is something that the run did find out."""
+    parts = [found[name] for name in (check, *HALVES.get(check, ())[:1])]
+    if any(state not in ("PASS", "NO RESULT") for state, _ in parts):
+        return []
+    kinds = [outside(*part) for part in parts if part[0] == "NO RESULT"]
+    return sorted({kind for part in kinds for kind in part}) if kinds and all(kinds) else []
 
 
 def both_halves(check, found, work):
@@ -290,8 +310,8 @@ def run_path(number, files, work, expected=None, tree=None):
             unproven = program_was_used(check, work, expected)
             if unproven:
                 rows[check] = ("NO RESULT", unproven)
-        if problem and rows.get(check, ("PASS",))[0] == "PASS":
-            rows[check] = ("NO RESULT", problem)
+        if problem and (rows.get(check, ("PASS",))[0] == "PASS" or outside(*rows[check])):
+            rows[check] = ("NO RESULT", problem)  # a hang or a left-over program is no reason outside Home
         rows.setdefault(check, ("NO RESULT", problem or "the test said nothing about this check"))
     return rows
 
@@ -398,7 +418,7 @@ def main():
         turn, late = alone(safe, start) if one else (None, None)
         began = time.monotonic()
         found = run_path(number, files, work, expected, tree) if not late else {
-            name: ("NO RESULT", late) for check in checks for name in (check, *HALVES.get(check, ())[:1])}
+            name: ("NO RESULT", f"[port] {late}") for check in checks for name in (check, *HALVES.get(check, ())[:1])}
         joined = {check: both_halves(check, found, work) for check in checks}
         ways = {check: start_of(work, check) for check in checks}
         if turn:
@@ -415,7 +435,8 @@ def main():
             private.insert(sum(row["path"] in chosen for row in rows), f"{check:<10} {state:<14} {reason}")
             rows.append(dict(check=check, path=number, title=title, state=state, ran=bool(files), test=whose,
                              start=ways[check], reason=neutral(state, reason, check, halves), **asked,
-                             **({"halves": halves} if halves and files else {})))
+                             **({"halves": halves} if halves and files else {}),
+                             **({"outside": kinds} if (kinds := all_outside(check, found)) and state == "NO RESULT" else {})))
         print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
               ", ".join(f"{check} {joined[check][0]}" for check in checks), file=sys.stderr, flush=True)
     rows += [dict(check=check, path=0, title=title, state="NO RESULT", ran=False, test="none", start="none",

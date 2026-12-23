@@ -12,7 +12,7 @@ import threading
 
 import app_parts
 import local_names
-from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said, script, sha
+from v3home import LIMIT, PERSON, ROOT, Case, NoResult, NotConnected, edit_manifest, said, script, sha
 
 PACKAGES = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2"}
 
@@ -309,6 +309,32 @@ def browser_start(home):
     return BROWSER_STARTS in words(), ran.read_text(), words()
 
 
+def person_start_refused(home, component):
+    """A person's start compares the installed parts with the signed release before Home runs, so it notices a changed
+    one first. Home wants the signed one again, this release has no place to fetch it from, and Home does not start.
+    Returns which of the Browser's programs ran all the same, and what Home said."""
+    ran = home.folder / "browser-ran"
+    home.stop()
+    ran.write_text("")
+    own = home.folder / "home.log"
+    before = own.stat().st_size if own.is_file() else 0
+    try:
+        home.start()
+    except AssertionError as ended:
+        assert "Home stopped while starting" in str(ended), ended
+    else:
+        raise AssertionError(f"a person's start started Home although {component} was changed")
+    words = own.read_bytes()[before:].decode(errors="replace")
+    assert home.process.returncode > 0 and "panicked at" not in words, f"Home did not end in order: {said(words)}"
+    # By name, and no other part: so it was this change that Home noticed.
+    wanted = set(re.findall(r"Download of (\S+) failed", words))
+    assert wanted == {component}, f"Home wanted {wanted or 'nothing'} again, not {component}: {said(words)}"
+    left = home.children()
+    assert not left, f"programs of a Home that did not start: {left}"
+    home.stop()
+    return ran.read_text(), words
+
+
 def open_browser(home, page):
     """What Browser's page, which is open already, gets when a person opens an address."""
     return home.app("/api/apps/browser/open", {
@@ -363,7 +389,11 @@ def programs_of_the_browser(home, service):
         assert started and "browser-vm-engine-supervisor" in ran, \
             f"{when} Browser's adapter did not start: {said(words)}"
 
-    def refuses(what, reason):
+    def refuses(what, reason, component=None):
+        if PERSON and component:
+            ran, words = person_start_refused(home, component)
+            assert not ran, f"with {what} a Browser program ran: {ran}"
+            return
         started, ran, words = browser_start(home)
         assert not started and not ran, f"with {what} a Browser program ran: {ran or said(words)}"
         assert reason in words, f"with {what} the adapter did not start, but not with Home's refusal: {said(words)}"
@@ -413,7 +443,10 @@ def programs_of_the_browser(home, service):
     for file in (supervisor, node):
         put_back = changed_file(file)
         try:
-            refuses(f"a changed {file.name}", f"{file.name} {BROWSER_FILE}")
+            # A person's start compares a program that is its component's one file. Node came in an archive, so there
+            # Home starts, and the adapter's own check has to refuse it.
+            refuses(f"a changed {file.name}", f"{file.name} {BROWSER_FILE}",
+                    component=file.name if file == supervisor else None)
         finally:
             put_back()
     shutil.copy2(node, planted)  # the same bytes: only the link is wrong
