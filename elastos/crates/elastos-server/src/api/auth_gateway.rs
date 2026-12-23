@@ -2220,6 +2220,11 @@ pub fn migrate_configured_principal_roots_offline(
 #[cfg(unix)]
 pub(crate) fn verify_locked_home_ready(data_dir: &std::path::Path) -> anyhow::Result<()> {
     if crate::auth::reads::locked_for_an_update(data_dir)? {
+        if !crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
+            crate::auth::reads::refuse_unprotected_files(data_dir, |protections| {
+                configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+            })?;
+        }
         verify_configured_principal_roots_ready(data_dir)
             .map_err(crate::auth::reads::explain_locked_home)?;
     }

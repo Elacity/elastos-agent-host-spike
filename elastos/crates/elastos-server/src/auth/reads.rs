@@ -882,6 +882,30 @@ pub(crate) fn explain_locked_home(error: anyhow::Error) -> anyhow::Error {
     error
 }
 
+/// A locked Home with files that are not protected yet refuses an update, and
+/// a refused update changes nothing. So this looks before the strict check,
+/// which writes the checkpoint of the sign-in records. It reads them as they
+/// lie there: it can only refuse, and the strict check still follows.
+#[cfg(unix)]
+pub(crate) fn refuse_unprotected_files(
+    data_dir: &Path,
+    declarations_from: impl FnOnce(
+        &[PrincipalRootProtectionV1],
+    ) -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
+) -> anyhow::Result<()> {
+    let state = super::load_auth_state_unverified(data_dir)?.unwrap_or_default();
+    let preflight = preflight_declared_principal_root_upgrade_with_state(
+        data_dir,
+        &declarations_from(&state.principal_root_protections)?,
+        PrincipalRootScanMode::LockedReadiness,
+        &state,
+    )?;
+    match preflight.unencrypted {
+        Some(unencrypted) => Err(explain_locked_home(unencrypted.into())),
+        None => Ok(()),
+    }
+}
+
 /// What an update or an Undo still has to protect. Either can run from a
 /// terminal, in a process of its own that has no passphrase. Files that are all
 /// protected already need no key, so a locked Home goes on when nothing is left
@@ -1189,6 +1213,28 @@ pub(crate) mod locked_startup {
         assert!(error.to_string().contains("not protected yet"), "{error:#}");
         assert!(!HomeKeyVault::is_unlocked(&dir));
         assert_eq!(std::fs::read_dir(dir.join("backups"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_update_of_a_locked_home_leaves_every_file() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().canonicalize()?;
+        let (declaration, path) = locked_root(&dir)?;
+        // The strict check would write this file again.
+        std::fs::remove_file(super::super::audit_chain_activation_path(&dir)?)?;
+        let ask = || refuse_unprotected_files(&dir, |_| Ok(vec![declaration.clone()]));
+        let before = files_below(&dir);
+        ask()?;
+        assert_eq!(files_below(&dir), before);
+        std::fs::write(path.with_file_name("plain.md"), b"not protected")?;
+        let before = files_below(&dir);
+        let error = ask().unwrap_err();
+        assert!(error.to_string().contains("not protected yet"), "{error:#}");
+        assert_eq!(files_below(&dir), before);
+        let strict = configured_principal_roots_ready(&dir, |_| Ok(vec![declaration.clone()]));
+        assert!(strict.is_err());
+        assert_ne!(files_below(&dir), before, "the strict check is what writes");
         Ok(())
     }
 
