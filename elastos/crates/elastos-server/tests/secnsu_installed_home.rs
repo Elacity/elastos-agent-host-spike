@@ -1401,7 +1401,7 @@ fn a_home_without_pages_locks_from_the_command_line() -> Result<()> {
         bail!("{error:#}\n{}", runtime.log());
     }
     runtime.stop()?;
-    run_says("Start it with `elastos home`")?;
+    run_says("Start it with `elastos home --browser`")?;
     runtime = Gateway::run(&home, &dir, "serve", ready)?;
     let second = (|| {
         expect("status", None, true)?;
