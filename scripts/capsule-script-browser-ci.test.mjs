@@ -22,6 +22,8 @@ const capped = {
   'cargo test': 'cargo test --workspace --no-fail-fast',
 };
 const AGENTS_CAPPED = {
+  'build the programs of the two-Home test':
+    'cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker',
   'cargo test with prototype-agents': 'cargo test --locked -p elastos-server --lib --features prototype-agents',
 };
 const separateSelections = [

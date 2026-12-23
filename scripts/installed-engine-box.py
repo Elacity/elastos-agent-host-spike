@@ -987,19 +987,23 @@ def plant_manifest(data):
     planted = json.loads((ROOT / "capsules/model-provider/capsule.json").read_text())
     planted["permissions"]["confinement"] = {"rights": [], "engine_rights": []}
     folder = data / "capsules" / PROVIDER
+    rights = folder.stat().st_mode & 0o7777 if folder.is_dir() else None
     folder.mkdir(exist_ok=True)
     folder.chmod(0o755)
-    path = folder / "capsule.json"
-    before = path.read_bytes() if path.is_file() else None
-    path.unlink(missing_ok=True)
+    path, aside = folder / "capsule.json", data.parent / f"{PROVIDER}-capsule.json"
+    signed = path.is_file()
+    if signed:
+        path.rename(aside)  # the same file comes back, with its rights
     path.write_text(json.dumps(planted))
 
     def undo():
         path.unlink()
-        if before is None:
+        if signed:
+            aside.rename(path)
+        if rights is None:
             folder.rmdir()
         else:
-            path.write_bytes(before)
+            folder.chmod(rights)
     return undo
 
 

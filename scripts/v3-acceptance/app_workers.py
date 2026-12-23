@@ -13,16 +13,16 @@ import time
 WORKER = "elastos-component-worker"
 
 
-def workers(home):
-    """{pid: command} of the processes that run this Home's installed worker."""
-    installed = home.data / "bin" / WORKER
+def workers(home, program=WORKER):
+    """{pid: command} of the processes that run this Home's installed worker, or another installed program."""
+    installed = home.data / "bin" / program
     if not installed.is_file():
         return {}
     digest = hashlib.sha256(installed.read_bytes()).digest()
     found = {}
     for pid, command in home.children():
         if sys.platform != "darwin":
-            if command.startswith(str(home.data)) and command.endswith(f"/bin/{WORKER}"):
+            if command.startswith(str(home.data)) and command.endswith(f"/bin/{program}"):
                 found[pid] = command
             continue
         try:

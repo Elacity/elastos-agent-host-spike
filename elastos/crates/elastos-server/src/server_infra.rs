@@ -1993,6 +1993,7 @@ async fn setup_server_infrastructure_impl(
                             let admitted =
                                 binaries::AdmittedProvider::admit(&data_dir, "model-provider")
                                     .map_err(|error| {
+                                        tracing::warn!("The signed release does not admit the installed model-provider: {error:#}");
                                         provider::bridge::BridgeError::Refused(error.to_string())
                                     })?
                                     .ok_or_else(|| {
