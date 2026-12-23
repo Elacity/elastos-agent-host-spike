@@ -347,6 +347,7 @@ fn sign_in_visitor(data: &std::path::Path) -> anyhow::Result<()> {
     auth::store_session_grant(
         data,
         AuthSessionGrantV1 {
+            principal_did: None,
             schema: AuthSessionGrantV1::SCHEMA.into(),
             grant_id: "grant:visitor".into(),
             session_id: "auth:visitor".into(),

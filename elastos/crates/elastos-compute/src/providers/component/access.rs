@@ -165,7 +165,7 @@ mod tests {
             .set_bridge_principal(&handle.id, Some("person:a".into()))
             .await;
         provider
-            .set_launch_context(&handle.id, None, Some("did:key:home".into()))
+            .set_launch_context(&handle.id, None, Some("did:key:home".into()), None, false)
             .await
             .unwrap();
         let start = provider.start(&handle).await;

@@ -31,6 +31,9 @@ pub struct Context {
     pub session: String,
     pub device: Option<String>,
     pub cid: Option<String>,
+    /// The public identity of an agent, whose program this is. A person's is
+    /// never here: it comes with their permission, see [`Answer::Granted`].
+    pub agent_did: Option<String>,
     pub sealed: bool,
     /// Only for an app whose signed manifest names a paid item, which may ask
     /// for a proof: its person, or an empty name that no proof fits.
@@ -165,6 +168,8 @@ pub enum Answer {
     Granted {
         id: String,
         expires_at_ms: Option<u64>,
+        /// The person's public identity, when that is what they allowed.
+        person_did: Option<String>,
     },
     MayInvoke {},
     /// The bytes are the result the guest streams.

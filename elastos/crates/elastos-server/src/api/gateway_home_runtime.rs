@@ -353,13 +353,12 @@ async fn launch_home_app(
         );
     }
     if let Some(service) = state.collaboration_discovery_service.as_ref() {
-        if let Some(authority) =
-            super::gateway_home_system::load_configured_contact_authority_for_context(
-                &state.data_dir,
-                &context,
-                Some(service),
-            )
-            .map_err(gateway_internal_error)?
+        if let Some(authority) = super::gateway_home_system::contact_authority_to_open_home(
+            &state.data_dir,
+            &context,
+            Some(service),
+        )
+        .map_err(gateway_internal_error)?
         {
             super::gateway_home_system::register_configured_contact_sync_for_context(
                 service,
@@ -3615,6 +3614,7 @@ mod tests {
         let now = now_ts();
         let mut grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             session_id: context.session_id.clone(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),

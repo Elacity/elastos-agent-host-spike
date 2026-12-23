@@ -94,15 +94,20 @@ pub(crate) struct AdmissionContext {
     model_token_ceiling: u64,
 }
 
+/// The principal and signing identity verified together by launch admission.
+pub(crate) struct AdmittedActor(String, String);
+
+impl AdmittedActor {
+    pub(crate) fn identity(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
 impl AdmissionContext {
     /// The stored agent id this launch was admitted as. Reading it gives no
     /// authority: the seal is that only `admit_launch` builds this type.
     pub(crate) fn actor(&self) -> &str {
         &self.actor
-    }
-
-    pub(crate) fn actor_did(&self) -> &str {
-        &self.actor_did
     }
 
     pub(crate) fn bundle_cid(&self) -> &str {
@@ -115,12 +120,11 @@ impl AdmissionContext {
     }
 
     /// The exact manifest and entrypoint bytes admission walked, the app's part
-    /// files, and the manifest's bytes. The loader reads none of them back from
-    /// the folder. `actor_did` is
-    /// set only by `admit_launch` after `verify_agent_signing_key` opens the
-    /// sealed key and matches the recorded DID; later units bind it onto
-    /// grants. Reading it here keeps the field live in non-test builds
-    /// without panicking on the launch path.
+    /// files, the manifest's bytes, whose signatures it stands on, and the
+    /// verified agent identity. The loader reads none of them back from the
+    /// folder. `actor_did` is set only by `admit_launch` after
+    /// `verify_agent_signing_key` opens the sealed key and matches the recorded
+    /// DID.
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -129,14 +133,15 @@ impl AdmissionContext {
         AppFiles,
         Vec<u8>,
         crate::bundle_admission::SignedMembers,
+        AdmittedActor,
     ) {
-        let _ = self.actor_did();
         (
             self.manifest,
             self.entrypoint,
             self.files,
             self.manifest_bytes,
             self.members,
+            AdmittedActor(self.actor, self.actor_did),
         )
     }
 
@@ -525,6 +530,26 @@ pub(crate) async fn close_walked_launch(
     };
     walked.proof = LaunchProof::Closed(signer);
     Ok((walked, members))
+}
+
+/// The installed apps that an owner can make an agent from: each declares an
+/// agent and passes every check of [`verify_agent_host`].
+pub(crate) fn installed_agent_apps(data_dir: &Path) -> Vec<String> {
+    let Ok(folders) = std::fs::read_dir(data_dir.join("capsules")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = folders
+        .flatten()
+        .filter_map(|folder| folder.file_name().into_string().ok())
+        .filter(|name| {
+            let folder = data_dir.join("capsules").join(name);
+            crate::api::capsule_inventory::load_capsule_manifest(&folder, name)
+                .is_some_and(|manifest| manifest.agent.is_some())
+                && verify_agent_host(data_dir, name).is_ok()
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// Checks the Agent Host named by a create request. See the module rules.

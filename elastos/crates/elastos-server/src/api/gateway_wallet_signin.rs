@@ -257,11 +257,8 @@ pub(super) async fn signin_complete(
         )?;
         let grant: AuthSessionGrantV1 = serde_json::from_value(value)?;
         gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await?;
-        crate::auth::load_active_session_grant(
-            &home_launch_auth_data_dir(&state.data_dir),
-            &grant.session_id,
-            now_ts(),
-        )?;
+        let auth_dir = home_launch_auth_data_dir(&state.data_dir);
+        let grant = crate::principal_did::bind_active(&auth_dir, &grant.session_id)?;
         // Revocation may have won while the relay closed; token issuance checks
         // the live grant once more through the common Home launch path.
         let home_token =
@@ -280,7 +277,7 @@ pub(super) async fn signin_complete(
                 request_uses_tls(&headers),
             );
             let mut response = response(Ok(
-                json!({"schema":auth::SCHEMA,"principal_id":grant.principal_id,"proof_binding_id":grant.proof_binding_id,"session_id":grant.session_id,"expires_at":grant.expires_at,"app_token":home_token,"home_token":home_token,"system_token":system_token}),
+                json!({"schema":auth::SCHEMA,"principal_id":grant.principal_id,"proof_binding_id":grant.proof_binding_id,"session_id":grant.session_id,"principal_did":grant.principal_did,"expires_at":grant.expires_at,"app_token":home_token,"home_token":home_token,"system_token":system_token}),
             ));
             if let Ok(cookie) = cookie {
                 response.headers_mut().append(SET_COOKIE, cookie);

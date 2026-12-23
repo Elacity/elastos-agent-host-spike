@@ -242,6 +242,7 @@ fn agent_home_token(data_dir: &std::path::Path) -> String {
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: "grant:home-launch-agent".to_string(),
         session_id: "session:home-launch-agent".to_string(),
+        principal_did: None,
         principal_id: agent.principal_id,
         proof_binding_id: agent.proof_binding_id,
         issued_at: now,

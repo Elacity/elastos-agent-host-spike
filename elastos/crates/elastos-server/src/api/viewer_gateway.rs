@@ -1405,6 +1405,7 @@ mod r4_root_tests {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
                 grant_id: "grant:r4-viewer".into(),
                 session_id: "session:r4-viewer".into(),
+                principal_did: None,
                 principal_id: AGENT_ID.into(),
                 proof_binding_id: proof_binding_id.clone(),
                 issued_at: now,

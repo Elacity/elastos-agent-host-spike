@@ -46,7 +46,7 @@ pub(crate) async fn tell_v2_grant_revoked(
     session_id: &str,
     token: &elastos_runtime::capability::CapabilityToken,
 ) {
-    let Ok(encoded) = token.to_base64() else {
+    let Ok(encoded) = crate::app_grant_id::id_for_app(token) else {
         return;
     };
     let id = elastos_common::CapsuleId::new(session_id);
@@ -169,7 +169,7 @@ pub async fn request_capability(
         }));
     }
 
-    let resource = match elastos_common::localhost::canonical_resource_name(&resource) {
+    let resource = match elastos_common::localhost::canonical_resource_name(&input.resource) {
         Ok(resource) => ResourceId::new(resource),
         Err(reason) => {
             return Ok(Json(RequestCapabilityOutput {
@@ -180,6 +180,15 @@ pub async fn request_capability(
             }));
         }
     };
+    // This session is not a person's app.
+    if let Some(reason) = crate::principal_did::why_it_cannot_ask(resource.as_str(), action, None) {
+        return Ok(Json(RequestCapabilityOutput {
+            status: "denied".to_string(),
+            request_id: None,
+            token: None,
+            reason: Some(reason.to_string()),
+        }));
+    }
 
     // For now, all requests go to pending (no auto-grant policy yet)
     // Future: check if session already has this capability, or if policy allows auto-grant
@@ -219,9 +228,14 @@ pub async fn request_capability(
 pub struct RequestStatusOutput {
     /// Status: "pending", "granted", "denied", or "expired"
     pub status: String,
-    /// Capability token (if granted)
+    /// The id of the grant (if granted). It says nothing itself, so what limits
+    /// the grant is beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     /// Reason (if denied)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -259,6 +273,8 @@ pub async fn request_status(
         return Ok(Json(RequestStatusOutput {
             status: "expired".to_string(),
             token: None,
+            max_uses: None,
+            expires_at_ms: None,
             reason: Some("Request timed out".to_string()),
         }));
     }
@@ -267,12 +283,18 @@ pub async fn request_status(
         elastos_runtime::capability::RequestStatus::Pending => Ok(Json(RequestStatusOutput {
             status: "pending".to_string(),
             token: None,
+            max_uses: None,
+            expires_at_ms: None,
             reason: None,
         })),
         elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
             Ok(Json(RequestStatusOutput {
                 status: "granted".to_string(),
-                token: Some(token.to_base64().unwrap_or_default()),
+                token: Some(crate::app_grant_id::id_for_app(token).unwrap_or_default()),
+                max_uses: token.constraints().max_uses(),
+                expires_at_ms: token
+                    .expiry()
+                    .map(|expiry| expiry.unix_secs.saturating_mul(1_000)),
                 reason: None,
             }))
         }
@@ -280,12 +302,16 @@ pub async fn request_status(
             Ok(Json(RequestStatusOutput {
                 status: "denied".to_string(),
                 token: None,
+                max_uses: None,
+                expires_at_ms: None,
                 reason: Some(reason.clone()),
             }))
         }
         elastos_runtime::capability::RequestStatus::Expired => Ok(Json(RequestStatusOutput {
             status: "expired".to_string(),
             token: None,
+            max_uses: None,
+            expires_at_ms: None,
             reason: Some("Request timed out".to_string()),
         })),
     }
@@ -295,6 +321,8 @@ pub async fn request_status(
 
 #[derive(Debug, Serialize)]
 pub struct PendingRequestOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub request_id: String,
     pub session_id: String,
     pub resource: String,
@@ -330,6 +358,7 @@ pub async fn list_pending(
         };
         requests.push(PendingRequestOutput {
             asking,
+            principal_did: r.principal_did,
             request_id: r.id.to_string(),
             session_id: r.session_id.to_string(),
             resource: r.resource.to_string(),
@@ -417,8 +446,9 @@ pub async fn grant_request(
     };
 
     // Use session ID as capsule ID for now
-    let token = state.capability_manager.grant(
+    let token = state.capability_manager.grant_for_principal_did(
         &request.session_id.to_string(),
+        request.principal_did.clone(),
         request.resource.clone(),
         request.action,
         constraints,
@@ -440,7 +470,7 @@ pub async fn grant_request(
 
     Ok(Json(GrantRequestOutput {
         success: true,
-        token: Some(token.to_base64().unwrap_or_default()),
+        token: Some(crate::app_grant_id::id_for_app(&token).unwrap_or_default()),
         error: None,
     }))
 }
@@ -496,6 +526,8 @@ pub async fn deny_request(
 
 #[derive(Debug, Serialize)]
 pub struct CapabilityOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub request_id: String,
     /// The grant's session. Only the `all_sessions_live` view names it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -531,6 +563,8 @@ fn capability_output(
         return None;
     };
     Some(CapabilityOutput {
+        // Whose grant it is, is for the shell's view only, as the session is.
+        principal_did: r.principal_did.clone().filter(|_| session_id.is_some()),
         request_id: r.id.to_string(),
         session_id,
         resource: r.resource.to_string(),
@@ -552,7 +586,7 @@ async fn guest_still_holds(
     let Some(guests) = guests else {
         return false;
     };
-    let Ok(encoded) = token.to_base64() else {
+    let Ok(encoded) = crate::app_grant_id::id_for_app(token) else {
         return false;
     };
     guests.guest_holds_grant(&elastos_common::CapsuleId::new(session_id), &encoded)
@@ -560,7 +594,7 @@ async fn guest_still_holds(
 
 /// A granted record whose token could still validate for this record's
 /// session, by the Runtime's read-only rule
-/// (`CapabilityManager::can_still_validate_for_caller`), or that a live guest
+/// (`CapabilityManager::can_still_validate_for_principal`), or that a live guest
 /// still holds. The record's action and resource are not compared with the
 /// token's: a path may mint a token that names a narrower action or resource
 /// than its record, as the Browser operator does. A spent grant still grants
@@ -573,7 +607,11 @@ async fn is_live(
     match r.granted_token() {
         Some(token) => {
             manager
-                .can_still_validate_for_caller(token, r.session_id.as_str())
+                .can_still_validate_for_principal(
+                    token,
+                    r.session_id.as_str(),
+                    r.principal_did.as_deref(),
+                )
                 .await
                 || guest_still_holds(guests, r.session_id.as_str(), token).await
         }
@@ -598,10 +636,24 @@ pub async fn create_request_retiring(
     action: Action,
     reason: String,
 ) -> PendingCapabilityRequest {
+    let caller = (session_id, None);
+    create_request_retiring_as(store, manager, guests, caller, resource, action, reason).await
+}
+
+pub(crate) async fn create_request_retiring_as(
+    store: &PendingRequestStore,
+    manager: &CapabilityManager,
+    guests: Option<&elastos_compute::providers::HostState>,
+    (session_id, principal_did): (SessionId, Option<String>),
+    resource: ResourceId,
+    action: Action,
+    reason: String,
+) -> PendingCapabilityRequest {
     retire_dead_grants(store, manager, guests, store.list_requests().await).await;
     if plan_submit_reuses_its_card(&resource) {
         if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
             request.is_pending()
+                && request.principal_did == principal_did
                 && request.session_id.as_str() == session_id.as_str()
                 && request.action == action
                 && plan_submit_reuses_its_card(&request.resource)
@@ -609,7 +661,8 @@ pub async fn create_request_retiring(
             return existing;
         }
     }
-    let request = store.create_request_with_reason(session_id, resource, action, reason);
+    let request =
+        store.create_request_with_context(session_id, principal_did, resource, action, reason);
     request.await
 }
 
@@ -1128,6 +1181,60 @@ mod tests {
                     "{resource}"
                 );
             }
+        }
+    }
+
+    /// Nobody could answer it: a session of this call is not a person's app.
+    #[tokio::test]
+    async fn this_call_cannot_ask_who_the_person_is() {
+        let nobody = "this app runs for nobody with a public identity";
+        let exact = "a right that is only about the person is asked by its exact name and action";
+        let mut asked = vec![
+            (
+                "localhost://people/self/identity".to_string(),
+                "read",
+                nobody,
+            ),
+            ("elastos://people/self/identity".to_string(), "read", nobody),
+            (
+                "localhost://people/self/identity".to_string(),
+                "write",
+                exact,
+            ),
+        ];
+        asked.extend(
+            crate::principal_did::odd_spellings()
+                .into_iter()
+                .map(|odd| (odd, "read", exact)),
+        );
+        for (resource, action, reason) in asked {
+            let state = test_state();
+            let answer = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.clone(),
+                    action: action.into(),
+                    reason: "fixture".into(),
+                }),
+            )
+            .await;
+            match answer {
+                Ok(Json(answer)) => {
+                    assert_eq!(answer.status, "denied", "{resource}");
+                    assert_eq!(answer.reason.as_deref(), Some(reason), "{resource}");
+                    assert!(answer.request_id.is_none() && answer.token.is_none());
+                }
+                // A star over everything also covers people's folders.
+                Err((status, why)) => {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{resource}");
+                    assert!(
+                        why.contains("localhost user area root"),
+                        "{resource}: {why}"
+                    );
+                }
+            }
+            assert!(state.pending_store.list_pending().await.is_empty());
         }
     }
 
@@ -3003,7 +3110,7 @@ mod tests {
             .grant_request(&id, token.clone(), GrantDuration::Once)
             .await
             .unwrap();
-        let encoded = token.to_base64().unwrap();
+        let encoded = crate::app_grant_id::id_for_app(&token).unwrap();
         guests
             .testing_hold_grant(&handle.id, &encoded, "localhost://Public/note.txt", "read")
             .await;
@@ -3395,7 +3502,7 @@ mod tests {
             .grant_request(&id, token.clone(), GrantDuration::Session)
             .await
             .unwrap();
-        let encoded = token.to_base64().unwrap();
+        let encoded = crate::app_grant_id::id_for_app(&token).unwrap();
         guests
             .testing_hold_grant(&handle.id, &encoded, "localhost://Public/note.txt", "read")
             .await;

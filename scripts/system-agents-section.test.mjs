@@ -92,14 +92,18 @@ function callOf(path, init = {}) {
   };
 }
 
-function mount(request, confirmStepUp) {
+// `installed` is what the Home answers about its agent apps; the other
+// requests go to the test.
+function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps: ["agent-host"] })) {
   const nodes = {
+    "#agent-apps": Object.assign(element("p"), { hidden: true }),
     "#agents-list": element("div"),
     "#agents-status": element("p"),
     "#agent-form": element("div"),
     "#agent-name": element("input"),
     "#agent-host": Object.assign(element("input"), { value: "agent-host" }),
     "#agent-create": element("button"),
+    "#agent-allow-note": Object.assign(element("p"), { hidden: true }),
     "#agent-allow": Object.assign(element("button"), { hidden: true }),
     "#agent-retry": Object.assign(element("button"), { hidden: true }),
   };
@@ -111,14 +115,17 @@ function mount(request, confirmStepUp) {
     querySelector: (selector) => nodes[selector] || query({ children: Object.values(nodes) }, selector),
     querySelectorAll: (selector) => (selector === '[data-settings="agents"]' ? [agentsNav] : []),
   };
-  const bound = bindAgents(doc, request, confirmStepUp);
+  const ask = (path, init) => (path === "/api/apps/system/agents/apps" ? installed() : request(path, init));
+  const bound = bindAgents(doc, ask, confirmStepUp);
   return {
+    noApps: nodes["#agent-apps"],
     nav: agentsNav,
     status: nodes["#agents-status"],
     name: nodes["#agent-name"],
     host: nodes["#agent-host"],
     create: nodes["#agent-create"],
     allow: nodes["#agent-allow"],
+    allowNote: nodes["#agent-allow-note"],
     retry: nodes["#agent-retry"],
     form: nodes["#agent-form"],
     list: nodes["#agents-list"],
@@ -328,6 +335,7 @@ test("a missing agents gate returns System to Accounts", async () => {
     "#agent-name": element("input"),
     "#agent-host": element("input"),
     "#agent-create": element("button"),
+    "#agent-allow-note": Object.assign(element("p"), { hidden: true }),
     "#agent-allow": Object.assign(element("button"), { hidden: true }),
     "#agent-retry": Object.assign(element("button"), { hidden: true }),
   };
@@ -364,6 +372,7 @@ test("agents off offers allow, and allow calls the enable route before create", 
 
   const calls = [];
   let listed = 0;
+  const passkeys = [];
   const enableGate = deferred();
   const ui = mount((path, init = {}) => {
     const call = callOf(path, init);
@@ -376,11 +385,15 @@ test("agents off offers allow, and allow calls the enable route before create", 
     if (listed === 1) return Promise.reject(new Error(`request failed: 409 ${NOT_ON}`));
     if (listed === 2) return Promise.resolve({ agents: [] });
     return Promise.resolve({ agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: false }] });
+  }, (...asked) => {
+    passkeys.push(asked);
+    return Promise.resolve("allow-token");
   });
   await ui.load();
   assert.equal(ui.status.textContent, "Agents are off for this Home");
   assert.equal(ui.nav.hidden, false, "a Home that can allow agents keeps the entry");
   assert.equal(ui.allow.hidden, false);
+  assert.equal(ui.allowNote.hidden, false, "what the switch does is said before the passkey");
   assert.equal(ui.form.hidden, true);
   assert.equal(ui.retry.hidden, true);
   assert.equal(ui.list.children.length, 0);
@@ -390,13 +403,15 @@ test("agents off offers allow, and allow calls the enable route before create", 
   const enables = calls.filter((call) => call.path === "/api/apps/system/agents/enable");
   assert.equal(enables.length, 1, ALLOW_NAMED);
   assert.equal(enables[0].method, "POST", ALLOW_NAMED);
-  assert.equal(enables[0].body, null, ALLOW_NAMED);
+  assert.deepEqual(passkeys, [["agents.enable", { enabled: true }]]);
+  assert.deepEqual(enables[0].body, { step_up_token: "allow-token" }, ALLOW_NAMED);
   assert.equal(ui.status.textContent, "Allowing");
   enableGate.resolve({ enabled: true });
   await flush();
   await flush();
   assert.equal(ui.form.hidden, false);
   assert.equal(ui.allow.hidden, true);
+  assert.equal(ui.allowNote.hidden, true);
   assert.equal(ui.status.textContent, "");
   ui.name.value = "Helper";
   ui.create.click();
@@ -405,6 +420,45 @@ test("agents off offers allow, and allow calls the enable route before create", 
   assert.equal(ui.state(AGENT_ID), OFF);
   assert.equal(ui.name.value, "");
   assert.equal(calls.some((call) => call.path.endsWith("/activate")), false);
+});
+
+test("the page says what the switch does, and nothing changes without the passkey", async () => {
+  assert.match(agentsPage(),
+    /id="agent-allow-note"[^>]*hidden>Agents can then run on this Home and ask you to approve what they plan\.<\/p>\s*<button id="agent-allow"/);
+  const calls = [];
+  const ui = mount((path, init = {}) => {
+    calls.push(callOf(path, init));
+    return Promise.reject(new Error(`request failed: 409 ${NOT_ON}`));
+  }, () => Promise.reject(new Error("Passkey approval was cancelled.")));
+  await ui.load();
+  ui.allow.click();
+  await flush();
+  await flush();
+  assert.equal(calls.some((call) => call.path.endsWith("/enable")), false);
+  assert.equal(ui.allow.hidden, false);
+  assert.equal(ui.allow.disabled, false);
+});
+
+test("the page says beside the switch that no agent app is installed", async () => {
+  assert.match(agentsPage(), /id="agent-allow"[^\n]*\n\s*<p id="agent-apps"[^>]*hidden>No agent app is installed yet\.<\/p>/);
+  let on = false;
+  let apps = [];
+  const request = (path) => (on
+    ? Promise.resolve({ agents: [] })
+    : Promise.reject(new Error(`request failed: 409 ${NOT_ON}`)));
+  const ui = mount(request, undefined, () => Promise.resolve({ apps }));
+  await ui.load();
+  assert.deepEqual([ui.allow.hidden, ui.noApps.hidden], [false, false], "off");
+  on = true;
+  await ui.load();
+  assert.deepEqual([ui.form.hidden, ui.noApps.hidden], [true, false], "on, with nothing to make an agent from");
+  apps = ["agent-host"];
+  await ui.load();
+  assert.deepEqual([ui.form.hidden, ui.noApps.hidden], [false, true], "on, with an app");
+  // A Home that does not say is not a Home without apps.
+  const silent = mount(request, undefined, () => Promise.reject(new Error("request failed: 500 no")));
+  await silent.load();
+  assert.deepEqual([silent.form.hidden, silent.noApps.hidden], [false, true]);
 });
 
 test("a failed turn on or off shows the server reason and offers no retry", async () => {

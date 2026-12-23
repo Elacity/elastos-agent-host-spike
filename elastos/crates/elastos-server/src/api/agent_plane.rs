@@ -953,6 +953,13 @@ async fn grant_if_asker_is_live(
                 if !crate::agents::owner_is_admin_now(dir, &owner).unwrap_or(false) {
                     return (StatusCode::FORBIDDEN, crate::agents::OWNER_NOT_ADMIN).into_response();
                 }
+                if request.principal_did.is_none() {
+                    return (
+                        StatusCode::CONFLICT,
+                        "the agent that asks has no identity of its own",
+                    )
+                        .into_response();
+                }
             }
         }
     }

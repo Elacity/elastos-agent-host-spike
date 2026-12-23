@@ -5606,6 +5606,7 @@ mod r8c_child_rows {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:r8c-wallet-control".to_string(),
             session_id: "auth:r8c-wallet-control".to_string(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,

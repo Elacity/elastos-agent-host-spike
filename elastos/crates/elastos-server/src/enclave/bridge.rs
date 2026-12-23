@@ -509,6 +509,7 @@ pub(crate) mod tests {
         crate::auth::store_session_grant(
             home,
             AuthSessionGrantV1 {
+                principal_did: None,
                 schema: AuthSessionGrantV1::SCHEMA.into(),
                 session_id: format!("auth:{visit}"),
                 grant_id: format!("grant:{visit}"),
@@ -785,7 +786,7 @@ pub(crate) mod tests {
                     None,
                 );
                 let line = json!({"id":1,"request":{"type":"resource_invoke","uri":resource,
-                    "operation":op,"token":token.to_base64().unwrap(),"body":body}})
+                    "operation":op,"token":crate::app_grant_id::id_for_app(&token).unwrap(),"body":body}})
                 .to_string();
                 for guest in [current(), None] {
                     let refused = lasting && guest.is_some();

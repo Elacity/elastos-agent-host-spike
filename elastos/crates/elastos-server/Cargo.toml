@@ -208,12 +208,14 @@ localhost-provider = { path = "../../capsules/localhost-provider" }
 nix = { version = "=0.31.3", default-features = false, features = ["dir", "fs", "signal", "user"] }
 
 [features]
-default = ["product-bundle", "passphrase-unlock"]
+default = ["product-bundle", "passphrase-unlock", "agents"]
 # Passphrase unlock requires Argon2 to clear its internal digest.
 passphrase-unlock = ["argon2/zeroize"]
 product-bundle = ["dep:custody-provider"]
-# Agents that belong to one person: an owner turns them on for a Home, then
-# creates, lists, renames and retires them. Off by default.
+# Agents that belong to one person. They are in the program and off in every
+# Home until its owner turns them on there; then the owner creates, lists,
+# renames and retires them.
+agents = ["prototype-agents"]
 prototype-agents = []
 browser-vm-joined-launch = []
 

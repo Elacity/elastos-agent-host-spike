@@ -53,6 +53,9 @@ pub(super) struct InspectActionRequestRecord {
     /// start appends that row once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) audit_recorded: bool,
+    /// What the agent signed when it handed the plan in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agent_envelope: Option<serde_json::Value>,
 }
 
 pub(super) fn pending_inspect_action_requests(
@@ -755,6 +758,7 @@ mod tests {
             result: None,
             error: None,
             audit_recorded: false,
+            agent_envelope: None,
         }
     }
 

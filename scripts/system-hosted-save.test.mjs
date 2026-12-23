@@ -1259,6 +1259,7 @@ test("System startup and recovery stay ready while the background Carrier check 
     };
     context.fetchJson = () => { throw new Error("boot reached fetchJson"); };
     context.shellHeaders = () => { throw new Error("boot reached shellHeaders"); };
+    context.requestPasskeyStepUp = () => { throw new Error("boot reached requestPasskeyStepUp"); };
     vm.runInContext(boot, context);
     await context.boot();
     await context.initialRecoveryState;

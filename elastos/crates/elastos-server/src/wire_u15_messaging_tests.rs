@@ -1166,6 +1166,7 @@ mod live_two_homes {
         let mut grant_apps: Vec<String> = vec!["home".to_string()];
         grant_apps.extend(apps.iter().map(|s| (*s).to_string()));
         let grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            principal_did: Some(identity.profile.document().profile_did.clone()),
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:u15:{}", rand_token_hex()),
             session_id: format!("session:u15:{}", rand_token_hex()),

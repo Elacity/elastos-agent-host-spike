@@ -1679,6 +1679,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", gateway_home_token::uuid_like_token()),
             session_id: format!("auth:{}", gateway_home_token::uuid_like_token()),
+            principal_did: None,
             principal_id: principal.principal_id,
             proof_binding_id: principal.proof_binding_id,
             issued_at: now,

@@ -247,6 +247,8 @@ impl AppPort {
         state.capsule_id = context.capsule;
         state.principal_id = context.principal;
         state.launch = LaunchContext {
+            is_the_agent: context.agent_did.is_some(),
+            principal_did: context.agent_did,
             cid: context.cid,
             session: context.session,
             device: context.device,
@@ -433,11 +435,20 @@ impl AppPort {
             actions: actions.clone(),
             reason,
         };
-        let (Answer::Granted { id, expires_at_ms }, _) =
-            Self::ask(accessor, self, ask, Vec::new()).await?
+        let (
+            Answer::Granted {
+                id,
+                expires_at_ms,
+                person_did,
+            },
+            _,
+        ) = Self::ask(accessor, self, ask, Vec::new()).await?
         else {
             return Err(unexpected());
         };
+        if person_did.is_some() {
+            accessor.with(|mut access| access.get().launch.principal_did = person_did);
+        }
         let action = actions.first().map(String::as_str).unwrap_or_default();
         let held = self.grants.lock().expect("grant book").hold_limited(
             &id,
@@ -661,6 +672,9 @@ impl WorkerBus {
             session: state.launch.session.clone(),
             device: state.launch.device.clone(),
             cid: state.launch.cid.clone(),
+            agent_did: (state.launch.is_the_agent)
+                .then(|| state.launch.principal_did.clone())
+                .flatten(),
             sealed: state.sealed,
             holder: (state.paid).then(|| state.launch.holder.clone().unwrap_or_default()),
             pins: self.pins.clone(),
@@ -995,11 +1009,16 @@ async fn grant(
         })
         .map_err(v2_error)?;
     let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
-    let (grant, end) = {
+    let (grant, end, person_did) = {
         let mut state = locked(state);
         let grant = state.finish_grant(pending, raw);
-        let let_go = state.grants.lock().expect("grant book").take_let_go();
-        (grant, state.end_let_go.clone().filter(|_| let_go))
+        let mut book = state.grants.lock().expect("grant book");
+        let let_go = book.take_let_go();
+        let named = !state.launch.is_the_agent
+            && book.holds_read_of(elastos_common::localhost::PERSON_IDENTITY_URI);
+        drop(book);
+        let person = state.launch.principal_did.clone().filter(|_| named);
+        (grant, state.end_let_go.clone().filter(|_| let_go), person)
     };
     // The new grant can push out a shared file, as a newer file does.
     if let Some(end) = end {
@@ -1009,6 +1028,7 @@ async fn grant(
     let answer = Answer::Granted {
         id: grant.id,
         expires_at_ms: grant.expires_at_ms,
+        person_did,
     };
     Ok((answer, Vec::new(), None))
 }

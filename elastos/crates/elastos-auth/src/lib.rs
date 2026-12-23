@@ -224,6 +224,9 @@ pub struct AuthSessionGrantV1 {
     pub grant_id: String,
     pub session_id: String,
     pub principal_id: String,
+    /// The public identity of this session's person, once they have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub proof_binding_id: String,
     pub issued_at: u64,
     pub expires_at: u64,
@@ -231,6 +234,11 @@ pub struct AuthSessionGrantV1 {
 }
 
 impl AuthSessionGrantV1 {
+    pub fn with_principal_did(mut self, did: Option<String>) -> Self {
+        self.principal_did = did;
+        self
+    }
+
     pub const SCHEMA: &'static str = "elastos.auth.session-grant/v1";
 }
 

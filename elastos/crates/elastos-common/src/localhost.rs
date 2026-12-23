@@ -30,6 +30,11 @@ pub const ALL_ROOTS: &[&str] = &[
     "WebSpaces",
 ];
 
+/// The right to know the public identity of the person an app runs for. An app
+/// asks to `read` it like any other right. Until the person allows it, and
+/// after they take it back, `identity.context` answers none.
+pub const PERSON_IDENTITY_URI: &str = "localhost://people/self/identity";
+
 /// Blockchain and peer namespaces that stay on `elastos://`.
 pub const ELASTOS_NETWORK_NAMES: &[&str] = &[
     "availability",

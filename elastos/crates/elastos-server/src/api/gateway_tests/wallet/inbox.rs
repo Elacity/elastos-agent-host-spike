@@ -232,10 +232,11 @@ fn test_capsule_capability_requests_render_as_inbox_notifications() {
             request_id: "cap-1".to_string(),
             agent_id: String::new(),
             session_id: String::new(),
+            principal_did: None,
             resource: "elastos://content/publish".to_string(),
             action: "execute".to_string(),
             requested_at: 42,
-            asking: Default::default(),
+            ..Default::default()
         }],
     );
 
@@ -298,12 +299,22 @@ impl CapabilityRuntime {
                             .await
                             .iter()
                             .map(|request_id| {
-                                json!({
+                                // `who:<identity>` asks who that person is, and
+                                // `app:<identity>` is another request of theirs.
+                                let mut row = json!({
                                     "request_id": request_id,
                                     "resource": "elastos://content/publish",
                                     "action": "execute",
                                     "requested_at": 42,
-                                })
+                                });
+                                if let Some(did) = request_id.strip_prefix("app:") {
+                                    row["principal_did"] = json!(did);
+                                } else if let Some(did) = request_id.strip_prefix("who:") {
+                                    row["principal_did"] = json!(did);
+                                    row["resource"] = json!("localhost://people/self/identity");
+                                    row["action"] = json!("read");
+                                }
+                                row
                             })
                             .collect::<Vec<_>>();
                         AxumJson(json!({ "requests": requests }))
@@ -532,6 +543,81 @@ async fn test_capability_request_from_guest_launched_capsule_waits_for_admin() {
         StatusCode::OK
     );
     assert_eq!(*runtime.granted.lock().await, vec!["cap-guest".to_string()]);
+}
+
+/// "Who are you?" goes to the person whose app asks, admin or guest, and to
+/// nobody else. Every other request of a guest's app stays the admin's.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_asks_each_person_alone_who_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let admin = passkey_authority_with_name(dir, Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    for (person, name) in [(&admin, "Admin"), (&guest, "Guest")] {
+        provision_signed_profile(dir, person, name);
+    }
+    let (admins, admin_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &admin);
+    let (guests, guest_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &guest);
+    assert_ne!(admins, guests);
+    let runtime = CapabilityRuntime::start(dir).await;
+    let count = |token: String| {
+        let app = app.clone();
+        async move {
+            let summary = get_json(&app, "null", "/api/apps/inbox/summary", &token).await;
+            capability_entry_count(&summary)
+        }
+    };
+    for (asked, theirs, other) in [
+        (&guests, &guest_inbox, &admin_inbox),
+        (&admins, &admin_inbox, &guest_inbox),
+    ] {
+        let who = format!("who:{asked}");
+        runtime.file_request(dir, &who).await;
+        assert_eq!(count(theirs.clone()).await, 1);
+        assert_eq!(count(other.clone()).await, 0);
+        let approve = format!("capability-approve-request:{who}");
+        let deny = format!("capability-deny-request:{who}");
+        for action in [&approve, &deny] {
+            let refused = inbox_capability_action(&app, other, action).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN);
+        }
+        assert!(runtime.pending.lock().await.contains(&who));
+        let answered = inbox_capability_action(&app, theirs, &approve).await;
+        assert_eq!(answered, StatusCode::OK);
+        assert_eq!(runtime.granted.lock().await.last(), Some(&who));
+    }
+    let request = format!("app:{guests}");
+    runtime.file_request(dir, &request).await;
+    assert_eq!(count(admin_inbox.clone()).await, 1);
+    // The guest reads who can allow it, and has nothing to press.
+    let summary = get_json(&app, "null", "/api/apps/inbox/summary", &guest_inbox).await;
+    let entries = summary["notifications"]["entries"].as_array().unwrap();
+    let mut waits = entries
+        .iter()
+        .filter(|entry| entry["kind"] == "capability_request");
+    let entry = waits.next().unwrap();
+    assert!(waits.next().is_none());
+    assert!(entry["action_ref"].is_null(), "{entry}");
+    let body = entry["body"].as_str().unwrap();
+    assert!(
+        body.ends_with("The owner of this Home has to allow it."),
+        "{body}"
+    );
+    let approve = format!("capability-approve-request:{request}");
+    assert_eq!(
+        inbox_capability_action(&app, &guest_inbox, &approve).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        inbox_capability_action(&app, &admin_inbox, &approve).await,
+        StatusCode::OK
+    );
 }
 
 #[cfg(unix)]

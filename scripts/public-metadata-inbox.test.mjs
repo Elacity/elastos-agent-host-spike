@@ -170,3 +170,17 @@ test("the Inbox source keeps the public metadata branch in one place", () => {
   const html = readFileSync(new URL("capsules/inbox/browser/index.html",root),"utf8");
   assert.match(html,/id="public-metadata-confirm"/);
 });
+
+test("a request that waits for the owner of this Home has nothing to press", async () => {
+  const f = await fixture();const browser = await chromium.launch({headless:true});
+  try {
+    const body = '"notes" asks for something that belongs to this Home. The owner of this Home has to allow it.';
+    f.state.entry = {id:"capability-request:1",source_app:"system",kind:"capability_request",severity:"info",read:false,
+      created_at:1794312000,title:"Waiting for the owner",body,action_ref:null};
+    const page = await browser.newPage();await page.goto(f.url);const frame = page.frameLocator("iframe");
+    await frame.locator(".entry-body").getByText(body).waitFor();
+    for (const name of ["Open","Approve","Deny","Dismiss"]) {
+      assert.equal(await frame.getByRole("button",{name,exact:true}).count(),0,name);
+    }
+  } finally {await browser.close();await f.close();}
+});

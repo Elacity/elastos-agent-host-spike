@@ -805,6 +805,7 @@ async fn n4_pending_requests_current_session_only_existing_routes() {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: other_context.grant_id.clone(),
             session_id: other_context.session_id.clone(),
+            principal_did: None,
             principal_id: owner.principal_id.clone(),
             proof_binding_id: owner.proof_binding_id.clone(),
             issued_at: now_ts(),

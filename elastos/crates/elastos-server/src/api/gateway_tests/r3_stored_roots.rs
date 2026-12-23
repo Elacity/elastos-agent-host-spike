@@ -8,6 +8,7 @@ async fn unstored_principal_is_refused(app: &str, endpoint: &str, body: Value) {
         schema: AuthSessionGrantV1::SCHEMA.into(),
         grant_id: "grant:r3".into(),
         session_id: "session:r3".into(),
+        principal_did: None,
         principal_id: "person:local:r3-missing".into(),
         proof_binding_id: "proof:r3".into(),
         issued_at: now,

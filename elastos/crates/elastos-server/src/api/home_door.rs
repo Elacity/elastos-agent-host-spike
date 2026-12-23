@@ -55,8 +55,8 @@ const NEXT_EVENT_TIMEOUT: Duration = Duration::from_secs(28);
 /// Over the 7.5 s of `send`, inside the app's own 10 s deadline.
 const SEND_TIMEOUT: Duration = Duration::from_secs(9);
 const MESSAGING: &str = "elastos://messaging/";
-const SEND_RESOURCE: &str = "elastos://messaging/inbox/send";
-const NEXT_EVENT_RESOURCE: &str = "elastos://messaging/inbox/next_event";
+const SEND_RESOURCE: &str = crate::principal_did::MESSAGING_SEND;
+const NEXT_EVENT_RESOURCE: &str = crate::principal_did::MESSAGING_NEXT_EVENT;
 
 /// Everything an app can have asked of Home.
 #[derive(Serialize, Deserialize)]
@@ -502,10 +502,10 @@ pub(in crate::api) fn record_launch(
 pub(in crate::api) enum Shown {
     /// Not an app that Home opened by its bundle.
     Unknown,
-    /// Not to be shown or answered: another person opened this app, or the
-    /// request is not one that can be answered as it stands.
+    /// Not to be shown or answered: it is about another person's messages, or
+    /// the request is not one that can be answered as it stands.
     Hidden,
-    /// The app's name from the record, for the person who opened it.
+    /// The app's name from the record, for somebody who may answer.
     Theirs(String),
 }
 
@@ -524,6 +524,12 @@ pub(in crate::api) fn keep_cards(data_dir: &Path, open: &[&str]) {
     });
 }
 
+/// A person's messages are theirs alone. Anything else that an app asks for is
+/// the owner's to answer; Inbox decides that before it asks here.
+fn may_see(record: &Launch, principal_id: &str, resource: &str) -> bool {
+    !resource.starts_with(MESSAGING) || record.context.principal_id() == principal_id
+}
+
 /// Keeps the request as this person now sees it. Inbox asks this when it
 /// shows a request and again when the person answers it, so a request that
 /// changed in between is not answered.
@@ -540,7 +546,7 @@ pub(in crate::api) fn show_card(
                 _ => Shown::Hidden,
             };
         };
-        if record.context.principal_id() != principal_id {
+        if !may_see(record, principal_id, request.resource) {
             return Shown::Hidden;
         }
         // One card is one operation: a pattern over messages is not shown.
@@ -568,16 +574,16 @@ pub(in crate::api) fn show_card(
     .unwrap_or(Shown::Unknown)
 }
 
-/// The request as it was shown, for the answer of the person who opened the
-/// app.
+/// The request as it was shown, for the answer of somebody who may give it.
 pub(in crate::api) fn take_card(
     data_dir: &Path,
     principal_id: &str,
     request_id: &str,
 ) -> Option<Card> {
     with_home(data_dir, |home| {
-        let launch = home.launches.get(&home.cards.get(request_id)?.launch)?;
-        (launch.context.principal_id() == principal_id)
+        let card = home.cards.get(request_id)?;
+        let launch = home.launches.get(&card.launch)?;
+        may_see(launch, principal_id, &card.resource)
             .then(|| home.cards.remove(request_id))
             .flatten()
     })

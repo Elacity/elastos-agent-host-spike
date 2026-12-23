@@ -2872,7 +2872,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(start.matches(bounded).count(), 1);
     let detached =
         "self.start_loaded(\n            component,\n            &mut handle,\n            \
-                    Vec::new(),\n            Some(principal.into_bridge_principal_string()),\n            \
+                    Vec::new(),\n            principal,\n            \
                     None,\n            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),\n        )";
     assert_eq!(resident.matches(detached).count(), 1);
     // One capsule is loaded, from the walked bytes and the judged manifest:
@@ -10748,6 +10748,7 @@ int main(void) {
             .principals[0];
         let now = crate::auth::now_ts();
         let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            principal_did: None,
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:0123456789abcdef0123456789abcdef".to_string(),
             session_id: "auth:0123456789abcdef0123456789abcdef".to_string(),
@@ -12062,6 +12063,7 @@ int main(void) {
             .principals[0];
         let now = crate::auth::now_ts();
         let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            principal_did: None,
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:fedcba9876543210fedcba9876543210".to_string(),
             session_id: "auth:fedcba9876543210fedcba9876543210".to_string(),
@@ -14911,6 +14913,7 @@ fn session_grant(
         .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
         .collect();
     elastos_runtime::auth::AuthSessionGrantV1 {
+        principal_did: None,
         schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{slug}"),
         session_id: format!("auth:{slug}"),

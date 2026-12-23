@@ -1081,6 +1081,8 @@ pub struct Runtime {
     /// Per-launch manifest capability ceilings for capsule bridge requests.
     bridge_manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
     bundle_apps: BundleApps,
+    /// Whose identity and whose signature each running app has, by its id.
+    bridge_principal_dids: Arc<StdRwLock<HashMap<String, RunningIdentity>>>,
     /// Model-token ceiling for an admitted agent, by capsule id. A missing
     /// entry is not an admitted agent. Present, including 0, is the ceiling
     /// admission recorded and passed into the start. The manifest is not
@@ -1659,9 +1661,7 @@ pub(crate) struct FrameFileGrant {
 
 impl FrameFileGrant {
     pub(crate) fn encode(&self) -> std::result::Result<(String, String), &'static str> {
-        let grant = self
-            .token
-            .to_base64()
+        let grant = crate::app_grant_id::id_for_app(&self.token)
             .map_err(|_| "Home could not issue the grant")?;
         Ok((grant, self.token.resource().to_string()))
     }
@@ -2545,6 +2545,7 @@ struct ActivationContextHeld {
     component: Arc<ComponentProvider>,
     registry: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
     manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
+    principal_dids: Arc<StdRwLock<HashMap<String, RunningIdentity>>>,
     model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
     activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
     unwiped_guests: UnwipedGuests,
@@ -2617,6 +2618,7 @@ impl ActivationContextHeld {
             retention: ENDED_CAPSULE_RETENTION,
             bundle_apps: runtime.bundle_apps.clone(),
             manifest_capabilities: runtime.bridge_manifest_capabilities.clone(),
+            principal_dids: runtime.bridge_principal_dids.clone(),
             model_token_ceilings: runtime.bridge_model_token_ceilings.clone(),
             activation_stops: runtime.activation_stops.clone(),
             unwiped_guests: runtime.unwiped_guests.clone(),
@@ -2718,6 +2720,10 @@ impl ActivationContextHeld {
         if let Ok(mut bounds) = self.manifest_capabilities.write() {
             bounds.remove(&self.id.0);
         }
+        self.principal_dids
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.id.0);
         self.model_token_ceilings
             .write()
             .unwrap_or_else(|err| err.into_inner())
@@ -2975,6 +2981,7 @@ impl ActivationContextHeld {
             retention: self.retention,
             bundle_apps: self.bundle_apps.clone(),
             manifest_capabilities: self.manifest_capabilities.clone(),
+            principal_dids: self.principal_dids.clone(),
             model_token_ceilings: self.model_token_ceilings.clone(),
             activation_stops: self.activation_stops.clone(),
             unwiped_guests: self.unwiped_guests.clone(),
@@ -3247,6 +3254,7 @@ type ClosureTrust<'a> = (bundle_admission::BundleTrust<'a>, Option<&'a ReleasePi
 /// capsule id, so a row can make a late call under exactly what an end left.
 #[cfg(test)]
 pub(crate) struct BridgeTables {
+    pub principal_did: Option<String>,
     pub manifest_capabilities: Vec<AuthorityBound>,
     pub launch: Option<Arc<LaunchContent>>,
     pub model_token_ceiling: Option<u64>,
@@ -3280,6 +3288,7 @@ struct ComponentBridgeTables {
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
     data_dir: PathBuf,
     manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
+    principal_dids: Arc<StdRwLock<HashMap<String, RunningIdentity>>>,
     model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
     model_budget: Arc<ModelBudget>,
     model_offer_bounds: Arc<StdRwLock<HashMap<String, crate::resource_bridge::ModelOfferBound>>>,
@@ -3288,6 +3297,45 @@ struct ComponentBridgeTables {
     host_state: Option<Arc<elastos_compute::providers::HostState>>,
     plan_book: Arc<StdMutex<PlanBook>>,
     shared_files: Arc<crate::shared_files::SharedFiles>,
+}
+
+/// What Home knows of a running app's people.
+#[derive(Clone, Default)]
+struct RunningIdentity {
+    /// The public identity of whoever it runs for: a person's from their
+    /// session, an agent's from its admission.
+    principal_did: Option<String>,
+    /// The key that signed it. An app of Home's own release has none of its
+    /// own, and neither has an unsigned one in dev mode.
+    publisher_did: Option<String>,
+}
+
+struct LaunchIdentity {
+    principal_id: Option<String>,
+    running: RunningIdentity,
+}
+
+impl From<BridgePrincipal> for LaunchIdentity {
+    fn from(principal: BridgePrincipal) -> Self {
+        Self {
+            running: RunningIdentity {
+                principal_did: principal.public_did(),
+                publisher_did: None,
+            },
+            principal_id: Some(principal.into_bridge_principal_string()),
+        }
+    }
+}
+
+/// A bounded program that a content page starts. It cannot ask who the person
+/// is, and its rights end with it.
+impl From<Option<String>> for LaunchIdentity {
+    fn from(principal_id: Option<String>) -> Self {
+        Self {
+            principal_id,
+            running: RunningIdentity::default(),
+        }
+    }
 }
 
 impl Runtime {
@@ -3371,14 +3419,16 @@ impl Runtime {
             return Err("the app cannot read this file");
         }
         let resource = ResourceId::new(uri);
+        let person = self.bridge_principal_did(app);
         let (request, token) = authority.pending_store.record_approved_session_grant(
             elastos_runtime::session::SessionId(app.to_owned()),
             resource.clone(),
             Action::Read,
             "Selected in the Home file picker".into(),
             || {
-                authority.capability_manager.grant(
+                authority.capability_manager.grant_for_principal_did(
                     app,
+                    person,
                     resource,
                     Action::Read,
                     TokenConstraints::default(),
@@ -3438,6 +3488,7 @@ impl Runtime {
             host_state: Arc::new(elastos_compute::providers::HostState::new()),
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bundle_apps: Default::default(),
+            bridge_principal_dids: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
@@ -3487,6 +3538,7 @@ impl Runtime {
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bundle_apps: Default::default(),
+            bridge_principal_dids: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
@@ -3598,6 +3650,15 @@ impl Runtime {
         (ceiling, budget)
     }
 
+    /// Whose identity a running app has, by its id.
+    pub(crate) fn bridge_principal_did(&self, session_id: &str) -> Option<String> {
+        self.bridge_principal_dids
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(session_id)
+            .and_then(|who| who.principal_did.clone())
+    }
+
     /// The ceiling and the launch content for one bridge call, looked up by
     /// that caller's own capsule id. Both hostcalls use this. The locks end
     /// here, before the call.
@@ -3613,6 +3674,12 @@ impl Runtime {
             .and_then(|guard| guard.get(capsule_id).cloned())
             .unwrap_or_default();
         let manifest_capabilities = tables.own_limits(capsule_id, manifest_capabilities);
+        let principal_did = tables
+            .principal_dids
+            .read()
+            .unwrap_or_else(|it| it.into_inner())
+            .get(capsule_id)
+            .and_then(|who| who.principal_did.clone());
         // The content this caller was launched with, if it is the program of
         // a content launch: looked up by its own id, as its ceiling is, and
         // nobody else's. A poisoned lock still holds the table. The read
@@ -3645,6 +3712,7 @@ impl Runtime {
             // and never from the Bus identity field the guest reads.
             session_id: capsule_id.to_string(),
             principal_id: principal_id.map(ToOwned::to_owned),
+            principal_did,
             manifest_capabilities,
             data_dir: Some(tables.data_dir.clone()),
             launch,
@@ -3724,6 +3792,7 @@ impl Runtime {
                 data_dir: data_dir.clone(),
                 bundle_apps: self.bundle_apps.clone(),
                 manifest_capabilities: self.bridge_manifest_capabilities.clone(),
+                principal_dids: self.bridge_principal_dids.clone(),
                 model_token_ceilings: self.bridge_model_token_ceilings.clone(),
                 model_budget: self.model_budget.clone(),
                 model_offer_bounds: self.model_offer_bounds.clone(),
@@ -5662,7 +5731,6 @@ impl Runtime {
         mode: LaunchMode,
         live_run: Option<AgentLiveRun>,
     ) -> Result<(CapsuleHandle, Signer)> {
-        let actor = crate::resource_bridge::BridgePrincipal::from_admission(&admission);
         let ceiling = admission.model_token_ceiling();
         let model_admission = AgentModelCeiling {
             ceiling,
@@ -5670,7 +5738,9 @@ impl Runtime {
         };
         let cid = admission.bundle_cid().to_string();
         let signer = admission.signer();
-        let (manifest, entrypoint, files, manifest_bytes, members) = admission.into_parts();
+        let (manifest, entrypoint, files, manifest_bytes, members, admitted) =
+            admission.into_parts();
+        let actor = crate::resource_bridge::BridgePrincipal::from_admission(&admitted);
         if manifest.access.is_some() {
             return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()));
         }
@@ -6343,7 +6413,8 @@ impl Runtime {
             members.insert(0, member);
         }
         if resident {
-            self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
+            let dir = folder_data_dir.as_deref();
+            self.bind_component_context(&handle, bundle_cid, dir, principal_id.as_ref())
                 .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
@@ -6378,12 +6449,19 @@ impl Runtime {
             self.hold_bundle_app(&handle, &app.publisher_did);
         }
         self.bind_paid_launch(&handle, paid).await;
+        let mut identity = match principal_id {
+            Some(principal) => LaunchIdentity::from(principal),
+            None => LaunchIdentity::from(None),
+        };
+        if let Signer::Key { did } = &signer {
+            identity.running.publisher_did = Some(did.clone());
+        }
         // On the heap: a start inside other work must fit a worker's stack.
         Box::pin(self.start_loaded(
             provider,
             &mut handle,
             args,
-            principal_id.map(crate::resource_bridge::BridgePrincipal::into_bridge_principal_string),
+            identity,
             admitted_model.map(|ceiling| (ceiling, live_run)),
             mode,
         ))
@@ -7350,16 +7428,18 @@ impl Runtime {
             let attached = component.set_module_bundle(&handle.id, parts).await;
             attached.map_err(failed)?;
         }
-        self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
+        self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir), Some(&principal))
             .await
             .map_err(failed)?;
         self.hold_bundle_app(&handle, &accepted.signer_did);
         self.bind_paid_launch(&handle, paid).await;
+        let mut principal = LaunchIdentity::from(principal);
+        principal.running.publisher_did = Some(accepted.signer_did.clone());
         let started = Box::pin(self.start_loaded(
             component,
             &mut handle,
             Vec::new(),
-            Some(principal.into_bridge_principal_string()),
+            principal,
             None,
             LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),
         ));
@@ -7762,6 +7842,7 @@ impl Runtime {
             .get(id)
             .map(|stop| stop.flag.clone());
         BridgeTables {
+            principal_did: self.bridge_principal_did(id),
             manifest_capabilities,
             launch,
             model_token_ceiling,
@@ -7769,12 +7850,15 @@ impl Runtime {
         }
     }
 
-    /// Use the existing device identity; a launch creates no identity state.
+    /// Tells the app this computer's identity and, once allowed, the person's.
+    /// A Runtime that Home started has a key of its own; it answers with the
+    /// identity Home gave it. A launch creates no identity.
     async fn bind_component_context(
         &self,
         handle: &CapsuleHandle,
         cid: Option<String>,
         data_dir: Option<&Path>,
+        principal: Option<&BridgePrincipal>,
     ) -> Result<()> {
         let home = self
             .instance_authority
@@ -7782,8 +7866,10 @@ impl Runtime {
             .unwrap_or_else(|err| err.into_inner())
             .as_ref()
             .map(|authority| authority.data_dir.clone());
+        let homes = crate::api::gateway::identity_home_gave();
         #[cfg(unix)]
         let device = match data_dir.or(home.as_deref()) {
+            _ if homes.is_some() => Ok(homes),
             Some(data_dir) => {
                 // A paid guest verifies the proof against this same Home identity.
                 let data_dir = if handle.manifest.access.is_some() {
@@ -7803,11 +7889,19 @@ impl Runtime {
         #[cfg(not(unix))]
         let device = {
             let _ = (data_dir, home);
-            Ok::<Option<String>, ElastosError>(None)
+            Ok::<Option<String>, ElastosError>(homes)
         };
         if let Some(component) = &self.component_provider {
+            let did = principal.and_then(BridgePrincipal::public_did);
+            let agent = principal
+                .is_some_and(|who| crate::auth::validate_agent_id(who.principal_str()).is_ok());
+            let id = &handle.id;
             if let Err(err) = match device {
-                Ok(device) => component.set_launch_context(&handle.id, cid, device).await,
+                Ok(device) => {
+                    component
+                        .set_launch_context(id, cid, device, did, agent)
+                        .await
+                }
                 Err(err) => Err(err),
             } {
                 component.stop(handle).await?;
@@ -8115,10 +8209,14 @@ impl Runtime {
         provider: Arc<dyn ComputeProvider>,
         handle: &mut CapsuleHandle,
         args: Vec<String>,
-        principal_id: Option<String>,
+        identity: impl Into<LaunchIdentity>,
         model_admission: Option<(AgentModelCeiling, Option<AgentLiveRun>)>,
         mode: LaunchMode,
     ) -> std::result::Result<(), StartFailure> {
+        let LaunchIdentity {
+            principal_id,
+            running,
+        } = identity.into();
         let (model_admission, mut live_run) = match model_admission {
             Some((ceiling, live_run)) => (Some(ceiling), live_run),
             None => (None, None),
@@ -8181,7 +8279,7 @@ impl Runtime {
         }
         drop(live_run);
         drop(carried);
-        self.hold_launch_context(handle, principal_id.clone(), model_admission)
+        self.hold_launch_context(handle, principal_id.clone(), running, model_admission)
             .await;
 
         // Set args on handle before starting
@@ -8368,14 +8466,25 @@ impl Runtime {
                 place: app.own_place(resource).unwrap_or_default(),
                 app: app.name,
             },
-            None => AskingApp {
-                app: self
-                    .get_capsule(session_id)
-                    .await
-                    .map(|row| row.name)
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
+            // Any other app of a signed folder is named by its row and its signer.
+            None => {
+                let publisher_did = self
+                    .bridge_principal_dids
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(session_id)
+                    .and_then(|who| who.publisher_did.clone())
+                    .unwrap_or_default();
+                AskingApp {
+                    app: self
+                        .get_capsule(session_id)
+                        .await
+                        .map(|row| row.name)
+                        .unwrap_or_default(),
+                    publisher_did,
+                    ..Default::default()
+                }
+            }
         }
     }
 
@@ -8415,6 +8524,7 @@ impl Runtime {
         &self,
         handle: &CapsuleHandle,
         principal_id: Option<String>,
+        running: RunningIdentity,
         model_admission: Option<AgentModelCeiling>,
     ) {
         let mut ceiling = handle.manifest.resource_authority_bounds();
@@ -8431,6 +8541,10 @@ impl Runtime {
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
             bounds.insert(handle.id.0.clone(), ceiling);
         }
+        self.bridge_principal_dids
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(handle.id.0.clone(), running);
         if let Some(admission) = model_admission {
             self.bridge_model_token_ceilings
                 .write()
@@ -8458,6 +8572,10 @@ impl Runtime {
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
             bounds.remove(&id.0);
         }
+        self.bridge_principal_dids
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id.0);
         self.bridge_model_token_ceilings
             .write()
             .unwrap_or_else(|err| err.into_inner())
@@ -10136,6 +10254,7 @@ pub(crate) mod tests {
                 capsule_id: capsule_id.to_string(),
                 session_id: capsule_id.to_string(),
                 principal_id,
+                principal_did: tables.principal_did,
                 manifest_capabilities: tables.manifest_capabilities,
                 data_dir: Some(authority.data_dir),
                 launch: tables.launch,
@@ -12130,6 +12249,49 @@ pub(crate) mod tests {
         component
     }
 
+    /// Two publishers may give their apps one name. Started from a folder,
+    /// each still says who signed it, as one started by its CID does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_signed_folders_with_one_name_ask_as_two_publishers() -> anyhow::Result<()> {
+        use crate::bundle_start_tests::{v2_manifest, v2_present_text_component};
+        let (runtime, home) = component_runtime().await;
+        let keys = [93, 94].map(crate::bundle_admission::tests::key);
+        let trusted = keys
+            .each_ref()
+            .map(|key| hex::encode(key.verifying_key().to_bytes()));
+        runtime
+            .configure_capsule_admission(home.path(), &trusted, false)
+            .await?;
+        let component = v2_present_text_component();
+        for (at, key) in keys.iter().enumerate() {
+            let folder = home.path().join(format!("folder-{at}"));
+            std::fs::create_dir_all(&folder)?;
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(&v2_manifest("notes", serde_json::json!([])))?;
+            elastos_runtime::signature::sign_capsule(
+                key,
+                &mut manifest,
+                &hash_content(&component),
+            )?;
+            std::fs::write(folder.join("capsule.json"), serde_json::to_vec(&manifest)?)?;
+            std::fs::write(folder.join(&manifest.entrypoint), &component)?;
+            crate::setup::write_install_cid(home.path(), &folder, &folder)?;
+            let person = crate::resource_bridge::BridgePrincipal::for_test("person:local:notes");
+            let (handle, _) = runtime
+                .start_local_with_signer(&folder, Vec::new(), Some(person), None, None)
+                .await?;
+            let asking = runtime.asking_app(&handle.id.0).await;
+            assert_eq!(asking.app, "notes");
+            assert_eq!(
+                asking.publisher_did,
+                crate::crypto::encode_signing_key_did(key)
+            );
+            runtime.stop_capsule_by_id(&handle.id.0).await?;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn launch_refuses_a_revoked_recorded_folder() -> anyhow::Result<()> {
@@ -13290,8 +13452,9 @@ pub(crate) mod tests {
         for _ in 0..3 {
             let pending = next_pending(&fx.pending_store, &mut launch).await;
             asked.push((pending.resource.as_str().to_string(), pending.action));
-            let token = fx.capability_manager.grant(
+            let token = fx.capability_manager.grant_for_principal_did(
                 pending.session_id.as_str(),
+                fx.runtime.bridge_principal_did(pending.session_id.as_str()),
                 pending.resource.clone(),
                 pending.action,
                 TokenConstraints::default(),
@@ -13470,8 +13633,9 @@ pub(crate) mod tests {
         for _ in 0..2 {
             let pending = next_pending(&fx.pending_store, &mut launch).await;
             asked.push((pending.resource.as_str().to_string(), pending.action));
-            let token = fx.capability_manager.grant(
+            let token = fx.capability_manager.grant_for_principal_did(
                 pending.session_id.as_str(),
+                fx.runtime.bridge_principal_did(pending.session_id.as_str()),
                 pending.resource.clone(),
                 pending.action,
                 TokenConstraints::default(),
@@ -13844,13 +14008,30 @@ pub(crate) mod tests {
 
         // A's token, minted for A's session. Filed for A, and also handed to
         // B's own pending request: a leaked sibling token.
-        let a_token = capability_manager.grant(
+        let a_did = crate::agents::agent_did_for_principal(&data_dir, &agents[0])
+            .unwrap()
+            .unwrap();
+        let b_did = crate::agents::agent_did_for_principal(&data_dir, &agents[1])
+            .unwrap()
+            .unwrap();
+        assert_ne!(a_did, b_did);
+        assert_eq!(
+            runtime.bridge_principal_did(&a_session).as_ref(),
+            Some(&a_did)
+        );
+        assert_eq!(
+            runtime.bridge_principal_did(&b_session).as_ref(),
+            Some(&b_did)
+        );
+        let a_token = capability_manager.grant_for_principal_did(
             &a_session,
+            runtime.bridge_principal_did(&a_session),
             a_pending.resource.clone(),
             a_pending.action,
             TokenConstraints::default(),
             None,
         );
+        assert_eq!(a_token.principal_did(), Some(a_did.as_str()));
         for request in [&a_pending, &b_pending] {
             pending_store
                 .grant_request(request.id.as_str(), a_token.clone(), GrantDuration::Session)
@@ -13863,6 +14044,8 @@ pub(crate) mod tests {
         })
         .await
         .expect("both activations end");
+        assert_eq!(runtime.bridge_principal_did(&a_session), None);
+        assert_eq!(runtime.bridge_principal_did(&b_session), None);
         let (left, right) = (
             left.expect("the first launch task does not panic"),
             right.expect("the second launch task does not panic"),
@@ -13978,6 +14161,7 @@ pub(crate) mod tests {
             capsule_id: b_session.clone(),
             session_id: b_session.clone(),
             principal_id: Some(agents[1].clone()),
+            principal_did: Some(b_did),
             manifest_capabilities: manifest.resource_authority_bounds(),
             data_dir: Some(data_dir.clone()),
             launch: None,
@@ -13991,7 +14175,7 @@ pub(crate) mod tests {
             "id": 99,
             "request": {
                 "type": "resource_invoke", "uri": probe, "operation": "read",
-                "token": a_token.to_base64().unwrap(),
+                "token": crate::app_grant_id::id_for_app(&a_token).unwrap(),
                 "body": {"probe": "bus-v1-conformance"}
             }
         })
@@ -14690,11 +14874,35 @@ pub(crate) mod tests {
                 "-".into()
             };
             let mut handles = Vec::new();
+            let did = "did:key:profile";
+            let person = || Some(BridgePrincipal::for_test_with_did("person:local:a", did));
             for (folder, _) in &folders {
                 let (handle, _) = runtime
-                    .run_local_with_signer(folder, Vec::new(), None)
+                    .run_local_with_signer(folder, Vec::new(), person())
                     .await
                     .unwrap();
+                handles.push(handle);
+            }
+            if existing {
+                use crate::bundle_admission::tests::signed;
+                use crate::stage_cmd::{bundle_cid, stage_bundle};
+                let dir = temp.path();
+                let folder = dir.join("resident");
+                std::fs::create_dir(&folder).unwrap();
+                let manifest =
+                    crate::bundle_start_tests::v2_manifest("agent-host", serde_json::Value::Null);
+                std::fs::write(folder.join("capsule.json"), manifest).unwrap();
+                std::fs::write(folder.join("app.component.wasm"), &bytes).unwrap();
+                let inventory = r#"{"external":{},"capsules":{},"profiles":{}}"#;
+                std::fs::write(dir.join("components.json"), inventory).unwrap();
+                let cid = bundle_cid(&folder).unwrap();
+                let sig = dir.join("probe.sig.json");
+                std::fs::write(&sig, signed(&cid, &key)).unwrap();
+                stage_bundle(&runtime, dir, &folder, &sig).await.unwrap();
+                let start = runtime.start_resident_by_bundle(dir, &cid, person());
+                let (handle, _) = start.await.unwrap();
+                assert_eq!(runtime.bridge_principal_did(&handle.id.0), Some(did.into()));
+                folders.push((folder, cid));
                 handles.push(handle);
             }
             assert_ne!(handles[0].id, handles[1].id);
@@ -14712,6 +14920,7 @@ pub(crate) mod tests {
             }
             for (handle, (_, cid)) in handles.iter().zip(&folders) {
                 let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+                // Nobody allowed this app to know who the person is.
                 let report = format!("{cid}|{0}|{0}|{device}", handle.id.0);
                 assert!(
                     ended.cause.as_deref().unwrap().contains(&report),
@@ -14839,7 +15048,14 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
-            let report = format!("{cid}|{0}|{0}|{device}", handle.id.0);
+            // An agent is told its own identity without asking for it.
+            let did = crate::agents::live_agent_did(
+                home.path(),
+                crate::agents::tests::OWNER_ID,
+                &agents[0],
+            );
+            let did = did.unwrap().unwrap();
+            let report = format!("{cid}|{did}|{0}|{0}|{device}", handle.id.0);
             assert!(
                 ended.cause.as_deref().unwrap().contains(&report),
                 "{ended:?}"
@@ -15008,6 +15224,7 @@ pub(crate) mod tests {
             capsule_id: probe.id.0.clone(),
             session_id: probe.id.0.clone(),
             principal_id: Some(principal.into()),
+            principal_did: None,
             manifest_capabilities: vec![elastos_common::AuthorityBound {
                 resource: uri.clone(),
                 actions: Some(vec![elastos_common::AskAction::Read]),
@@ -15113,6 +15330,7 @@ pub(crate) mod tests {
                 capsule_id: handle.id.0.clone(),
                 session_id: handle.id.0.clone(),
                 principal_id: Some(principal.into()),
+                principal_did: None,
                 manifest_capabilities: runtime
                     .bridge_bounds_for_capsule(handle.id.as_str())
                     .unwrap(),
@@ -15139,6 +15357,7 @@ pub(crate) mod tests {
             capsule_id: handle.id.0.clone(),
             session_id: handle.id.0.clone(),
             principal_id: Some(principal.into()),
+            principal_did: None,
             manifest_capabilities: runtime
                 .bridge_bounds_for_capsule(handle.id.as_str())
                 .unwrap(),
@@ -15986,7 +16205,12 @@ pub(crate) mod tests {
             .unwrap();
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
@@ -16303,7 +16527,12 @@ pub(crate) mod tests {
         let handle = component.load_admitted(bytes, manifest).await.unwrap();
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
@@ -16473,7 +16702,12 @@ pub(crate) mod tests {
             .await;
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
@@ -16548,7 +16782,12 @@ pub(crate) mod tests {
         let hold = component.testing_hold_publish(&handle.id).await;
         let id = handle.id.0.clone();
         runtime
-            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .hold_launch_context(
+                &handle,
+                Some("person:local:resident".into()),
+                Default::default(),
+                None,
+            )
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {

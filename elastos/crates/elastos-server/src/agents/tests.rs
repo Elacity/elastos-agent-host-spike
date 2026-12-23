@@ -259,7 +259,26 @@ pub(crate) fn set_dispatch_active(data_dir: &Path, owner_id: &str, agent_id: &st
     .unwrap();
 }
 
-/// Writes one agent's stored total and active flag. No audit event is appended.
+/// The agent file as another release of Home would have written and signed it.
+pub(crate) fn plant_signed_file(data_dir: &Path, change: impl FnOnce(&mut Value)) {
+    let path = agent_file_path(data_dir).unwrap();
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut value);
+    let mut after: AgentRecordsFile = serde_json::from_value(value).unwrap();
+    after.sequence += 1;
+    let mut row = after.last_audit.clone().unwrap();
+    row.sequence = after.sequence;
+    row.confirmed = false;
+    row.operation = Operation::Heal.event_type().into();
+    row.pending_signature = None;
+    after.last_audit = Some(row.clone());
+    let bytes = serde_json::to_vec_pretty(&after).unwrap();
+    crate::agent_record_audit::repair_recorded_audit(data_dir, &row, &bytes).unwrap();
+    after.last_audit.as_mut().unwrap().confirmed = true;
+    crate::auth::atomic_write(&path, &serde_json::to_vec_pretty(&after).unwrap()).unwrap();
+}
+
+/// Sign the synthetic file floor without appending another spend event.
 pub(crate) fn plant_stored_total(data_dir: &Path, agent_id: &str, spent: u64, active: bool) {
     let opened = open(data_dir, true).unwrap();
     let mut after = opened.file.clone();
@@ -271,8 +290,20 @@ pub(crate) fn plant_stored_total(data_dir: &Path, agent_id: &str, spent: u64, ac
     agent.model_tokens_spent = spent;
     agent.active = active;
     after.sequence += 1;
+    let mut row = after.last_audit.clone().unwrap();
+    row.sequence = after.sequence;
+    row.confirmed = false;
+    row.operation = Operation::Heal.event_type().into();
+    row.pending_signature = None;
+    after.last_audit = Some(row.clone());
     let bytes = serde_json::to_vec_pretty(&after).unwrap();
-    crate::auth::atomic_write(&agent_file_path(data_dir).unwrap(), &bytes).unwrap();
+    crate::agent_record_audit::repair_recorded_audit(data_dir, &row, &bytes).unwrap();
+    after.last_audit.as_mut().unwrap().confirmed = true;
+    crate::auth::atomic_write(
+        &agent_file_path(data_dir).unwrap(),
+        &serde_json::to_vec_pretty(&after).unwrap(),
+    )
+    .unwrap();
 }
 
 pub(crate) fn stop_dispatch_agent(data_dir: &Path, owner_id: &str, agent_id: &str, disable: bool) {
@@ -381,6 +412,26 @@ impl Home {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
         set_mode(&path, 0o600);
+    }
+
+    /// These fixtures represent a Home that really wrote the older shape or
+    /// boundary sequence. Sign the exact unconfirmed bytes before confirming.
+    fn plant_audited(&self, value: &Value, sequence: u64) {
+        let mut file: AgentRecordsFile = serde_json::from_value(value.clone()).unwrap();
+        file.sequence = sequence;
+        let row = file.last_audit.as_mut().unwrap();
+        row.sequence = sequence;
+        row.confirmed = false;
+        row.pending_signature = None;
+        let bytes = serde_json::to_vec_pretty(&file).unwrap();
+        crate::agent_record_audit::repair_recorded_audit(
+            self.path(),
+            file.last_audit.as_ref().unwrap(),
+            &bytes,
+        )
+        .unwrap();
+        file.last_audit.as_mut().unwrap().confirmed = true;
+        self.plant(&serde_json::to_value(file).unwrap());
     }
 
     /// The owner's sign-in file as JSON, without its audit chain.
@@ -545,6 +596,8 @@ fn enable(home: &Home) {
 fn a_missing_file_means_no_agents() {
     let home = Home::new();
     assert!(matches!(home.load(), AgentFile::Missing));
+    assert_eq!(open(home.path(), false).unwrap().file.sequence, 0);
+    refuse_inactive_agent(home.path(), OWNER_ID).unwrap();
     assert!(!home.agent_file().exists(), "a load creates nothing");
 }
 
@@ -779,6 +832,165 @@ fn an_id_or_root_the_sign_in_file_holds_refuses_the_file() {
     assert_eq!(home.refusal(), HELD_BY_OWNER_FILE);
 }
 
+fn assert_floor_refusal(home: &Home) {
+    let before = kept_bytes(home.path());
+    for writing in [false, true] {
+        assert_eq!(
+            refusal_of(open(home.path(), writing)),
+            format!("agents are unavailable: {AGENT_FILE_FLOOR_MISMATCH}")
+        );
+        assert_eq!(kept_bytes(home.path()), before);
+    }
+}
+
+/// A list of agents that was taken away does not count as no agents: neither
+/// when a Recovery Kit is made nor when the owner's root key or id changes, in
+/// a build with agents and in one without.
+#[test]
+fn a_missing_agent_file_is_not_no_agents_for_a_root_key() {
+    let changes = |home: &Home| {
+        // Each lets go of the list before the next one asks.
+        let hold = |next: &str, key: bool| {
+            hold_agent_writer_for_root_change(home.path(), OWNER_ID, next, || Ok(key)).map(drop)
+        };
+        [
+            ("a new root key", hold(OWNER_ID, true)),
+            ("another owner", hold("person:local:somebody-else", false)),
+            (
+                "a Recovery Kit",
+                hold_unarchived(home.path(), OWNER_ID).map(drop),
+            ),
+            (
+                "a build without agents",
+                plain_owner_names(home.path()).map(|names| assert_eq!(names, None)),
+            ),
+        ]
+    };
+    // A Home that never had one has no agents.
+    let home = Home::new();
+    for (what, allowed) in changes(&home) {
+        assert!(allowed.is_ok(), "{what}: {allowed:?}");
+    }
+    turn_on(&home);
+    create_one(&home, "request-missing");
+    let kept = home.agent_bytes();
+    std::fs::remove_file(home.agent_file()).unwrap();
+    for (what, refused) in changes(&home) {
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            format!("agents are unavailable: {AGENT_FILE_FLOOR_MISMATCH}"),
+            "{what}"
+        );
+        assert!(!home.agent_file().exists(), "{what} wrote a list");
+    }
+    // With the right list back, the agent itself is what refuses.
+    std::fs::write(home.agent_file(), &kept).unwrap();
+    set_mode(&home.agent_file(), 0o600);
+    let refused = hold_unarchived(home.path(), OWNER_ID)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(refused.to_string(), agents_use_a_key_not_in_a_kit(1));
+}
+
+#[test]
+fn wire_u14_refuses_unsigned_advances_and_altered_pending_writes() {
+    let home = Home::new();
+    turn_on(&home);
+    let mut file = loaded(&home);
+    file.sequence += 1;
+    file.enabled = None;
+    home.plant(&as_json(&file));
+    assert_floor_refusal(&home);
+    let pending = file.last_audit.as_mut().unwrap();
+    pending.confirmed = false;
+    pending.sequence = file.sequence;
+    home.plant(&as_json(&file));
+    assert_floor_refusal(&home);
+    file.last_audit = None;
+    home.plant(&as_json(&file));
+    assert_floor_refusal(&home);
+
+    let home = Home::new();
+    turn_on(&home);
+    crate::api::gateway::seams::arm_record_audit(home.path());
+    assert!(set_enabled_in_any_build(home.path(), &home.caller(), false, 15).is_err());
+    let interrupted = home.agent_bytes();
+    let mut noncanonical = interrupted.clone();
+    noncanonical.push(b' ');
+    std::fs::write(home.agent_file(), noncanonical).unwrap();
+    assert_floor_refusal(&home);
+    let mut changed = loaded(&home);
+    changed.last_audit.as_mut().unwrap().at += 1;
+    std::fs::write(
+        home.agent_file(),
+        serde_json::to_vec_pretty(&changed).unwrap(),
+    )
+    .unwrap();
+    assert_floor_refusal(&home);
+    std::fs::write(home.agent_file(), interrupted).unwrap();
+    assert!(open(home.path(), true).unwrap().file.enabled.is_none());
+    assert_eq!(home.agent_events().len(), 2);
+}
+
+#[test]
+fn wire_u14_replays_signed_spend_before_stop_and_rename() {
+    for stopping in [true, false] {
+        let home = Home::new();
+        allow_dispatch_spend(home.path());
+        turn_on(&home);
+        let id = create_one(&home, "request-replay").agent_id;
+        set_dispatch_active(home.path(), OWNER_ID, &id, true);
+        let before = home.agent_bytes();
+        let fault = stop_before_spend_file();
+        charge_model_spend(home.path(), OWNER_ID, &id, (0, 0), 40, 100, None).unwrap();
+        drop(fault);
+        assert_eq!(home.agent_bytes(), before);
+        let floor = event_floor(home.path(), &id);
+        assert_eq!(
+            open(home.path(), false).unwrap().file.agents[0].model_tokens_spent,
+            floor
+        );
+        assert_eq!(home.agent_bytes(), before);
+        let mut changed = loaded(&home);
+        changed.agents[0].active = false;
+        home.plant(&as_json(&changed));
+        assert_floor_refusal(&home);
+        assert_eq!(
+            raise_spend_file_to_signed_floor(home.path()),
+            Err(AGENT_FILE_FLOOR_MISMATCH)
+        );
+        std::fs::write(home.agent_file(), &before).unwrap();
+        let fault = fail_spend_file_write();
+        assert_eq!(
+            refusal_of(open(home.path(), true)),
+            format!("agents are unavailable: {CANNOT_WRITE}")
+        );
+        drop(fault);
+        assert_eq!(home.agent_bytes(), before);
+        if stopping {
+            let row = stop_plant(&home, "replay", "agent.stopped", "stopping");
+            crate::api::gateway::seams::arm_grant_kind(home.path(), "heal-audit");
+            assert!(note_stop_rows(home.path(), std::slice::from_ref(&row)).is_err());
+            note_stop_rows(home.path(), &[row]).unwrap();
+            assert_eq!(
+                home.agent_events().last().unwrap().event_type,
+                "agent.record.heal"
+            );
+            let healed = home.agent_bytes();
+            std::fs::write(home.agent_file(), &before).unwrap();
+            assert_floor_refusal(&home);
+            std::fs::write(home.agent_file(), healed).unwrap();
+        } else {
+            rename_in_any_build(home.path(), &home.caller(), &id, "Scout: West", 40).unwrap();
+        }
+        let after = open(home.path(), false).unwrap().file;
+        assert_eq!(after.sequence, changed.sequence + 2);
+        assert_eq!(after.agents[0].model_tokens_spent, floor);
+        assert_eq!(spend_events(home.path()), 1);
+        assert_eq!(after.owed_stops.len(), usize::from(stopping));
+    }
+}
+
 #[test]
 fn the_sequence_rises_by_exactly_one() {
     let home = Home::new();
@@ -837,6 +1049,7 @@ fn seq_ten_does_not_confirm_sequence_one() {
         session_id: "session".to_string(),
         at: 2,
         confirmed: false,
+        pending_signature: None,
     };
     let rows = || {
         crate::auth::load_auth_state(home.dir.path())
@@ -2214,7 +2427,7 @@ fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
         .as_object_mut()
         .unwrap()
         .remove("agent_did");
-    home.plant(&records);
+    home.plant_audited(&records, records["sequence"].as_u64().unwrap() + 1);
     let _ = std::fs::remove_file(&key_path);
     assert_eq!(
         admit_walked(
@@ -2269,7 +2482,7 @@ fn admitted_agent_actor_did_matches_and_signs() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(admitted.actor_did(), agent_did);
+    assert_eq!(admitted.into_parts().4.identity().1, agent_did);
     let stored = stored_created(&home, &created.agent_id);
     let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
     let verified_did: String =
@@ -2642,12 +2855,8 @@ fn create_stores_the_signing_key_when_the_data_dir_is_world_readable() {
 fn create_refuses_sequence_overflow_before_minting_signing_key() {
     let home = Home::new();
     turn_on(&home);
-    let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
-    records["sequence"] = json!(u64::MAX);
-    if let Some(audit) = records.get_mut("last_audit").and_then(Value::as_object_mut) {
-        audit.insert("sequence".to_string(), json!(u64::MAX));
-    }
-    home.plant(&records);
+    let records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    home.plant_audited(&records, u64::MAX);
     let before = home.agent_bytes();
     assert_eq!(
         refusal_of(create_as(
@@ -2667,11 +2876,11 @@ fn create_refuses_sequence_overflow_before_minting_signing_key() {
         "overflow must not mint a signing key"
     );
 
-    records["sequence"] = json!(u64::MAX - 1);
-    if let Some(audit) = records.get_mut("last_audit").and_then(Value::as_object_mut) {
-        audit.insert("sequence".to_string(), json!(u64::MAX - 1));
-    }
-    home.plant(&records);
+    // A different Home has its own floor and can still advance one step.
+    let home = Home::new();
+    turn_on(&home);
+    let records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    home.plant_audited(&records, u64::MAX - 1);
     let created = create_one(&home, "request-sequence-max-minus-one");
     let file = loaded(&home);
     assert_eq!(file.sequence, u64::MAX);
@@ -2873,6 +3082,20 @@ fn sign_agent_envelope_refuses_a_retired_agent() {
         refusal_of(sign_unit(&home, &created.agent_id)),
         NO_SUCH_AGENT
     );
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn a_live_identity_is_the_owners_agents_until_it_is_retired() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-live-identity");
+    let of = |owner: &str| live_agent_did(home.path(), owner, &created.agent_id).unwrap();
+    assert!(created.agent_did.is_some());
+    assert_eq!(of(OWNER_ID), created.agent_did);
+    assert_eq!(of("person:local:somebody-else"), None);
+    retire_in_any_build(home.path(), &home.caller(), &created.agent_id, 12).unwrap();
+    assert_eq!(of(OWNER_ID), None);
 }
 
 #[cfg(feature = "prototype-agents")]
@@ -3327,6 +3550,7 @@ fn create_never_reuses_an_id_or_a_root_any_record_holds() {
     tombstone.record.retired_at = Some(7);
     let opened = Opened {
         lock: None,
+        needs_replay: false,
         owner_file: home.owner_file(),
         file: enabled_file(vec![tombstone.clone()]),
     };
@@ -3791,17 +4015,8 @@ fn a_restart_does_not_sign_stopping_after_a_landed_ok() {
     assert!(crate::agents::owed_stop_rows(home.path()).is_empty());
 }
 
-/// The landed `ok` has rolled off the anchor. Reconcile drops the owed
-/// `stopping` row and does not sign it.
-#[test]
-fn a_reconcile_drops_a_stopping_row_whose_ok_rolled_off() {
-    let home = Home::new();
-    let stopping = stop_plant(&home, "rolled-open", "agent.stopped", "stopping");
-    crate::agents::note_stop_rows(home.path(), std::slice::from_ref(&stopping)).unwrap();
-    let ok = stop_plant(&home, "rolled-ok", "agent.stopped", "ok");
-    crate::api::gateway::seams::arm_grant_kind(home.path(), "after-signed-stop");
-    assert!(crate::agent_record_audit::append_agent_row(home.path(), ok).is_err());
-    for index in 0..600 {
+fn append_audit_padding(home: &Home, indices: std::ops::Range<usize>) {
+    for index in indices {
         crate::auth::append_audit_event(
             home.path(),
             RuntimeAuditEventV1 {
@@ -3822,8 +4037,168 @@ fn a_reconcile_drops_a_stopping_row_whose_ok_rolled_off() {
         )
         .unwrap();
     }
+}
+
+// Pin the on-disk retention contract. After 511 unrelated events the last
+// commitment is first. Event 512 must follow its newly signed checkpoint.
+fn roll_agent_floor(home: &Home, kind: &str) {
+    const LIMIT: usize = 512;
+    let original = home.audit().pop().unwrap();
+    assert!(original.event_id.starts_with("audit:agent-records:"));
+    append_audit_padding(home, 0..LIMIT - 1);
+    let full = crate::auth::load_auth_state(home.path()).unwrap();
+    assert_eq!(full.audit.len(), LIMIT);
+    assert_eq!(full.audit[0].event_id, original.event_id);
+    assert_eq!(full.audit[0].event_type, original.event_type);
+    assert!(!full
+        .audit
+        .iter()
+        .any(|e| e.event_type.starts_with("agent.floor.")));
+
+    append_audit_padding(home, LIMIT - 1..LIMIT);
+    let kept = crate::auth::load_auth_state(home.path()).unwrap();
+    assert_eq!(kept.audit.len(), LIMIT);
+    assert_eq!(kept.audit_chain.len(), LIMIT);
+    let anchor = kept.audit_chain_anchor.as_ref().unwrap();
+    assert_eq!(anchor.chain_hash, full.audit_chain[1].chain_hash);
+    assert_eq!(kept.audit_chain[0].previous_hash, anchor.chain_hash);
+    let at = LIMIT - 2;
+    let checkpoint = &kept.audit[at];
+    assert_eq!(checkpoint.event_type, kind);
+    assert_eq!(checkpoint.event_id, original.event_id);
+    assert_eq!(checkpoint.reason, original.reason);
+    assert_eq!(checkpoint.principal_id, original.principal_id);
+    assert_eq!(checkpoint.signer_did, original.signer_did);
+    assert_ne!(checkpoint.signature, original.signature);
+    assert_eq!(
+        kept.audit
+            .iter()
+            .filter(|e| e.event_id == original.event_id)
+            .count(),
+        1
+    );
+    assert_eq!(kept.audit[at + 1].event_id, "audit:pad:511");
+    for i in [at, at + 1] {
+        let event = &kept.audit[i];
+        let link = &kept.audit_chain[i];
+        assert_eq!(link.event_id, event.event_id);
+        assert_eq!(link.previous_hash, kept.audit_chain[i - 1].chain_hash);
+        assert_eq!(link.sequence, kept.audit_chain[i - 1].sequence + 1);
+        assert!(event.signature.is_some());
+        assert!(!link.signature.is_empty());
+    }
+}
+
+#[test]
+fn wire_u14_record_checkpoint_survives_retention_and_rejects_chain_edits() {
+    let home = Home::new();
+    turn_on(&home);
+    let earlier = home.agent_bytes();
+    let id = create_one(&home, "request-checkpoint").agent_id;
+    let current = home.agent_bytes();
+    roll_agent_floor(&home, "agent.floor.record");
+    assert_eq!(open(home.path(), false).unwrap().file.sequence, 2);
+    std::fs::write(home.agent_file(), earlier).unwrap();
+    assert_floor_refusal(&home);
+    std::fs::write(home.agent_file(), &current).unwrap();
+
+    let path = crate::auth::auth_state_path(home.path()).unwrap();
+    let genuine = std::fs::read(&path).unwrap();
+    let state: Value = serde_json::from_slice(&genuine).unwrap();
+    let at = state["audit"].as_array().unwrap().len() - 2;
+    let check_refusal = |changed: &Value, expected: &str| {
+        let bytes = serde_json::to_vec(changed).unwrap();
+        crate::auth::atomic_write(&path, &bytes).unwrap();
+        assert_eq!(
+            crate::auth::verify_auth_audit_chain_ready(home.path())
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            refusal_of(open(home.path(), false)),
+            format!("agents are unavailable: {SIGN_IN_CANNOT_READ}")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(home.agent_bytes(), current);
+    };
+    // A signature from the next row cannot authenticate either the checkpoint
+    // event or its link, even though the same device signed both rows.
+    for (key, expected) in [
+        ("audit", "audit event signature is invalid"),
+        ("audit_chain", "audit chain signature is invalid"),
+    ] {
+        let mut changed = state.clone();
+        changed[key][at]["signature"] = state[key][at + 1]["signature"].clone();
+        check_refusal(&changed, expected);
+    }
+    // Keep the signed head intact. Moving the event and link together
+    // preserves both their signatures and the event-to-link binding.
+    for remove in [true, false] {
+        let mut changed = state.clone();
+        for key in ["audit", "audit_chain"] {
+            let rows = changed[key].as_array_mut().unwrap();
+            if remove {
+                rows.remove(at);
+            } else {
+                rows.swap(at - 1, at);
+            }
+        }
+        check_refusal(&changed, "audit chain sequence is invalid");
+    }
+    crate::auth::atomic_write(&path, &genuine).unwrap();
+    let restored = open(home.path(), false).unwrap();
+    assert_eq!(restored.file.agents[0].record.principal_id, id);
+}
+
+#[test]
+fn wire_u14_spend_checkpoint_replays_an_interrupted_charge_once() {
+    let home = Home::new();
+    allow_dispatch_spend(home.path());
+    turn_on(&home);
+    let id = create_one(&home, "request-spend-checkpoint").agent_id;
+    let earlier = home.agent_bytes();
+    set_dispatch_active(home.path(), OWNER_ID, &id, true);
+    let before = home.agent_bytes();
+    let fault = stop_before_spend_file();
+    charge_model_spend(home.path(), OWNER_ID, &id, (0, 0), 40, 100, None).unwrap();
+    drop(fault);
+    let charged = event_floor(home.path(), &id);
+    assert!(charged >= 40);
+    roll_agent_floor(&home, "agent.floor.spend");
+    assert_eq!(
+        open(home.path(), false).unwrap().file.agents[0].model_tokens_spent,
+        charged
+    );
+    assert_eq!(home.agent_bytes(), before);
+    std::fs::write(home.agent_file(), earlier).unwrap();
+    assert_floor_refusal(&home);
+    std::fs::write(home.agent_file(), before).unwrap();
+    let recovered = open(home.path(), true).unwrap().file;
+    assert_eq!(recovered.agents[0].model_tokens_spent, charged);
+    assert_eq!(loaded(&home), recovered);
+    assert_eq!(open(home.path(), true).unwrap().file, recovered);
+    assert_eq!(spend_events(home.path()), 0);
+}
+
+/// The landed `ok` has rolled off the anchor. Reconcile drops the owed
+/// `stopping` row and does not sign it.
+#[test]
+fn a_reconcile_drops_a_stopping_row_whose_ok_rolled_off() {
+    let home = Home::new();
+    let stopping = stop_plant(&home, "rolled-open", "agent.stopped", "stopping");
+    crate::agents::note_stop_rows(home.path(), std::slice::from_ref(&stopping)).unwrap();
+    let earlier = home.agent_bytes();
+    let ok = stop_plant(&home, "rolled-ok", "agent.stopped", "ok");
+    crate::api::gateway::seams::arm_grant_kind(home.path(), "after-signed-stop");
+    assert!(crate::agent_record_audit::append_agent_row(home.path(), ok).is_err());
+    append_audit_padding(&home, 0..600);
     let state = crate::auth::load_auth_state(home.path()).unwrap();
     assert!(state.audit_chain_anchor.is_some(), "the chain did not roll");
+    let current = home.agent_bytes();
+    std::fs::write(home.agent_file(), earlier).unwrap();
+    assert_floor_refusal(&home);
+    std::fs::write(home.agent_file(), current).unwrap();
     assert_eq!(
         signed_rows(&home, "ok"),
         0,
@@ -4874,7 +5249,7 @@ fn a_pre_u2_record_without_agent_did_lists_and_retires() {
         .as_object_mut()
         .unwrap()
         .remove("agent_did");
-    home.plant(&records);
+    home.plant_audited(&records, records["sequence"].as_u64().unwrap() + 1);
 
     let listed = list_in_any_build(home.path(), &home.caller()).unwrap();
     let view = listed

@@ -454,6 +454,7 @@ fn owner_token(dir: &Path, app: &str) -> Result<String> {
     elastos_server::auth::store_session_grant(
         dir,
         elastos_runtime::auth::AuthSessionGrantV1 {
+            principal_did: None,
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: grant_id.clone(),
             session_id: session_id.clone(),

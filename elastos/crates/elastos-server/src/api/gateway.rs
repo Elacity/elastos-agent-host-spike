@@ -136,7 +136,9 @@ pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
 pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
 #[cfg(unix)]
 pub(crate) use gateway_inspect_actions::reconcile_lost_plan_receipts;
+#[cfg(test)]
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan;
+pub(crate) use gateway_inspect_actions::submit_signed_agent_plan;
 #[cfg(all(test, unix))]
 pub(in crate::api) use gateway_inspect_actions::{
     clear_plan_dispatch_wait_for_test, set_plan_dispatch_wait_for_test,
@@ -1586,6 +1588,7 @@ fn gateway_routes(
             post(system_guest_registration_update),
         )
         .route("/api/apps/system/agents", get(agents_list))
+        .route("/api/apps/system/agents/apps", get(agents_apps))
         .route("/api/apps/system/agents/enable", post(agents_enable))
         .route("/api/apps/system/agents/disable", post(agents_disable))
         .route("/api/apps/system/agents/create", post(agents_create))
@@ -2553,6 +2556,8 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text.contains("auth session not found")
         || text.contains("belongs to a different principal")
         || text.contains("agent plan is approved by its owner")
+        || text.contains("not signed by its agent")
+        || text.contains("only the person who opened this app")
     {
         StatusCode::FORBIDDEN
     } else if profile_required.is_some()

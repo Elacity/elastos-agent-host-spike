@@ -793,7 +793,7 @@ async fn a_paid_app_checks_homes_proof_across_the_two_ends() {
             .set_bridge_principal(&handle.id, Some("person".into()))
             .await;
         provider
-            .set_launch_context(&handle.id, None, Some(home_did.clone()))
+            .set_launch_context(&handle.id, None, Some(home_did.clone()), None, false)
             .await
             .unwrap();
         provider

@@ -17,7 +17,7 @@ use crate::provider_resource::{
     ensure_generic_wallet_capability, in_agents_area, provider_operation_action,
 };
 use crate::resource_bridge::reject_localhost_user_area_path;
-use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
+use elastos_runtime::capability::{Action, CapabilityManager, ResourceId};
 use elastos_runtime::provider::{ProviderError, ProviderRegistry};
 use elastos_runtime::session::Session;
 
@@ -395,7 +395,7 @@ async fn enforce_capability(
         )
     })?;
 
-    let token = CapabilityToken::from_base64(token_b64).map_err(|e| {
+    let token = crate::app_grant_id::grant_behind(token_b64).map_err(|e| {
         (
             StatusCode::FORBIDDEN,
             format!("Invalid capability token: {}", e),
@@ -809,7 +809,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
         let result = provider_proxy(
             State(ProviderProxyState {
@@ -1623,7 +1623,8 @@ mod tests {
                 let mut headers = HeaderMap::new();
                 headers.insert(
                     "X-Capability-Token",
-                    HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+                    HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap())
+                        .unwrap(),
                 );
                 if let Some(id) = bridge {
                     headers.insert("X-Elastos-Capsule-Id", HeaderValue::from_str(id).unwrap());
@@ -1698,7 +1699,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
         let state = ProviderProxyState {
             data_dir: std::path::PathBuf::new(),
@@ -1953,7 +1954,7 @@ mod tests {
         );
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
 
         enforce_capability(&state, &session, &headers, resource, Action::Read)
@@ -1998,7 +1999,7 @@ mod tests {
         );
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
 
         let err = enforce_capability(&state, &session, &headers, resource, Action::Read)
@@ -2036,7 +2037,7 @@ mod tests {
         );
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
 
         let err = enforce_capability(&state, &session, &headers, resource, Action::Read)
@@ -2100,7 +2101,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
         let state = ProviderProxyState {
             data_dir: std::path::PathBuf::new(),
@@ -2149,7 +2150,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
         let state = ProviderProxyState {
             data_dir: std::path::PathBuf::new(),
@@ -2248,7 +2249,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
         let state = ProviderProxyState {
             data_dir: std::path::PathBuf::new(),
@@ -2418,7 +2419,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
         let err = provider_proxy(
             State(state.clone()),
@@ -2444,7 +2445,7 @@ mod tests {
         headers.insert("X-Elastos-Capsule-Id", "guest-app".parse().unwrap());
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&guest_token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&guest_token).unwrap()).unwrap(),
         );
         let err = provider_proxy(
             State(state.clone()),
@@ -2522,7 +2523,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap()).unwrap(),
         );
         let capsule_body = provider_proxy(
             State(inspect_state.clone()),
@@ -2551,7 +2552,7 @@ mod tests {
         headers.insert("X-Elastos-Capsule-Id", "guest-app".parse().unwrap());
         headers.insert(
             "X-Capability-Token",
-            HeaderValue::from_str(&guest_token.to_base64().unwrap()).unwrap(),
+            HeaderValue::from_str(&crate::app_grant_id::id_for_app(&guest_token).unwrap()).unwrap(),
         );
         let guest_body = provider_proxy(
             State(inspect_state),

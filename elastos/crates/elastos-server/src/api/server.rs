@@ -8,8 +8,10 @@ use std::process::Child;
 use std::sync::Arc;
 
 use axum::{
+    extract::State,
     http::{HeaderName, HeaderValue, Request},
-    middleware as axum_middleware,
+    middleware::{self as axum_middleware, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, head, post, put},
     Extension, Router,
 };
@@ -140,6 +142,36 @@ fn attach_public_capsule_data(app: Router, dir: Option<&Path>) -> Router {
     }
     tracing::info!("Serving capsule data from: {}", dir.display());
     app.nest_service("/capsule-data", ServeDir::new(dir))
+}
+
+/// Programs beside Home hold no key, so they are refused here while the Home
+/// they belong to is locked.
+async fn refuse_while_home_is_locked(
+    State(home): State<Option<PathBuf>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let Some(home) = home else {
+        return next.run(request).await;
+    };
+    let locked = tokio::task::spawn_blocking(move || crate::shared_files::home_is_locked(&home));
+    if locked.await.unwrap_or(true) {
+        return (axum::http::StatusCode::LOCKED, "Unlock Home first.").into_response();
+    }
+    next.run(request).await
+}
+
+/// The same for the one shell route that gives a grant. A locked Home still
+/// lists, denies and revokes.
+async fn refuse_approval_while_home_is_locked(
+    home: State<Option<PathBuf>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    match request.uri().path() {
+        "/api/capability/grant" => refuse_while_home_is_locked(home, request, next).await,
+        _ => next.run(request).await,
+    }
 }
 
 /// The shell-only capability and audit routes: session auth, then the shell check.
@@ -347,12 +379,17 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         Router::new()
     };
 
+    // A locked Home gives a program beside it no grant and no file.
+    let locking_home = (data_dir.as_deref()).map(crate::runtime::shared_home_bundle_and_trust_dir);
+    let open_home =
+        axum_middleware::from_fn_with_state(locking_home.clone(), refuse_while_home_is_locked);
+
     // Authenticated routes (require valid session token, rate-limited)
     let auth_routes = Router::new()
         .route("/api/session", get(handlers::session_info))
         .route(
             "/api/capability/request",
-            post(handlers::request_capability),
+            post(handlers::request_capability).layer(open_home.clone()),
         )
         .route("/api/capability/request/:id", get(handlers::request_status))
         .route("/api/capability/list", get(handlers::list_capabilities))
@@ -369,7 +406,11 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // Shell-only routes (require shell session)
     // The runtime names the app behind each pending request.
     let shell_routes = shell_capability_routes(api_state.clone(), capability_state.clone())
-        .layer(Extension(runtime.clone()));
+        .layer(Extension(runtime.clone()))
+        .layer(axum_middleware::from_fn_with_state(
+            locking_home,
+            refuse_approval_while_home_is_locked,
+        ));
 
     // Orchestrator routes (shell-only — runtime coordination for attach flow)
     let orchestrator_state = handlers::orchestrator::OrchestratorState {
@@ -448,6 +489,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             .route("/api/namespace/status", get(handlers::namespace_status))
             .route("/api/namespace/cache", get(handlers::cache_status))
             .route("/api/namespace/prefetch", post(handlers::prefetch_content))
+            .layer(open_home.clone())
             .layer(axum_middleware::from_fn_with_state(
                 api_state.clone(),
                 auth_middleware,
@@ -479,6 +521,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         };
 
         let storage_router = storage_router()
+            .layer(open_home.clone())
             .layer(axum_middleware::from_fn_with_state(
                 api_state.clone(),
                 auth_middleware,
@@ -491,6 +534,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
                 "/api/provider/:scheme/:op",
                 post(handlers::provider::provider_proxy),
             )
+            .layer(open_home)
             .layer(axum_middleware::from_fn_with_state(
                 api_state.clone(),
                 auth_middleware,

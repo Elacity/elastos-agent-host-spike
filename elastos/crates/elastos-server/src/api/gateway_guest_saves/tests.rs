@@ -295,6 +295,7 @@ impl Home {
         )
         .unwrap();
         let grant = AuthSessionGrantV1 {
+            principal_did: None,
             schema: AuthSessionGrantV1::SCHEMA.into(),
             grant_id: format!("grant:{digit}:{app}"),
             session_id: format!("auth:{digit}:{app}"),

@@ -183,6 +183,7 @@ fn submit_with_bounds(
             ),
             capsule_id: "capsule:agent-host".to_string(),
             session_id: "session:agent-1".to_string(),
+            principal_did: None,
             principal_id: Some(requester.to_string()),
             manifest_capabilities: bounds.unwrap_or_else(|| {
                 (if requester == "agent:narrow" {
@@ -620,13 +621,12 @@ async fn a15r_approve_a_writing_step_needs_a_fresh_passkey() {
     let app = gateway_router(routed_agent_plan_state(dir.path()).await);
     let owner = passkey_authority(dir.path());
     let token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &owner);
-    let created = submit(
+    let agent = crate::agents::tests::plant_for_dispatch(
         dir.path(),
         &owner.principal_id,
-        "agent:v2:plan-requester",
-        write_plan(),
-        71,
+        &owner.principal_id,
     );
+    let created = submit(dir.path(), &owner.principal_id, &agent, write_plan(), 71);
     let request_id = created["request_id"].as_str().unwrap();
     let card = owner_card(&app, &token, request_id).await;
 
@@ -677,8 +677,7 @@ async fn a15r_approve_a_writing_step_needs_a_fresh_passkey() {
     assert!(body.contains("passkey step-up"), "{body}");
     assert_eq!(read_record(dir.path(), request_id)["status"], "pending");
 
-    // A fresh passkey approves the card; the protected-root bridge then
-    // refuses this synthetic agent, which has no stored principal root.
+    // A fresh passkey approves the card, and the agent writes in its own root.
     let fresh = step_up_token_for_app_context(
         dir.path(),
         INBOX_CAPSULE_ID,
@@ -693,10 +692,9 @@ async fn a15r_approve_a_writing_step_needs_a_fresh_passkey() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("Agent plan dispatch refused"), "{body}");
+    assert!(body.contains("Agent plan dispatch completed"), "{body}");
     let record = read_record(dir.path(), request_id);
-    assert_eq!(record["status"], "refused");
-    assert_eq!(record["result"]["status"], "refused");
+    assert_eq!(record["status"], "completed", "{record}");
 }
 
 #[cfg(unix)]
@@ -872,6 +870,139 @@ async fn approve_plan_for_row_with_grant(
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     (request_id.to_string(), read_record(dir, request_id))
+}
+
+/// A plan runs only when the agent it names signed exactly this plan. Home
+/// checks when the owner approves, and the passkey is not used up; and again
+/// before the step runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plan_its_agent_did_not_sign_is_neither_approved_nor_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (state, calls) = agent_plan_dispatch_state(dir).await;
+    let app = gateway_router(state.clone());
+    let owner = passkey_authority(dir);
+    let person = &owner.principal_id;
+    let agent = crate::agents::tests::plant_for_dispatch(dir, person, person);
+    let other = crate::agents::tests::plant_another_dispatch(dir, person, "request-other");
+    let token = app_token_for_authority(dir, INBOX_CAPSULE_ID, &owner);
+    let created = submit(dir, person, &agent, read_plan(), 1);
+    let id = created["request_id"].as_str().unwrap();
+    grant_admin_for_record(&created).await;
+    let good = read_record(dir, id);
+    let envelope = |record: &serde_json::Value| record["agent_envelope"].clone();
+    let card = owner_card(&app, &token, id).await;
+    let mine = |created: serde_json::Value| {
+        let id = created["request_id"].as_str().unwrap().to_string();
+        read_record(dir, &id)
+    };
+    let others = mine(submit(dir, person, &other, read_plan(), 1));
+    let another_plan = mine(submit(dir, person, &agent, write_plan(), 1));
+    let passkey = step_up_token_for_app_context(
+        dir,
+        INBOX_CAPSULE_ID,
+        &token,
+        "agent_plan.approve",
+        &json!({"request_id": id}),
+    );
+    let approve = || {
+        let body = approve_body(id, &card["request_binding"], Some(&passkey));
+        post_action(&app, &token, body)
+    };
+    let mut forged = envelope(&good);
+    let signature = forged["signatures"][0]["sig"].as_str().unwrap();
+    let flipped = if signature.starts_with('0') { "1" } else { "0" };
+    forged["signatures"][0]["sig"] = json!(format!("{flipped}{}", &signature[1..]));
+    for (what, wrong) in [
+        ("nobody", serde_json::Value::Null),
+        ("another agent", envelope(&others)),
+        ("the agent, for another plan", envelope(&another_plan)),
+        ("a forger", forged),
+    ] {
+        let mut record = good.clone();
+        record["agent_envelope"] = wrong.clone();
+        write_record(dir, id, &record);
+        let (status, body) = approve().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "signed by {what}: {body}");
+        assert!(body.contains("not signed by its agent"), "{what}: {body}");
+        assert_eq!(read_record(dir, id)["status"], "pending", "{what}");
+    }
+    // The same passkey answer still approves the plan the agent did sign.
+    write_record(dir, id, &good);
+    let (status, body) = approve().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_record(dir, id)["status"], "completed");
+    let ran = calls.lock().await.len();
+
+    // Approved, and changed before it runs.
+    let created = submit(dir, person, &agent, read_plan(), 1);
+    let id = created["request_id"].as_str().unwrap();
+    grant_admin_for_record(&created).await;
+    let mut record = read_record(dir, id);
+    record["agent_envelope"] = envelope(&others);
+    record["status"] = json!("approved");
+    write_record(dir, id, &record);
+    let context = dispatch_context(person);
+    super::gateway_inspect_actions::dispatch_approved_agent_plan(&state, &context, id)
+        .await
+        .unwrap();
+    let record = read_record(dir, id);
+    assert_eq!(record["status"], "refused", "{record}");
+    assert_eq!(record["result"]["code"], "agent_signature_refused");
+    assert_eq!(calls.lock().await.len(), ran, "nothing was sent");
+}
+
+/// An agent that Home does not know is nobody's: a plan in its name is not
+/// approved, also not with a good signature of the key it says it has.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plan_of_an_agent_that_does_not_exist_is_not_approved() {
+    use base64::engine::{general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (state, calls) = agent_plan_dispatch_state(dir).await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(dir);
+    let person = &owner.principal_id;
+    let agent = crate::agents::tests::plant_for_dispatch(dir, person, person);
+    let token = app_token_for_authority(dir, INBOX_CAPSULE_ID, &owner);
+    // What a real agent signs, as the pattern; its own plan is then gone.
+    let known = submit(dir, person, &agent, read_plan(), 1);
+    let known_id = known["request_id"].as_str().unwrap();
+    let known = read_record(dir, known_id);
+    std::fs::remove_file(record_path(dir, known_id)).unwrap();
+    let nobody = "agent:v2:plan-requester";
+    let created = submit(dir, person, nobody, read_plan(), 1);
+    let id = created["request_id"].as_str().unwrap();
+    let mut record = read_record(dir, id);
+    let signed = known["agent_envelope"]["payload_b64"].as_str().unwrap();
+    let mut signed: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(signed).unwrap()).unwrap();
+    signed["requester_id"] = json!(nobody);
+    signed["submitted_at"] = record["created_at"].clone();
+    let envelope = crate::signature_envelope::sign_envelope(
+        &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        signed.to_string().as_bytes(),
+        crate::agent_signing_key::AGENT_PLAN_ENVELOPE_DOMAIN,
+    )
+    .unwrap();
+    record["agent_envelope"] = serde_json::from_slice(&envelope).unwrap();
+    write_record(dir, id, &record);
+    let card = owner_card(&app, &token, id).await;
+    let passkey = step_up_token_for_app_context(
+        dir,
+        INBOX_CAPSULE_ID,
+        &token,
+        "agent_plan.approve",
+        &json!({"request_id": id}),
+    );
+    let body = approve_body(id, &card["request_binding"], Some(&passkey));
+    let (status, body) = post_action(&app, &token, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("not signed by its agent"), "{body}");
+    assert_eq!(read_record(dir, id)["status"], "pending");
+    assert!(calls.lock().await.is_empty(), "nothing was sent");
 }
 
 #[cfg(unix)]
@@ -2252,6 +2383,7 @@ async fn plan_inflight_row(
         pending_store: store.clone(),
         capsule_id: session.clone(),
         session_id: session.clone(),
+        principal_did: None,
         principal_id: Some(agent.clone()),
         manifest_capabilities: [
             "elastos://availability/*",
@@ -2600,6 +2732,7 @@ async fn plant_approved(
         pending_store: store.clone(),
         capsule_id: session.clone(),
         session_id: session.clone(),
+        principal_did: None,
         principal_id: Some(agent.clone()),
         manifest_capabilities: [
             "elastos://availability/*",
@@ -2745,8 +2878,10 @@ async fn one_runtime_does_not_end_another_runtimes_plan() {
 async fn dispatch_without_an_open_instance(bound_then_gone: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _) = agent_plan_dispatch_state(dir.path()).await;
-    let owner = "person:closed";
-    let agent = "agent:closed";
+    let owner = passkey_authority(dir.path()).principal_id;
+    let owner = owner.as_str();
+    let agent = crate::agents::tests::plant_for_dispatch(dir.path(), owner, owner);
+    let agent = agent.as_str();
     let session = if bound_then_gone {
         "capsule:gone"
     } else {
@@ -2777,6 +2912,7 @@ async fn dispatch_without_an_open_instance(bound_then_gone: bool) {
         ),
         capsule_id: session.to_string(),
         session_id: session.to_string(),
+        principal_did: None,
         principal_id: Some(agent.to_string()),
         manifest_capabilities: Vec::new(),
         data_dir: Some(dir.path().to_path_buf()),
@@ -3451,6 +3587,7 @@ async fn a_hundred_timeouts_leave_no_flight_and_no_instance() {
             pending_store: plant.store.clone(),
             capsule_id: session.clone(),
             session_id: session.clone(),
+            principal_did: None,
             principal_id: Some(plant.agent.clone()),
             manifest_capabilities: [
                 "elastos://availability/*",
@@ -4293,6 +4430,7 @@ async fn three_hundred_spent_grants_still_let_stop_settle() {
             pending_store: plant.store.clone(),
             capsule_id: plant.session.clone(),
             session_id: plant.session.clone(),
+            principal_did: None,
             principal_id: Some(plant.agent.clone()),
             manifest_capabilities: [
                 "elastos://availability/*",
@@ -4460,13 +4598,12 @@ async fn an_audit_failure_on_a_plan_decision_names_the_refusal() {
     let app = gateway_router(routed_agent_plan_state(dir.path()).await);
     let owner = passkey_authority(dir.path());
     let token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &owner);
-    let created = submit(
+    let agent = crate::agents::tests::plant_for_dispatch(
         dir.path(),
         &owner.principal_id,
-        "agent:v2:plan-requester",
-        read_plan(),
-        71,
+        &owner.principal_id,
     );
+    let created = submit(dir.path(), &owner.principal_id, &agent, read_plan(), 71);
     let request_id = created["request_id"].as_str().unwrap();
     let card = owner_card(&app, &token, request_id).await;
     let fresh = step_up_token_for_app_context(

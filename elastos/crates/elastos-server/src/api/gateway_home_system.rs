@@ -419,7 +419,7 @@ async fn build_home_summary(
                         .await
                         .unwrap_or_default()
                 });
-            let contact_authority = load_configured_contact_authority_for_context(
+            let contact_authority = contact_authority_to_open_home(
                 &state.data_dir,
                 context,
                 state.collaboration_discovery_service.as_ref(),
@@ -551,11 +551,8 @@ pub(super) async fn people_summary(
     let community_names = community_member_names_or_none(&state).await;
     match tokio::task::spawn_blocking(move || {
         let mut state = home_state(&data_dir);
-        let contact_authority = load_configured_contact_authority_for_context(
-            &data_dir,
-            &context,
-            discovery_service.as_ref(),
-        )?;
+        let contact_authority =
+            contact_authority_to_open_home(&data_dir, &context, discovery_service.as_ref())?;
         apply_profile_people_authority(
             &mut state.people,
             contact_authority.as_ref().map(|authority| &authority.store),
@@ -581,9 +578,12 @@ pub(super) async fn people_summary(
         };
         // The local Profile DID, so People can show "Your DID" and copy it.
         // It is deliberately not part of `identity`, which never carries DIDs.
-        let profile_id = contact_authority
-            .as_ref()
-            .map(|authority| authority.profile.document().profile_did.clone());
+        // It is there without a community service, which contacts need.
+        let profile_id = match contact_authority.as_ref() {
+            Some(authority) => Some(authority.profile.document().profile_did.clone()),
+            None => profile_to_open_home(&data_dir, &context)
+                .map(|profile| profile.document().profile_did.clone()),
+        };
         Ok::<_, anyhow::Error>(serde_json::json!({
             "schema": "elastos.people.summary/v1",
             "identity": identity.without_device_identity(),
@@ -1187,6 +1187,38 @@ pub(super) fn load_configured_contact_authority_for_context(
     configured_contact_authority_from_profile(data_dir, context, discovery_service, profile)
         .map(Some)
 }
+/// The person's Profile for what Home shows or opens. One that cannot be read
+/// counts as none there, so that Home, its Inbox and every app still open. An
+/// action that needs the Profile reads it itself, and is refused.
+pub(super) fn profile_to_open_home(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> Option<crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument> {
+    load_profile_authority_for_context(data_dir, context).unwrap_or_else(|error| {
+        tracing::warn!("Home opens without this person's Profile: {error:#}");
+        None
+    })
+}
+
+/// [`load_configured_contact_authority_for_context`] for what Home shows or
+/// opens, by the rule of [`profile_to_open_home`].
+pub(super) fn contact_authority_to_open_home(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    discovery_service: Option<
+        &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    >,
+) -> anyhow::Result<Option<ConfiguredContactAuthority>> {
+    let Some(service) = discovery_service else {
+        return Ok(None);
+    };
+    profile_to_open_home(data_dir, context)
+        .map(|profile| {
+            configured_contact_authority_from_profile(data_dir, context, service, profile)
+        })
+        .transpose()
+}
+
 pub(super) fn configured_contact_authority_from_profile(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -3196,8 +3228,7 @@ fn apply_services_peer_authority(
     >,
     services: &mut HomeServicesSummary,
 ) -> anyhow::Result<()> {
-    let authority =
-        load_configured_contact_authority_for_context(data_dir, context, discovery_service)?;
+    let authority = contact_authority_to_open_home(data_dir, context, discovery_service)?;
     let read = authority
         .as_ref()
         .map(|authority| authority.store.read_only_snapshot())
@@ -3292,7 +3323,9 @@ pub(super) async fn people_profile_update(
                 &principal,
                 context.session_id(),
                 &req.display_name,
-            )
+            )?;
+            let auth_dir = home_launch_auth_data_dir(&state.data_dir);
+            crate::principal_did::bind_active(&auth_dir, context.session_id()).map(|_| ())
         })();
         if let Err(err) = initialized {
             return home_error_response(err);
@@ -6723,7 +6756,7 @@ async fn home_realtime_snapshot(
     let mut home_state = tokio::task::spawn_blocking(move || home_state(&data_dir))
         .await
         .unwrap_or_default();
-    let contact_authority = load_configured_contact_authority_for_context(
+    let contact_authority = contact_authority_to_open_home(
         &state.data_dir,
         context,
         state.collaboration_discovery_service.as_ref(),
@@ -10830,6 +10863,7 @@ mod stored_root_tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:parent-store-services".to_string(),
             session_id: "auth:parent-store-services".to_string(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
@@ -12334,6 +12368,7 @@ mod home_frame_binding_tests {
             schema: AuthSessionGrantV1::SCHEMA.into(),
             grant_id: "grant:guest".into(),
             session_id: "auth:guest".into(),
+            principal_did: None,
             principal_id: guest.principal_id,
             proof_binding_id: guest.proof_binding_id,
             issued_at: now,

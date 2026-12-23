@@ -637,7 +637,8 @@ async function installedAdapter(options) {
         inbox = (await helpers.launchApp(owner.home_token, 'inbox')).token;
         assistant = (await helpers.launchApp(owner.home_token, 'assistant')).token;
         assert.ok(nonempty(assistant), 'owner Assistant token');
-        await api('/api/apps/system/agents/enable', {});
+        const allow = await helpers.stepUp(system, 'agents.enable', { enabled: true });
+        await api('/api/apps/system/agents/enable', { step_up_token: allow });
         for (const [label, display] of [['agent-a', 'Agent A'], ['agent-b', 'Agent B']]) {
           const created = await api('/api/apps/system/agents/create', { display_name: display, agent_host: 'agent-host', request_id: `a4r-${label}` });
           const record = stored(created.agent_id);

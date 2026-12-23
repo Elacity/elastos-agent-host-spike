@@ -14,15 +14,14 @@ pub(super) async fn inbox_summary(
 
     let home_state = home_state(&state.data_dir);
     let mut notifications = home_state.notifications;
-    let contact_authority =
-        match super::gateway_home_system::load_configured_contact_authority_for_context(
-            &state.data_dir,
-            &context,
-            state.collaboration_discovery_service.as_ref(),
-        ) {
-            Ok(authority) => authority,
-            Err(err) => return inbox_error_response(err),
-        };
+    let contact_authority = match super::gateway_home_system::contact_authority_to_open_home(
+        &state.data_dir,
+        &context,
+        state.collaboration_discovery_service.as_ref(),
+    ) {
+        Ok(authority) => authority,
+        Err(err) => return inbox_error_response(err),
+    };
     if let Err(err) = super::gateway_home_system::apply_contact_request_notification_projection(
         &state.data_dir,
         contact_authority.as_ref(),
@@ -254,18 +253,32 @@ pub(super) async fn append_inbox_requests(
         crate::public_metadata_consent::public_metadata_offered(&state.data_dir),
     );
     let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
-    // Runtime capability requests are the admin's to answer.
-    if ensure_admin_context(&state.data_dir, context).is_ok() {
+    let admin = ensure_admin_context(&state.data_dir, context).is_ok();
+    if admin {
         if let Some(card) = gateway_update_notice::notification(&state.data_dir, context).await {
             notifications.unread_count += usize::from(!card.read);
             notifications.entries.push(card);
         }
-        append_runtime_capability_notifications(
-            notifications,
-            &state.data_dir,
-            context.principal_id(),
-            home_asks,
-        );
+    }
+    #[cfg(unix)]
+    {
+        let open: Vec<_> = home_asks.iter().map(|r| r.request_id.as_str()).collect();
+        super::super::home_door::keep_cards(&state.data_dir, &open);
+    }
+    let viewer = context.principal_did();
+    let (theirs, others): (Vec<_>, Vec<_>) = home_asks
+        .into_iter()
+        .partition(|ask| may_answer(ask, viewer, admin));
+    append_runtime_capability_notifications(
+        notifications,
+        &state.data_dir,
+        context.principal_id(),
+        theirs,
+    );
+    for ask in others {
+        if viewer.is_some() && ask.principal_did.as_deref() == viewer {
+            append_waiting_for_the_owner(notifications, &ask);
+        }
     }
     // A Guest, including an admin who was just demoted, sees no agent ask.
     if crate::agents::owner_is_admin_now(&state.data_dir, context.principal_id()).ok() == Some(true)
@@ -776,18 +789,11 @@ fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
         "write" => "write",
         _ => "use",
     };
-    let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
-        Ok(key) => format!(
-            " (publisher key {})",
-            crate::publisher_key::fingerprint(&key)
-        ),
-        Err(_) => String::new(),
-    };
     let place = match asking.place.as_str() {
         "" => format!("{:?}", ask.resource),
         place => place.into(),
     };
-    format!("{:?}{publisher} asks to {word} {place}.", asking.app)
+    format!("{} asks to {word} {place}.", asking_name(asking))
 }
 
 fn not_owner(caller: &str, name: &str) -> String {
@@ -803,20 +809,94 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
         .map(|id| (id, false))
 }
 
+/// Who sees and answers an app's request. What is only about the person is
+/// answered by that person alone, guest or administrator. What touches the
+/// Home is answered by an administrator.
+fn may_answer(ask: &RuntimeCapabilityPendingRequest, viewer: Option<&str>, admin: bool) -> bool {
+    if crate::principal_did::only_about_the_person(&ask.resource).is_some() {
+        viewer.is_some() && ask.principal_did.as_deref() == viewer
+    } else {
+        admin
+    }
+}
+
+/// Refuses this answer to a request that is not this person's to answer.
+async fn ensure_may_answer(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    let admin = ensure_admin_context(data_dir, context);
+    let open = match load_live_runtime_coords(data_dir).await {
+        Some(coords) => read_pending(&coords).await?,
+        None => Vec::new(),
+    };
+    match open.iter().find(|ask| ask.request_id == request_id) {
+        Some(ask) if may_answer(ask, context.principal_did(), admin.is_ok()) => Ok(()),
+        Some(_) if admin.is_ok() => {
+            anyhow::bail!("only the person who opened this app can answer its request")
+        }
+        _ => admin,
+    }
+}
+
+/// An app that this person opened asks for something of the Home. They read
+/// who can allow it; there is nothing for them to press.
+fn append_waiting_for_the_owner(
+    notifications: &mut HomeNotificationsSummary,
+    ask: &RuntimeCapabilityPendingRequest,
+) {
+    notifications.unread_count += 1;
+    notifications.entries.push(HomeNotificationEntrySummary {
+        id: format!("capability-request:{}", ask.request_id),
+        source_app: SYSTEM_CAPSULE_ID.to_string(),
+        kind: "capability_request".to_string(),
+        title: "Waiting for the owner".to_string(),
+        body: format!(
+            "{} asks for something that belongs to this Home. The owner of this Home has to allow \
+             it.",
+            asking_name(&ask.asking)
+        ),
+        severity: "info".to_string(),
+        created_at: ask.requested_at,
+        ..Default::default()
+    });
+}
+
+/// The app that asks, as Home knows it, with its publisher's key right behind.
+/// An app chooses its own name, so it stands in quotes, where it cannot pass
+/// for Home's words.
+fn asking_name(asking: &crate::runtime::AskingApp) -> String {
+    if asking.app.is_empty() {
+        return "An app".to_string();
+    }
+    let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
+        Ok(key) => format!(
+            " (publisher key {})",
+            crate::publisher_key::fingerprint(&key)
+        ),
+        Err(_) => String::new(),
+    };
+    format!("{:?}{publisher}", asking.app)
+}
+
+/// The one request that has words of its own: who is this person?
+fn identity_question(request: &RuntimeCapabilityPendingRequest) -> Option<String> {
+    crate::principal_did::is_the_question(&request.resource).then(|| {
+        format!(
+            "{} wants to know your public identity. It is the same in every app and on every \
+             Home, so apps that know it can tell that you are the same person.",
+            asking_name(&request.asking)
+        )
+    })
+}
+
 pub(super) fn append_runtime_capability_notifications(
     notifications: &mut HomeNotificationsSummary,
     data_dir: &std::path::Path,
     principal_id: &str,
     capability_requests: Vec<RuntimeCapabilityPendingRequest>,
 ) {
-    #[cfg(unix)]
-    {
-        let open: Vec<_> = capability_requests
-            .iter()
-            .map(|r| r.request_id.as_str())
-            .collect();
-        super::super::home_door::keep_cards(data_dir, &open);
-    }
     for request in capability_requests {
         let Some(body) = capability_request_body(data_dir, principal_id, &request) else {
             continue;
@@ -842,10 +922,10 @@ fn card_request(request: &RuntimeCapabilityPendingRequest) -> super::super::home
     }
 }
 
-/// Refuses an answer to a request that this person may not answer, as the
+/// Refuses an answer to a request that is not shown to this person, as the
 /// child lists that request now.
 #[cfg(unix)]
-async fn ensure_may_answer(
+async fn ensure_shown(
     data_dir: &std::path::Path,
     principal_id: &str,
     request_id: &str,
@@ -867,8 +947,8 @@ async fn ensure_may_answer(
     Ok(())
 }
 
-/// What the card says. An app that this person opened by its bundle is named
-/// from Home's own record. An app that someone else opened has no card here.
+/// What the card says. An app that was opened by its bundle is named from
+/// Home's own record. A request that Home does not show has no card.
 fn capability_request_body(
     data_dir: &std::path::Path,
     principal_id: &str,
@@ -879,11 +959,14 @@ fn capability_request_body(
         use super::super::home_door::{show_card, Shown};
         match show_card(data_dir, principal_id, &card_request(request)) {
             Shown::Theirs(app) => {
+                if let Some(question) = identity_question(request) {
+                    return Some(question);
+                }
                 return Some(match request.resource.as_str() {
-                    "elastos://messaging/inbox/send" => {
+                    crate::principal_did::MESSAGING_SEND => {
                         format!("{app} wants to send messages to your contacts as you.")
                     }
-                    "elastos://messaging/inbox/next_event" => {
+                    crate::principal_did::MESSAGING_NEXT_EVENT => {
                         format!(
                             "{app} wants to read messages that your contacts send to your apps."
                         )
@@ -899,7 +982,7 @@ fn capability_request_body(
     }
     #[cfg(not(unix))]
     let _ = (data_dir, principal_id);
-    Some(app_ask_sentence(request))
+    Some(identity_question(request).unwrap_or_else(|| app_ask_sentence(request)))
 }
 
 fn capability_request_title(action: &str) -> String {
@@ -960,12 +1043,13 @@ pub(super) async fn inbox_action(
             return inbox_error_response(error);
         }
     }
-    if capability_decision(&action.action_id).is_some_and(|(id, _)| {
+    let homes = capability_decision(&action.action_id).map(|(id, _)| id);
+    if let Some(id) = homes.filter(|id| {
         id.strip_prefix("agent:")
             .filter(|rest| !rest.is_empty())
             .is_none()
     }) {
-        if let Err(error) = ensure_admin_context(&state.data_dir, &context) {
+        if let Err(error) = ensure_may_answer(&state.data_dir, &context, id).await {
             return inbox_error_response(error);
         }
     }
@@ -1142,7 +1226,7 @@ async fn dispatch_inbox_action(
     let data_dir = &state.data_dir;
     // Entries one account owns, such as its direct messages, change only for
     // that account.
-    let viewer = super::gateway_home_system::load_profile_authority_for_context(data_dir, context)?
+    let viewer = super::gateway_home_system::profile_to_open_home(data_dir, context)
         .map(|profile| profile.document().profile_did.clone());
     if let Some(notification_id) = action_id.strip_prefix("notification-read:") {
         return Ok(
@@ -1323,7 +1407,7 @@ async fn dispatch_inbox_action(
             return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
         }
         #[cfg(unix)]
-        ensure_may_answer(data_dir, context.principal_id(), request_id).await?;
+        ensure_shown(data_dir, context.principal_id(), request_id).await?;
         // Taken before the answer: once the child has it, the request is no
         // longer open, and another look at Inbox forgets the card. An approval
         // counts here first, because the app can use it at once.
@@ -2263,10 +2347,11 @@ mod tests {
             request_id: "req-1".into(),
             agent_id: "agent-1".into(),
             session_id: "session-1".into(),
+            principal_did: None,
             resource: resource.into(),
             action: action.into(),
             requested_at: 1,
-            asking: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -2501,6 +2586,49 @@ mod tests {
         assert!(rows_from(None).is_empty());
     }
 
+    /// The person reads what it means, and nobody else sees or answers it, not
+    /// even another admin of the same Home.
+    #[test]
+    fn a_request_for_a_persons_identity_is_theirs_and_says_what_it_means() {
+        for name in [
+            "localhost://people/self/identity",
+            "elastos://people/self/identity",
+        ] {
+            let mut wants = ask(name, "read");
+            wants.principal_did = Some("did:key:alice".into());
+            for admin in [false, true] {
+                assert!(may_answer(&wants, Some("did:key:alice"), admin));
+                assert!(!may_answer(&wants, Some("did:key:bob"), admin));
+                assert!(!may_answer(&wants, None, admin));
+            }
+            wants.principal_did = None;
+            assert!(!may_answer(&wants, None, true));
+            // Two apps that ask at once do not read alike.
+            assert!(capability_request_body(&wants).starts_with("An app wants to know your public"));
+            let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+            wants.asking = crate::runtime::AskingApp {
+                app: "notes\" your public".into(),
+                publisher_did: crate::crypto::encode_signing_key_did(&key),
+            };
+            let key = crate::publisher_key::fingerprint(&key.verifying_key());
+            let body = capability_request_body(&wants);
+            let who = format!(r#""notes\" your public" (publisher key {key}) wants to know your"#);
+            assert!(body.starts_with(&who), "{body}");
+        }
+        // No other way to write it reaches an administrator.
+        for odd in crate::principal_did::odd_spellings() {
+            let mut wide = ask(&odd, "read");
+            wide.principal_did = Some("did:key:alice".into());
+            assert!(!may_answer(&wide, Some("did:key:bob"), true), "{odd}");
+        }
+        // Any other request is an administrator's, also one from Alice's app.
+        let mut other = ask("elastos://content", "read");
+        other.principal_did = Some("did:key:alice".into());
+        assert!(!may_answer(&other, Some("did:key:alice"), false));
+        assert!(may_answer(&other, Some("did:key:bob"), true));
+        assert!(may_answer(&other, None, true));
+    }
+
     #[test]
     fn a_home_card_keeps_its_sentence_and_id() {
         let mut notes = HomeNotificationsSummary::default();
@@ -2512,10 +2640,11 @@ mod tests {
                 request_id: "cap-1".into(),
                 agent_id: String::new(),
                 session_id: String::new(),
+                principal_did: None,
                 resource: "elastos://content".into(),
                 action: "read".into(),
                 requested_at: 1,
-                asking: Default::default(),
+                ..Default::default()
             }],
         );
         let entry = &notes.entries[0];

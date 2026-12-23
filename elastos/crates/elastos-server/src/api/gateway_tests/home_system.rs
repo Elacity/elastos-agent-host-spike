@@ -2026,7 +2026,8 @@ async fn managed_picker_journey(case: PickerCase) {
     ))
     .unwrap();
     std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
-    let person = crate::resource_bridge::BridgePrincipal::for_test(principal);
+    let identity = "did:key:z6MkPickerPerson";
+    let person = crate::resource_bridge::BridgePrincipal::for_test_with_did(principal, identity);
     let (handle, _) = runtime
         .start_local_with_signer(&folder, vec![], Some(person), Some(name), None)
         .await
@@ -2182,7 +2183,7 @@ async fn managed_picker_journey(case: PickerCase) {
             .validate(token, id, Action::Read, &resource, None)
             .await
             .unwrap();
-        let encoded = token.to_base64().unwrap();
+        let encoded = crate::app_grant_id::id_for_app(token).unwrap();
         provider
             .testing_hold_grant(&handle.id, &encoded, resource.as_str(), "read")
             .await;
@@ -2229,8 +2230,11 @@ async fn managed_picker_journey(case: PickerCase) {
     assert_eq!(token.capsule(), id);
     assert_eq!(token.resource(), &row.resource);
     assert_eq!(token.action(), Action::Read);
+    // The grant is this person's, and the app cannot read that from its id.
+    assert_eq!(token.principal_did(), Some(identity));
+    assert_eq!(row.principal_did.as_deref(), Some(identity));
     assert!(manager.can_still_validate(token).await);
-    let grant = token.to_base64().unwrap();
+    let grant = crate::app_grant_id::id_for_app(token).unwrap();
     let read = || provider.testing_picker_read(&handle.id, &grant, "elastos://picker/selection");
     assert_eq!(read().await.unwrap(), chosen.as_bytes());
     assert_eq!(
@@ -2323,7 +2327,7 @@ async fn managed_picker_journey(case: PickerCase) {
         assert_eq!(read().await, Err("denied: the grant is closed".into()));
         let rows = pending.list_requests().await;
         let kept = rows.iter().find(|row| row.is_granted()).unwrap();
-        let kept = kept.granted_token().unwrap().to_base64().unwrap();
+        let kept = crate::app_grant_id::id_for_app(kept.granted_token().unwrap()).unwrap();
         let read = || provider.testing_picker_read(&handle.id, &kept, "elastos://picker/selection");
         assert_eq!(read().await.unwrap(), chosen.as_bytes());
         // An ordinary grant pushes out the oldest file as a newer file does.
@@ -2343,7 +2347,10 @@ async fn managed_picker_journey(case: PickerCase) {
         for row in pending.list_requests().await {
             if let Some(token) = row.granted_token().filter(|_| row.is_granted()) {
                 if manager.can_still_validate(token).await {
-                    held.push((token.clone(), token.to_base64().unwrap()));
+                    held.push((
+                        token.clone(),
+                        crate::app_grant_id::id_for_app(token).unwrap(),
+                    ));
                 }
             }
         }
@@ -5374,6 +5381,7 @@ async fn home_summary_accepts_gateway_owned_home_cli_token_under_home_owned_gran
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: context.grant_id.clone(),
             session_id: context.session_id.clone(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),
             issued_at: now,
@@ -5432,6 +5440,7 @@ async fn direct_home_cli_token_rejects_home_owned_grant_authority() {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: context.grant_id.clone(),
             session_id: context.session_id.clone(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),
             issued_at: now,
@@ -5477,6 +5486,7 @@ async fn gateway_owned_home_cli_issuer_projects_non_cli_capsules_under_home_auth
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: context.grant_id.clone(),
             session_id: context.session_id.clone(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),
             issued_at: now,
@@ -5539,6 +5549,7 @@ async fn gateway_owned_home_cli_issuer_refuses_a_grant_that_does_not_name_home()
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: context.grant_id.clone(),
             session_id: context.session_id.clone(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),
             issued_at: now,
@@ -5643,6 +5654,7 @@ async fn gateway_owned_env_refuses_a_revoked_or_expired_grant() {
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: "grant:home-cli-test".to_string(),
         session_id: "auth:home-cli-test".to_string(),
+        principal_did: None,
         principal_id: "person:home-cli-test".to_string(),
         proof_binding_id: "proof:passkey:home-cli-test".to_string(),
         issued_at: now.saturating_sub(10),
@@ -18649,6 +18661,7 @@ async fn test_system_ai_provider_requires_an_admin_signin_session() {
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", uuid_like_token()),
         session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
         principal_id: principal.principal_id.clone(),
         proof_binding_id: principal.proof_binding_id.clone(),
         issued_at: now,
@@ -20229,6 +20242,7 @@ async fn gateway_context_checks_a_proof_bound_grant_in_the_auth_store() {
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: "grant:home-cli-test".to_string(),
         session_id: "auth:home-cli-test".to_string(),
+        principal_did: None,
         principal_id: "person:home-cli-test".to_string(),
         proof_binding_id: "proof:passkey:home-cli-test".to_string(),
         issued_at: now,

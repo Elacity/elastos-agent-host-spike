@@ -1021,8 +1021,10 @@
         }
         return;
       }
-      // A request Inbox decides itself has no other app to open.
+      // A request Inbox decides itself has no other app to open. Nor has one
+      // that waits for the owner of this Home.
       if (entry.kind !== "browser_internet_request"
+        && !(entry.kind === "capability_request" && !actionId)
         && !(entry.kind === "wallet_approval_request" && actionId?.startsWith("wallet-review-request:"))
         && typeof entry.source_app === "string" && entry.source_app.trim() && entry.source_app.trim() !== "inbox") {
         // A direct-message notice opens its own conversation in Chat.
