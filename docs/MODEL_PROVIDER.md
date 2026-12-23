@@ -129,8 +129,10 @@ The table describes the engine. The script lists what it asks of each program.
 macOS does not show another process's core-dump limit, so on macOS a test
 engine reports that limit from inside its box. If Runtime is killed, both
 processes end, and the next Home start removes their private socket folders.
-The Linux engine uses the CPU only. The box does not limit how much memory or
-processor time the engine uses once it has started.
+The Linux engine uses the CPU only. So does the engine on a Mac that is itself a
+virtual machine: its graphics device was measured at a few tokens a second. The
+box does not limit how much memory or processor time the engine uses once it has
+started.
 
 ### Linux user namespaces
 
