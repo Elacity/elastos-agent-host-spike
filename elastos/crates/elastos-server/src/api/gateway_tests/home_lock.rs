@@ -4,9 +4,11 @@ use super::{
     wallet_test_state,
 };
 use axum::body::Body;
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode};
+use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
@@ -1527,4 +1529,75 @@ async fn later_waits_a_week_before_the_first_reminder() {
     crate::notifications::dismiss(dir, Some("did:key:owner"), &first[0].id).unwrap();
     assert!(remind(1).is_empty());
     assert_eq!(remind(2).len(), 1);
+}
+
+/// The person's sign-in outlasts the lock, and a file they chose for an app
+/// does not.
+#[tokio::test]
+async fn a_file_that_a_person_chose_ends_when_home_locks() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let sharer = crate::shared_files::Sharer {
+        auth_dir: dir.to_path_buf(),
+        person: owner.principal_id.clone(),
+        session: owner.session_id.clone(),
+    };
+    unlock_phrase(dir);
+    assert!(sharer.shares());
+    crate::HomeKeyVault::lock(dir);
+    assert!(!sharer.shares());
+    unlock_phrase(dir);
+    assert!(sharer.shares());
+    crate::HomeKeyVault::lock(dir);
+}
+
+/// A program beside Home keeps its session while Home is locked. It gets no
+/// grant and no file, and it can still look at what it has.
+#[tokio::test]
+async fn a_locked_home_gives_an_attached_program_no_grant_and_no_file() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let mut config = crate::api::server::tests::server_config(&home).await;
+    config.data_dir = Some(dir.to_path_buf());
+    config.provider_registry = Some(Arc::new(elastos_runtime::provider::ProviderRegistry::new()));
+    let session = config
+        .session_registry
+        .create_session(elastos_runtime::session::SessionType::Capsule, None)
+        .await;
+    let app = crate::api::server::build_router(config).unwrap();
+    let ask = |method: &str, path: &str, body: serde_json::Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", session.token))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let wanted = json!({"resource": "localhost://Local/a.md", "action": "read", "reason": "x"});
+    let routes = [
+        ("POST", "/api/capability/request", wanted.clone()),
+        ("GET", "/api/localhost/Local/a.md", json!(null)),
+        (
+            "POST",
+            "/api/provider/localhost/read",
+            json!({"path": "localhost://Local/a.md"}),
+        ),
+    ];
+    unlock_phrase(dir);
+    for (method, path, body) in &routes {
+        let open = ask(method, path, body.clone()).await;
+        assert_ne!(open, StatusCode::LOCKED, "{path}");
+    }
+    crate::HomeKeyVault::lock(dir);
+    for (method, path, body) in routes {
+        assert_eq!(ask(method, path, body).await, StatusCode::LOCKED, "{path}");
+    }
+    let list = ask("GET", "/api/capability/list", json!(null)).await;
+    assert_eq!(list, StatusCode::OK);
 }
