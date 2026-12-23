@@ -515,6 +515,8 @@ with Case("SEC-NSU") as case:
             for route in PRESSES:
                 refused = home.post(route, press)
                 expect(f"a press refused while locked ({route})", refused.status == 423, f"it answered {refused.status}")
+            code, _, err = home.command("run", "--bundle", cid)
+            expect("elastos run refused while locked", code != 0 and "Home is locked" in err, said(err))
             code, out, err = approved_command(home, "security", "unlock", stdin=b"the wrong passphrase\n")
             expect("a wrong passphrase refused", code != 0)
             code, out, err = approved_command(home, "security", "unlock", stdin=PHRASE)
@@ -531,6 +533,8 @@ with Case("SEC-NSU") as case:
             again = home.launch(cid)
             expect("the app starts again after the unlock", again.status == 200, f"it answered {again.status}")
             home.stop()
+            code, _, err = home.command("run", "--bundle", cid)
+            expect("elastos run refused without a running Home", code != 0 and "has a passphrase" in err, said(err))
             home.start()
             state = home.get("/api/apps/home/state")
             expect("Home locked after a restart", state.status == 423, f"Home state answers {state.status}")
