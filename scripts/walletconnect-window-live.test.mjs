@@ -556,6 +556,27 @@ for(const engine of ['chromium','webkit'])for(const next of ['returns to the con
  await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1);assert.equal(r.fixture.state.verified,1);
 });
 
+// The same order for the other results: each is shown, left, and only then does
+// the window's read of Home end.
+for(const engine of ['chromium','webkit'])for(const result of ['failed disconnect','duplicate address','answered request'])test(`a ${result} already left stays left when Home answers late in ${engine}`,windowTestOptions(engine,60000),async t=>{
+ const r=await setup(t,engine);await r.link();if(result==='answered request')await r.approval('answered-early');
+ let release,entered,again,holding=false,released=false;const held=new Promise(resolve=>release=resolve),reading=new Promise(resolve=>entered=resolve),rereading=new Promise(resolve=>again=resolve);t.after(()=>release());
+ await r.page.route('**/wallet/approvals',async route=>{
+  if(!holding)return route.continue();if(released)again();entered();await held;
+  // An answered request is read once more after its result; that read fails here.
+  return result==='answered request'?route.fulfill({status:503,body:'Home unavailable'}):route.continue();
+ });
+ if(result==='failed disconnect'){holding=true;r.fixture.state.deleteFails=true;await r.click('disconnect');await r.state('disconnect-error');}
+ else if(result==='duplicate address'){await r.click('add-account');await r.click('start-over');await r.state('qr-shown');holding=true;await r.pair();await r.state('account-already-linked');}
+ else{holding=true;await r.click('send-request');await r.state('request-done');}
+ await reading;await r.click('back-to-connection');await r.frame.locator('main:not([data-state="disconnect-error"]):not([data-state="account-already-linked"]):not([data-state="request-done"])').waitFor();
+ const chosen=await r.frame.locator('main').getAttribute('data-state');
+ released=true;release();if(result!=='failed disconnect')await rereading;
+ await r.page.waitForLoadState('networkidle');await r.page.unroute('**/wallet/approvals');await r.refresh();
+ assert.deepEqual(r.errors,[],'the late end of a finished action draws no request that is gone');
+ assert.equal(await r.frame.locator('main').getAttribute('data-state'),chosen,'the late end of a finished action keeps the page the person chose');
+});
+
 for(const engine of ['chromium','webkit'])test(`request picker capability follows refused access and window expiry in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);await r.link();await r.approval('queue-first');r.fixture.state.approvals.push({...r.fixture.state.approvals[0],request_id:'queue-second'});await r.refresh();await r.state('request-multiple');
  r.fixture.setPermission('refused');await r.refresh();await r.state('internet-refused');assert.equal(await r.frame.locator('[data-action=view-requests]').count(),0,'a refused gate cannot open the local picker');await r.capture('refused-queue-no-picker');

@@ -288,11 +288,11 @@ async function onConnect({fresh=true}={}) {
   resetFeedback();if(addingAccount)connectionPage='adding-account';activeRequest=undefined;connectionNeedsReplacement=false;
   const epoch=++actionEpoch;currentPhase='starting';effectPhase='starting';
   try {
-    const result=await requestCapsuleWalletEffect({kind:'link',fresh,addAccount:addingAccount});
+    await requestCapsuleWalletEffect({kind:'link',fresh,addAccount:addingAccount});
     if (epoch !== actionEpoch) return;
-    notifyHomeSummaryChanged();await refreshWalletState();
-    outcome=result.status === 'already-linked' ? 'account-already-linked' : undefined;
-    if(result.status === 'linked'){addingAccount=false;connectionPage=undefined;}
+    notifyHomeSummaryChanged();
+    // Home's own list replaces the finished link. A failed read is not a failed link.
+    await refreshWalletState().then(()=>{if(outcome==='linked')outcome=undefined;},()=>{});
   } catch (error) {if (epoch === actionEpoch && error !== shownError && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {if (epoch === actionEpoch) {draw();checkConnection().catch(()=>{});}}
 }
@@ -305,7 +305,7 @@ async function onRequestClick(approvalRequestId=currentView?.request?.id || sele
   try {
     await requestCapsuleWalletEffect({kind:'approve',approvalRequestId:request.request_id,intent:request.intent});
     if (epoch !== actionEpoch) return;
-    notifyHomeSummaryChanged();await refreshWalletState();
+    notifyHomeSummaryChanged();await refreshWalletState().catch(()=>{});
   } catch (error) {if (epoch === actionEpoch && error !== shownError && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {draw();}
 }
@@ -313,7 +313,7 @@ async function disconnect() {
   if (hostEffectInFlight || launchExpired) return;
   addingAccount=false;resetFeedback();const epoch=++actionEpoch;currentPhase='disconnecting';effectPhase='disconnecting';
   try {await requestCapsuleWalletEffect({kind:'disconnect'});if(epoch===actionEpoch){connectionState=undefined;outcome='disconnected';}}
-  catch(error){if(epoch===actionEpoch&&!launchExpired)outcome=errorStage(error,{kind:'disconnect'},'disconnecting');}
+  catch(error){if(epoch===actionEpoch&&error!==shownError&&!launchExpired)outcome=errorStage(error,{kind:'disconnect'},'disconnecting');}
   finally{draw();checkConnection().catch(()=>{});}
 }
 async function cancelWalletWait() {
@@ -350,13 +350,14 @@ async function requestCapsuleWalletEffect(action) {
     if (epoch === actionEpoch) {
       if (action.kind === 'approve') {outcome=result.effect === 'transaction' ? 'transaction-done' : 'request-done';activeRequest.status='completed';}
       else outcome=action.kind === 'link' ? result.status === 'already-linked' ? 'account-already-linked' : walletChanged ? undefined : 'linked' : 'disconnected';
+      if(result.status === 'linked'){addingAccount=false;connectionPage=undefined;}
       draw();
     }
     return result;
   } catch(error) {
     if (epoch === actionEpoch && /^0x[0-9a-fA-F]{64}$/.test(error?.transactionHash || '')) unrecordedHash=error.transactionHash;
-    // The person can leave this result while the reads below still run. Its
-    // caller must not bring it back over the page or request they chose.
+    // The person can leave a result while the reads below still run. Callers
+    // must not bring it back over the page or request they chose.
     if (epoch === actionEpoch && !awaitingAccess()) {shownError=error;connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,action,effectPhase);draw();}
     throw error;
   } finally {
