@@ -22,6 +22,7 @@ WEB_LIST = "/api/apps/system/www-policy"
 WALLET_NEEDS = "/api/apps/wallet/web-access"
 ITEM = "Mountain film"
 GATEWAY = "https://gateway.invalid"  # a name that never resolves: nothing can be sent there
+APPROVE_ITEMS = "marketplace-directory-http-approve:onchain-graphql"
 ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
 
 
@@ -149,8 +150,38 @@ def key_of(did):
     return number.to_bytes(34, "big")[2:].hex()
 
 
+def start_web(home, *needed):
+    """Start Home. Two of its addresses can be changed only by settings that a person's start does not give to Home:
+    the one for Bitcoin and the one for Marketplace's list of items. No file and no page of Home changes them. So with
+    a person's start they are set only where a step names them in `needed`; v3home then uses the gateway for that start
+    and says so in the result, and WEB-1 stays open. The quick way sets both at every start."""
+    home.start(env={name: url for name, url in home.addresses.items() if name in needed or not v3home.PERSON})
+
+
+def base_address(home, allowed):
+    """Point Base at this machine in the file that Home keeps for it. Home writes the file when it starts with protected
+    content switched on. Each address that Home compares answers with needs an origin of its own."""
+    config = home.data / "config.toml"
+    config.write_text("protected_content = true\n" + config.read_text())
+    start_web(home)  # nothing is allowed, so nothing is asked
+    home.stop()
+    file = home.data / "protected-content/chain-provider.json"
+    network = json.loads(file.read_text())["protected_content_network"]
+    assert network["id"] == "base-mainnet", f"the file is about another network: {network['id']}"
+    text = file.read_text()
+    for url in sorted(set(re.findall(r'https?://[^"]+', text)), key=len, reverse=True):
+        server = allowed
+        if url != network["rpc_url"]:
+            server = WebServer("127.0.0.1")
+            home.compared.append(server)
+        text = text.replace(f'"{url}"', f'"{server.url}"')
+    file.write_text(text)
+
+
 def web_home(case, allowed, other):
-    """A new Home whose Base address is `allowed` and whose Bitcoin address is `other`."""
+    """A new Home whose Base address is `allowed` and, where start_web() can set it, whose Bitcoin address is `other`."""
+    for earlier in case.homes:  # a person's start has one port, so only one Home at a time can have it
+        earlier.stop()
     v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
     home = case.home("web").install()
     sources = home.data / "sources.json"
@@ -169,11 +200,10 @@ def web_home(case, allowed, other):
         "loopback_ca_pem": authority,
         "venice_rate_limits_url": f"{other.url}/limits", "venice_models_url": f"{other.url}/models"}))
     os.chmod(helper / "validate-fixtures.json", 0o600)
-    home.addresses = {
-        "BASE_RPC_URL": allowed.url, "BITCOIN_REST_URL": other.url,
-        "ELASTOS_ONCHAIN_GRAPHQL_URL": f"{allowed.url}/graphql",
-        "ELASTOS_MARKETPLACE_DIRECTORY_SOURCE": "onchain_graphql", "ELASTOS_MARKETPLACE_DIRECTORY_HTTP_APPROVED": "1"}
-    home.start(env=home.addresses)
+    home.addresses = {"BITCOIN_REST_URL": other.url, "ELASTOS_ONCHAIN_GRAPHQL_URL": f"{allowed.url}/graphql"}
+    home.compared = []
+    base_address(home, allowed)
+    start_web(home)
     home.enrol()
     open_apps(home)
     return home
@@ -263,20 +293,14 @@ def allow_from_wallet(home, allowed, other):
     allowed.asked.clear()
 
 
-def switch_media_on(home, allowed):
-    """Marketplace shows Media only on a Home with protected content. Its addresses become this machine's."""
-    home.stop()
-    config = home.data / "config.toml"
-    config.write_text("protected_content = true\n" + config.read_text())
-    home.start(env=home.addresses)  # writes the file with the addresses; nothing is allowed, so nothing is asked
-    home.stop()
-    file = home.data / "protected-content/chain-provider.json"
-    text = file.read_text()
-    for number, url in enumerate(sorted(set(re.findall(r'https?://[^"]+', text)), key=len, reverse=True)):
-        text = text.replace(url, f"{allowed.url}/source{number}")
-    file.write_text(text)
-    home.start(env=home.addresses)
-    sign_in(home)
+def approve_items(home):
+    """Marketplace may read the list of items only after the owner approved that in Inbox. The approval is no permission
+    for an address: the web access list still decides that."""
+    inbox = home.open_app("inbox")
+    seen = home.app("/api/apps/inbox/summary", token=inbox)
+    assert seen.status == 200 and APPROVE_ITEMS in seen.text, f"Inbox does not ask the owner about the list of items: {seen}"
+    done = home.app("/api/apps/inbox/actions", {"action_id": APPROVE_ITEMS}, token=inbox)
+    assert done.status == 200, f"the owner cannot approve the list of items in Inbox: {done}"
 
 
 def press_allow_in_a_browser(home, hosts):
@@ -310,7 +334,9 @@ def press_allow_in_a_browser(home, hosts):
 
 def allow_from_marketplace(home, allowed):
     """What Marketplace does on an updated Home: its page asks, the owner allows, and other people's items appear."""
-    switch_media_on(home, allowed)
+    home.stop()
+    start_web(home, "ELASTOS_ONCHAIN_GRAPHQL_URL")
+    sign_in(home)
     token, needs = home.open_app("marketplace"), "/api/apps/marketplace/web-access"
 
     def shelf():
@@ -320,8 +346,16 @@ def allow_from_marketplace(home, allowed):
         assert reply.status == 200, f"Marketplace cannot ask for items: {reply}"
         return [item["displayName"] for item in reply.json["items"]] if policy["protected_content"] is True else None
 
-    allowed.asked.clear()
-    assert shelf() == [] and not allowed.asked, f"Media is off, or asked an address nobody allowed: {allowed.asked}"
+    def nobody_asked():
+        assert shelf() == [], "Media is off, or shows an item before the owner allowed its address"
+        asked = [path for server in (allowed, *home.compared) for path in server.asked]
+        assert not asked, f"Media asked an address nobody allowed: {asked}"
+
+    for server in (allowed, *home.compared):
+        server.asked.clear()
+    nobody_asked()
+    approve_items(home)
+    nobody_asked()
     seen = home.app(needs, token=token)
     assert seen.status == 200 and seen.json["can_allow"], f"Marketplace cannot ask the owner: {seen}"
     asked_for = {(row["purpose"], row["host"]) for row in seen.json["needs"]}
@@ -344,7 +378,8 @@ def web_access(case):
         assert refused(reply), f"a new Home asked an outside address for a {network} balance: {reply}"
         assert reply.json["code"] == "carrier_www_unavailable", f"a new Home refused for another reason: {reply}"
     assert not first["enabled"], "a Home where nobody set a list answers that web access is on"
-    assert not allowed.asked + other.asked, f"a new Home sent {allowed.asked + other.asked}"
+    sent = [path for server in (allowed, other, *home.compared) for path in server.asked]
+    assert not sent, f"a new Home sent {sent}"
 
     another_app_cannot_save(home)
     allow_from_wallet(home, allowed, other)
@@ -352,7 +387,7 @@ def web_access(case):
     save_list(home, True, ["127.0.0.1"], route="/api/home/system/carrier-www")
     another_app_cannot_save(home)
     home.stop()
-    home.start(env=home.addresses)
+    start_web(home)
     sign_in(home)
     kept = read_list(home)
     assert kept["enabled"] and kept["allowed_hosts"] == ["127.0.0.1"], f"the list did not survive a restart: {kept}"
@@ -375,6 +410,12 @@ def web_access(case):
     assert refused(balance(home, "base-mainnet")) and len(allowed.asked) == count, "access continued after it was removed"
     save_list(home, True, ["127.0.0.1"])
     closed_page_ends_too(home, allowed)
+    home.stop()
+    start_web(home, "BITCOIN_REST_URL")  # from here a second address can be watched, and can answer
+    sign_in(home)
+    save_list(home, True, ["127.0.0.1"])
+    reply = balance(home, "btc-mainnet")
+    assert refused(reply) and not other.asked, f"an address that is not on the list was asked: {reply} {other.asked}"
     save_list(home, True, ["127.0.0.1", "localhost"])
     finished_page_disturbs_nothing(home, allowed, other)
     other.asked.clear()
@@ -469,20 +510,22 @@ def signed_gateways(home):
     middle = signed.index(b'"sig"') + 10  # inside the signature
     file.write_bytes(signed[:middle] + (b"1" if signed[middle:middle + 1] == b"0" else b"0") + signed[middle + 1:])
     try:
-        home.start(env=home.addresses)
+        start_web(home)
     except AssertionError:
-        assert "gateway signature is invalid" in home.log.read_text(errors="replace"), f"Home stopped for another reason: {home.last_log()}"
+        logs = (home.folder / "home.log", home.data / "update-controller/runtime.log")  # the quick way, a person's start
+        said = "".join(log.read_text(errors="replace") for log in logs if log.is_file())
+        assert "gateway signature is invalid" in said, f"Home stopped for another reason: {home.last_log()}"
     else:
         raise AssertionError("Home started with a gateway list that was changed after it was signed")
     home.stop()
     file.write_bytes(signed)
-    home.start(env=home.addresses)
+    start_web(home)
     sign_in(home)
     assert gateway_list(home)[1] == [GATEWAY], "the signed gateways did not survive a restart"
     # A Home from before this list was signed has the owner's hosts and no such file.
     home.stop()
     file.unlink()
-    home.start(env=home.addresses)
+    start_web(home)
     sign_in(home)
     assert gateway_list(home)[1] == [GATEWAY], "an updated Home lost a gateway that its owner already allowed"
 
@@ -498,14 +541,14 @@ def updated_home_says_so_once(home):
     home.stop()
     for file in ("web-access-notice.json", "carrier/www-policy.json"):
         (home.data / file).unlink()
-    home.start(env=home.addresses)
+    start_web(home)
     sign_in(home)
     shown = notices(home)
     assert len(shown) == 1, f"an updated Home does not tell its owner that apps wait for permission: {shown}"
     put_away = home.app("/api/apps/inbox/actions", {"action_id": f"notification-dismiss:{shown[0]}"}, token=home.open_app("inbox"))
     assert put_away.status == 200, f"the notice cannot be put away: {put_away}"
     home.stop()
-    home.start(env=home.addresses)
+    start_web(home)
     sign_in(home)
     assert not notices(home), "the notice came back after the owner put it away"
 
