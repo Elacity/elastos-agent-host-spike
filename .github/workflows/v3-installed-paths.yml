@@ -49,10 +49,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      # Only the link time differs from a release: no features, no test hooks.
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-      # Home as a person starts it: no other start closes a check.
+      # What a release ships, and Home as a person starts it: nothing else closes a check.
+      V3_BUILD: shipped
       V3_START: home
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -62,7 +60,51 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl
+      - name: install the musl compiler of the release job
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: musl-tools
+        run: bash scripts/ci-apt-prerequisites.sh
+      # The browser of paths 9, 11, 13 and 15: Playwright and Chromium as ci.yml pins them. Its installer
+      # hangs under Node 26, so Node 24 does that. Without a browser those checks are NO RESULT.
+      - name: install Playwright system libraries
+        id: playwright-libraries
+        continue-on-error: true
+        timeout-minutes: 13
+        env:
+          # The list of ci.yml; scripts/ci-release-policy-test.py compares them.
+          CI_APT_PACKAGES: >-
+            fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+            fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei gstreamer1.0-libav
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+            libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatomic1 libatspi2.0-0t64
+            libavif16 libcairo-gobject2 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libenchant-2-2
+            libepoxy0 libevent-2.1-7t64 libflite1 libfontconfig1 libfreetype6 libgbm1
+            libgdk-pixbuf-2.0-0 libgles2 libglib2.0-0t64 libgstreamer-gl1.0-0
+            libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer1.0-0
+            libgtk-4-1 libharfbuzz-icu0 libharfbuzz0b libhyphen0 libicu74 libjpeg-turbo8
+            liblcms2-2 libmanette-0.2-0 libnspr4 libnss3 libopus0 libpango-1.0-0
+            libpangocairo-1.0-0 libpng16-16t64 libsecret-1-0 libvpx9 libwayland-client0
+            libwayland-egl1 libwayland-server0 libwebp7 libwebpdemux2 libwoff1 libx11-6
+            libx264-164 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0
+            libxml2 libxrandr2 libxslt1.1 xfonts-cyrillic xfonts-scalable xvfb
+        run: bash scripts/ci-apt-prerequisites.sh
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: install the browser of the paths that click through a page
+        # A browser without its libraries would look like a fault of the product.
+        if: steps.playwright-libraries.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          npx --prefix elastos/tools/browser-playwright-engine playwright install chromium
+          echo "ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
       - name: fetch the pinned builder image for CC-2
         # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
         continue-on-error: true
