@@ -10539,6 +10539,146 @@ async fn check_cutover_restart(case: Cutover) {
     assert!(timeout(Duration::from_millis(100), shutdown).await.is_err());
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unsettled {
+    NothingToRepair,
+    SecondStart,
+    RepairFails,
+    RepairHangs,
+}
+
+#[tokio::test]
+async fn an_update_without_a_second_start_settles() {
+    check_update_settles(Unsettled::NothingToRepair).await;
+}
+
+#[tokio::test]
+async fn an_update_stays_unsettled_until_its_second_start() {
+    check_update_settles(Unsettled::SecondStart).await;
+}
+
+#[tokio::test]
+async fn an_update_whose_repair_fails_settles() {
+    check_update_settles(Unsettled::RepairFails).await;
+}
+
+#[tokio::test]
+async fn an_update_whose_repair_hangs_settles_at_the_limit() {
+    check_update_settles(Unsettled::RepairHangs).await;
+}
+
+/// System's window reads this state through its summary. It must hold without
+/// a break from the first start to the second one, and end when none follows.
+async fn check_update_settles(case: Unsettled) {
+    use crate::installed_release::tests::{install_signed_localhost_provider, Fixture};
+    use crate::setup::release_closure_tests::transport::set_process_fixture_files;
+
+    // Isolate the process-wide restart slot from the test runner.
+    const CHILD: &str = "ELASTOS_TEST_UPDATE_SETTLES";
+    let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+        let mut fixture = Fixture::bound_to(&runtime);
+        install_signed_localhost_provider(&mut fixture);
+        let status = std::process::Command::new(&runtime)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &fixture.data)
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let sources = load_trusted_sources(&data).unwrap();
+    let source = sources.default_source().unwrap().clone();
+    let binary = PathBuf::from(&source.install_path);
+    let cached = fs::read_dir(data.join("capsules/.archives"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archive = fs::read(&cached).unwrap();
+    let provider = fs::read(data.join("bin/localhost-provider")).unwrap();
+    let mut files = std::collections::HashMap::new();
+    if case == Unsettled::SecondStart {
+        files.insert(raw_cid(&archive), archive);
+        files.insert(raw_cid(&provider), provider);
+    }
+    set_process_fixture_files(files);
+    if case != Unsettled::NothingToRepair {
+        fs::remove_file(&cached).unwrap();
+    }
+    let journal = binary
+        .parent()
+        .unwrap()
+        .join(".elastos.update-journal.json");
+    fs::write(&journal, b"{}").unwrap();
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::pin!(shutdown);
+
+    assert!(!home_update_unsettled(&data));
+    schedule_signed_archive_repair_after_cutover(data.clone(), binary, source);
+    assert!(home_update_unsettled(&data));
+    let other = tempfile::tempdir().unwrap();
+    assert!(!home_update_unsettled(other.path()));
+    let reader = signed_archive_cutover_gate(&data)
+        .unwrap()
+        .read_owned()
+        .await;
+    fs::remove_file(journal).unwrap();
+    if case == Unsettled::RepairHangs {
+        tokio::time::pause();
+        tokio::time::advance(UPDATE_UNSETTLED_LIMIT - Duration::from_secs(1)).await;
+        assert!(home_update_unsettled(&data));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(signed_archive_repair_pending(&data));
+        assert!(!home_update_unsettled(&data));
+        return;
+    }
+    tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL * 4).await;
+    assert!(home_update_unsettled(&data));
+    drop(reader);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    if case == Unsettled::SecondStart {
+        while futures_lite::future::poll_once(&mut shutdown)
+            .await
+            .is_none()
+        {
+            assert!(
+                home_update_unsettled(&data),
+                "the update settled before the second start"
+            );
+            assert!(tokio::time::Instant::now() < deadline, "no second start");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL * 4).await;
+        assert!(!signed_archive_repair_pending(&data));
+        assert!(home_restart().restart.is_some());
+        assert!(
+            home_update_unsettled(&data),
+            "the update settled while Home drained for the second start"
+        );
+        return;
+    }
+    while home_update_unsettled(&data) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no second start follows, but the update never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!signed_archive_repair_pending(&data));
+    assert!(home_restart().restart.is_none());
+}
+
 #[test]
 fn signed_archive_repair_budget_covers_home_ready_and_the_lock_wait() {
     assert_eq!(READY_TIMEOUT, std::time::Duration::from_secs(120));

@@ -10917,6 +10917,55 @@ async fn test_system_summary_reports_identity_and_app_id() {
     assert_eq!(payload["runtime_log"]["available"], false);
 }
 #[cfg(unix)]
+/// The published System reloads its window when this answer names the new
+/// version. Until no second start can follow, it gets a temporary answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn system_summary_waits_for_the_end_of_an_update() {
+    use crate::update_controller::set_home_update_unsettled_for_test;
+
+    // Isolate the process-wide restart slot from the test runner.
+    const CHILD: &str = "ELASTOS_TEST_SUMMARY_UNSETTLED";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority_with_name(dir.path(), Some("owner"));
+    let ask = async |uri: &'static str| {
+        let request = test_browser_request("localhost:61180", "null")
+            .uri(uri)
+            .header("x-elastos-home-token", authority.system_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+    let summary = "/api/apps/system/summary";
+    assert_eq!(ask(summary).await.status(), StatusCode::OK);
+
+    set_home_update_unsettled_for_test(Some(dir.path()));
+    let held = ask(summary).await;
+    assert_eq!(held.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The page's own retry reads this status from its opaque frame.
+    assert_eq!(held.headers()["access-control-allow-origin"], "null");
+    // The update controller proves the new Home ready through other routes.
+    assert_eq!(ask("/healthz").await.status(), StatusCode::OK);
+
+    set_home_update_unsettled_for_test(None);
+    assert_eq!(ask(summary).await.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn test_system_summary_reports_trusted_source_update_policy() {
     let dir = tempfile::tempdir().unwrap();

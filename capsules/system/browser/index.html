@@ -564,6 +564,7 @@ if (!window.__elastosSystemCutover) {
     const page = new URL(location.href);
     const named = /^elastos-cutover:(\d+)$/.exec(window.name || "");
     const reloads = Number(page.searchParams.get("cutover") || (named ? named[1] : "0"));
+    let homeAnswers = false;
     if (reloads < cutoverReloadLimit) {
       const next = String(reloads + 1);
       window.name = `elastos-cutover:${next}`;
@@ -572,6 +573,27 @@ if (!window.__elastosSystemCutover) {
         history.replaceState(null, "", page.href);
       } catch {
       }
+      // A reload while Home is down leaves a browser error page, and no script runs there.
+      const token = new URLSearchParams(location.hash.slice(1)).get("home_token") || "";
+      const until = Date.now() + 300_000;
+      while (!homeAnswers && Date.now() < until) {
+        try {
+          const answer = await fetch("/api/apps/system/summary", {
+            cache: "no-store",
+            headers: { "x-elastos-home-token": token },
+            signal: AbortSignal.timeout(10_000),
+          });
+          homeAnswers = answer.status !== 503;
+        } catch {
+        }
+        if (!homeAnswers) {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 1000);
+          });
+        }
+      }
+    }
+    if (homeAnswers) {
       location.reload();
     } else {
       const node = document.querySelector(".system-error");

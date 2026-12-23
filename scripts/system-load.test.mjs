@@ -100,3 +100,50 @@ test("cutover retries stay short enough to reload after a stuck child import", (
   assert.match(page, /location\.reload\(\)/);
   assert.match(page, /window\.name/);
 });
+
+// The page's own script, run as the browser runs it, against a Home that is down or restarting.
+async function runPageRetry(answers) {
+  const source = page.match(/<script type="module" data-system-cutover-retry>\n([\s\S]*?)<\/script>/)[1];
+  assert.equal(source.split("await import(").length, 2);
+  const run = Object.getPrototypeOf(async () => {}).constructor(
+    "window", "document", "location", "history", "fetch", "importModule", "setTimeout", "Date", "console",
+    source.replace("await import(", "await importModule("),
+  );
+  const events = [];
+  const node = { hidden: true, textContent: "" };
+  let now = 0;
+  await run(
+    { name: "" },
+    { querySelector: () => node },
+    { href: "http://localhost/apps/system/#home_token=signed", hash: "#home_token=signed",
+      reload: () => events.push("reload") },
+    { replaceState() {} },
+    async (url, options) => {
+      const answer = answers.length > 1 ? answers.shift() : answers[0];
+      events.push(answer);
+      assert.equal(url, "/api/apps/system/summary");
+      assert.equal(options.headers["x-elastos-home-token"], "signed");
+      if (answer === "down") throw new TypeError("Failed to fetch");
+      return { status: answer };
+    },
+    async () => { throw new TypeError("Failed to fetch dynamically imported module"); },
+    (resume, delay) => { now += delay; resume(); },
+    { now: () => now },
+    { error() {} },
+  );
+  return { events, node, waited: now };
+}
+
+test("the page reloads itself only when Home answers again", async () => {
+  const { events, node } = await runPageRetry([503, "down", "down", 200]);
+  assert.deepEqual(events, [503, "down", "down", 200, "reload"]);
+  assert.equal(node.hidden, true);
+});
+
+test("a Home that does not come back leaves a message, not a browser error page", async () => {
+  const { events, node, waited } = await runPageRetry(["down"]);
+  assert.equal(events.includes("reload"), false);
+  assert.equal(waited >= 300_000 && waited < 310_000, true);
+  assert.equal(node.hidden, false);
+  assert.match(node.textContent, /Reload Home to try again/);
+});

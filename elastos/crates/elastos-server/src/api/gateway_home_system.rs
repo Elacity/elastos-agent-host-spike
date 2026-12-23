@@ -8679,6 +8679,16 @@ pub(super) async fn system_summary(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    // System keeps asking on this answer. It reloads on the new version and on
+    // a refused token, and a reload must not meet Home's second start.
+    #[cfg(unix)]
+    if crate::update_controller::home_update_unsettled(&state.data_dir) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Home is finishing the update.",
+        )
+            .into_response();
+    }
     let authority =
         match require_runtime_wallet_authority(&state.data_dir, &headers, &[SYSTEM_CAPSULE_ID]) {
             Ok(authority) => authority,

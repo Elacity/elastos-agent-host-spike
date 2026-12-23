@@ -1077,6 +1077,11 @@ const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const BROWSER_ARCHIVE_REPAIR_WAIT: Duration = Duration::from_secs(45);
 
+/// System's window learns that the update is over at most this much later.
+/// The published System asks for 300 s before it gives up.
+#[cfg(unix)]
+const UPDATE_UNSETTLED_LIMIT: Duration = Duration::from_secs(240);
+
 /// After the journal is gone, the updater may still be dropping its lock.
 const SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS: u32 = 200;
 
@@ -1133,6 +1138,9 @@ struct HomeRestart {
     /// binary treats that signal as an external stop and arms a 15 s kill.
     #[cfg(unix)]
     repair_drain: Option<tokio::sync::watch::Sender<bool>>,
+    /// The Home whose update is not over yet, and when that stops counting.
+    #[cfg(unix)]
+    unsettled: Option<(PathBuf, tokio::time::Instant)>,
 }
 
 static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
@@ -1143,6 +1151,8 @@ static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
         restart: None,
         #[cfg(unix)]
         repair_drain: None,
+        #[cfg(unix)]
+        unsettled: None,
     });
 
 fn home_restart() -> std::sync::MutexGuard<'static, HomeRestart> {
@@ -1182,6 +1192,23 @@ pub(crate) fn signed_archive_repair_pending(data: &Path) -> bool {
         .boot
         .as_ref()
         .is_some_and(|boot| boot.data == data)
+}
+
+/// True while this updated Home may still start a second time.
+///
+/// System reloads its window as soon as it reads the new version. A reload
+/// between the two starts finds no Home and leaves a browser error page, where
+/// no script can try again. Unlike [`signed_archive_repair_pending`], this
+/// stays true after the repair until the process is replaced.
+#[cfg(unix)]
+pub(crate) fn home_update_unsettled(data: &Path) -> bool {
+    let Ok(data) = fs::canonicalize(data) else {
+        return false;
+    };
+    home_restart()
+        .unsettled
+        .as_ref()
+        .is_some_and(|(home, until)| *home == data && tokio::time::Instant::now() < *until)
 }
 
 /// Preparation, admission and repair share the boot's gate even after the
@@ -1246,6 +1273,13 @@ pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
         cutover: Arc::default(),
         native_refused: false,
     });
+}
+
+/// Set or end the answer of [`home_update_unsettled`] in a test's own process.
+#[cfg(all(test, unix))]
+pub(crate) fn set_home_update_unsettled_for_test(data: Option<&Path>) {
+    let until = tokio::time::Instant::now() + UPDATE_UNSETTLED_LIMIT;
+    home_restart().unsettled = data.map(|data| (fs::canonicalize(data).unwrap(), until));
 }
 
 #[cfg(all(test, unix))]
@@ -1361,12 +1395,22 @@ fn schedule_signed_archive_repair_after_cutover(
         cutover: Arc::default(),
         native_refused: false,
     });
+    #[cfg(unix)]
+    {
+        let until = tokio::time::Instant::now() + UPDATE_UNSETTLED_LIMIT;
+        home_restart().unsettled = Some((data.clone(), until));
+    }
     tokio::spawn(async move {
-        if let Err(error) =
-            repair_signed_archives_when_journal_clears(&data, &binary, &source).await
-        {
-            home_restart().boot.take_if(|boot| boot.data == data);
+        let repaired = repair_signed_archives_when_journal_clears(&data, &binary, &source).await;
+        let mut state = home_restart();
+        if let Err(error) = repaired {
+            state.boot.take_if(|boot| boot.data == data);
             eprintln!("Home could not repair signed archives after the update: {error:#}");
+        }
+        // Without a second start, this Home is the updated one.
+        #[cfg(unix)]
+        if state.restart.is_none() {
+            state.unsettled = None;
         }
     });
 }
