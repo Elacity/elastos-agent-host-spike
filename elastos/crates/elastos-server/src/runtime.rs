@@ -17529,7 +17529,10 @@ pub(crate) mod tests {
             (started, std::time::Instant::now())
         };
         let lock = async {
-            while runtime.unlisted_apps().is_empty() {
+            for _ in 0..1000 {
+                if !runtime.unlisted_apps().is_empty() {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             // Its guest code runs by now. A guest that is not there yet is

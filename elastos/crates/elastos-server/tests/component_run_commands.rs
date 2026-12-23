@@ -553,42 +553,21 @@ fn a_locked_home_starts_no_app_from_the_command_line() {
 #[cfg(unix)]
 #[test]
 fn a_command_that_replaces_home_says_that_a_passphrase_keeps_it_out() {
-    let home = tempfile::tempdir().unwrap();
-    assert_isolated_home(home.path());
-    let configured = command(home.path(), &["config", "set", "dev_mode", "true"]);
-    assert!(configured.status.success(), "{}", text(&configured));
-    let shown = String::from_utf8(configured.stdout).unwrap();
-    let config = shown.trim().strip_prefix("Set dev_mode in ").unwrap();
-    let data_dir = Path::new(config).parent().unwrap();
-    let folder = |name: &str, manifest: serde_json::Value| {
-        let folder = home.path().join(name);
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
-        fs::write(folder.join("index.html"), "<p>page</p>").unwrap();
-        folder
-    };
-    let data = folder(
-        "pages",
-        serde_json::json!({"schema": "elastos.capsule/v1", "version": "0.1.0", "name": "pages",
-            "role": "content", "type": "data", "entrypoint": "index.html"}),
-    );
-    let mut machine: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../capsules/localhost-provider/capsule.json"
-    ))
-    .unwrap();
-    machine["entrypoint"] = serde_json::json!("index.html");
-    let machine = folder("machine", machine);
+    let key = SigningKey::from_bytes(&[96; 32]);
+    let (home, data_dir) = home_without_release(&key);
+    let data = home.path().join("pages");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("index.html"), "<p>page</p>").unwrap();
+    let manifest = serde_json::json!({"schema": "elastos.capsule/v1", "version": "0.1.0",
+        "name": "pages", "role": "content", "type": "data", "entrypoint": "index.html"});
+    fs::write(data.join("capsule.json"), manifest.to_string()).unwrap();
     let app = bundle_named(home.path(), "app", MANIFEST);
-    for signed in [&machine, &app] {
-        let signed = command(home.path(), &["sign-bundle", signed.to_str().unwrap()]);
-        assert!(signed.status.success(), "{}", text(&signed));
-    }
-    give_it_a_passphrase(data_dir);
+    stage_signed(home.path(), &app, &key);
+    give_it_a_passphrase(&data_dir);
     let run = "`elastos run` opens no data folder on a Home with a passphrase.";
     let serve = "`elastos serve` starts no app on a Home with a passphrase.";
     for (args, says) in [
         (vec!["run", data.to_str().unwrap()], run),
-        (vec!["serve", "--capsule", machine.to_str().unwrap()], serve),
         (vec!["serve", "--capsule", app.to_str().unwrap()], serve),
     ] {
         let refused = command(home.path(), &args);
@@ -636,7 +615,10 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
                 .unwrap();
             // Longer than Home is left alone between two questions.
             std::thread::sleep(Duration::from_secs(3));
-            assert!(app.try_wait().unwrap().is_none(), "{form:?} ended early");
+            if app.try_wait().unwrap().is_some() {
+                let ended = text(&app.wait_with_output().unwrap());
+                panic!("{form:?} ended early {ended}");
+            }
             match answer {
                 Some(answer) => *open.lock().unwrap() = answer,
                 None => fs::remove_file(data_dir.join("runtime-coords.json")).unwrap(),

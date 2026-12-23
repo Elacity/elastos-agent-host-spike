@@ -26,13 +26,13 @@
     (memory $memory) (realloc $realloc) string-encoding=utf8))
   (core instance $host (export "info" (func $info-l)))
   (core module $guest
-    (import "host" "info" (func $info (param i32)))
+    (import "elastos:bus/runtime@1.0.0" "info" (func $info (param i32)))
     (func (export "run") (result i32)
       (loop $again
         (call $info (i32.const 16))
         (br $again))
       (i32.const 0)))
-  (core instance $guest-i (instantiate $guest (with "host" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:bus/runtime@1.0.0" (instance $host))))
   (alias core export $guest-i "run" (core func $guest-run))
   (func $run (result (result (error $bus-error)))
     (canon lift (core func $guest-run) (memory $memory)))
