@@ -129,8 +129,12 @@ class TableTest(unittest.TestCase):
         # The script asks this before the build.
         env.setdefault("V3_COMMIT", subprocess.run([sys.executable, str(self.run_py), "--source"], env=env,
                                                    capture_output=True, text=True).stdout.strip())
-        done = subprocess.run([sys.executable, str(self.run_py), "--tests", str(self.tests), "--out", str(self.root / "out"),
-                               "--private", str(self.private), *options], env=env, capture_output=True, text=True)
+        # What the runner says goes to a file, so that a test can wait for it while the runner still runs.
+        with (self.root / "said").open("w") as said:
+            done = subprocess.run([sys.executable, str(self.run_py), "--tests", str(self.tests), "--out",
+                                   str(self.root / "out"), "--private", str(self.private), *options], env=env,
+                                  stdout=subprocess.PIPE, stderr=said, text=True)
+        done.stderr = (self.root / "said").read_text()
         self.assertTrue((self.root / "out/v3-acceptance.json").is_file(), done.stderr)
         result = json.loads((self.root / "out/v3-acceptance.json").read_text())
         self.assertEqual(done.stdout, (self.root / "out/v3-acceptance.txt").read_text())
@@ -890,13 +894,28 @@ esac
         for start, waits in (("home", True), ("gateway", False)):
             with self.subTest(start), turn.open("a") as held:
                 fcntl.flock(held, fcntl.LOCK_EX)
-                threading.Timer(2, lambda: fcntl.flock(held, fcntl.LOCK_UN)).start()
-                began = time.monotonic()
-                # The path has less time than the wait takes: waiting for the turn is not part of it.
+                (self.root / "said").write_text("")
+                freed = threading.Event()
+
+                def free_when_the_runner_waits():
+                    # Not after a fixed time: a busy machine may need longer than that to reach the port.
+                    ends = time.monotonic() + 60
+                    while time.monotonic() < ends and "waiting: another run" not in (self.root / "said").read_text():
+                        time.sleep(0.1)
+                    time.sleep(2)
+                    freed.set()
+                    fcntl.flock(held, fcntl.LOCK_UN)
+
+                if waits:
+                    other = threading.Thread(target=free_when_the_runner_waits)
+                    other.start()
+                    self.addCleanup(other.join)
                 state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
                 self.assertEqual((state, "waiting: another run" in done.stderr), ("PASS", waits), done.stderr)
-                self.assertTrue(not waits or time.monotonic() - began >= 2)
-                time.sleep(0 if waits else 2.2)
+                # The quick way passes while the other run still holds the port; the person's start only after it.
+                self.assertEqual(freed.is_set(), waits)
+                if waits:
+                    other.join()
         # Somebody who never lets go holds nobody up for ever.
         with turn.open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
