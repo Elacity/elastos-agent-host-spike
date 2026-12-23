@@ -82,7 +82,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | SEC-NSU unlocks the wrapped Home key and the wallet with it | wired `open_home_wallet` at `elastos/crates/elastos-server/src/api/home_lock_gateway.rs:580` | Yes on Unix with default `passphrase-unlock` |
 | SEC-NSU checks remaining sessions after sign-out | wired `lock_if_idle` at `elastos/crates/elastos-server/src/api/auth_gateway.rs:1320` | Yes on Unix |
 | SEC-NSU locks the Home key vault and the wallet | wired `lock_under_gate` at `elastos/crates/elastos-server/src/api/home_lock_gateway.rs:491` | Yes on Unix |
-| SEC-NSU binds object reads to the supplied key | wired `from_envelope` at `elastos/crates/elastos-server/src/library.rs:1415` | Yes. The object helper takes the key with each request. |
+| SEC-NSU binds object reads to the supplied key | wired `bind` at `elastos/crates/elastos-server/src/library.rs:1432` | Yes. The object helper takes the key with each request. |
 | SEC-NSU stops the running apps when Home locks | wired `stop_apps` at `elastos/crates/elastos-server/src/wallet_key_custody.rs:146` | Yes on Unix |
 | BUS-2 resolves a guest message recipient to a device | wired `resolve` at `elastos/crates/elastos-server/src/collaboration_direct_messages/app_inbox.rs:399` | Yes. The app's call comes from its worker through `app_bus.rs`. |
 | WEB-1 checks the owner's list of allowed hosts for hosted model calls | wired `check_allowed` at `elastos/crates/elastos-server/src/api/model_provider_egress.rs:510` | Yes on Linux and macOS. Only macOS starts this listener (`server_infra.rs:2079-2081`). Without a saved list every host is refused (`carrier_www.rs:147-173`). |
