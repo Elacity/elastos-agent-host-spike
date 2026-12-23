@@ -1312,6 +1312,8 @@ const UNLOCK_FIRST: &str = "Home is locked, so it starts no app. Open Home and t
 const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home` and unlock it. Then run this command again.";
 const HOME_LOCKED_NOW: &str = "Home is locked, so this app has ended. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
 const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start it with `elastos home` and unlock it. Then run this command again.";
+const HOME_SILENT: &str = "Home did not say whether it is open, so it starts no app. Run this command again in a moment. If this goes on, restart Home.";
+const HOME_SILENT_NOW: &str = "Home did not say whether it is open, so this app has ended. Run this command again in a moment. If this goes on, restart Home.";
 /// Why a command that needs this Home for itself starts nothing there.
 pub const NO_DATA_FOLDER: &str = "`elastos run` opens no data folder on a Home with a passphrase.";
 pub const SERVE_NO_APP: &str = "`elastos serve` starts no app on a Home with a passphrase. Unlock the running Home and use `elastos run`.";
@@ -1330,7 +1332,10 @@ pub async fn refuse_start_while_home_is_locked(data_dir: &Path) -> anyhow::Resul
     let open = home_says_it_is_open(&coords, &mut None)
         .await
         .inspect_err(|error| tracing::warn!(%error, "Home did not say whether it is open"));
-    anyhow::ensure!(open.unwrap_or(false), UNLOCK_FIRST);
+    anyhow::ensure!(
+        open.map_err(|_| anyhow::anyhow!(HOME_SILENT))?,
+        UNLOCK_FIRST
+    );
     Ok(())
 }
 
@@ -1378,14 +1383,17 @@ pub async fn home_locks_or_ends(data_dir: &Path) -> anyhow::Error {
         if !only_home_knows_whether_it_is_open(&home).await {
             continue;
         }
-        let open = match running_home(&home).await {
-            Some(coords) => home_says_it_is_open(&coords, &mut token).await,
-            None => Err(anyhow::anyhow!("no Home runs")),
+        let (open, why) = match running_home(&home).await {
+            Some(coords) => (
+                home_says_it_is_open(&coords, &mut token).await,
+                HOME_SILENT_NOW,
+            ),
+            None => (Err(anyhow::anyhow!("no Home runs")), HOME_ENDED_NOW),
         };
         match open {
             Ok(true) => unanswered = false,
             Ok(false) => return anyhow::anyhow!(HOME_LOCKED_NOW),
-            Err(_) if unanswered => return anyhow::anyhow!(HOME_ENDED_NOW),
+            Err(_) if unanswered => return anyhow::anyhow!(why),
             Err(error) => {
                 tracing::debug!(%error, "Home did not say whether it is open");
                 (token, unanswered) = (None, true);
@@ -1429,7 +1437,8 @@ async fn home_says_it_is_open(
         .error_for_status()?
         .json::<serde_json::Value>()
         .await?;
-    Ok(state["open"] == true)
+    let open = state["open"].as_bool();
+    open.ok_or_else(|| anyhow::anyhow!("the answer does not say whether Home is open"))
 }
 
 /// Exchange the attach secret for short-lived session tokens.

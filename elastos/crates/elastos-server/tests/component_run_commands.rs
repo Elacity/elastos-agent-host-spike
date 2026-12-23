@@ -456,30 +456,40 @@ fn live_operator_coords(data_dir: &Path) {
     fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
 }
 
-/// A running Home that answers whether it is open. The switch locks it later.
+/// What `home_that_answers` says: open, locked, or `None` for a failure.
 #[cfg(unix)]
-fn home_that_answers(data_dir: &Path, open: bool) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+type Says = std::sync::Arc<std::sync::Mutex<Option<bool>>>;
+
+/// A running Home that answers whether it is open. The switch changes the
+/// answer later.
+#[cfg(unix)]
+fn home_that_answers(data_dir: &Path, open: Option<bool>) -> Says {
     use std::io::{BufRead, BufReader, Read};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
-    let home_is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(open));
+    let home_is_open = Says::new(open.into());
     let switch = home_is_open.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut request = BufReader::new(stream);
-            let (mut line, mut length) = (String::new(), 0);
+            let (mut line, mut length, mut asked) = (String::new(), 0, false);
             while request.read_line(&mut line).is_ok_and(|read| read > 2) {
                 if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap();
                 }
+                asked |= line.contains("/api/security/status");
                 line.clear();
             }
             let _ = request.read_exact(&mut vec![0; length]);
-            let open = home_is_open.load(std::sync::atomic::Ordering::SeqCst);
+            let open = *home_is_open.lock().unwrap();
+            let status = match asked && open.is_none() {
+                true => "500 Internal Server Error",
+                false => "200 OK",
+            };
             let answer = serde_json::json!({"token": "shell", "open": open}).to_string();
             let _ = write!(
                 request.get_mut(),
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
                 answer.len()
             );
         }
@@ -522,9 +532,15 @@ fn a_locked_home_starts_no_app_from_the_command_line() {
 
     give_it_a_passphrase(&data_dir);
     both(false, "Start it with `elastos home` and unlock it.");
-    home_that_answers(&data_dir, false);
+    home_that_answers(&data_dir, Some(false));
     both(false, "or run `elastos security unlock`.");
-    home_that_answers(&data_dir, true);
+    // A failure says nothing about a lock, so nobody is sent to unlock.
+    home_that_answers(&data_dir, None);
+    both(
+        false,
+        "Home did not say whether it is open, so it starts no",
+    );
+    home_that_answers(&data_dir, Some(true));
     both(true, "locked");
 }
 
@@ -598,11 +614,13 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
         &["run", bundle.to_str().unwrap()],
     ];
     for form in forms {
-        for (locks, says) in [
-            (true, "Home is locked, so this app has ended."),
-            (false, "Home does not run any more, so this app has ended."),
+        let silent = "Home did not say whether it is open, so this app has ended.";
+        for (answer, says) in [
+            (Some(Some(false)), "Home is locked, so this app has ended."),
+            (Some(None), silent),
+            (None, "Home does not run any more, so this app has ended."),
         ] {
-            let open = home_that_answers(&data_dir, true);
+            let open = home_that_answers(&data_dir, Some(true));
             let mut app = Command::new(env!("CARGO_BIN_EXE_elastos"))
                 .args(form)
                 .env("HOME", home.path())
@@ -615,9 +633,9 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
             // Longer than Home is left alone between two questions.
             std::thread::sleep(Duration::from_secs(5));
             assert!(app.try_wait().unwrap().is_none(), "{form:?} ended early");
-            match locks {
-                true => open.store(false, std::sync::atomic::Ordering::SeqCst),
-                false => fs::remove_file(data_dir.join("runtime-coords.json")).unwrap(),
+            match answer {
+                Some(answer) => *open.lock().unwrap() = answer,
+                None => fs::remove_file(data_dir.join("runtime-coords.json")).unwrap(),
             }
             let at = Instant::now();
             while app.try_wait().unwrap().is_none() && at.elapsed() < Duration::from_secs(15) {

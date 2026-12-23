@@ -9,6 +9,8 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 ### Changed
 
 - On a Home with a passphrase, `elastos run` starts an app only while Home runs and is unlocked. An app started with `elastos run` or `elastos capsule` ends within a few seconds when Home locks or stops.
+- When Home locks, all apps end, also those that run in the background. Home starts none until you unlock it.
+- A page of an app that is still open when Home locks shows nothing more from that app.
 - On a Home with a passphrase, `elastos serve` starts no app and `elastos run` opens no data folder.
 - Web pages opened with `elastos open` or `elastos serve` with a web folder stay available while Home is locked. They are plain files and can ask Home for nothing.
 - When an app waits for files of another person on this Home, its waiting card does not say who that is.
