@@ -1,0 +1,154 @@
+#!/usr/bin/env node
+// The owner in a real browser on their installed Home: set the passphrase, lock
+// Home, unlock it, sign out and come back. Every step is a click or typed text
+// on Home's own page. Path 8 of scripts/v3-acceptance runs this.
+import assert from "node:assert/strict";
+import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+
+const [base, phrase] = process.argv.slice(2);
+assert(base && phrase, "usage: home-keys-installed-browser.mjs <Home URL> <passphrase>");
+const { chromium } = requireProductSmokePlaywright();
+const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+let step = "start";
+const told = [];
+page.on("console", (message) => told.push(`${message.type()}: ${message.text()}`));
+page.on("response", (answer) => {
+  if (answer.url().includes("/api/auth/")) told.push(`${answer.status()} ${new URL(answer.url()).pathname}`);
+});
+const wait = { timeout: 60000 };
+const keys = page.locator("#home-keys");
+const words = keys.locator("p[role=status]");
+const main = keys.locator("button:not([type=button])");
+const fields = keys.locator("input[type=password]");
+// What Home itself says, asked without a session: the page may not decide this. After a change the page loads again, and
+// a question that this cuts off is asked once more.
+const state = async () => {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await page.evaluate(async () => (await fetch("/api/auth/home/lock-status", { cache: "no-store" })).json());
+    } catch (error) {
+      if (tries === 20 || !/context was destroyed|Failed to fetch|Cannot find context/.test(error.message)) throw error;
+      await page.waitForLoadState().catch(() => {});
+      await new Promise((done) => setTimeout(done, 200));
+    }
+  }
+};
+const becomes = async (locked, when) => {
+  for (let tries = 0; tries < 300; tries += 1) {
+    const now = await state();
+    // A new Home without a passphrase says that it is not locked either.
+    if (now.locked === locked && now.kek_backend === "passphrase-argon2id") return;
+    await page.waitForTimeout(200);
+  }
+  assert.fail(`${when}: Home says ${JSON.stringify(await state())}`);
+};
+const menu = async (item) => {
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
+    && document.body.dataset.homeAuthority === "signed", null, wait);
+  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
+  await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
+  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
+  const list = shell.locator("#toolbar-identity-menu");
+  if (!await list.isVisible()) await shell.locator("[aria-controls=toolbar-identity-menu]").first().click();
+  await shell.locator(item).click(wait);
+  return shell;
+};
+const card = async () => {
+  await keys.waitFor({ state: "visible", ...wait });
+  await main.filter({ hasText: "Unlock Home" }).waitFor(wait);
+};
+const mistype = async () => {
+  await card();
+  await fields.first().fill("not the passphrase");
+  await main.click();
+  await page.waitForFunction(() => {
+    const said = document.querySelector("#home-keys p[role=status]")?.textContent || "";
+    return said && !said.startsWith("Home is locked");
+  }, null, wait);
+  const refusal = await words.innerText();
+  assert.equal((await state()).locked, true, "a wrong passphrase opened Home");
+  return refusal;
+};
+const unlock = async () => {
+  await card();
+  await fields.first().fill(phrase);
+  await main.click();
+  // Home takes four tries in a minute, and the card says how long to wait. This test is faster than a person.
+  const limit = await page.waitForFunction(() => {
+    const dialog = document.querySelector("#home-keys");
+    const said = dialog?.querySelector("p[role=status]")?.textContent || "";
+    if (dialog && !dialog.open) return { said: "" };
+    return said.startsWith("Too many Home unlock attempts.") ? { said } : null;
+  }, null, wait).then((found) => found.jsonValue());
+  if (limit.said) {
+    const seconds = Number(limit.said.match(/Try again in (\d+) seconds\.$/)[1]);
+    assert(seconds <= 300, limit.said);
+    await page.waitForTimeout((seconds + 1) * 1000);
+    await fields.first().fill(phrase);
+    await main.click();
+  }
+  await becomes(false, "after the passphrase");
+  await keys.waitFor({ state: "hidden", ...wait });
+};
+
+try {
+  step = "create the passkey";
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+  } });
+  assert((await page.goto(`${base}/home/`)).ok(), "Home answers");
+  await page.locator("#home-unlock-name").fill("Olga", wait);
+  await page.locator("#home-unlock-primary").click();
+
+  step = "set the passphrase";
+  await keys.waitFor({ state: "visible", ...wait });
+  await main.filter({ hasText: "Set passphrase" }).waitFor(wait);
+  await fields.nth(0).fill(phrase);
+  await fields.nth(1).fill(`${phrase}!`);
+  await main.click();
+  assert.equal(await words.innerText(), "The two passphrases differ. Type them again.");
+  assert.equal((await state()).kek_backend, "none", "a mistyped passphrase was taken");
+  await fields.nth(0).fill(phrase);
+  await fields.nth(1).fill(phrase);
+  await main.click();
+  await becomes(false, "after the passphrase was set");
+  await keys.waitFor({ state: "hidden", ...wait });
+
+  step = "lock Home from its menu";
+  await menu("#identity-menu-keys");
+  await main.filter({ hasText: "Lock Home" }).waitFor(wait);
+  await main.click();
+  await becomes(true, "after Lock Home");
+
+  step = "unlock Home";
+  const refusal = await mistype();
+  assert.equal(refusal, "Home unlock failed", `a wrong passphrase is answered with: ${refusal}`);
+  await unlock();
+
+  step = "sign out";
+  const shell = await menu("#identity-menu-sign-out");
+  const sure = shell.getByRole("button", { name: /^Sign out$/i }).last();
+  if (await sure.isVisible().catch(() => false)) await sure.click();
+  await page.waitForFunction(() => document.body && document.body.dataset.homeAuthority !== "signed", null, wait);
+  // Nobody is signed in any more, so Home closes its keys by itself.
+  await becomes(true, "after the last person signed out");
+
+  step = "sign in again";
+  // A Home that knows its people shows a clock with the person's own button.
+  await page.locator("#home-unlock-person").click(wait);
+  await unlock();
+  await menu("#identity-menu-keys");
+  await main.filter({ hasText: "Lock Home" }).waitFor(wait);
+  console.log("sets the passphrase, locks Home, is refused with a wrong passphrase, unlocks it, signs out, which locks "
+    + "Home, and comes back");
+} catch (error) {
+  const shown = await page.evaluate(() => document.querySelector("#home-keys")?.innerText).catch(() => "");
+  console.error(`at "${step}": ${error.stack || error}\nthe passphrase card says: ${shown}\n${told.slice(-25).join("\n")}`);
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+}

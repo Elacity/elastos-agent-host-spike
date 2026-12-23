@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -244,6 +245,23 @@ def of_path_6():
     names = {"__name__": "path_6"}
     exec(compile(text, "path-06-agents.py", "exec"), names)
     return names
+
+
+def on_the_page(home):
+    """The same in a real browser, with clicks and typed text on Home's own page: what the owner does there."""
+    if not os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"):
+        raise NoResult("no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody used Home's own page")
+    real = os.environ.get("V3_REAL_HOME", os.path.expanduser("~"))
+    node = shutil.which("node") or os.path.join(real, ".local/bin/node")
+    if not os.path.isfile(node):
+        raise NoResult("no node here, so nobody used Home's own page")
+    done = subprocess.run([node, str(ROOT / "scripts/home-keys-installed-browser.mjs"), home.origin,
+                           PHRASE.decode().strip()], capture_output=True, text=True, timeout=LIMIT,
+                          env=dict(os.environ, HOME=real))
+    print(done.stderr, file=sys.stderr)  # for the private log: what the page showed and which answers it got
+    told = " ".join(line.strip() for line in (done.stderr or done.stdout).splitlines()[:8])
+    return (done.returncode == 0 and done.stdout.startswith("sets the passphrase"),
+            told.replace("AssertionError [ERR_ASSERTION]: ", "").replace("Expected values to be strictly equal: ", ""))
 
 
 with Case("SEC-NSU") as case:
@@ -549,6 +567,35 @@ with Case("SEC-NSU") as case:
             keys = key_files(home)
             expect("no plain key file after the restart", not keys, ", ".join(keys))
 
+        def setup_key(home):
+            """The key that lets the first person take a new Home works once, and the page's cookie for it goes away."""
+            home.start()
+            home.passkey = Passkey(home.folder / "passkey-owner.pem")
+            intent = {"purpose": "create", "public_name": "Owner"}
+            begin = home.ok("/api/auth/passkey/register/begin", {"intent": intent})
+            complete = {"ceremony_id": begin["ceremony_id"], "intent": intent,
+                        "response": home.passkey.create(begin["options"]["publicKey"], home.origin)}
+            claims = lambda: [cookie.name for cookie in home.jar if "owner-claim" in cookie.name and cookie.value]
+            held = [(cookie.name, cookie.value) for cookie in home.jar if "owner-claim" in cookie.name and cookie.value]
+            expect("a new Home gives its first page a setup key", bool(held), "no owner-claim cookie")
+            done = home.ok("/api/auth/passkey/register/complete", complete)
+            home.token, home.system_token, home.principal = done["home_token"], done["system_token"], done["principal_id"]
+            expect("the page's setup key is gone after the owner's setup", not claims(), str(claims()))
+            # Somebody kept the setup key from before: neither the same answer nor a new passkey gets in with it.
+            kept = {"Cookie": "; ".join(f"{name}={value}" for name, value in held)}
+            again = home.send("/api/auth/passkey/register/complete", complete, token="", headers=kept)
+            expect("the setup key does not work twice", again.status >= 400, f"it answered {again.status}")
+            mine, home.jar = home.jar, type(home.jar)()
+            second = Passkey(home.folder / "passkey-second.pem")
+            begin = home.send("/api/auth/passkey/register/begin", {"intent": intent}, token="", headers=kept)
+            entered = begin.status == 200 and home.send("/api/auth/passkey/register/complete", {
+                "ceremony_id": begin.json["ceremony_id"], "intent": intent,
+                "response": second.create(begin.json["options"]["publicKey"], home.origin)}, token="", headers=kept)
+            home.jar = mine
+            expect("nobody else becomes a person here with the old setup key", not entered or entered.status >= 400,
+                   f"it answered {entered and entered.status}")
+            home.stop()
+
         for rule, holds in stream_rule().items():
             expect(rule, holds)
         home = case.home().install(with_library).start()
@@ -565,6 +612,10 @@ with Case("SEC-NSU") as case:
             terminal(case.home("terminal").install(with_terminal))
             unfinished(case.home("unfinished").install(complete_release))
             nobody_and_agents(case.home("beside"))
+            setup_key(case.home("setup").install())
+            page = case.home("page").install().start()
+            used, words = on_the_page(page)
+            expect("the owner sets, locks and unlocks on Home's own page, and signing out locks Home", used, words)
         except Exception as error:  # noqa: BLE001
             last = case.homes[-1]
             log = last.log.read_text(errors="replace").splitlines()[-6:] if getattr(last, "log", None) else []
