@@ -35,12 +35,6 @@ impl KeyTasks {
         .unwrap_or_else(|_| (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response())
     }
 
-    /// How many accepted changes have not ended yet.
-    #[cfg(all(test, feature = "passphrase-unlock"))]
-    pub(super) fn active(&self) -> usize {
-        self.0.receiver_count()
-    }
-
     pub(super) async fn lock_on_shutdown(
         &self,
         dir: &Path,
@@ -742,4 +736,12 @@ fn home_unlock_wipes_passphrase_on_late_rejection() {
         r#"{"passphrase":"test Home passphrase","zzz_unknown":0}"#,
         1,
     );
+}
+
+#[cfg(all(test, feature = "passphrase-unlock"))]
+pub(super) mod test_hooks {
+    /// How many accepted changes have not ended yet.
+    pub(in crate::api) fn active(tasks: &super::KeyTasks) -> usize {
+        tasks.0.receiver_count()
+    }
 }
