@@ -7,7 +7,8 @@ answer grows, this test looks at the two live programs, the engine and the model
   another program, reaching an address and signalling another process. needed_facts() in
   scripts/installed-engine-box.py lists what is asked of each program on each system.
 The model provider's manifest on disk was changed after the release was signed, to one that grants nothing. Home
-must keep to the copy inside its own signed program, so the engine still answers.
+must keep to the copy inside its own signed program, so the engine still answers. A person's start notices the change
+before Home runs, and does not start. So there this test demands exactly that, undoes the change, and goes on.
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
@@ -30,6 +31,7 @@ that nobody tests with another model or engine by accident; any other file is NO
 """
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -145,14 +147,55 @@ def add_engine(home, installed):
     (home.data / "components.json").write_text(json.dumps(components, sort_keys=True) + "\n")
 
 
+def refused_start(home):
+    """A person's start compares the installed parts with the signed release before Home runs. The changed manifest is
+    noticed and Home does not start with it: Home wants the signed one again, and this release has no place to fetch it
+    from. Where a release can be fetched, Home would replace the changed file instead; that is not tried here."""
+    manifest = home.data / "capsules/model-provider/capsule.json"
+    changed, before = manifest.read_bytes(), home.log.stat().st_size if home.log.is_file() else 0
+    try:
+        home.start()
+    except AssertionError as ended:
+        assert "Home stopped while starting" in str(ended), ended
+    else:
+        raise AssertionError("Home started although the model provider's manifest was changed")
+    said = home.log.read_bytes()[before:].decode(errors="replace")
+    assert home.process.returncode > 0 and "panicked at" not in said, f"Home did not end in order: {v3home.said(said)}"
+    # By name, and no other part: so it was this change that Home noticed. That the same Home starts after the change
+    # is undone is the other half of this proof.
+    wanted = set(re.findall(r"Download of (\S+) failed", said))
+    assert wanted == {"model-provider"}, f"Home wanted {wanted or 'nothing'} again: {v3home.said(said)}"
+    assert manifest.read_bytes() == changed, "the changed manifest was replaced, so nothing was refused"
+    left = home.children()
+    assert not left, f"programs of a Home that did not start: {left}"
+    home.stop()
+
+
+def put_aside(home):
+    """Move the signed manifest away; returns how to bring the same file back, with its rights."""
+    path, aside = home.data / "capsules/model-provider/capsule.json", home.folder / "model-provider-capsule.json"
+    rights = path.parent.stat().st_mode & 0o7777
+    path.rename(aside)
+
+    def undo():
+        path.unlink()
+        aside.rename(path)
+        path.parent.chmod(rights)
+    return undo
+
+
 with Case("SEC-CON-1") as case:
     with case.check("SEC-CON-1") as proven:
         installed = {}
         home = case.home().install(edit=lambda new: add_engine(new, installed))
+        undo = put_aside(home) if v3home.PERSON else None
         box.plant_manifest(home.data)
         engine, provider = installed["engine_sha256"], box.sha256(home.data / "bin/model-provider")
         owner = Owner(home)
         try:
+            if undo:
+                refused_start(home)
+                undo()
             owner.start()
             home.enrol()
             owner.open_assistant()
