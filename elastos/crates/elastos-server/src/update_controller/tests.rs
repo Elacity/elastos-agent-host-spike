@@ -3895,35 +3895,48 @@ async fn every_home_start_has_one_finite_readiness_budget() {
     assert!(child::generation_gone(pid, &process_birth).unwrap());
 }
 
-/// The person sees this terminal and not Home's log, so the reason stands here
-/// when the audit record is why Home did not start.
-#[tokio::test]
-async fn a_start_refused_for_its_audit_record_says_so_at_the_terminal() {
+/// The start of a Home whose audit record was changed: what the terminal says,
+/// and whether a Home process ran. `binary` is the installed program.
+async fn start_on_a_changed_audit_record(binary: &[u8]) -> (String, bool, PrivateFixture) {
     let fixture = PrivateFixture::new();
+    fs::write(&fixture.binary, binary).unwrap();
     publish_retained_receipt(&fixture);
-    fixture.publish_installed_release();
+    // With its page installed the controller waits for the launched Home itself.
+    let capsule = fixture.data.join("capsules/home");
+    fs::create_dir_all(capsule.join("browser")).unwrap();
+    let card = json!({
+        "schema":"elastos.capsule/v1", "name":"home", "version":"0.1.0",
+        "description":"Refused start fixture", "author":"fixture",
+        "role":"app", "type":"data", "entrypoint":"browser/index.html"
+    });
+    let card = serde_json::to_vec(&card).unwrap();
+    fixture.file(&capsule.join("capsule.json"), &card, 0o600);
+    fixture.file(&capsule.join("browser/index.html"), b"Home", 0o600);
+    fixture.publish_installed_release_with_components(
+        br#"{"schema":"elastos.components/v1","external":{"home":{"install_path":"capsules/home","platforms":{}}},"capsules":{},"profiles":{}}"#,
+    );
     let receipt: Receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
     let data = receipt.data_dir.clone();
-    let event = |index: u64| elastos_runtime::auth::RuntimeAuditEventV1 {
-        schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
-        event_id: format!("audit:terminal:{index}"),
-        event_type: "test.audit".to_string(),
-        principal_id: None,
-        proof_binding_id: None,
-        session_id: None,
-        challenge_id: None,
-        capsule_id: None,
-        result: "allowed".to_string(),
-        reason: format!("event {index}"),
-        occurred_at: index,
-        signer_did: None,
-        signature: None,
-    };
-    crate::auth::append_audit_event(&data, event(1)).unwrap();
-    crate::auth::append_audit_event(&data, event(2)).unwrap();
+    for index in 1..=2 {
+        let event = elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: format!("audit:terminal:{index}"),
+            event_type: "test.audit".to_string(),
+            principal_id: None,
+            proof_binding_id: None,
+            session_id: None,
+            challenge_id: None,
+            capsule_id: None,
+            result: "allowed".to_string(),
+            reason: format!("event {index}"),
+            occurred_at: index,
+            signer_did: None,
+            signature: None,
+        };
+        crate::auth::append_audit_event(&data, event).unwrap();
+    }
     let state = crate::auth::auth_state_path(&data).unwrap();
-    let mut changed: serde_json::Value =
-        serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    let mut changed: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     changed["audit"][0]["reason"] = "nothing happened".into();
     fs::write(&state, serde_json::to_vec(&changed).unwrap()).unwrap();
     let mut controller = Controller {
@@ -3940,9 +3953,27 @@ async fn a_start_refused_for_its_audit_record_says_so_at_the_terminal() {
         download_meter: Default::default(),
         test_readiness: None,
     };
-    // The fixture's bytes start nothing, so this Home does not come up either way.
     let message = format!("{:#}", controller.start_initial().await.unwrap_err());
-    let owner = crate::auth::reads::check_home_audit(&data).err().unwrap();
+    let launched = controller.child.is_some();
+    controller.stop_child().await.unwrap();
+    (message, launched, fixture)
+}
+
+/// The person sees this terminal and not Home's log, so the reason stands here
+/// when a launched Home ended and its audit record is why.
+#[tokio::test]
+async fn a_start_refused_for_its_audit_record_says_so_at_the_terminal() {
+    // This stand-in runs, writes to its log and ends, as a Home that refuses does.
+    let home = b"#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.0\\n'; exit 0; fi\nprintf 'the stand-in for Home ran\\n' >&2\nexit 1\n";
+    let (message, launched, fixture) = start_on_a_changed_audit_record(home).await;
+    let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default();
+    assert!(
+        launched && log.contains("the stand-in for Home ran"),
+        "launched: {launched}, it says: {message}, its log: {log}"
+    );
+    let owner = crate::auth::reads::check_home_audit(&fixture.data)
+        .err()
+        .unwrap();
     assert!(
         message.contains(&crate::auth::reads::not_intact(&owner))
             && message.contains("Record 1 was changed.")
@@ -3950,6 +3981,20 @@ async fn a_start_refused_for_its_audit_record_says_so_at_the_terminal() {
         "{message}"
     );
     assert!(!message.contains("startup log"), "{message}");
+}
+
+/// A Home that could not even be launched has refused nothing, so the person is
+/// sent to the log, whatever its audit record looks like.
+#[tokio::test]
+async fn a_home_that_was_never_launched_does_not_blame_its_audit_record() {
+    // Nothing can run this program, because the one it names does not exist.
+    let (message, launched, _fixture) =
+        start_on_a_changed_audit_record(b"#!/no/such/program\n").await;
+    assert!(
+        !launched && message.contains("startup log"),
+        "launched: {launched}, it says: {message}"
+    );
+    assert!(!message.contains("audit record"), "{message}");
 }
 
 #[tokio::test]

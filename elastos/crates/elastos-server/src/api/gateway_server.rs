@@ -1328,8 +1328,11 @@ mod trusted_gateway_tests {
         )
         .await
         .unwrap_err();
+        let error = error.to_string();
         assert!(
-            error.to_string().contains("failed to parse auth state"),
+            error.starts_with("Home did not start. ")
+                && error
+                    .contains("The audit record cannot be read. Its file was changed or damaged."),
             "{error}"
         );
         assert!(!crate::runtime_control::gateway_runtime_coord_path(temp.path()).exists());
