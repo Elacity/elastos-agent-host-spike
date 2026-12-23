@@ -63,16 +63,10 @@ def one_new(home, known):
 
 
 def pinned_app(home, name):
-    """The same starter app, but it names the interface packages it uses one by one."""
+    """An app without the app library that names the interface packages it uses one by one."""
     home.run("capsule", "init", name)
     project = home.folder / name
-    source = project / "src/lib.rs"
-    code = source.read_text()
-    start = code.index("wit_bindgen::generate!(")
-    code = code[:start] + PINNED + code[code.index("});", start) + 3:]
-    code = code.replace("elastos::bus::ui", "elastos::ui::ui").replace("elastos::bus", "elastos::core")
-    assert code.count(TITLE) == 1, "the starter app shows another title now"
-    source.write_text(code.replace(TITLE, PINNED_TITLE))
+    (project / "src/lib.rs").write_text(PINNED_APP)
     pins = {}
     for folder, package in (("core-0.1", "elastos:core@0.1"), ("ui-0.2", "elastos:ui@0.2")):
         (project / "wit" / folder).mkdir(parents=True)
@@ -85,14 +79,52 @@ def pinned_app(home, name):
 
 
 # Each app shows its own title, so a screen says which program drew it.
-TITLE, PINNED_TITLE = '"Starter"', '"Pinned starter"'
+PINNED_TITLE = "Pinned starter"
 
-PINNED = '''wit_bindgen::generate!({
+PINNED_APP = '''wit_bindgen::generate!({
     path: ["wit/core-0.1", "wit/ui-0.2"],
     inline: "package test:pinned; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; }",
     world: "test:pinned/app",
     generate_all,
-});'''
+});
+
+use elastos::core::types::{BusError, Event};
+use elastos::ui::ui::{present, Block, Button, Span};
+
+struct Capsule;
+
+fn screen(count: u32) -> Vec<Block> {
+    vec![
+        Block::Heading((1, vec![Span::Plain("PINNED_TITLE".to_string())])),
+        Block::Paragraph(vec![Span::Plain(format!("Presses: {count}"))]),
+        Block::Button(Button {
+            action: "increment".to_string(),
+            label: vec![Span::Plain("Add one".to_string())],
+            grant: None,
+        }),
+    ]
+}
+
+impl exports::elastos::core::lifecycle::Guest for Capsule {
+    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
+        let mut count = 0_u32;
+        present(screen(count)).await?;
+        while let Some(event) = events.next().await {
+            match event {
+                Event::Pressed(action) if action == "increment" => {
+                    count += 1;
+                    present(screen(count)).await?;
+                }
+                Event::StopRequested => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+export!(Capsule);
+'''.replace("PINNED_TITLE", PINNED_TITLE)
 
 
 def page_press(home, app, revision):
@@ -170,7 +202,7 @@ with Case("CORE-3") as case:
         second, screen = start(pinned)
         kept = one_new(home, (lost,))
         assert first != second, "the second launch gave the first app again"
-        titles = [PINNED_TITLE.strip('"') in json.dumps(shown["nodes"]) for shown in (last_screen, screen)]
+        titles = [PINNED_TITLE in json.dumps(shown["nodes"]) for shown in (last_screen, screen)]
         assert titles == [False, True], "the second app is not the one with pinned interfaces"
         digest = hashlib.sha256((home.data / "bin" / WORKER).read_bytes()).hexdigest()
         for pid in (lost, kept):

@@ -39,6 +39,7 @@ LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wron
 PAGES = ("home", "home-gui", "system", "inbox")
 PERSON = os.environ.get("V3_START", "gateway") == "home"
 PERSON_PORT = 8090  # fixed by the program for this start
+PASSPHRASE = "the passphrase of a test Home"
 HOMES = []  # every Home of this test
 CURRENT = ["-"]  # the check that runs now
 
@@ -226,7 +227,7 @@ class Home:
         self.token = self.system_token = ""
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
-        self.log, self.way = folder / "home.log", None
+        self.log, self.way, self.opener = folder / "home.log", None, None
         HOMES.append(self)
 
     # -- install ----------------------------------------------------------------------------------
@@ -412,7 +413,11 @@ class Home:
             assert self.process.poll() is None, f"Home stopped while starting: {self.last_log()}"
             with contextlib.suppress(OSError):
                 if self.get("/healthz").status == 200:
-                    return self.checked() if way == "home" else self
+                    if way == "home":
+                        self.checked()
+                    if self.opener:
+                        self.open_keys()
+                    return self
             time.sleep(0.2)
         raise NoResult(f"Home did not answer in {LIMIT} s: {self.last_log()}")
 
@@ -540,8 +545,9 @@ class Home:
         return reply.json
 
     # -- the owner and the passkey ----------------------------------------------------------------
-    def enrol(self, name="Owner"):
-        """Create this person's passkey and sign in. The first person on a Home is its owner."""
+    def enrol(self, name="Owner", passphrase=True):
+        """Create this person's passkey and sign in. The first person on a Home is its owner. Home's page ends the
+        setup of a new Home with a passphrase, so this does it too. `passphrase=False` leaves that to the test."""
         self.passkey = Passkey(self.folder / f"passkey-{b64(os.urandom(6))}.pem")
         intent = {"purpose": "create", "public_name": name}
         begin = self.ok("/api/auth/passkey/register/begin", {"intent": intent})
@@ -549,7 +555,25 @@ class Home:
             "ceremony_id": begin["ceremony_id"], "intent": intent,
             "response": self.passkey.create(begin["options"]["publicKey"], self.origin)})
         self.token, self.system_token, self.principal = done["home_token"], done["system_token"], done["principal_id"]
+        keys = self.get("/api/auth/home/lock-status") if passphrase else None
+        if keys and keys.status == 200 and keys.json["kek_backend"] == "none":
+            self.ok("/api/auth/home/wrap-keys", {"passphrase": PASSPHRASE})  # this leaves Home locked
+            self.opener = self.token, self.jar
+            self.open_keys()
+            done.update(self.ok("/api/auth/sessions/refresh", {}))  # the page loads again and does this
+            self.token, self.system_token = done["home_token"], done["system_token"]
+            self.opener = self.token, self.jar
         return done
+
+    def open_keys(self):
+        """The owner types the passphrase, as after each start of their Home."""
+        token, own = self.opener
+        jar, self.jar = self.jar, own
+        try:
+            opened = self.ok("/api/auth/home/unlock", {"passphrase": PASSPHRASE}, token=token)
+        finally:
+            self.jar = jar
+        assert opened["locked"] is False, f"the passphrase does not open Home: {opened}"
 
     def step_up(self, operation, request, app_token=None):
         """The fresh passkey approval Home asks for before an important change. For a change in an app,

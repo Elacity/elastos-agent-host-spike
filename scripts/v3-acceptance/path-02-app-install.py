@@ -550,7 +550,10 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         home.refused(changed, signature, "bundle_signature_names_another_cid")
         # The unchanged app with its right content ID and its approved publisher, but with the signature this publisher
         # gave to other content. Everything fits except the signature, so only checking it can refuse this app.
-        other = json.loads(home.sign(changed)[1].read_text())
+        # `sign-bundle` signs no app whose program was changed after its build, so the other content is another text.
+        renamed = copy(bundle, "renamed")
+        edit_manifest(renamed, description="The same app with another description")
+        other = json.loads(home.sign(renamed)[1].read_text())
         seal = json.loads(signature.read_text())
         assert other["signer_did"] == seal["signer_did"] and other["cid"] != seal["cid"], "the test's two signatures"
         forged = home.folder / "forged.sig.json"

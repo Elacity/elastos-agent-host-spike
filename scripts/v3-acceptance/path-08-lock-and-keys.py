@@ -290,7 +290,7 @@ with Case("SEC-NSU") as case:
             """A Home that already has its two keys, as an update finds it."""
             with_old_keys(home)
             home.start()
-            home.enrol()
+            home.enrol(passphrase=False)
             home.ok("/api/apps/home/runtime/ensure", {})
             status = home.get("/api/auth/home/lock-status").json
             expect("an updated Home works before a passphrase", not status["locked"], str(status))
@@ -314,7 +314,7 @@ with Case("SEC-NSU") as case:
             """An update that Home has not accepted yet: no key moves, in the Home a person really runs."""
             with_old_keys(home)
             start_as_a_person(home)
-            home.enrol()
+            home.enrol(passphrase=False)
             records = home.data / "ElastOS/System/Auth/auth-state.json"
             if home.principal not in records.read_text():
                 raise NoResult("another Home answered on port 8090 of this machine")
@@ -356,7 +356,7 @@ with Case("SEC-NSU") as case:
             """A terminal that is open in a page ends with the lock: its program and its stream."""
             home.start(env={"ELASTOS_HOME_CLI_TERMINAL_PROGRAM": "/bin/sh",
                             "ELASTOS_HOME_CLI_TERMINAL_ARGS_JSON": json.dumps(["-c", "echo ready; exec sleep 98765"])})
-            home.enrol()
+            home.enrol(passphrase=False)
             home.ok("/api/apps/home/runtime/ensure", {})
             code, _, err = approved_command(home, "security", "wrap-keys", stdin=PHRASE)
             assert code == 0, f"no passphrase was set: {said(err)}"
@@ -384,7 +384,7 @@ with Case("SEC-NSU") as case:
             six = of_path_6()
             agents, folder = six["AGENTS"], home.data / "capsules" / six["SHARED"]
             six["install"](home).start()
-            home.enrol()
+            home.enrol(passphrase=False)
             home.ok("/api/apps/home/runtime/ensure", {})
             for command, more in (("wrap-keys", ("--without-recovery-kit",)), ("unlock", ())):
                 code, _, err = approved_command(home, "security", command, *more, stdin=PHRASE)
@@ -551,7 +551,7 @@ with Case("SEC-NSU") as case:
         for rule, holds in stream_rule().items():
             expect(rule, holds)
         home = case.home().install(with_library).start()
-        home.enrol()
+        home.enrol(passphrase=False)
         home.ok("/api/apps/home/runtime/ensure", {})
         before = key_files(home)
         code, out, err = approved_command(home, "security", "wrap-keys", stdin=PHRASE)

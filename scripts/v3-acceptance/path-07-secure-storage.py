@@ -6,8 +6,10 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from v3home import ROOT, Case, NoResult, edit_manifest
 
@@ -111,11 +113,11 @@ def ship_app(home):
 def record_install(home):
     """Write the record `elastos setup` writes when it has downloaded an app: this folder has this content.
     The files of this Home were copied into place, so nothing downloaded them and nobody wrote it."""
-    folder = home.data / "capsules" / APP
-    copy = home.folder / APP / "shipped/bundle"
-    shutil.copytree(folder, copy)
+    folder = (home.data / "capsules" / APP).resolve()
+    named = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)],
+                           capture_output=True, text=True, timeout=600, check=True).stdout.split()[-1]
     ledger = home.data / "capsules/install-cids.json"
-    ledger.write_text(json.dumps({str(folder.resolve()): home.sign(copy)[0]["cid"]}))
+    ledger.write_text(json.dumps({str(folder): named}))
     ledger.chmod(0o600)
     return home
 
