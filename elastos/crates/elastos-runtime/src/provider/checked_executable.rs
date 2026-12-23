@@ -1812,7 +1812,7 @@ mod one_copy_tests {
     #[test]
     fn a_change_between_the_check_and_the_start_is_noticed() {
         type Spoil = fn(&Path, &Path);
-        let spoils: [(&str, Spoil); 3] = [
+        let spoils: [(&str, Spoil); 4] = [
             ("written", |copy, _| {
                 let bytes = std::fs::read(copy).unwrap();
                 mode(copy, 0o700);
@@ -1823,6 +1823,13 @@ mod one_copy_tests {
                 std::fs::rename(copy, home.join("kept")).unwrap();
                 std::fs::copy(home.join("worker"), copy).unwrap();
                 std::fs::rename(home.join("kept"), copy).unwrap();
+            }),
+            ("its folder swapped and back", |copy, home| {
+                let folder = copy.parent().unwrap();
+                std::fs::rename(folder, home.join("kept")).unwrap();
+                std::fs::create_dir(folder).unwrap();
+                std::fs::remove_dir(folder).unwrap();
+                std::fs::rename(home.join("kept"), folder).unwrap();
             }),
             ("deleted", |copy, _| std::fs::remove_file(copy).unwrap()),
         ];
