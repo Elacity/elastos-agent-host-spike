@@ -69,9 +69,12 @@ def inspect(path, result):
         refuse(f"does not say what was tested ({result['commit']})")
     if not re.fullmatch(r"[0-9a-f]{64}", result.get("program_sha256") or ""):
         refuse("does not say which program was tested")
-    if result.get("start") not in run.STARTS or any(
-            row.get("start") not in ("none", "home", "home+second", "gateway") or
-            result["start"] != "home" and row["start"].startswith("home") for row in result["rows"]):
+
+    def told(start):
+        """Whether a row or a half says how its Homes were started, in words that fit this run."""
+        return start in ("none", "home", "home+second", "gateway") and \
+            (result["start"] == "home" or not start.startswith("home"))
+    if result.get("start") not in run.STARTS or not all(told(row.get("start")) for row in result["rows"]):
         refuse("does not say how Home was started")
     if result.get("build") not in run.BUILDS:
         refuse("does not say which build was tested")
@@ -90,7 +93,7 @@ def inspect(path, result):
         # Both halves or no result at all, and never a better word than the worse one of them.
         halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
         if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or
-                    any(half["state"] not in ORDER for half in halves.values()) or
+                    any(half["state"] not in ORDER or not told(half.get("start")) for half in halves.values()) or
                     halves[row["check"]]["start"] != row["start"] or
                     ORDER.index(row["state"]) > min(ORDER.index(half["state"]) for half in halves.values())) or \
                 halves and not two:

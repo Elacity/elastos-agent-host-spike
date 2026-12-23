@@ -548,7 +548,12 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertEqual(told("PASS", start="gateway")[1]["WEB-1"], "NO RESULT")
         for name, result in {"no halves": told("PASS", halves=None), "one half": told("PASS", halves={
                 "WEB-1": {"state": "PASS", "start": "home"}}), "a better word": told("PASS", second="FAIL"),
-                "a hidden failure": told("NO RESULT", second="FAIL")}.items():
+                "a hidden failure": told("NO RESULT", second="FAIL"), **{name: told("PASS", halves={
+                    "WEB-1": {"state": "PASS", **first}, "WEB-1/B": {"state": "PASS", **second}})
+                    for name, first, second in (
+                        ("a row that hides how its own half was started", {"start": "gateway"}, {"start": "gateway"}),
+                        ("a second half without its start", {"start": "home"}, {}),
+                        ("a second half with an unknown start", {"start": "home"}, {"start": "somehow"}))}}.items():
             with self.subTest(name):
                 self.assertIn("refused", result[0].stderr)
         halved = {"halves": {"CC-4": {"state": "PASS", "start": "home"}}}
@@ -895,27 +900,31 @@ esac
             with self.subTest(start), turn.open("a") as held:
                 fcntl.flock(held, fcntl.LOCK_EX)
                 (self.root / "said").write_text("")
-                freed = threading.Event()
+                freed, over = threading.Event(), threading.Event()
 
                 def free_when_the_runner_waits():
                     # Not after a fixed time: a busy machine may need longer than that to reach the port.
                     ends = time.monotonic() + 60
                     while time.monotonic() < ends and "waiting: another run" not in (self.root / "said").read_text():
-                        time.sleep(0.1)
-                    time.sleep(2)
+                        if over.wait(0.1):
+                            return
+                    if over.wait(2):
+                        return
                     freed.set()
                     fcntl.flock(held, fcntl.LOCK_UN)
 
+                other = threading.Thread(target=free_when_the_runner_waits)
                 if waits:
-                    other = threading.Thread(target=free_when_the_runner_waits)
                     other.start()
-                    self.addCleanup(other.join)
-                state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
+                try:
+                    state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
+                finally:
+                    over.set()  # also when the runner failed early: the thread ends before its lock file is closed
+                    if waits:
+                        other.join()
                 self.assertEqual((state, "waiting: another run" in done.stderr), ("PASS", waits), done.stderr)
                 # The quick way passes while the other run still holds the port; the person's start only after it.
                 self.assertEqual(freed.is_set(), waits)
-                if waits:
-                    other.join()
         # Somebody who never lets go holds nobody up for ever.
         with turn.open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
