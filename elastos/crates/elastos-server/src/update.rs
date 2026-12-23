@@ -1984,7 +1984,7 @@ async fn run_upgrade_with_restart(
         repair_version,
     )?;
     let data_dir = transaction.data_dir();
-    let notices = crate::api::auth_gateway::verify_configured_principal_roots_ready(data_dir)?;
+    let notices = crate::api::auth_gateway::verify_configured_principal_roots_for_update(data_dir)?;
     for line in crate::api::auth_gateway::principal_root_notice_lines(&notices) {
         println!("  {line}");
     }
@@ -5817,6 +5817,32 @@ mod tests {
             for (bytes, path) in kept {
                 assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
             }
+        }
+    }
+
+    /// A missing end mark of the audit record is what the owner's check looks
+    /// for. An update that is refused may not write a new one, on either way.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_refused_update_of_a_locked_home_leaves_a_missing_end_mark_missing() {
+        for mode in [ApplyMode::Normal, ApplyMode::FrozenOffline] {
+            let (_fixture, data, _binary, source) = default_apply_fixture(EMPTY_COMPONENTS);
+            let (_, document) =
+                crate::auth::reads::locked_startup::locked_root(&data.canonicalize().unwrap())
+                    .unwrap();
+            std::fs::write(document.with_file_name("plain.md"), b"not protected").unwrap();
+            let mark = data.join("ElastOS/System/Auth/audit-chain-required.json");
+            std::fs::remove_file(&mark).unwrap();
+            let error = apply_signed_fixture_with_mode(
+                &data,
+                &source,
+                NEXT_EXECUTABLE,
+                EMPTY_COMPONENTS,
+                mode,
+            )
+            .await
+            .unwrap_err();
+            assert!(!mark.exists(), "{error:#}");
         }
     }
 

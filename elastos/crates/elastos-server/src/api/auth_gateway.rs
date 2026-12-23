@@ -2169,6 +2169,19 @@ pub fn verify_configured_principal_roots_ready(
     })
 }
 
+/// The same check before an update, which writes nothing: see
+/// [`crate::auth::reads::configured_principal_roots_allow_update`].
+pub(crate) fn verify_configured_principal_roots_for_update(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<String>> {
+    if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
+        return Ok(Vec::new());
+    }
+    crate::auth::reads::configured_principal_roots_allow_update(data_dir, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
+}
+
 const MAX_RECOVERY_STATUS_ATTENTION_OBJECTS: usize = 20;
 const MAX_PRINTED_PRINCIPAL_ROOT_NOTICES: usize = 20;
 
@@ -2220,12 +2233,7 @@ pub fn migrate_configured_principal_roots_offline(
 #[cfg(unix)]
 pub(crate) fn verify_locked_home_ready(data_dir: &std::path::Path) -> anyhow::Result<()> {
     if crate::auth::reads::locked_for_an_update(data_dir)? {
-        if !crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
-            crate::auth::reads::refuse_unprotected_files(data_dir, |protections| {
-                configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
-            })?;
-        }
-        verify_configured_principal_roots_ready(data_dir)
+        verify_configured_principal_roots_for_update(data_dir)
             .map_err(crate::auth::reads::explain_locked_home)?;
     }
     Ok(())

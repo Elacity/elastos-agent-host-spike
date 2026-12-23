@@ -95,9 +95,45 @@ impl VerifiedAuth {
     }
 }
 
+thread_local! {
+    static AS_SAVED: std::cell::RefCell<Option<(PathBuf, AuthState)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While this is held, every read of the sign-in records on this thread gets
+/// the state that was judged once, without a write. The scan of a person's
+/// files reads those records again and again, and each such read would
+/// otherwise renew their end mark.
+struct AsSaved;
+
+impl AsSaved {
+    fn hold(data_dir: &Path) -> anyhow::Result<(Self, VerifiedAuth)> {
+        let state = audit_check::state_as_saved(data_dir)?;
+        let held = (super::auth_state_cache_key(data_dir), state.clone());
+        AS_SAVED.set(Some(held));
+        Ok((Self, VerifiedAuth { state }))
+    }
+
+    fn of(data_dir: &Path) -> Option<AuthState> {
+        AS_SAVED.with_borrow(|held| {
+            let (key, state) = held.as_ref()?;
+            (*key == super::auth_state_cache_key(data_dir)).then(|| state.clone())
+        })
+    }
+}
+
+impl Drop for AsSaved {
+    fn drop(&mut self) {
+        AS_SAVED.set(None);
+    }
+}
+
 /// Read and check Auth once. The device key is read only when a chain or an
 /// activation record needs the Runtime DID, and a missing key is not created.
 pub(crate) fn verify_ready(data_dir: &Path) -> anyhow::Result<VerifiedAuth> {
+    if let Some(state) = AsSaved::of(data_dir) {
+        return Ok(VerifiedAuth { state });
+    }
     let (state, _) = super::load_auth_state_with_identity(data_dir)?;
     Ok(VerifiedAuth { state })
 }
@@ -730,6 +766,37 @@ pub(crate) fn configured_principal_roots_ready(
     })
 }
 
+/// The same question before an update activates anything. An update that is
+/// refused must leave every file as it was, so this reads and writes nothing:
+/// not the checkpoint of the sign-in records, and no lock file.
+pub(crate) fn configured_principal_roots_allow_update(
+    data_dir: &Path,
+    declarations_from: impl FnOnce(
+        &[PrincipalRootProtectionV1],
+    ) -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
+) -> anyhow::Result<Vec<String>> {
+    let _object_guard = super::principal_root_object_mutation_lock(data_dir)
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    // Without the lock file nobody has ever changed these files.
+    let _lifecycle = match share_principal_root_lifecycle(data_dir, false) {
+        Ok(held) => Some(held),
+        Err(error) if is_missing(&error) => None,
+        Err(error) => return Err(error),
+    };
+    super::require_no_principal_root_migration_journal(data_dir)?;
+    let (_as_saved, verified) = AsSaved::hold(data_dir)?;
+    let declarations = declarations_from(verified.protections())?;
+    readiness_from_snapshot(data_dir, &declarations, &verified)
+}
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    (error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>()))
+    .any(|cause| cause.kind() == ErrorKind::NotFound)
+}
+
 #[cfg(any(unix, test))]
 pub(crate) struct ArchiveKeyState {
     pub(crate) locked: bool,
@@ -880,30 +947,6 @@ pub(crate) fn explain_locked_home(error: anyhow::Error) -> anyhow::Error {
         return anyhow!("This Home is locked and some of its files are not protected yet. Open and unlock Home, save those files again, then try again.");
     }
     error
-}
-
-/// A locked Home with files that are not protected yet refuses an update, and
-/// a refused update changes nothing. So this looks before the strict check,
-/// which writes the checkpoint of the sign-in records. It reads them as they
-/// lie there: it can only refuse, and the strict check still follows.
-#[cfg(unix)]
-pub(crate) fn refuse_unprotected_files(
-    data_dir: &Path,
-    declarations_from: impl FnOnce(
-        &[PrincipalRootProtectionV1],
-    ) -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
-) -> anyhow::Result<()> {
-    let state = super::load_auth_state_unverified(data_dir)?.unwrap_or_default();
-    let preflight = preflight_declared_principal_root_upgrade_with_state(
-        data_dir,
-        &declarations_from(&state.principal_root_protections)?,
-        PrincipalRootScanMode::LockedReadiness,
-        &state,
-    )?;
-    match preflight.unencrypted {
-        Some(unencrypted) => Err(explain_locked_home(unencrypted.into())),
-        None => Ok(()),
-    }
 }
 
 /// What an update or an Undo still has to protect. Either can run from a
@@ -1216,25 +1259,28 @@ pub(crate) mod locked_startup {
         Ok(())
     }
 
+    /// The end mark is how the owner's check notices a shortened record. An
+    /// update that is refused, or only looks, may not write a missing one.
     #[test]
-    fn a_refused_update_of_a_locked_home_leaves_every_file() -> anyhow::Result<()> {
+    fn the_check_before_an_update_leaves_every_file() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let dir = home.path().canonicalize()?;
         let (declaration, path) = locked_root(&dir)?;
-        // The strict check would write this file again.
         std::fs::remove_file(super::super::audit_chain_activation_path(&dir)?)?;
-        let ask = || refuse_unprotected_files(&dir, |_| Ok(vec![declaration.clone()]));
+        let ask =
+            || configured_principal_roots_allow_update(&dir, |_| Ok(vec![declaration.clone()]));
         let before = files_below(&dir);
         ask()?;
         assert_eq!(files_below(&dir), before);
         std::fs::write(path.with_file_name("plain.md"), b"not protected")?;
         let before = files_below(&dir);
-        let error = ask().unwrap_err();
+        let error = explain_locked_home(ask().unwrap_err());
         assert!(error.to_string().contains("not protected yet"), "{error:#}");
         assert_eq!(files_below(&dir), before);
-        let strict = configured_principal_roots_ready(&dir, |_| Ok(vec![declaration.clone()]));
-        assert!(strict.is_err());
-        assert_ne!(files_below(&dir), before, "the strict check is what writes");
+        assert!(check_home_audit(&dir).is_err(), "the owner still sees it");
+        // The check of a start is the one that writes a new mark.
+        assert!(configured_principal_roots_ready(&dir, |_| Ok(vec![declaration])).is_err());
+        assert_ne!(files_below(&dir), before);
         Ok(())
     }
 
