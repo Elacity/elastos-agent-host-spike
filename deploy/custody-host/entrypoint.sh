@@ -98,7 +98,7 @@ sync_image_artifacts() {
         fi
     done
     if [ "${changed}" -eq 0 ]; then
-        for name in elastos custody-provider ipfs-provider chain-provider; do
+        for name in elastos custody-provider ipfs-provider chain-provider kubo; do
             if [ ! -f "${data_root}/bin/${name}" ] \
                 || [ "$(sha256sum <"${image_root}/bin/${name}")" != "$(sha256sum <"${data_root}/bin/${name}")" ]; then
                 changed=1
@@ -112,7 +112,7 @@ sync_image_artifacts() {
 
     mkdir -p "${data_root}/bin"
     chmod 0700 "${data_root}/bin"
-    for name in elastos custody-provider ipfs-provider chain-provider; do
+    for name in elastos custody-provider ipfs-provider chain-provider kubo; do
         cp "${image_root}/bin/${name}" "${data_root}/bin/${name}.tmp"
         chmod 0700 "${data_root}/bin/${name}.tmp"
         mv "${data_root}/bin/${name}.tmp" "${data_root}/bin/${name}"

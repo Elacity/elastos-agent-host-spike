@@ -259,10 +259,6 @@ resolve_capsule_dir() {
         echo "elastos/capsules/${capsule}"
         return 0
     fi
-    if [[ "$capsule" == elastos-component-worker && -f "elastos/crates/${capsule}/Cargo.toml" ]]; then
-        echo "elastos/crates/${capsule}"
-        return 0
-    fi
     if [[ -f "elastos/tools/${capsule}/Cargo.toml" ]]; then
         echo "elastos/tools/${capsule}"
         return 0

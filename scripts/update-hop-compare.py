@@ -164,6 +164,7 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import runpy
 import secrets
 import shutil
 import signal
@@ -2859,6 +2860,7 @@ class CliProcesses:
                 errors.append(cli_safe_error(error))
 
     def cleanup(self, failed_homes=()):
+        runs_installed = runpy.run_path(str(Path(__file__).with_name("holder-canary-fixture.py")))["runs_installed"]
         errors, owned = [], []
         retained = {}
         def signature(row):
@@ -2891,8 +2893,7 @@ class CliProcesses:
                         if error.errno not in (errno.ENOENT, errno.ESRCH):
                             raise
                     else:
-                        root = next((path for path in self.roots
-                                     if os.path.realpath(executable) == os.path.realpath(path)), None)
+                        root = next((path for path in self.roots if runs_installed(executable, path)), None)
                 if root:
                     need(digest(root) in self.roots[root], "cleanup executable hash differs")
                     verified_groups.add(row["group"])

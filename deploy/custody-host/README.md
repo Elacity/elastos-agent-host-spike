@@ -61,10 +61,9 @@ home topology this role does not need), plus one fetched pre-built binary:
   (`capsules/ipfs-provider/src/main.rs` `ensure_kubo()`). Not a Cargo build
   (kubo is a separate Go project): the builder stage fetches a pinned,
   checksum-verified official release tarball from dist.ipfs.tech instead.
-  It ships at the fixed path `/usr/local/bin/kubo`, outside the state
-  volume, with `ELASTOS_IPFS_KUBO_PATH` baked into the image so
-  `find_kubo_binary`'s first, highest-priority lookup finds it with no
-  operator-supplied env.
+  It is installed as `bin/kubo` and named with its checksum in the signed
+  release below, like the providers. The Runtime starts `ipfs-provider` only
+  with that kubo; one named by the environment or `PATH` is not used.
 
 Runtime base is `busybox:glibc` (~5MB), not `debian:bookworm-slim`: no
 apt/dpkg, no shell beyond busybox ash. See the Dockerfile and the task

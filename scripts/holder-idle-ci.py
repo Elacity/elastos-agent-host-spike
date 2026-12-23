@@ -237,7 +237,7 @@ def main():
         coord_path = data / "ipfs-coords.json"
         before = json.loads(coord_path.read_bytes())
         kubo_identity = identity(before["kubo_pid"])
-        assert kubo_identity["exe"] == str(data / "bin/kubo")
+        assert holder_fixture.runs_installed(kubo_identity["exe"], data / "bin/kubo")
         started = time.monotonic()
         # During the full idle interval, observe local process/coord state only.
         # Send no provider, HTTP, Carrier or preparation requests.
