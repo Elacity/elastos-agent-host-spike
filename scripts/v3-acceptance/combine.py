@@ -7,6 +7,8 @@
 run") and never counts as a pass. A pass counts only from a run of what a release ships (V3_BUILD=shipped) that
 started Home as a person does (V3_START=home). Any other pass reads "quick only", and the row says why. For a check
 of run.TWO_HOMES a second Home may use the gateway; the last lines name these checks and what stays unproven.
+A check of run.HALVES passes only when both halves of the same run passed. The first half must have started Home as a
+person does; the last lines say which half proves what.
 
 A check is "closed" only when, besides that, the commit is main's newest one (REF, by default
 origin/spike/agent-host; run `git fetch` first) and has this very test and this runner. So everything a test uses is
@@ -85,6 +87,14 @@ def inspect(path, result):
         if row["ran"] not in (True, False) or (row.get("test_file") or row["state"] == "PASS") and \
                 not re.fullmatch(own, row.get("test_file") or ""):
             refuse(f"says that {row['check']} was tested by {row.get('test_file')}, not by a test of its path")
+        # Both halves or no result at all, and never a better word than the worse one of them.
+        halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
+        if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or
+                    any(half["state"] not in ORDER for half in halves.values()) or
+                    halves[row["check"]]["start"] != row["start"] or
+                    ORDER.index(row["state"]) > min(ORDER.index(half["state"]) for half in halves.values())) or \
+                halves and not two:
+            refuse(f"does not say truly how the two halves of {row['check']} ended")
     passed = sorted(row["check"] for row in result["rows"] if row["state"] == "PASS")
     if passed != result["passed"] or any(row["state"] == "PASS" and not row["ran"] for row in result["rows"]):
         refuse("has a PASS that its own runner did not count")
@@ -229,6 +239,8 @@ def main(argv=None):
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")
+    lines += [f"{check}: {what}." for check, (_, what) in run.HALVES.items() if any(
+        row["check"] == check and row["ran"] for result in results for row in result["rows"])]
     lines.append(run.WITHOUT_ROW)
     print("\n".join(lines))
     if options.out:
