@@ -4,7 +4,7 @@ use super::{
     rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
-    local_engine::{in_virtual_mac, LocalLlamaFault, Offer, StartRefusal},
+    local_engine::{EngineHost, LocalLlamaFault, Offer, StartRefusal},
     ProviderAuthority,
 };
 use std::{
@@ -246,7 +246,7 @@ impl EngineOwner {
         tokio::spawn(actor(
             receiver,
             authority,
-            elastos_common::local_engine::host_memory,
+            EngineHost::THIS_MACHINE,
             active.clone(),
             engine_plan::Netns::default(),
         ));
@@ -508,7 +508,7 @@ fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File, PathBuf), StartRefu
 fn launch(
     offer: Arc<Offer>,
     authority: &ProviderAuthority,
-    read_memory: elastos_common::local_engine::HostMemoryReader,
+    host: EngineHost,
     cancelled: &std::sync::atomic::AtomicBool,
     netns: engine_plan::Netns,
 ) -> Result<Running, StartRefusal> {
@@ -544,7 +544,7 @@ fn launch(
         &mut weight,
         offer.settings.context_size,
         offer.settings.parallel,
-        read_memory,
+        host.memory,
     )
     .map_err(StartRefusal::from)?;
     let bind_owner = engine_bind_dir()?;
@@ -571,7 +571,7 @@ fn launch(
         admitted,
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
             .with_home_data_dir(&offer.base),
-        args: engine_args(&offer, &socket, in_virtual_mac())?,
+        args: engine_args(&offer, &socket, (host.virtual_mac)())?,
         stdio: os_entry::ChildStdio {
             stdin,
             stdout,
@@ -705,7 +705,7 @@ fn refuse_queued(
 async fn actor(
     mut requests: mpsc::Receiver<Request>,
     authority: ProviderAuthority,
-    read_memory: elastos_common::local_engine::HostMemoryReader,
+    host: EngineHost,
     active: Arc<std::sync::atomic::AtomicUsize>,
     netns: engine_plan::Netns,
 ) {
@@ -911,7 +911,7 @@ async fn actor(
                         let worker_cancelled = cancelled.clone();
                         let worker_offer = offer.clone();
                         let worker_authority = authority.clone();
-                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, read_memory, &worker_cancelled, netns)), cancelled));
+                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, host, &worker_cancelled, netns)), cancelled));
                         waiters.push(reply);
                         continue;
                     }

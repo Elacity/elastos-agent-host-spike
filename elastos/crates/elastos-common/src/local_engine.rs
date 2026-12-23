@@ -87,6 +87,19 @@ fn fits(host: HostMemory, required: u64) -> bool {
 }
 
 pub type HostMemoryReader = fn() -> Result<HostMemory, LocalLlamaFault>;
+/// What Runtime asks this machine before it starts an engine. Tests answer for another one.
+#[derive(Clone, Copy)]
+pub struct EngineHost {
+    pub memory: HostMemoryReader,
+    pub virtual_mac: fn() -> bool,
+}
+impl EngineHost {
+    pub const THIS_MACHINE: Self = Self {
+        memory: host_memory,
+        virtual_mac: in_virtual_mac,
+    };
+}
+
 pub type MemoryPressureReader = fn() -> MemoryPressure;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -551,6 +564,19 @@ mod tests {
             settings.launch_arguments(true, weight, socket, "alias"),
             expected
         );
+    }
+
+    #[test]
+    fn this_machine_is_asked_itself() {
+        let host = EngineHost::THIS_MACHINE;
+        assert!(std::ptr::fn_addr_eq(
+            host.memory,
+            host_memory as HostMemoryReader
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            host.virtual_mac,
+            in_virtual_mac as fn() -> bool
+        ));
     }
 
     #[test]

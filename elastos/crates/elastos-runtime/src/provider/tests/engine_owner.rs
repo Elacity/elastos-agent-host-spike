@@ -27,6 +27,14 @@ fn ample_memory(
     })
 }
 
+/// A machine that is not a virtual Mac, with this much memory.
+fn plain(memory: elastos_common::local_engine::HostMemoryReader) -> EngineHost {
+    EngineHost {
+        memory,
+        virtual_mac: || false,
+    }
+}
+
 pub(in crate::provider) fn authority() -> ProviderAuthority {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -298,6 +306,14 @@ impl Fixture {
         authority: ProviderAuthority,
         netns: engine_plan::Netns,
     ) -> EngineOwner {
+        self.owner_on(plain(ample_memory), authority, netns).await
+    }
+    async fn owner_on(
+        &self,
+        host: EngineHost,
+        authority: ProviderAuthority,
+        netns: engine_plan::Netns,
+    ) -> EngineOwner {
         let (requests, receiver) = mpsc::channel(128);
         let owner = EngineOwner {
             slots: Arc::new(RwLock::new(BTreeMap::new())),
@@ -307,7 +323,7 @@ impl Fixture {
         tokio::spawn(actor(
             receiver,
             authority,
-            ample_memory,
+            host,
             owner.active.clone(),
             netns,
         ));
@@ -835,28 +851,39 @@ fn read_start_witness(observer: OwnedFd, to_eof: bool) -> Result<Vec<u8>, String
     }
 }
 
-/// The launch line follows the Mac it runs on. The saved offer keeps its 99 layers.
+/// The launch line of the live engine follows the machine. The saved offer keeps its 99 layers.
 #[tokio::test]
-async fn a_virtual_mac_launch_line_names_no_graphics_device() {
+async fn a_virtual_mac_engine_is_started_without_the_graphics_device() {
     let mut fixture = Fixture::new();
     fixture.config.extra["offers"][0]["adapter"]["settings"]["gpu_layers"] = 99.into();
-    let owner = fixture.owner(authority()).await;
-    let offer = owner.assigned("slot-a").await.unwrap();
-    let line = |virtual_mac| -> Vec<String> {
-        let args = engine_args(&offer, std::path::Path::new("/s/engine.sock"), virtual_mac);
-        let args = args.unwrap().into_iter();
-        args.map(|arg| arg.into_string().unwrap()).collect()
-    };
-    let after = |line: &[String], flag: &str| {
-        let at = line.iter().position(|arg| arg == flag)?;
-        line.get(at + 1).cloned()
-    };
-    let (real, virtual_mac) = (line(false), line(true));
-    assert_eq!(after(&real, "--gpu-layers").as_deref(), Some("99"));
-    assert_eq!(after(&real, "--device"), None);
-    assert_eq!(after(&virtual_mac, "--gpu-layers").as_deref(), Some("0"));
-    assert_eq!(after(&virtual_mac, "--device").as_deref(), Some("none"));
-    assert_eq!(offer.settings.gpu_layers, 99);
+    for (virtual_mac, wanted) in [
+        ((|| false) as fn() -> bool, [Some("99"), None]),
+        (|| true, [Some("0"), Some("none")]),
+    ] {
+        let memory = ample_memory;
+        let host = EngineHost {
+            memory,
+            virtual_mac,
+        };
+        let owner = fixture
+            .owner_on(host, authority(), Default::default())
+            .await;
+        let (_, (pid, _)) = owner.ensure("slot-a").await.unwrap();
+        let shown = std::process::Command::new("/bin/ps")
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let line = String::from_utf8(shown.stdout).unwrap();
+        let after = |flag| {
+            line.split_whitespace()
+                .skip_while(|arg| *arg != flag)
+                .nth(1)
+        };
+        assert_eq!([after("--gpu-layers"), after("--device")], wanted, "{line}");
+        let offer = owner.assigned("slot-a").await.unwrap();
+        assert_eq!(offer.settings.gpu_layers, 99);
+        owner.release(None).await.unwrap();
+    }
 }
 
 // The child receives the host's EPERM answer before any engine instruction.
@@ -1393,7 +1420,7 @@ async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s(
     tokio::spawn(actor(
         receiver,
         authority(),
-        memory,
+        plain(memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -1982,7 +2009,7 @@ async fn broker_preserves_low_memory_admission_code_and_byte_counts() {
         tokio::spawn(actor(
             receiver,
             authority(),
-            read_memory,
+            plain(read_memory),
             owner.active.clone(),
             Default::default(),
         ));
@@ -2102,7 +2129,7 @@ async fn r9_launch_work_keeps_the_owner_responsive() {
     tokio::spawn(actor(
         receiver,
         authority(),
-        slow_memory,
+        plain(slow_memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2189,7 +2216,7 @@ async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
     tokio::spawn(actor(
         receiver,
         authority(),
-        slow_memory,
+        plain(slow_memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2322,7 +2349,7 @@ async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
     tokio::spawn(actor(
         receiver,
         authority(),
-        memory,
+        plain(memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2415,7 +2442,7 @@ async fn held_launch<const N: usize>() -> HeldStart<N> {
     tokio::spawn(actor(
         receiver,
         authority(),
-        held_memory::<N>,
+        plain(held_memory::<N>),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2823,7 +2850,7 @@ async fn r24_sigstopped_watcher_is_killed_and_reaped_within_configured_timeout()
         launch(
             offer,
             &authority(),
-            ample_memory,
+            plain(ample_memory),
             &std::sync::atomic::AtomicBool::new(false),
             Default::default(),
         )
@@ -2870,7 +2897,7 @@ async fn r24_idle_critical_pressure_releases_engine_after_active_stream_closes()
     tokio::spawn(actor(
         receiver,
         authority(),
-        memory,
+        plain(memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2900,7 +2927,7 @@ async fn r24_launch_checks_cancellation_during_artifact_verification() {
         launch(
             offer,
             &authority(),
-            elastos_common::local_engine::host_memory,
+            EngineHost::THIS_MACHINE,
             &std::sync::atomic::AtomicBool::new(true),
             Default::default(),
         )
