@@ -113,3 +113,106 @@ pub fn publish_signed_third_party_bundle(
     crate::auth_state_files::write_secret_bytes_atomic(&path, &serde_json::to_vec(&notice)?)?;
     Ok(notice)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+
+    const INDEX: &str = "marketplace-published-capsules.json";
+
+    /// An app as a build leaves it: nobody has signed it.
+    fn built(root: &Path, name: &str) -> Result<PathBuf> {
+        let folder = root.join(name);
+        fs::create_dir_all(&folder)?;
+        let mut manifest: Value =
+            serde_json::from_str(&crate::runtime::tests::component_manifest_json(name))?;
+        manifest["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        manifest["wit_world_sha256"] = json!(elastos_common::elastos_bus_v2_wit_sha256());
+        fs::write(folder.join("capsule.json"), manifest.to_string())?;
+        let wat = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+        fs::write(folder.join("app.component.wasm"), wat::parse_str(wat)?)?;
+        Ok(folder)
+    }
+
+    fn publish(home: &Path, folder: &Path) -> Result<CapsuleAnnouncementV1> {
+        let holder = publisher_key::open_publisher_key(home)?.did().to_string();
+        publish_signed_third_party_bundle(home, holder, folder)
+    }
+
+    fn catalog(home: &Path) -> Result<Vec<u8>> {
+        let root = elastos_common::localhost::publisher_root_path(home);
+        Ok(fs::read(root.join("app-catalog.json"))?)
+    }
+
+    /// A Home offers 64 apps. One more is refused before Home stores, lists or
+    /// catalogs it. An app on the list can still be published again.
+    #[test]
+    fn a_full_list_refuses_one_more_app_before_it_is_stored() -> Result<()> {
+        let (home, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (home, work) = (home.path().canonicalize()?, work.path());
+        let first = built(work, "first")?;
+        let cid = publish(&home, &first)?.bundle_cid().to_string();
+        let mut index: Value = serde_json::from_slice(&fs::read(home.join(INDEX))?)?;
+        let listed = index["bundles"].as_array_mut().context("no list")?;
+        let filler = built(work, "filler")?;
+        while listed.len() < 64 {
+            fs::write(filler.join("number"), listed.len().to_string())?;
+            listed.push(json!({"cid": crate::stage_cmd::bundle_cid(&filler)?}));
+        }
+        fs::write(home.join(INDEX), index.to_string())?;
+        let state = || -> Result<_> {
+            let names = fs::read_dir(home.join("marketplace-published"))?;
+            let mut names = names
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<Result<Vec<_>>>()?;
+            names.sort_unstable();
+            Ok((names, fs::read(home.join(INDEX))?, catalog(&home)?))
+        };
+        let before = state()?;
+        let refused = publish(&home, &built(work, "one-more")?).err().unwrap();
+        assert_eq!(refused.to_string(), "published capsule store is full");
+        assert_eq!(state()?, before);
+        assert_eq!(publish(&home, &first)?.bundle_cid(), cid);
+        Ok(())
+    }
+
+    /// A publish was killed when the catalog had the app already and Home had
+    /// stored nothing, or only the app without its signature. Home does not
+    /// offer it then. The same command again finishes the work.
+    #[test]
+    fn the_same_publish_again_finishes_one_that_was_killed() -> Result<()> {
+        for stored in [false, true] {
+            let (home, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+            let (home, work) = (home.path().canonicalize()?, work.path());
+            let folder = built(work, "notes")?;
+            let copy = built(&work.join("copy"), "notes")?;
+            let cid = publisher_key::sign_bundle(&home, &copy, None)?.cid;
+            crate::app_catalog::publish_catalog_app(&home, &copy)?;
+            let slots = home.join("marketplace-published");
+            if stored {
+                crate::auth_state_files::ensure_regular_auth_parent(&home, &slots)?;
+                fs::create_dir(slots.join(&cid))?;
+                for file in fs::read_dir(&copy)? {
+                    let file = file?;
+                    let dest = slots.join(&cid).join(file.file_name());
+                    fs::copy(file.path(), &dest)?;
+                    let mut mode = dest.metadata()?.permissions();
+                    mode.set_readonly(true);
+                    fs::set_permissions(dest, mode)?;
+                }
+            }
+            assert!(!home.join(INDEX).exists());
+
+            assert_eq!(publish(&home, &folder)?.bundle_cid(), cid, "{stored}");
+            assert!(!folder.join("record.json").exists());
+            assert!(fs::read_to_string(home.join(INDEX))?.contains(&cid));
+            assert_eq!(crate::stage_cmd::bundle_cid(&slots.join(&cid))?, cid);
+            for file in ["sig.json", "notice"] {
+                assert!(slots.join(format!("{cid}.{file}")).is_file(), "{file}");
+            }
+        }
+        Ok(())
+    }
+}
