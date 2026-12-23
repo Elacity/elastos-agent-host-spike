@@ -568,7 +568,7 @@ for(const engine of ['chromium','webkit'])for(const result of ['failed disconnec
  });
  if(result==='failed disconnect'){holding=true;r.fixture.state.deleteFails=true;await r.click('disconnect');await r.state('disconnect-error');}
  else if(result==='duplicate address'){await r.click('add-account');await r.click('start-over');await r.state('qr-shown');holding=true;await r.pair();await r.state('account-already-linked');}
- else{holding=true;await r.click('send-request');await r.state('request-done');}
+ else{await r.page.route('**/wallet/approvals/answered-early/complete',route=>{holding=true;return route.continue();});await r.click('send-request');await r.state('request-done');}
  await reading;await r.click('back-to-connection');await r.frame.locator('main:not([data-state="disconnect-error"]):not([data-state="account-already-linked"]):not([data-state="request-done"])').waitFor();
  const chosen=await r.frame.locator('main').getAttribute('data-state');
  released=true;release();if(result!=='failed disconnect')await rereading;
