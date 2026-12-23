@@ -221,6 +221,7 @@ struct Gateway {
     addr: String,
     agent_url: String,
     secret: String,
+    data: PathBuf,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -280,6 +281,7 @@ impl Gateway {
                 addr,
                 agent_url: coords.api_url,
                 secret: coords.attach_secret,
+                data: data.to_path_buf(),
                 task,
                 stop: Some(stop_tx),
             }
@@ -288,6 +290,7 @@ impl Gateway {
                 addr,
                 agent_url: String::new(),
                 secret: String::new(),
+                data: data.to_path_buf(),
                 task,
                 stop: Some(stop_tx),
             }
@@ -312,9 +315,13 @@ impl Gateway {
 
     async fn shutdown(mut self) {
         let url = self.agent_url.clone();
+        let data = self.data.clone();
         let _ = self.stop.take().unwrap().send(());
         self.task.await.unwrap().unwrap();
-        port_closed(&url).await;
+        // The URL saved at start can outlive this Home's plane: Agents Off
+        // frees the port, and another Home in the same process may bind it.
+        // Wait only while this Home still owns that listener.
+        our_plane_port_closed(&url, &data).await;
     }
 }
 
@@ -370,6 +377,41 @@ async fn port_closed(url: &str) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("listener stayed up at {url}");
+}
+
+/// Like [`port_closed`], but stops waiting once this Home no longer owns `url`.
+/// After Agents Off the saved URL can be reused by another Home's plane; a
+/// connect success then is not this Home's listener staying up.
+async fn our_plane_port_closed(url: &str, data: &Path) {
+    if url.is_empty() {
+        return;
+    }
+    let addr = socket(url);
+    for _ in 0..500 {
+        if tokio::net::TcpStream::connect(addr).await.is_err() {
+            return;
+        }
+        match crate::api::agent_plane::live_coords(data).await {
+            Some(coords) if coords.api_url == url => {}
+            Some(_) => return,
+            None if crate::api::agent_plane::watched_runtimes(data).is_empty() => return,
+            None => {}
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("listener stayed up at {url}");
+}
+
+/// Poll the same idle check enable uses until the retiring plane is gone.
+async fn wait_retiring_plane_idle(data: &Path) {
+    for _ in 0..500 {
+        crate::api::agent_plane::release_idle_retiring(data).await;
+        if crate::api::agent_plane::watched_runtimes(data).is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("retiring plane stayed busy");
 }
 
 async fn post_launch(
@@ -2779,6 +2821,9 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
     }));
     assert_eq!(stopped_ok_count(&home.data, &session), 0);
     guard.release();
+    // Enable refuses while the retiring plane is busy; wait for the same
+    // idle release the product path uses, then turn Agents On.
+    wait_retiring_plane_idle(&home.data).await;
     let (again, again_body) = home_http(
         &gateway.addr,
         &token,
@@ -2798,8 +2843,10 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
     .await;
     assert_eq!(stopped_ok_count(&home.data, &session), 1);
     stop_plane(&home.data).await;
-    gateway.shutdown().await;
+    // Shut the other Home down first so a recycled first-plane port is not
+    // still listening when this Gateway checks its saved agent URL.
     other_gateway.shutdown().await;
+    gateway.shutdown().await;
 }
 
 #[tokio::test]
