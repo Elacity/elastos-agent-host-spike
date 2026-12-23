@@ -126,8 +126,9 @@ runpy.run_path(test, run_name="__main__")
 
 
 def helpers(work, tree):
-    """{name in the repository: SHA-256} of every file under scripts/ that the test used, without the ones that a result
-    names anyway. A page or a program that such a file loads itself lies beside it, in the same checkout."""
+    """{name in the repository: SHA-256} of every file under scripts/ that the test used, without the runner and the path
+    file, which a result names anyway. v3home.py is in every list, so an empty one says that nothing was noted. A page or
+    a program that such a file loads itself lies beside it, in the same checkout."""
     notes, found = work / "used-files", {}
     for line in sorted(set(notes.read_text().splitlines())) if notes.is_file() else ():
         path = Path(line)
@@ -135,7 +136,7 @@ def helpers(work, tree):
         if root:
             found[str(path.relative_to(root.resolve()))] = digest(path)
     return {name: sha256 for name, sha256 in found.items()
-            if not re.fullmatch(r"scripts/v3-acceptance/(run|v3home|path-\d\d-.*)\.py", name)}
+            if not re.fullmatch(r"scripts/v3-acceptance/(run|path-\d\d-.*)\.py", name)}
 
 
 def harness():

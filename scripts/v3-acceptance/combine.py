@@ -104,6 +104,8 @@ def inspect(path, result):
                 name.startswith("scripts/") and ".." not in name and re.fullmatch(r"[0-9a-f]{64}", sha256 or "")
                 for name, sha256 in row["helpers"].items())):
             refuse(f"does not say which helper files the test of {row['check']} used")
+        if row["state"] == "PASS" and SHARED not in row["helpers"]:
+            refuse(f"does not say which helper files the test of {row['check']} used: every test uses {SHARED}")
         kinds = row.get("outside")
         if kinds is not None and (row["state"] != "NO RESULT" or not isinstance(kinds, list) or not kinds or
                                   not set(kinds) <= set(run.OUTSIDE)):
@@ -125,6 +127,7 @@ def inspect(path, result):
         refuse("has a PASS that its own runner did not count")
 
 
+SHARED = "scripts/v3-acceptance/v3home.py"
 GATE, BROWSER, BUDGETS = "scripts/perf-gate.py", "scripts/perf-gate-home.mjs", "elastos/perf-budgets.json"
 HELPER = "elastos-component-worker"
 
@@ -205,9 +208,10 @@ def main(argv=None):
                 # The same test on every system, and a shared one must be the file beside this script.
                 files, _ = run.test_files(row["path"], run.HERE, Path("/nowhere"))
                 known = [run.digest(files[0])] if len(files) == 1 else []
+                # A test that ended early used fewer files than one that passed, but never another version of one.
+                used = dict(row["helpers"], test=row["test_sha256"])
                 if row["test"] == "shared" and row["test_sha256"] not in known or \
-                        tests.setdefault(row["check"], (row["test_sha256"], row["helpers"])) != \
-                        (row["test_sha256"], row["helpers"]):
+                        any(tests.setdefault((row["check"], name), sha256) != sha256 for name, sha256 in used.items()):
                     raise SystemExit(f"refused: {row['check']} was tested by another version of its test or of a helper "
                                      "file; run it again")
             states = seen[row["check"]]
@@ -232,9 +236,10 @@ def main(argv=None):
         "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-acceptance/combine.py",
         "v3-installed-binary-acceptance.sh"))
     # What a test asks is also in its helper files, so those must be the commit's own as well.
-    ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"]) and all(
-                same(commit, name, sha256) for name, sha256 in row["helpers"].items())
-            for result in results for row in result["rows"] if row["ran"]}
+    ours = {}
+    for row in (row for result in results for row in result["rows"] if row["ran"]):
+        ours[row["check"]] = ours.get(row["check"], True) and same(commit, row["test_file"], row["test_sha256"]) and \
+            all(same(commit, name, sha256) for name, sha256 in row["helpers"].items())
     seen["PERF-1"], notes = perf([json.loads(path.read_text()) for path in options.perf], commit)
     ours["PERF-1"] = True  # perf() compares it with the commit itself
     rows = []

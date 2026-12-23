@@ -437,7 +437,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             rows = [dict({"check": check, "path": numbers[check], "state": states.get(check) or "NOT CONNECTED",
                           "ran": states.get(check) is not None, "test": "branch", "start": changes.get("start") or "home",
                           "test_file": f"scripts/v3-acceptance/path-{numbers[check]:02d}-x.py",
-                          "test_sha256": "a", "helpers": {}}, **(row[0] if row and check in states else {})) for check in numbers]
+                          "test_sha256": "a", "helpers": {"scripts/v3-acceptance/v3home.py": "b" * 64}},
+                         **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
                 "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home", "build": "shipped",
@@ -448,6 +449,20 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         rows = {row["check"]: row["state"] for row in json.loads((self.root / "both.json").read_text())["rows"]} \
             if not done.returncode else {}
         return done, rows
+
+    def test_a_run_that_ended_early_names_fewer_helper_files(self):
+        home, page = "scripts/v3-acceptance/v3home.py", "scripts/page.mjs"
+        full, early = {home: "b" * 64, page: "c" * 64}, {home: "b" * 64}
+
+        def both(first, second, state="NO RESULT", **row):
+            return self.combine(("Linux-aarch64", {"CC-4": state}, {}, dict(row, helpers=first)),
+                                ("Darwin-arm64", {"CC-4": "PASS"}, {}, {"helpers": second}))
+        for used in (early, {}):  # one that found its port taken never started its test
+            with self.subTest(used):
+                done, rows = both(used, full, outside=["port"])
+                self.assertEqual((done.returncode, rows.get("CC-4")), (0, "NO RESULT"), done.stderr)
+        self.assertIn("another version of its test or of a helper", both(dict(early, **{page: "d" * 64}), full)[0].stderr)
+        self.assertIn("does not say which helper files", both({}, full, state="PASS")[0].stderr)
 
     def test_a_check_closes_only_when_all_three_systems_pass(self):
         checks = ("CORE-1", "BUS-1", "NS-1", "KIT-2", "CC-1", "CC-2")
@@ -1090,7 +1105,8 @@ esac
                 other = every(again=False, helpers=dict(row["helpers"], **{name: "a" * 64}))
                 self.assertRegex(other.stdout, r"CC-4 +passes on all 3", other.stderr)
                 self.assertIn("or a helper file of it, is not the one in this commit", other.stdout)
-        for wrong in (None, {"scripts/a-page.mjs": None}, {"../a-page.mjs": "a" * 64}):
+        # Every test uses v3home.py, so a list without it, and an empty one, is no list.
+        for wrong in (None, {"scripts/a-page.mjs": None}, {"../a-page.mjs": "a" * 64}, {}, parts):
             self.assertIn("does not say which helper files", every(again=False, helpers=wrong).stderr)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
