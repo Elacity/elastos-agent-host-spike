@@ -1,0 +1,48 @@
+name: worker input probe
+
+# Not for merging: a one-off measurement. It runs only when its own branch is pushed.
+# It repeats one test file as the test job runs it and names the holders of a second pipe.
+on:
+  push:
+    branches: [claude/fd-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: build
+        working-directory: elastos
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo build --locked -q -p elastos-component-worker --bins --examples
+          cargo test --locked -q -p elastos-component-worker --test bootstrap --no-run
+      - name: repeat
+        working-directory: elastos
+        run: |
+          echo "this shell holds:"; ls -l /proc/$$/fd
+          red=0
+          for i in $(seq 1 90); do
+            if ! cargo test --locked -q -p elastos-component-worker --test bootstrap > "$RUNNER_TEMP/out" 2>&1; then
+              red=$((red+1)); echo "RED at $i"; grep -E "DIAG|panicked|left:|right:|FAILED" "$RUNNER_TEMP/out" | head -90
+              [ $red -ge 3 ] && break
+            fi
+          done
+          echo "through a pipe"
+          for i in $(seq 1 90); do
+            [ $red -ge 3 ] && break
+            if ! cargo test --locked -q -p elastos-component-worker --test bootstrap 2>&1 | cat > "$RUNNER_TEMP/out"; then :; fi
+            if grep -q FAILED "$RUNNER_TEMP/out"; then red=$((red+1)); echo "RED (pipe) at $i"; grep -E "DIAG|panicked|left:|right:|FAILED" "$RUNNER_TEMP/out" | head -90; fi
+          done
+          echo "red $red END"
