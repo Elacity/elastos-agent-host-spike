@@ -1777,6 +1777,9 @@ async fn run_upgrade_with_restart(
             transaction.uses_consumed_layout(),
             "Legacy recovery finished. Run the update again before preparing its new release."
         );
+        // Before the repair, which already replaces files of the installed release.
+        #[cfg(unix)]
+        crate::api::auth_gateway::verify_locked_home_ready(transaction.data_dir())?;
         on_heap(|| {
             crate::setup::repair_installed_support(
                 transaction.data_dir(),
@@ -1965,6 +1968,13 @@ async fn run_upgrade_with_restart(
         transaction.uses_consumed_layout(),
         "Legacy recovery finished. Run the update again before preparing its new release."
     );
+    // Before the repair, which already replaces files of the installed release.
+    let notices = crate::api::auth_gateway::verify_configured_principal_roots_for_update(
+        transaction.data_dir(),
+    )?;
+    for line in crate::api::auth_gateway::principal_root_notice_lines(&notices) {
+        println!("  {line}");
+    }
     on_heap(|| {
         crate::setup::repair_installed_support(
             transaction.data_dir(),
@@ -1984,10 +1994,6 @@ async fn run_upgrade_with_restart(
         repair_version,
     )?;
     let data_dir = transaction.data_dir();
-    let notices = crate::api::auth_gateway::verify_configured_principal_roots_for_update(data_dir)?;
-    for line in crate::api::auth_gateway::principal_root_notice_lines(&notices) {
-        println!("  {line}");
-    }
     let old_components = std::fs::read(data_dir.join("components.json"))?;
     let staged_support = if let Some(owner) = restart_owner.as_mut() {
         owner.download_plan(
@@ -5843,6 +5849,59 @@ mod tests {
             .await
             .unwrap_err();
             assert!(!mark.exists(), "{error:#}");
+        }
+    }
+
+    /// An update repairs the installed release first. When the Home is not ready
+    /// for the update, that repair may not touch a file either, although the
+    /// source could serve all of it.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_refused_update_of_a_locked_home_repairs_nothing() {
+        use crate::setup::release_closure_tests::transport::FILES;
+        use sha2::Digest;
+        let provider = b"this release provider".to_vec();
+        let components = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.components/v1", "capsules":{},
+            "profiles":{"home":{"components":["fixture-provider"]}},
+            "external":{"fixture-provider":{"install_path":"bin/fixture-provider","platforms":{
+                "*":{"release_path":"fixture-provider","cid":raw_cid(&provider),
+                    "checksum":format!("sha256:{}", hex::encode(sha2::Sha256::digest(&provider))),
+                    "size":provider.len()}}}}
+        }))
+        .unwrap();
+        for (mode, ready) in [
+            (ApplyMode::Normal, false),
+            (ApplyMode::FrozenOffline, false),
+            (ApplyMode::Normal, true),
+        ] {
+            let (_fixture, data, _binary, source) = default_apply_fixture(&components);
+            let data = data.canonicalize().unwrap();
+            let (_, document) = crate::auth::reads::locked_startup::locked_root(&data).unwrap();
+            if !ready {
+                std::fs::write(document.with_file_name("plain.md"), b"not protected").unwrap();
+            }
+            let installed = data.join("bin/fixture-provider");
+            let leftover = data.join("bin/.fixture-provider.elastos-replace");
+            std::fs::create_dir_all(leftover.join("partial")).unwrap();
+            std::fs::write(&installed, b"damaged provider").unwrap();
+            let served = [(raw_cid(&provider), provider.clone())];
+            let update =
+                apply_signed_fixture_with_mode(&data, &source, NEXT_EXECUTABLE, &components, mode);
+            let result = FILES.scope(served.into(), update).await;
+            let left = std::fs::read(&installed).unwrap();
+            if ready {
+                // The same Home, ready: the repair is what replaces the file.
+                result.unwrap();
+                assert_eq!(left, provider);
+                assert!(!leftover.exists());
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                let why = ["not protected yet", "not encrypted"];
+                assert!(why.iter().any(|why| error.contains(why)), "{error}");
+                assert_eq!(left, b"damaged provider", "{error}");
+                assert!(leftover.join("partial").exists(), "{error}");
+            }
         }
     }
 

@@ -7782,6 +7782,32 @@ async fn system_update_and_undo_repair_the_installed_release_before_admission() 
     }
 }
 
+/// System Update asks first whether the Home is ready, so a refused one leaves
+/// even the installed release's damaged files alone.
+#[cfg(feature = "passphrase-unlock")]
+#[tokio::test]
+async fn system_update_of_a_home_that_is_not_ready_repairs_nothing() {
+    let fixture = PrivateFixture::new();
+    let (source, _, _, catalogue) = release_with_provider_and_catalogue(&fixture);
+    let data = fixture.data.canonicalize().unwrap();
+    let (_, document) = crate::auth::reads::locked_startup::locked_root(&data).unwrap();
+    fs::write(document.with_file_name("plain.md"), b"not protected").unwrap();
+    let provider = data.join("bin/fixture-provider");
+    fixture.file(&provider, b"other release provider", 0o755);
+    let leftover = data.join("bin/.fixture-provider.elastos-replace/partial");
+    fs::create_dir_all(&leftover).unwrap();
+    let fetch: crate::update::FetchFn = Box::new(move |_| {
+        let bytes = Ok(catalogue.clone());
+        Box::pin(async move { bytes })
+    });
+    let result = admit_for_update(&data, &fixture.binary, &source, &fetch).await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("not encrypted"), "{error}");
+    assert_eq!(fs::read(&provider).unwrap(), b"other release provider");
+    assert!(leftover.exists(), "{error}");
+    assert!(!data.join("model-catalog.json").exists(), "{error}");
+}
+
 #[tokio::test]
 async fn home_starts_offline_without_its_catalogue_and_restores_it_once_reachable() {
     let fixture = PrivateFixture::new();

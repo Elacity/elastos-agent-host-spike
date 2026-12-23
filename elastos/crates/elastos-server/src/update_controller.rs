@@ -1652,6 +1652,8 @@ async fn admit_for_update(
             .parent()
             .context("installed Runtime parent missing")?,
     )?;
+    // A Home that is not ready for the update keeps every file as it is.
+    crate::api::auth_gateway::verify_configured_principal_roots_for_update(data)?;
     crate::setup::repair_installed_support(
         data,
         binary,
