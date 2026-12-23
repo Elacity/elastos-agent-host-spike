@@ -11,7 +11,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 const WORKER: &str = "elastos-component-worker";
@@ -323,11 +326,15 @@ async fn a_bus_v1_app_reads_through_its_own_process() {
     let provider = worker_load_home::app_provider(&data);
     let kinds = Arc::new(Mutex::new(Vec::new()));
     let seen = kinds.clone();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refused = refuse.clone();
     provider.set_bus_hostcall(Arc::new(move |line, _, principal| {
         assert!(principal.is_some_and(|id| id.starts_with("agent:v2:")));
         let request: Value = serde_json::from_str(line).unwrap();
         let kind = request["request"]["type"].as_str().unwrap().to_owned();
-        let response = if kind == "request_capability" {
+        let response = if kind == "request_capability" && refused.load(Ordering::Acquire) {
+            json!({"type": "error", "code": "permission_denied", "message": "no read grant"})
+        } else if kind == "request_capability" {
             json!({"type": "capability_token", "token": "g"})
         } else {
             json!({"type": "resource_result", "audit": "read",
@@ -342,17 +349,30 @@ async fn a_bus_v1_app_reads_through_its_own_process() {
         "../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
     );
     let handle = provider
-        .load_admitted(bytes.to_vec(), manifest)
+        .load_admitted(bytes.to_vec(), manifest.clone())
         .await
         .unwrap();
     let agent = format!("agent:v2:{}", "0".repeat(32));
-    provider.set_bridge_principal(&handle.id, Some(agent)).await;
+    let person = Some(agent.clone());
+    provider.set_bridge_principal(&handle.id, person).await;
     provider.start(&handle).await.unwrap();
     assert_eq!(
         *kinds.lock().unwrap(),
         ["request_capability", "resource_invoke"]
     );
     assert!(provider.status(&handle).await.is_err());
+
+    // An app that ends with an error says why, in its own words.
+    refuse.store(true, Ordering::Release);
+    let handle = provider.load_admitted(bytes.to_vec(), manifest).await;
+    let handle = handle.unwrap();
+    provider.set_bridge_principal(&handle.id, Some(agent)).await;
+    let why = provider.start(&handle).await.unwrap_err().to_string();
+    assert!(
+        why.contains("the app ended: Component capsule denied"),
+        "{why}"
+    );
+    assert!(why.contains("no read grant"), "{why}");
 }
 
 #[tokio::test]

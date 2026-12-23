@@ -250,6 +250,17 @@ fn run_with_state(
             Err(ActivationOutcome::Stopped) => Outcome::Stopped,
             Ok(()) => Outcome::Returned,
             Err(ActivationOutcome::Limited(_)) => Outcome::Limited,
+            Err(ActivationOutcome::Trapped(why)) => {
+                // The app gave this reason itself, as a v2 app can.
+                if let Some(port) = stop
+                    .port
+                    .get()
+                    .filter(|_| why.starts_with(super::V1_REFUSED))
+                {
+                    port.ended_saying(&why);
+                }
+                stop.failed()
+            }
             Err(_) => stop.failed(),
         },
     )

@@ -1125,6 +1125,8 @@ impl TestingOpenRead {
 }
 
 const APP_ENDED: &str = "the app ended: ";
+/// Leads the error that a v1 app returned from its run.
+const V1_REFUSED: &str = "Component capsule denied: ";
 
 /// A person reads this one: the app's own words, on one line.
 fn app_ended(why: &str) -> String {
@@ -3005,9 +3007,7 @@ impl ComponentProvider {
                     store.data().ended_by_stop,
                 )
             })?
-            .map_err(|err| {
-                ActivationOutcome::Trapped(format!("Component capsule denied: {err:?}"))
-            })?;
+            .map_err(|err| ActivationOutcome::Trapped(format!("{V1_REFUSED}{err:?}")))?;
 
         Ok(())
     }

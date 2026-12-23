@@ -356,7 +356,12 @@ pub(super) fn pinned_worker(home: &Path) -> Result<(CheckedExecutable, String)> 
     Ok((checked.with_home_data_dir(home), pin))
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) fn admit(home: &Path) -> Result<CheckedExecutable> {
     Ok(pinned_worker(home)?.0)
 }
