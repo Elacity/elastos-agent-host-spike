@@ -269,8 +269,11 @@ async fn restarted_process() -> Result<()> {
         "run_staged_folder admitted a revoked bundle"
     );
     // After a restart the owner's files stay closed until Home is unlocked.
-    anyhow::ensure!(state(&data, false).is_err(), "a locked Home was read");
-    crate::HomeKeyVault::unlock_for_test(&data)?;
+    #[cfg(feature = "passphrase-unlock")]
+    {
+        anyhow::ensure!(state(&data, false).is_err(), "a locked Home was read");
+        crate::HomeKeyVault::unlock_for_test(&data)?;
+    }
     state(&data, false)?;
     Ok(())
 }

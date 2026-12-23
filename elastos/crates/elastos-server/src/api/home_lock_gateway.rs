@@ -36,7 +36,7 @@ impl KeyTasks {
     }
 
     /// How many accepted changes have not ended yet.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "passphrase-unlock"))]
     pub(super) fn active(&self) -> usize {
         self.0.receiver_count()
     }
