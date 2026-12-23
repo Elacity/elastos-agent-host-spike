@@ -1126,70 +1126,29 @@ async fn confined_worker_loses_home() {
     kill_home("confined_worker_loses_home").await;
 }
 
-/// The write-only pipes above stdio that `home` holds at this moment.
+// The disposable Home has one worker. The only write-only pipe above stdio that
+// Home opened itself feeds that worker. Open it through Home, since the worker
+// is non-dumpable. One without close-on-exec came with Home's start: GitHub's
+// runner can leave a pipe of its own open in every program that it starts.
 #[cfg(target_os = "linux")]
-fn input_pipes(home: u32) -> Vec<std::path::PathBuf> {
-    use std::os::unix::fs::FileTypeExt;
+fn hold_worker_input(home: u32) -> std::fs::File {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     let root = std::path::PathBuf::from(format!("/proc/{home}"));
     let mut writers = Vec::new();
     for entry in std::fs::read_dir(root.join("fd")).unwrap() {
         let path = entry.unwrap().path();
         let fd = path.file_name().unwrap().to_str().unwrap();
-        // One that is closed while this looks is not held any more.
-        let (Ok(file), Ok(info)) = (
-            path.metadata(),
-            std::fs::read_to_string(root.join("fdinfo").join(fd)),
-        ) else {
-            continue;
-        };
-        if fd.parse::<u32>().unwrap() <= 2 || !file.file_type().is_fifo() {
+        if fd.parse::<u32>().unwrap() <= 2 || !path.metadata().unwrap().file_type().is_fifo() {
             continue;
         }
+        let info = std::fs::read_to_string(root.join("fdinfo").join(fd)).unwrap();
         let flags = info
             .lines()
             .find_map(|line| line.strip_prefix("flags:"))
             .unwrap();
-        if i32::from_str_radix(flags.trim(), 8).unwrap() & libc::O_ACCMODE == libc::O_WRONLY {
+        let flags = i32::from_str_radix(flags.trim(), 8).unwrap();
+        if flags & libc::O_ACCMODE == libc::O_WRONLY && flags & libc::O_CLOEXEC != 0 {
             writers.push(path);
-        }
-    }
-    writers
-}
-
-// The disposable Home has one worker. Its only write-only pipe above stdio
-// feeds that worker. Open it through Home, since the worker is non-dumpable.
-// While Home starts a program it holds one more for a moment, so this looks
-// until Home holds exactly one. With a second one that stays it never does.
-#[cfg(target_os = "linux")]
-fn hold_worker_input(home: u32) -> std::fs::File {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut writers = input_pipes(home);
-    for _ in 0..100 {
-        if writers.len() == 1 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        writers = input_pipes(home);
-    }
-    if writers.len() != 1 {
-        let show = |pid: String| {
-            for e in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
-                let n = e.file_name().into_string().unwrap();
-                let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).unwrap_or_default();
-                eprintln!("DIAG pid {pid} fd {n} -> {:?} {}", std::fs::read_link(e.path()), info.lines().nth(1).unwrap_or(""));
-            }
-        };
-        eprintln!("DIAG home {home}");
-        show(home.to_string());
-        eprintln!("DIAG parent");
-        show(std::process::id().to_string());
-        for e in std::fs::read_dir("/proc").unwrap().flatten() {
-            let n = e.file_name().into_string().unwrap();
-            if n.parse::<u32>().is_ok() {
-                if let Ok(c) = std::fs::read_to_string(format!("/proc/{n}/stat")) {
-                    if c.contains("elastos") || c.contains("bootstrap") || c.contains("ps)") { eprintln!("DIAG proc {}", c.chars().take(60).collect::<String>()); }
-                }
-            }
         }
     }
     assert_eq!(writers.len(), 1, "expected only the worker stdin writer");
