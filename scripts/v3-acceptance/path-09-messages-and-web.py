@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -24,6 +25,10 @@ ITEM = "Mountain film"
 GATEWAY = "https://gateway.invalid"  # a name that never resolves: nothing can be sent there
 APPROVE_ITEMS = "marketplace-directory-http-approve:onchain-graphql"
 ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
+# For the public services: Base's own wrapped-ether contract, and the Bitcoin address that manuals use as their example.
+KNOWN = {"base-mainnet": "0x4200000000000000000000000000000000000006", "btc-mainnet": ADDRESS["btc-mainnet"]}
+PUBLIC = {"base-mainnet": "https://mainnet.base.org", "btc-mainnet": "https://mempool.space/api",
+          "items": "https://base.ela.city/api/2.0/graphql"}
 
 
 class WebServer:
@@ -150,11 +155,20 @@ def key_of(did):
     return number.to_bytes(34, "big")[2:].hex()
 
 
+def stop_earlier(case):
+    """A person's start has one port, so only one Home at a time can have it. The end of a Home that another check used
+    says nothing about how this check started its own."""
+    for earlier in case.homes:
+        earlier.told.add(v3home.CURRENT[0])
+        earlier.stop()
+
+
 def start_web(home, *needed):
     """Start Home. Two of its addresses can be changed only by settings that a person's start does not give to Home:
     the one for Bitcoin and the one for Marketplace's list of items. No file and no page of Home changes them. So with
-    a person's start they are set only where a step names them in `needed`; v3home then uses the gateway for that start
-    and says so in the result, and WEB-1 stays open. The quick way sets both at every start."""
+    a person's start they are set only where a step names them in `needed`; v3home then uses the gateway for that start.
+    That is why this is the second half of WEB-1 and not the one that says how Home was started. The quick way sets both
+    at every start."""
     home.start(env={name: url for name, url in home.addresses.items() if name in needed or not v3home.PERSON})
 
 
@@ -180,8 +194,7 @@ def base_address(home, allowed):
 
 def web_home(case, allowed, other):
     """A new Home whose Base address is `allowed` and, where start_web() can set it, whose Bitcoin address is `other`."""
-    for earlier in case.homes:  # a person's start has one port, so only one Home at a time can have it
-        earlier.stop()
+    stop_earlier(case)
     v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
     home = case.home("web").install()
     sources = home.data / "sources.json"
@@ -224,9 +237,10 @@ def open_apps(home):
     home.system, home.wallet = home.open_app("system"), home.open_app("wallet")
 
 
-def balance(home, network):
+def balance(home, network, address=None):
     """What Wallet does to show a balance."""
-    return home.app("/api/provider/chain/balance", {"network": network, "address": ADDRESS[network]}, token=home.wallet)
+    return home.app("/api/provider/chain/balance", {"network": network, "address": address or ADDRESS[network]},
+                    token=home.wallet)
 
 
 def refused(reply):
@@ -303,8 +317,9 @@ def approve_items(home):
     assert done.status == 200, f"the owner cannot approve the list of items in Inbox: {done}"
 
 
-def press_allow_in_a_browser(home, hosts):
-    """The owner in Home's own page: reads the sentence, presses Allow, reads the box, uses the passkey, sees the item."""
+def in_a_browser(home, item, hosts, gone=False):
+    """The owner in Home's own page: reads the sentence, presses Allow, reads the box, uses the passkey, sees the item.
+    With `gone` only the sentence, and no item. Returns the ended program."""
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
     node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
     if not node:
@@ -317,19 +332,23 @@ def press_allow_in_a_browser(home, hosts):
                          check=True, capture_output=True).stdout
     home.passkey.count += 1000
     owner = {"name": "Owner", "id": base64.b64encode(home.passkey.id).decode(), "key": base64.b64encode(key).decode(),
-             "count": home.passkey.count, "hosts": hosts}
+             "count": home.passkey.count, "hosts": hosts, "gone": gone}
     pictures = home.folder / "pictures"
-    pictures.mkdir()
+    pictures.mkdir(exist_ok=True)
     # The passkey goes through standard input: a command line can be read by others.
-    done = subprocess.run([node, str(ROOT / "scripts/web-access-browser.mjs"), home.origin, ITEM, str(pictures)],
+    done = subprocess.run([node, str(ROOT / "scripts/web-access-browser.mjs"), home.origin, item, str(pictures)],
                           env=dict(home.env, HOME=str(real), **chosen),
                           input=json.dumps(owner), capture_output=True, text=True, timeout=600)
     home.passkey.count += 1000
     home.record(home.running, "Marketplace in a browser")
     if "BROWSER DID NOT START" in done.stderr:
         raise NoResult(f"the browser for tests did not start: {done.stderr[-400:]}")
+    return done
+
+
+def seen_in_the_page(done, passes=2):
     assert done.returncode == 0, f"Marketplace in Home's page: {done.stderr[-900:]}"
-    assert done.stdout.count("PASS ") == 2, f"not every size was tried: {done.stdout}"
+    assert done.stdout.count("PASS ") == passes, f"not everything was tried: {done.stdout}"
 
 
 def allow_from_marketplace(home, allowed):
@@ -362,12 +381,161 @@ def allow_from_marketplace(home, allowed):
     assert {("items", "127.0.0.1"), ("purchases", "127.0.0.1")} <= asked_for, f"Marketplace does not ask for what Media needs: {seen}"
     hosts = list(dict.fromkeys(row["host"] for row in seen.json["needs"]))  # the button sends all that the page names
     assert set(hosts) <= {"127.0.0.1", "localhost", "gateway.invalid"}, f"this test would reach a real address: {hosts}"
-    press_allow_in_a_browser(home, hosts)
+    seen_in_the_page(in_a_browser(home, ITEM, hosts))
     assert shelf() == [ITEM] and allowed.asked, "Media shows no item after the owner allowed its address"
     assert not home.app(needs, token=token).json["needs"], "Marketplace keeps asking for what the owner allowed"
+    save_list(home, False, [])
+    for server in (allowed, *home.compared):
+        server.asked.clear()
+    nobody_asked()
+
+
+def public(what, body, good):
+    """What a public service answers to this test itself. A service that is down proves nothing about Home."""
+    try:
+        request = urllib.request.Request(PUBLIC[what] + (f"/address/{KNOWN[what]}" if what == "btc-mainnet" else ""),
+                                         data=json.dumps(body).encode() if body else None,
+                                         headers={"Content-Type": "application/json", "User-Agent": "v3-acceptance"})
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            found = good(json.load(answer))
+    except (OSError, ValueError, LookupError, TypeError) as error:
+        raise NoResult(f"not proven: the public service at {PUBLIC[what]} gives no answer: {error}") from error
+    if found is None:
+        raise NoResult(f"not proven: the public service at {PUBLIC[what]} has nothing to show")
+    return found
+
+
+def same_item(contract, number):
+    return contract.lower(), int(number, 16)
+
+
+def public_items():
+    """The items of the public list that a Home could show, as {(contract, number)}."""
+    asked = {"query": "query($query: NFTItemQueryInput, $filters: FilterPaginationInput) { result: fetchNFTItems(query: "
+                      "$query, filters: $filters) { data { __typename ... on ProtectedAsset { contractAddress hexTokenID "
+                      "unpublished } } } }",
+             "variables": {"query": {"type": "single", "variant": "drm", "filterby": []},
+                           "filters": {"limit": 60, "offset": 0}}}
+    return public("items", asked, lambda reply: {
+        same_item(row["contractAddress"], row["hexTokenID"]) for row in reply["data"]["result"]["data"]
+        if row.get("contractAddress") and row.get("hexTokenID") and not row.get("unpublished")} or None)
+
+
+def public_base():
+    asked = {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [KNOWN["base-mainnet"], "latest"]}
+    return public("base-mainnet", asked, lambda reply: int(reply["result"], 16))
+
+
+def public_bitcoin():
+    return public("btc-mainnet", None, lambda reply: sum(
+        reply[part]["funded_txo_sum"] - reply[part]["spent_txo_sum"] for part in ("chain_stats", "mempool_stats")))
+
+
+def real_answer(ask, good, service):
+    """Home's answer from a public service that the owner allowed. A busy service gets a few tries. When Home still has
+    none, the service itself is asked: if that is down nothing is proven, and if it answers, Home is wrong."""
+    for _ in range(5):
+        reply = ask()
+        assert not refused(reply), f"Home still refuses what the owner allowed: {reply}"
+        if reply.status == 200 and good(reply.json):
+            return reply.json
+        time.sleep(5)
+    service()
+    raise AssertionError(f"the public service answers this test, but Home shows nothing from it: {reply}")
+
+
+def says_no(home, network, host):
+    reply = balance(home, network, KNOWN[network])
+    assert refused(reply) and f"This Home does not allow web access to {host}." in reply.text, \
+        f"Home does not refuse {host} in plain words: {reply}"
+
+
+def public_marketplace(home):
+    """Other people's real items: none before the owner's yes, at least one after it, none once it is taken back."""
+    token = home.open_app("marketplace")
+
+    def items():
+        return home.app("/api/apps/marketplace/items", token=token)
+
+    def none(when):
+        reply = items()
+        assert reply.status == 200 and reply.json["items"] == [] and refused(reply), f"{when} Marketplace: {reply}"
+
+    assert items().json["items"] == [], "Marketplace shows an item before the owner allowed anything"
+    approve_items(home)
+    none("before the owner's yes")
+    seen = home.app("/api/apps/marketplace/web-access", token=token)
+    assert seen.status == 200 and seen.json["can_allow"], f"Marketplace cannot ask the owner: {seen}"
+    asked_for = {(row["purpose"], row["host"]) for row in seen.json["needs"]}
+    assert ("items", PUBLIC["items"].split("/")[2]) in asked_for, f"Marketplace does not name the public list: {seen}"
+    hosts = list(dict.fromkeys(row["host"] for row in seen.json["needs"]))
+    public_items()  # nothing to see in the browser while the list is down
+    done = in_a_browser(home, "-", hosts)
+    if done.returncode:
+        public_items()
+    seen_in_the_page(done)
+    listed = real_answer(items, lambda reply: reply["items"], public_items)["items"]
+    known = public_items()
+    assert any(same_item(item["ledger"], item["tokenId"]) in known for item in listed), \
+        "none of the items that Home shows is on the public list"
+    save_list(home, False, [])
+    none("after the owner took the yes back")
+    seen_in_the_page(in_a_browser(home, "-", hosts, gone=True), passes=1)
+
+
+def public_balances(home, hosts):
+    """Real balances: only from the addresses on the list, and at once when one is taken away or put back."""
+    base, bitcoin = hosts["base-mainnet"], hosts["btc-mainnet"]
+
+    def base_works():
+        real_answer(lambda: balance(home, "base-mainnet", KNOWN["base-mainnet"]),
+                    lambda reply: int((reply.get("data") or {}).get("balance_hex", "0"), 16) > 0, public_base)
+
+    def bitcoin_works():
+        for _ in range(3):  # somebody may send to this address between the two questions
+            told = real_answer(lambda: balance(home, "btc-mainnet", KNOWN["btc-mainnet"]),
+                               lambda reply: isinstance((reply.get("data") or {}).get("balance_sats"), int), public_bitcoin)
+            real = public_bitcoin()
+            if told["data"]["balance_sats"] == real:
+                return
+        raise AssertionError(f"Home shows {told['data']['balance_sats']} for Bitcoin, the public service {real}")
+
+    save_list(home, True, [base, bitcoin])
+    base_works()
+    bitcoin_works()
+    save_list(home, True, [base])
+    says_no(home, "btc-mainnet", bitcoin)
+    base_works()
+    save_list(home, True, [base, bitcoin])
+    bitcoin_works()
 
 
 def web_access(case):
+    """The half that says how Home was started: no setting and no address of this test, so Home has the real public ones."""
+    stop_earlier(case)
+    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
+    home = case.home("public").install()
+    config = home.data / "config.toml"  # Marketplace shows other people's items only with protected content switched on
+    config.write_text("protected_content = true\n" + config.read_text())
+    home.start()
+    home.enrol()
+    open_apps(home)
+    assert not read_list(home)["enabled"], "a Home where nobody set a list answers that web access is on"
+    seen = home.app(WALLET_NEEDS, token=home.wallet)
+    assert seen.status == 200, f"Wallet cannot tell its owner what it needs: {seen}"
+    hosts = {need["network"]: need["host"] for need in seen.json["needs"] if need["purpose"] == "balances"}
+    for network in KNOWN:
+        assert hosts.get(network) == PUBLIC[network].split("/")[2], f"Wallet does not name the public address: {seen}"
+        says_no(home, network, hosts[network])
+    public_marketplace(home)
+    public_balances(home, hosts)
+    return ("with the real public addresses Marketplace shows no item before the owner's yes and says why, a real item "
+            "after Allow in a browser, and none once the yes is taken back; Bitcoin's real balance comes only while its "
+            "address is on the list, and Base goes on working without it")
+
+
+def own_servers(case):
+    """The half that counts who was asked, with this test's own servers in place of the public ones."""
     allowed, other = WebServer("127.0.0.1"), WebServer("localhost")
     home = web_home(case, allowed, other)
 
@@ -419,6 +587,9 @@ def web_access(case):
     save_list(home, True, ["127.0.0.1", "localhost"])
     finished_page_disturbs_nothing(home, allowed, other)
     other.asked.clear()
+    save_list(home, True, ["127.0.0.1"])
+    reply = balance(home, "btc-mainnet")
+    assert refused(reply) and not other.asked, f"an address was asked after the owner took it back: {reply} {other.asked}"
     signed_gateways(home)
     save_list(home, True, ["127.0.0.1"])
     reply = balance(home, "base-mainnet")
@@ -609,6 +780,9 @@ with Case("BUS-2", "WEB-1", "CARRIER-1") as case:
 
     with case.check("WEB-1") as proven:
         proven(web_access(case))
+
+    with case.check("WEB-1/B") as proven:  # its second half, see HALVES in run.py
+        proven(own_servers(case))
 
     with case.check("CARRIER-1"):
         raise NotConnected("a connection library can be signed and stored for the owner's review, but the installed "
