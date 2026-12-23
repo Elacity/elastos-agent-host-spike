@@ -138,7 +138,8 @@ with Case("CC-3") as case:
         two = publish(alice, second)
         code, _, told = alice.command("publish", second, "--bundle", "--key", alice.data / "publisher/signing.key")
         told = told if isinstance(told, str) else told.decode()
-        assert code == 0 and two["bundle_cid"] in told and offer["publisher_did"] in told, \
+        assert code == 0 and two["bundle_cid"] in told and offer["publisher_did"] in told \
+            and "Your folder is unchanged." in told, \
             f"publishing the same app again does not name the app and its signer: {told}"
         assert sorted(path.relative_to(second) for path in second.rglob("*")) == made, "publishing changed her folder"
         bob.run("catalog", "refresh", "--publisher", offer["publisher_did"])

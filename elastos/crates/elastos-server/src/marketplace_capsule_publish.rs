@@ -34,6 +34,9 @@ pub(crate) fn preview(
         bus_contract: m.bus_contract.context("missing contract")?,
     })
 }
+/// How the name of a private copy starts.
+const COPY: &str = ".publish-";
+
 /// Sign and store an app this Home offers. A running Home announces what is
 /// stored here, so this is also the whole of the command-line publish.
 ///
@@ -49,11 +52,22 @@ pub fn publish_signed_third_party_bundle(
     // The one read of the folder, within the limits of an app and without links.
     let built = staged_bundle(folder)?;
     let key = publisher_key::open_publisher_key(home)?;
+    // Most refusals come here, before anything is written.
+    preview(&built, key.did(), holder.clone(), 0, String::new())?;
     let root = home.join("marketplace-published");
     crate::auth_state_files::ensure_regular_auth_parent(home, &root)?;
-    // Only what the published list names is ever offered, so a copy that a
-    // killed command leaves here is never seen.
-    let temp = tempfile::tempdir_in(&root)?;
+    // Only what the published list names is ever offered. One publish works
+    // here at a time, so any other copy was left by a command that was killed.
+    let lock =
+        crate::auth_state_files::open_regular_lock_file(&root.join("publish.lock"), "publish")?;
+    let _lock = crate::host_lock::FileLock::exclusive(lock)?;
+    for left in fs::read_dir(&root)? {
+        let left = left?;
+        if left.file_type()?.is_dir() && left.file_name().to_string_lossy().starts_with(COPY) {
+            fs::remove_dir_all(left.path())?;
+        }
+    }
+    let temp = tempfile::Builder::new().prefix(COPY).tempdir_in(&root)?;
     let copy = temp.path().join("app");
     fs::create_dir(&copy)?;
     for entry in built.entries() {
@@ -72,6 +86,11 @@ pub fn publish_signed_third_party_bundle(
     let now = crate::auth::now_ts();
     let listing = preview(&app, key.did(), holder, now, signature)?;
     let notice = sign_capsule_announcement(&key, listing)?;
+    // Whatever can refuse this app does so before Home stores or offers it.
+    // The same version goes into the signed catalog, so Homes that installed an
+    // earlier one get it with a refresh. An older version is refused here.
+    carrier::has_room_for_bundle(home, &app)?;
+    crate::app_catalog::publish_catalog_app(home, &copy)?;
     let slot = root.join(&cid);
     if slot.try_exists()? {
         let current = staged_bundle(&slot)?.cid();
@@ -90,9 +109,6 @@ pub fn publish_signed_third_party_bundle(
     let matches = signed.cid == cid && signed.signer_did == key.did();
     ensure!(matches, "published_slot_mismatch");
     carrier::record_published_bundle(home, &cid)?;
-    // The same version goes into the signed catalog, so Homes that installed an
-    // earlier one get it with a refresh. An older version is refused here.
-    crate::app_catalog::publish_catalog_app(home, &slot)?;
     let path = root.join(format!("{cid}.notice"));
     crate::auth_state_files::write_secret_bytes_atomic(&path, &serde_json::to_vec(&notice)?)?;
     Ok(notice)
