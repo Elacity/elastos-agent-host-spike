@@ -2247,6 +2247,8 @@ async fn repair_current_release(
     }
     let transaction = InstallTransaction::acquire(data_dir, Path::new(&source.install_path))?;
     transaction.recover()?;
+    #[cfg(unix)]
+    crate::api::auth_gateway::verify_locked_home_ready(transaction.data_dir())?;
     crate::setup::repair_installed_support(
         transaction.data_dir(),
         transaction.binary_path(),
@@ -5870,12 +5872,15 @@ mod tests {
                     "size":provider.len()}}}}
         }))
         .unwrap();
-        for (mode, ready) in [
-            (ApplyMode::Normal, false),
-            (ApplyMode::FrozenOffline, false),
-            (ApplyMode::Normal, true),
+        // The same version only repairs the installed release.
+        for (mode, version, ready) in [
+            (ApplyMode::Normal, "0.7.1", false),
+            (ApplyMode::FrozenOffline, "0.7.1", false),
+            (ApplyMode::Normal, "0.7.0", false),
+            (ApplyMode::Normal, "0.7.1", true),
+            (ApplyMode::Normal, "0.7.0", true),
         ] {
-            let (_fixture, data, _binary, source) = default_apply_fixture(&components);
+            let (_fixture, data, binary, _) = default_apply_fixture(&components);
             let data = data.canonicalize().unwrap();
             let (_, document) = crate::auth::reads::locked_startup::locked_root(&data).unwrap();
             if !ready {
@@ -5886,8 +5891,19 @@ mod tests {
             std::fs::create_dir_all(leftover.join("partial")).unwrap();
             std::fs::write(&installed, b"damaged provider").unwrap();
             let served = [(raw_cid(&provider), provider.clone())];
-            let update =
-                apply_signed_fixture_with_mode(&data, &source, NEXT_EXECUTABLE, &components, mode);
+            let program = match version {
+                "0.7.0" => std::fs::read(&binary).unwrap(),
+                _ => NEXT_EXECUTABLE.to_vec(),
+            };
+            let update = apply_signed_fixture_with_version(
+                &data,
+                &program,
+                &components,
+                mode,
+                version,
+                false,
+                false,
+            );
             let result = FILES.scope(served.into(), update).await;
             let left = std::fs::read(&installed).unwrap();
             if ready {
