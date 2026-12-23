@@ -33,6 +33,8 @@ const CUSTODY_NODE_TAKEN_KIND: &str = crate::custody_surface::INBOX_KIND_NODE_TA
 const CUSTODY_NODE_REQUEST_ID_PREFIX: &str = "custody-node-request:";
 /// This Home's node is in its owner's signed pool; informational.
 const CUSTODY_POOL_ACTIVE_KIND: &str = crate::custody_surface::INBOX_KIND_POOL_ACTIVE;
+#[cfg(unix)]
+const HOME_KEYS_KIND: &str = "home_keys";
 const CUSTODY_POOL_ACTIVE_ID_PREFIX: &str = "custody-pool-active:";
 const DIRECT_MESSAGE_KIND: &str = "direct_message";
 const DIRECT_MESSAGE_ID_PREFIX: &str = "direct-message:";
@@ -836,6 +838,54 @@ pub(crate) fn project_custody_pool_active_notifications(
     );
     *summary = summary_from(std::mem::take(&mut summary.entries));
     Ok(())
+}
+
+/// One reminder a week that this updated Home still has no passphrase. A
+/// dismissed one stays dismissed for its week.
+#[cfg(unix)]
+pub(crate) fn weekly_home_keys_reminder(
+    data_dir: &Path,
+    owner_profile_did: &str,
+    week: u64,
+    now: u64,
+) -> anyhow::Result<NotificationSummary> {
+    let id = format!("{HOME_KEYS_KIND}:{owner_profile_did}:{week}");
+    {
+        let _store = lock_store(data_dir)?;
+        let path = notifications_path(data_dir)?;
+        let mut store = read_json_or_default::<NotificationStore>(&path)?;
+        if !store.entries.iter().any(|entry| entry.id == id) {
+            if store.schema.trim().is_empty() {
+                store.schema = NOTIFICATIONS_SCHEMA.to_string();
+            }
+            store.entries.retain(|entry| {
+                entry.kind != HOME_KEYS_KIND
+                    || entry.owner_profile_did.as_deref() != Some(owner_profile_did)
+            });
+            store.entries.push(NotificationEntryRecord {
+                id: id.clone(),
+                source_app: "home".to_string(),
+                kind: HOME_KEYS_KIND.to_string(),
+                title: "Set a Home passphrase".to_string(),
+                body: "It protects your private files and Wallet on this device. Open Home keys in the ElastOS menu.".to_string(),
+                action_ref: None,
+                created_at: now,
+                expires_at: None,
+                severity: NotificationSeverity::Info,
+                read: false,
+                acted: false,
+                dismissed: false,
+                owner_profile_did: Some(owner_profile_did.to_string()),
+                message_seq: None,
+                dismissed_at: None,
+            });
+            write_json_atomic(&path, &store)?;
+        }
+    }
+    let entries = live_entries(data_dir, Some(owner_profile_did))?;
+    Ok(summary_from(
+        entries.into_iter().filter(|entry| entry.id == id).collect(),
+    ))
 }
 
 /// One entry per pool and per admin Profile told, so each admin keeps and

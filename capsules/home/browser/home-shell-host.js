@@ -1,3 +1,4 @@
+import { homeKeysWanted, manageHomeKeys } from "./home-keys.js";
 import { refuseDocumentsAttachment } from "./documents-open-refusal.js";
 import {handleWalletAppUse,retireWalletAppUse} from "./wallet-app-use-host.mjs";
 import {openWalletSigninEntry} from './wallet-signin-window.mjs?v=wallet-signin-2';
@@ -669,6 +670,15 @@ function handleHomeUiPreferenceMessage(event, context, data) {
   writeHomeUiPreference(key, value)
     .then((preferences) => replyToShellRequest(event, requestId, preferences))
     .catch((error) => replyToShellRequest(event, requestId, null, error));
+}
+
+// The owner sets the Home passphrase as the last step of setup and types it
+// after each restart. Everyone else keeps the page as it is.
+async function offerHomeKeys() {
+  const headers = { "x-elastos-home-token": getHomeAuthorityToken() };
+  const { passkeys } = await fetchJson("/api/auth/passkeys", { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
+  if (!passkeys?.some(row => row.current === true && row.role === "admin")) return;
+  if (await homeKeysWanted()) await manageHomeKeys(reloadHomeShellHost);
 }
 
 async function showHostAuthGate(options = {}) {
@@ -2209,6 +2219,10 @@ window.addEventListener("message", (event) => {
       return;
     }
     replyToShellRequest(event, requestId, true);
+    if (data.vault === true && context.targetId === HOME_GUI_SHELL_ID) {
+      void manageHomeKeys(reloadHomeShellHost);
+      return;
+    }
     showHostAuthGate({
       presentation: "prompt",
       preserveSignedProfileLabel: true,
@@ -2871,6 +2885,19 @@ function canDeliverTargetFromHomeMessage(context, target) {
   return !!policy && policy.has(target);
 }
 
+function isHomeLockedError(error) {
+  return Number(error?.status) === 423;
+}
+
+// A locked Home answers sign-in, unlock and command approval only. Closing the
+// prompt offers sign-in, so the owner can take over from another account.
+async function showLockedHome() {
+  document.body.dataset.homeAuthority = "signed";
+  document.body.dataset.homeStatus = "ready";
+  startHomeCliMintWatch();
+  await manageHomeKeys(reloadHomeShellHost, () => void showHostAuthGate({ presentation: "prompt" }));
+}
+
 async function boot() {
   document.body.dataset.homeStatus = "booting";
   let summary = null;
@@ -2892,6 +2919,10 @@ async function boot() {
   try {
     summary = await refreshShellSummary({ deferHomeGuiForBootHint });
   } catch (error) {
+    if (isHomeLockedError(error)) {
+      await showLockedHome();
+      return;
+    }
     if (isHomeAuthError(error)) {
       await showHostAuthGate();
       return;
@@ -2922,6 +2953,7 @@ async function boot() {
   });
   startShellTimers();
   startHomeCliMintWatch();
+  offerHomeKeys().catch((error) => console.warn("home keys check failed", error));
 }
 
 function startShellTimers() {
@@ -2965,6 +2997,8 @@ function requestShellSummaryRefresh({ reason = "request", delay = SUMMARY_REFRES
     refreshShellSummary().then(() => {
       homeLink.reportSuccess();
     }).catch((error) => {
+      // Home locked behind this page. A reload shows only the unlock prompt.
+      if (isHomeLockedError(error)) return reloadHomeShellHost();
       if (isHomeAuthError(error)) {
         showHostAuthGate().catch((unlockError) => {
           console.error("home unlock failed", unlockError);

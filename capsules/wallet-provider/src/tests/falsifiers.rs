@@ -223,7 +223,7 @@ use std::process::Command;
 /// disagree panic, which names the planted form. Task 116 adds WP139, which
 /// reads `/etc/hosts`, outside every grant, in `status`'s ok arm and answers
 /// `storage_error` when that read is denied, and WP140, which appends one byte
-/// to `wallet-key.hex` inside the granted root in the same arm while every
+/// to `wallet-state.json` inside the granted root in the same arm while every
 /// answer stays ok, so
 /// `no_right_calls_answer_under_the_profile_and_leave_the_root_unchanged`
 /// fails on its first answer and on its wallet directory comparison. Task 117

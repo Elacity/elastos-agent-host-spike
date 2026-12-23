@@ -22984,8 +22984,7 @@ async fn ped_library_list_with_unparsable_auth_state_answers_without_the_file_pa
         "{answer}"
     );
 
-    let standalone =
-        crate::library::handle_object_provider_raw_request(home.dir.path(), &home.list_request());
+    let standalone = crate::library::test_object_request(home.dir.path(), &home.list_request());
     println!("PED-ANSWER unparsable, standalone provider entry: {standalone}");
     assert_eq!(standalone, ped_fixed_answer(), "{standalone}");
 }

@@ -145,3 +145,21 @@ export async function returnInstalledHome(page, assistant, evidence, timeout = 1
   assert.equal(await page.getAttribute("body", "data-home-status"), "ready");
   await page.screenshot({ path: join(evidence, "finite-home-recovery.png"), fullPage: true });
 }
+
+// Setup ends with the Home passphrase. A restarted Home asks for it again.
+// Either way the page reloads once Home is open.
+export const installedHomePassphrase = "installed Home passphrase";
+
+export async function openInstalledHomeKeys(page, action = "Set passphrase", timeout = 60000) {
+  const dialog = page.locator("#home-keys");
+  const button = dialog.getByRole("button", { name: action, exact: true });
+  await button.waitFor({ state: "visible", timeout });
+  const fields = dialog.locator("input:enabled");
+  for (let index = 0; index < await fields.count(); index += 1) {
+    await fields.nth(index).fill(installedHomePassphrase);
+  }
+  const reloaded = page.waitForEvent("domcontentloaded", { timeout });
+  await button.click();
+  await reloaded;
+  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout });
+}

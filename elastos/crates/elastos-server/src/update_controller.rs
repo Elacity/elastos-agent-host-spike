@@ -158,6 +158,68 @@ fn browser_home_runtime(
     Ok(Some(installed))
 }
 
+/// Until Home accepts an update it can still return to the older version, which
+/// opens only the key files it left. Keys move to their wrapped files after
+/// that. The guard keeps the next update out while they move.
+///
+/// The question is about the release this data belongs to, never about the file
+/// that runs now: a person's Home runs from a private copy of its program.
+/// `None` means that no release is installed here. Not being able to tell is a
+/// refusal.
+#[cfg(unix)]
+pub(crate) fn accepted_installation(
+    data: &Path,
+) -> Result<Option<crate::install_transaction::InstallationGuard>> {
+    let installed = || -> Result<Option<PathBuf>> {
+        let retained = installed_writer_binary(data)?;
+        let Some(binary) = crate::install_transaction::installed_binary(data, retained)? else {
+            return Ok(None);
+        };
+        // The updater names the program the same way.
+        let parent = fs::canonicalize(binary.parent().context("no program folder")?)?;
+        let binary = parent.join(binary.file_name().context("no program name")?);
+        fs::symlink_metadata(&binary)?;
+        Ok(Some(binary))
+    };
+    match installed() {
+        Ok(None) => Ok(None),
+        Ok(Some(binary)) => accepted_binary(&binary),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "the installed program cannot be found");
+            anyhow::bail!(UPDATE_UNCHECKED)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn accepted_binary(binary: &Path) -> Result<Option<crate::install_transaction::InstallationGuard>> {
+    use crate::install_transaction::{InstallTransaction, InstallationGuard, WriterUnavailable};
+    let parent = binary
+        .parent()
+        .context("installed Runtime parent missing")?;
+    let wait = std::time::Duration::from_secs(1);
+    let guard = match InstallationGuard::acquire_within(parent, wait) {
+        Ok(guard) => guard,
+        Err(error) if error.is::<WriterUnavailable>() => anyhow::bail!(UPDATE_UNFINISHED),
+        Err(error) => {
+            tracing::warn!(%error, "the installation lock cannot be taken");
+            anyhow::bail!(UPDATE_UNCHECKED)
+        }
+    };
+    anyhow::ensure!(
+        !InstallTransaction::has_pending_recovery(binary),
+        UPDATE_UNFINISHED
+    );
+    Ok(Some(guard))
+}
+
+#[cfg(unix)]
+pub(crate) const UPDATE_UNFINISHED: &str =
+    "Home is finishing an update. Try again in a few minutes.";
+
+#[cfg(unix)]
+pub(crate) const UPDATE_UNCHECKED: &str = "Home cannot check whether an update is running, so it moved no key. The ElastOS program must be in the folder where it was installed, your account must own that folder, and not everybody may write to it. Correct that, then try again.";
+
 // The installer owns this marker. The trusted source and the device key may
 // both be missing, so neither can determine whether a root is managed.
 #[cfg(unix)]

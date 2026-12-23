@@ -4347,6 +4347,10 @@ impl Runtime {
 
     async fn open_start(&self, agent_id: &str, data_dir: &Path) -> Result<StartStamp> {
         let epoch = self.start_epoch.lock().await;
+        #[cfg(unix)]
+        if crate::home_key_custody::apps_locked(data_dir) {
+            return Err(ElastosError::InvalidManifest("home_locked".into()));
+        }
         let stamp = StartStamp {
             plane: epoch.plane,
             agent: epoch.agents.get(agent_id).copied().unwrap_or(0),
@@ -5552,11 +5556,80 @@ impl Runtime {
         .map_err(ElastosError::from)
     }
 
+    /// The Home whose lock covers this Runtime's apps.
+    #[cfg(unix)]
+    fn apps_home(&self) -> Option<PathBuf> {
+        self.instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|authority| shared_home_bundle_and_trust_dir(&authority.data_dir))
+    }
+
+    /// Whether this Runtime's Home is locked, so that no app may start or be
+    /// prepared. A Runtime without a Home has no lock.
+    fn home_is_locked(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let home = self.apps_home();
+            home.as_deref()
+                .is_some_and(crate::home_key_custody::apps_locked)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// A start of a person's app by its CID: the same two checks as a start
+    /// from a folder.
+    fn refuse_locked_bundle(&self, person: bool) -> std::result::Result<(), BundleRefusal> {
+        if person && self.home_is_locked() {
+            return Err(BundleRefusal::StartFailed("home_locked".into()));
+        }
+        Ok(())
+    }
+
+    /// Every app a person starts passes here. The second check follows the
+    /// registration, so a Home lock either lists this app or stops it here.
+    async fn run_signer(
+        &self,
+        path: &Path,
+        args: Vec<String>,
+        launch: (
+            Option<BridgePrincipal>,
+            Option<&str>,
+            Option<LaunchInput>,
+            FolderLaunchPolicy<'_>,
+        ),
+        admitted: Option<AdmittedComponentStart>,
+        mode: LaunchMode,
+        walk_hooks: (
+            impl FnOnce(&Path) + Send,
+            impl FnOnce(&CheckedBundle) + Send,
+        ),
+    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
+        let person = launch.0.is_some();
+        let locked = || person && self.home_is_locked();
+        if locked() {
+            return Err(ElastosError::PermissionDenied("home_locked".into()).into());
+        }
+        let started = self
+            .load_signer(path, args, launch, admitted, mode, walk_hooks)
+            .await?;
+        if locked() {
+            self.stop_capsule_with_reason(&started.0.id.0, "Home locked")
+                .await?;
+            return Err(ElastosError::PermissionDenied("home_locked".into()).into());
+        }
+        Ok(started)
+    }
+
     /// Load one local start. `admitted` is the walked manifest and entrypoint
     /// when this start may hand the bridge a stored agent's id; nothing is read
     /// again for them. A start with no record reads the folder and refuses an
     /// agent's id.
-    async fn run_signer(
+    async fn load_signer(
         &self,
         path: &Path,
         args: Vec<String>,
@@ -6326,6 +6399,9 @@ impl Runtime {
         component: &ComponentProvider,
         folder: &Path,
     ) -> Result<Option<(String, PathBuf)>> {
+        if self.home_is_locked() {
+            return Err(ElastosError::PermissionDenied("home_locked".into()));
+        }
         let start = self.walk_folder_start(folder, None, |_| {}, |_| {}).await?;
         let Some(start) = start else {
             return Ok(None);
@@ -6944,6 +7020,8 @@ impl Runtime {
         // is refused here before the walk begins.
         crate::agent_admission::refuse_unadmitted_agent_principal(principal_id.as_deref())
             .map_err(|err| BundleRefusal::StartFailed(err.to_string()))?;
+        let person = principal_id.is_some();
+        self.refuse_locked_bundle(person)?;
         let AdmittedClosure {
             starts,
             accepted,
@@ -7018,6 +7096,8 @@ impl Runtime {
         forget_bundle_app(&self.bundle_apps, &handle.id);
         drop(held);
         started?;
+        // What the app wrote stays here when Home locked while it ran.
+        self.refuse_locked_bundle(person)?;
         Ok(crate::page_launch::Started {
             handle,
             accepted,
@@ -7072,6 +7152,7 @@ impl Runtime {
                 "a resident bundle start requires a verified human principal".to_string(),
             ));
         }
+        self.refuse_locked_bundle(true)?;
         let AdmittedClosure {
             mut starts,
             accepted,
@@ -7157,6 +7238,12 @@ impl Runtime {
             return Err(failure.into());
         }
         unstarted.0 = None;
+        if let Err(refusal) = self.refuse_locked_bundle(true) {
+            self.stop_capsule_with_reason(&handle.id.0, "Home locked")
+                .await
+                .map_err(failed)?;
+            return Err(refusal);
+        }
         Ok((handle, accepted))
     }
 
@@ -8974,6 +9061,22 @@ impl Runtime {
             marks.requested.insert(agent_id);
         }
         ticket.commit();
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn lock_active_home_state(&self) -> bool {
+        // One stop per active app in this snapshot. Release the registry
+        // before provider calls and attempt every stop even after a failure.
+        let snapshot = self.list_capsules().await;
+        let live = snapshot
+            .iter()
+            .filter(|row| row.ended_at.is_none() && row.principal.is_some());
+        futures_util::future::join_all(
+            live.map(|row| self.stop_capsule_with_reason(&row.id, "Home locked")),
+        )
+        .await
+        .into_iter()
+        .all(|stop| stop.is_ok_and(|end| end.is_none_or(|r| r.ended_at.is_some())))
     }
 
     /// Stop a capsule by its ID, with the reason `user`: the route without a
@@ -13953,12 +14056,15 @@ pub(crate) mod tests {
         crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
             .await
             .expect("test provider claim");
+        let data_dir = temp_dir.path().join("runtime-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        elastos_identity::load_or_create_did(&data_dir).unwrap();
         runtime
             .set_provider_registry(
                 registry,
                 capability_manager.clone(),
                 pending_store.clone(),
-                temp_dir.path().join("runtime-data"),
+                data_dir,
             )
             .await;
 
@@ -15160,6 +15266,30 @@ pub(crate) mod tests {
         people_runtime_with_policy(Some(elastos_common::CapsuleWindowPolicy::Single)).await
     }
 
+    /// [`people_runtime`] connected to its Home folder, as every shipped start
+    /// connects it.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    pub(crate) async fn connected_people_runtime() -> (Runtime, tempfile::TempDir) {
+        use elastos_runtime::capability::{CapabilityManager, CapabilityStore};
+        let (runtime, dir) = people_runtime().await;
+        let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let manager = CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        );
+        let pending = elastos_runtime::capability::pending::PendingRequestStore::new(audit);
+        runtime
+            .set_provider_registry(
+                Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
+                Arc::new(manager),
+                Arc::new(pending),
+                dir.path().to_path_buf(),
+            )
+            .await;
+        (runtime, dir)
+    }
+
     async fn people_runtime_with_policy(
         policy: Option<elastos_common::CapsuleWindowPolicy>,
     ) -> (Runtime, tempfile::TempDir) {
@@ -15179,6 +15309,23 @@ pub(crate) mod tests {
         std::fs::write(folder.join("capsule.json"), bytes).unwrap();
         std::fs::write(folder.join(&manifest.entrypoint), v2_home_bytes("stay")).unwrap();
         (runtime, dir)
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn an_agent_start_is_refused_while_home_is_locked() {
+        let (runtime, dir) = people_runtime().await;
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir.path()).unwrap();
+        let locked = async || {
+            matches!(
+                runtime.open_start("agent:local:one", dir.path()).await,
+                Err(ElastosError::InvalidManifest(reason)) if reason == "home_locked"
+            )
+        };
+        assert!(!locked().await);
+        crate::HomeKeyVault::lock(dir.path());
+        assert!(locked().await);
     }
 
     #[tokio::test]

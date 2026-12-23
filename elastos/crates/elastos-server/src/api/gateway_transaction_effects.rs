@@ -1282,6 +1282,7 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                         "Wallet signing response is missing approval state".to_string(),
                     )
                 })?,
+                Err(err) if err.is::<WalletLockedError>() => return Err(wallet_locked_conflict()),
                 Err(approve_err) => wallet_approval(
                     state,
                     authority,
@@ -1289,6 +1290,9 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                 )
                 .await
                 .map_err(|err| {
+                    if err.0 == StatusCode::CONFLICT {
+                        return err;
+                    }
                     (
                         err.0,
                         format!("{approve_err}; Wallet status recovery failed: {}", err.1),
@@ -3345,6 +3349,9 @@ fn canonical_json(value: Value) -> Value {
 }
 
 fn wallet_unavailable(err: anyhow::Error) -> (StatusCode, String) {
+    if err.is::<WalletLockedError>() {
+        return wallet_locked_conflict();
+    }
     (
         StatusCode::SERVICE_UNAVAILABLE,
         format!("wallet-provider unavailable: {err}"),

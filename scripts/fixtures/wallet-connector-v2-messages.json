@@ -4,7 +4,7 @@
   "contractCommit": "27683ace20d8431c181a42ff74f3cd8653318f80",
   "contracts": {
     "docs/HOME_SHELL_HOST_CONTRACT.md": "34f88dc053415d10330e8a4a13af82c6485cc5f0cc5ad141c4c304939f466367",
-    "docs/WALLET_PROVIDER.md": "39b22a9e4e01d30cc61222233bd78fb46fae6f5250b25c04e34afaa2700c8787"
+    "docs/WALLET_PROVIDER.md": "e0aadb969071c62e6e711de56cd44a4c3bd73c671e986d2ca67f000e6f7edc31"
   },
   "messages": [
     {

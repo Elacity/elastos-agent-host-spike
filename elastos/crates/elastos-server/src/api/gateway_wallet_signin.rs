@@ -49,6 +49,28 @@ pub(super) fn approval_for_launch(
     anyhow::ensure!(*request == stored, "wallet method request changed");
     Ok(stored)
 }
+
+#[derive(Debug)]
+enum LockFailure {
+    Removed(anyhow::Error),
+    Cancelled(anyhow::Error),
+}
+impl std::fmt::Display for LockFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (action, error) = match self {
+            Self::Removed(error) => ("The wallet method was removed.", error),
+            Self::Cancelled(error) => ("Wallet sign-in was cancelled.", error),
+        };
+        #[cfg(unix)]
+        if let Some(detail) = error.downcast_ref::<crate::wallet_key_custody::LockFailure>() {
+            return write!(f, "{action} {}.", detail.to_string().trim_end_matches('.'));
+        }
+        let _ = error;
+        write!(f, "{action} Home could not finish the lock.")
+    }
+}
+impl std::error::Error for LockFailure {}
+
 fn response<T: Serialize>(result: anyhow::Result<T>) -> Response {
     let mut response = match result {
         Ok(value) => Json(value).into_response(),
@@ -75,6 +97,19 @@ fn response<T: Serialize>(result: anyhow::Result<T>) -> Response {
             Json(json!({"error":"walletconnect_internet_off"})),
         )
             .into_response(),
+        Err(error) if error.is::<LockFailure>() => {
+            let status = match error.downcast_ref::<LockFailure>().expect("lock failure") {
+                LockFailure::Removed(_) => "removed",
+                LockFailure::Cancelled(_) => "cancelled",
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status":status, "error":"wallet_lock_failed", "message":error.to_string()
+                })),
+            )
+                .into_response()
+        }
         Err(error) if error.is::<auth::Conflict>() => (
             StatusCode::CONFLICT,
             Json(json!({"error":"wallet_method_conflict"})),
@@ -158,11 +193,20 @@ pub(super) async fn method_complete(
         // Removing a method revokes the sessions it signed in; their person's
         // cached frame shells go before any later step can fail.
         if result["status"] == "removed" {
-            #[cfg(unix)]
-            crate::home_key_custody::check_sessions(&state.data_dir, Some(&a.principal_id));
             super::drop_frame_shells_for(&a.principal_id).await;
         }
-        gateway_walletconnect::retire_inactive_attempts(&state).await?;
+        let locked = if result["status"] == "removed" {
+            super::super::auth_gateway::lock_wallet_when_no_owner_remains(
+                &state,
+                Some(&a.principal_id),
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        let retired = gateway_walletconnect::retire_inactive_attempts(&state).await;
+        locked.map_err(LockFailure::Removed)?;
+        retired?;
         Ok::<_, anyhow::Error>(result)
     }
     .await;
@@ -290,12 +334,16 @@ pub(super) async fn cancel(
         )?;
         // Cancelling a committed sign-in revokes its session; that person's
         // cached frame shells go before any later step can fail.
-        if let Some(principal) = revoked {
-            #[cfg(unix)]
-            crate::home_key_custody::check_sessions(&state.data_dir, Some(&principal));
-            super::drop_frame_shells_for(&principal).await;
-        }
-        gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await?;
+        let locked = if let Some(principal) = revoked.as_deref() {
+            super::drop_frame_shells_for(principal).await;
+            super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state, Some(principal))
+                .await
+        } else {
+            Ok(())
+        };
+        let retired = gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await;
+        locked.map_err(LockFailure::Cancelled)?;
+        retired?;
         Ok::<_, anyhow::Error>(json!({"status":"cancelled"}))
     }
     .await;

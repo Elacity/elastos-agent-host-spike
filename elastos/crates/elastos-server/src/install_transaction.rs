@@ -219,7 +219,21 @@ pub(crate) struct InstallationGuard {
 impl InstallationGuard {
     #[cfg(unix)]
     pub(crate) fn acquire(binary_parent: &Path) -> anyhow::Result<Self> {
-        Self::acquire_with_busy(binary_parent, |_| InstallationLockBusy.into())
+        Self::acquire_with_busy(binary_parent, std::time::Duration::ZERO, |_| {
+            InstallationLockBusy.into()
+        })
+    }
+
+    /// A program that starts at this moment shares every open lock until it
+    /// runs, so a lock just let go can look taken for some milliseconds.
+    #[cfg(unix)]
+    pub(crate) fn acquire_within(
+        binary_parent: &Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Self> {
+        Self::acquire_with_busy(binary_parent, wait, |err| {
+            anyhow::Error::new(err).context(WriterUnavailable::Busy)
+        })
     }
 
     // Home repair waits on a typed lock race. Archive publication also needs
@@ -227,6 +241,7 @@ impl InstallationGuard {
     #[cfg(unix)]
     fn acquire_with_busy(
         binary_parent: &Path,
+        wait: std::time::Duration,
         busy: fn(std::io::Error) -> anyhow::Error,
     ) -> anyhow::Result<Self> {
         if !binary_parent.is_absolute() {
@@ -243,7 +258,7 @@ impl InstallationGuard {
             .open(&lock_path)
             .context("open installation lock")?;
         check_file(&lock, &lock_path, true)?;
-        let lock = crate::host_lock::FileLock::try_exclusive(lock).map_err(|err| {
+        let lock = crate::host_lock::FileLock::exclusive_within(lock, wait).map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock {
                 busy(err)
             } else {
@@ -379,9 +394,7 @@ pub(crate) fn acquire_installed_writer(
         Err(error) => return Err(error.into()),
     };
     #[cfg(unix)]
-    let guard = InstallationGuard::acquire_with_busy(&parent, |err| {
-        anyhow::Error::new(err).context(WriterUnavailable::Busy)
-    })?;
+    let guard = InstallationGuard::acquire_within(&parent, std::time::Duration::ZERO)?;
     #[cfg(windows)]
     let guard = InstallationGuard::acquire(&parent)?;
     match fs::symlink_metadata(parent.join(JOURNAL)) {

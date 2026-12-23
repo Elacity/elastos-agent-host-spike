@@ -2262,6 +2262,7 @@ async fn run_browser_lifecycle_reconciler(
     _registration: BrowserLifecycleReconcilerRegistration,
 ) {
     let mut backoff = BROWSER_LAUNCH_RECONCILIATION_MIN_BACKOFF;
+    let mut closings = crate::home_key_custody::CLOSINGS.subscribe();
     loop {
         if *shutdown.borrow() {
             break;
@@ -2296,6 +2297,9 @@ async fn run_browser_lifecycle_reconciler(
                 }
             }
             _ = wake.notified() => {
+                backoff = BROWSER_LAUNCH_RECONCILIATION_MIN_BACKOFF;
+            }
+            Ok(()) = closings.changed() => {
                 backoff = BROWSER_LAUNCH_RECONCILIATION_MIN_BACKOFF;
             }
             _ = backoff_elapsed => {

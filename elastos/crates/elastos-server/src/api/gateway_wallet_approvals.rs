@@ -451,15 +451,7 @@ pub(in crate::api::gateway) async fn pending_wallet_approval_request(
     authority: &RuntimeWalletAuthority,
     request_id: &str,
 ) -> anyhow::Result<SystemWalletApprovalSummary> {
-    let summary = system_wallet_approvals_summary(state, authority, false).await;
-    if !summary.available {
-        anyhow::bail!(
-            "{}",
-            summary
-                .note
-                .unwrap_or_else(|| "wallet approvals unavailable".to_string())
-        );
-    }
+    let summary = read_wallet_approvals(state, authority, false).await?;
     summary
         .approval_requests
         .into_iter()
@@ -472,57 +464,62 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
     authority: &RuntimeWalletAuthority,
     include_resolved: bool,
 ) -> SystemWalletApprovalsSummary {
-    let response = runtime_wallet_data(
+    read_wallet_approvals(state, authority, include_resolved)
+        .await
+        .unwrap_or_else(|err| SystemWalletApprovalsSummary {
+            available: false,
+            note: Some(err.to_string()),
+            ..SystemWalletApprovalsSummary::default()
+        })
+}
+
+async fn read_wallet_approvals(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    include_resolved: bool,
+) -> anyhow::Result<SystemWalletApprovalsSummary> {
+    let data = runtime_wallet_data(
         state,
         authority,
         elastos_wallet_contract::WalletProviderOperationV2::ListApprovals { include_resolved },
     )
-    .await;
-    match response {
-        Ok(data) => {
-            let approval_requests = data
-                .get("approval_requests")
-                .and_then(|value| value.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|record| {
-                    let mut summary = system_wallet_approval_summary(record)?;
-                    let actor = authority.verified_context().actor();
-                    let private_audience = matches!(actor, WALLET_CAPSULE_ID | INBOX_CAPSULE_ID)
-                        || (!is_managed_wallet_proof_type(&summary.proof_type)
-                            && summary.connector_id.as_deref() == Some(actor));
-                    if private_audience
-                        && record["principal_id"].as_str()
-                            == Some(authority.verified_context().principal_id())
-                        && (summary.intent != "transaction_intent"
-                            || gateway_transaction_effects::wallet_display_transaction_bound(
-                                state, authority, record,
-                            ))
-                    {
-                        summary.requesting_origin = wallet_request_display_origin(record);
-                    }
-                    Some(summary)
-                })
-                .collect::<Vec<_>>();
-            let pending_count = approval_requests
-                .iter()
-                .filter(|request| request.status == "pending")
-                .count();
-            SystemWalletApprovalsSummary {
-                available: true,
-                receipt_status: None,
-                pending_count,
-                approval_requests,
-                handoff: None,
-                note: None,
+    .await?;
+    let approval_requests = data
+        .get("approval_requests")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|record| {
+            let mut summary = system_wallet_approval_summary(record)?;
+            let actor = authority.verified_context().actor();
+            let private_audience = matches!(actor, WALLET_CAPSULE_ID | INBOX_CAPSULE_ID)
+                || (!is_managed_wallet_proof_type(&summary.proof_type)
+                    && summary.connector_id.as_deref() == Some(actor));
+            if private_audience
+                && record["principal_id"].as_str()
+                    == Some(authority.verified_context().principal_id())
+                && (summary.intent != "transaction_intent"
+                    || gateway_transaction_effects::wallet_display_transaction_bound(
+                        state, authority, record,
+                    ))
+            {
+                summary.requesting_origin = wallet_request_display_origin(record);
             }
-        }
-        Err(err) => SystemWalletApprovalsSummary {
-            available: false,
-            note: Some(err.to_string()),
-            ..SystemWalletApprovalsSummary::default()
-        },
-    }
+            Some(summary)
+        })
+        .collect::<Vec<_>>();
+    let pending_count = approval_requests
+        .iter()
+        .filter(|request| request.status == "pending")
+        .count();
+    Ok(SystemWalletApprovalsSummary {
+        available: true,
+        receipt_status: None,
+        pending_count,
+        approval_requests,
+        handoff: None,
+        note: None,
+    })
 }
 
 pub(in crate::api::gateway) struct WalletApprovalAuditInput<'a> {

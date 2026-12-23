@@ -113,14 +113,14 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/runtime.rs",
-            "run_signer",
+            "load_signer",
             label_of("component", &admitted),
             1,
             "folder start: admitted walk CID, signer; requires refused",
         ),
         place(
             "elastos-server/src/runtime.rs",
-            "run_signer",
+            "load_signer",
             label_of("provider", &load),
             1,
             "folder CID, publisher and closure; source Home exception",

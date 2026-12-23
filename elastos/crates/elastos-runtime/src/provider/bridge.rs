@@ -99,7 +99,8 @@ fn local_llama_ids(offers: &[serde_json::Value]) -> Result<Vec<&str>, BridgeErro
 }
 
 pub use super::bridge_protocol::{
-    is_bridge_transport_failure, BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
+    is_bridge_transport_failure, BridgeError, LifecycleReader, ObjectLifecycle, ObjectLine,
+    ProviderConfig, ProviderRequest, ProviderResponse,
 };
 
 // === ProviderBridge ===
@@ -134,9 +135,13 @@ pub struct ProviderBridge {
     tail: BridgeTail,
 }
 
+/// An admission refusal supplies a local reply instead of a line to send.
+pub type ObjectAdmission = dyn Fn(String) -> Result<ObjectLine, String> + Send + Sync;
+
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
 #[derive(Default)]
 pub struct BridgeTail {
+    pub object_admission: std::sync::OnceLock<Arc<ObjectAdmission>>,
     shutdown_lock: Mutex<()>,
     /// True once a shutdown attempt has completed (child reaped, or the
     /// protocol shutdown was delivered on a childless bridge). Later
@@ -1316,6 +1321,12 @@ fn create_storage_root(storage_root: &Path) -> Result<CreatedStorageRoot, Bridge
     })
 }
 
+fn pipe_writer(pipe: std::fs::File) -> std::io::Result<impl AsyncWrite> {
+    // Sender writes the borrowed slice directly to the nonblocking pipe.
+    // A Tokio file would keep a second copy after the object wire is wiped.
+    tokio::net::unix::pipe::Sender::from_file(pipe)
+}
+
 fn pipe_pair() -> Result<(OwnedFd, OwnedFd), BridgeError> {
     let mut fds = [-1; 2];
     #[cfg(target_os = "linux")]
@@ -1455,15 +1466,14 @@ impl ProviderBridge {
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
             use std::io::Write as _;
-            if let Err(error) = to_child.write_all(line.as_bytes()) {
-                drop(fork);
-                return Err(BridgeError::Io(error));
-            }
+            to_child
+                .write_all(line.as_bytes())
+                .map_err(BridgeError::Io)?;
         }
         let from_child = std::fs::File::from(launched.from_child);
         let bridge = Self {
             io: Arc::new(Mutex::new(ProviderIo {
-                writer: Box::new(tokio::fs::File::from_std(to_child)),
+                writer: Box::new(pipe_writer(to_child).map_err(BridgeError::Io)?),
                 reader: Box::new(tokio::io::BufReader::new(tokio::fs::File::from_std(
                     from_child,
                 ))),
@@ -2827,16 +2837,13 @@ impl ProviderBridge {
         let recorder = (request["op"] == "init")
             .then(|| self.chain_resolver())
             .flatten();
-        let hop = match self.prepare_chain_dispatch().await {
-            Ok(hop) => hop,
-            Err(error) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(error);
+        let failed = |_: &BridgeError| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(run_id) = &recorded_run {
+                self.settle_confined_model_run(run_id, false);
             }
         };
+        let hop = self.prepare_chain_dispatch().await.inspect_err(failed)?;
         let _order = match &recorder {
             Some(resolver) => Some(resolver.init_order().lock().await),
             None => None,
@@ -2853,26 +2860,10 @@ impl ProviderBridge {
             }
         };
         let observed = hop.observed;
-        let line = match self.finish_chain_dispatch(hop, line) {
-            Ok(line) => line,
-            Err(error) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(error);
-            }
-        };
-        let response: serde_json::Value = match serde_json::from_str(line.trim()) {
-            Ok(response) => response,
-            Err(error) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(run_id) = &recorded_run {
-                    self.settle_confined_model_run(run_id, false);
-                }
-                return Err(BridgeError::Serde(error));
-            }
-        };
+        let line = self.finish_chain_dispatch(hop, line).inspect_err(failed)?;
+        let response: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(BridgeError::Serde)
+            .inspect_err(failed)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(run_id) = recorded_run {
             self.settle_confined_model_run(&run_id, response["status"] != "error");
@@ -2985,6 +2976,7 @@ impl ProviderBridge {
     where
         T: Serialize + Send + 'static,
     {
+        let admission = self.object_admission.get().cloned();
         let io = Arc::clone(&self.io);
         let routes = self.chain_routes.clone();
         // Cancellation still detaches the whole write/drain transaction. Carry
@@ -3084,10 +3076,19 @@ impl ProviderBridge {
                 if action_traced {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
-                io.writer
-                    .write_all(json.as_bytes())
-                    .await
-                    .map_err(BridgeError::Io)?;
+                // Wipe the wire after writing. Hold parent activation until the helper replies.
+                let _lifecycle = if let Some(admit) = admission.filter(|_| op != "shutdown") {
+                    let line = match tokio::task::spawn_blocking(move || admit(json)).await
+                        .map_err(|err| BridgeError::TaskJoin(err.to_string()))? {
+                        Ok(line) => line,
+                        Err(reply) => return Ok(reply),
+                    };
+                    io.writer.write_all(line.wire.as_bytes()).await.map_err(BridgeError::Io)?;
+                    Some(line.lifecycle)
+                } else {
+                    io.writer.write_all(json.as_bytes()).await.map_err(BridgeError::Io)?;
+                    None
+                };
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
                 io.writer.flush().await.map_err(BridgeError::Io)?;
                 drop(dispatch_guard);
@@ -3789,6 +3790,72 @@ mod tests {
             && e["error"] == "provider error: provider process exited unexpectedly"));
     }
 
+    #[tokio::test]
+    async fn object_pipe_writer_does_not_stage_the_wire() {
+        // A staging writer acknowledges a copy even when the pipe is closed.
+        // A direct writer has to return the kernel error on the write itself.
+        let (reader, writer) = pipe_pair().unwrap();
+        drop(reader);
+        let mut writer = pipe_writer(writer.into()).unwrap();
+        let error = writer.write(b"synthetic object key").await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn object_pipe_drops_the_wiping_owner_before_the_reply() {
+        let (reader, writer) = pipe_pair().unwrap();
+        let mut requests = tokio::io::BufReader::new(
+            tokio::net::unix::pipe::Receiver::from_owned_fd(reader).unwrap(),
+        );
+        let (reply, mut provider) = tokio::io::duplex(128);
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(reply),
+            pipe_writer(writer.into()).unwrap(),
+        );
+        // Stand in for the server's Zeroizing<String> with an observable owner.
+        // Force multiple pipe writes and hold the reply until the owner is gone.
+        let wire = Arc::new("x".repeat(256 * 1024));
+        let owner = Arc::downgrade(&wire);
+        let probe = tempfile::NamedTempFile::new().unwrap();
+        let guard = LifecycleReader::try_shared(probe.reopen().unwrap()).unwrap();
+        let once = std::sync::Mutex::new(Some((wire, guard)));
+        assert!(bridge
+            .object_admission
+            .set(Arc::new(move |_| {
+                let (wire, local) = once.lock().unwrap().take().unwrap();
+                Ok(ObjectLine {
+                    wire: Box::new(wire),
+                    lifecycle: ObjectLifecycle::Content {
+                        local,
+                        parent: None,
+                    },
+                })
+            }))
+            .is_ok());
+        let serve = async {
+            let mut received = String::new();
+            requests.read_line(&mut received).await.unwrap();
+            assert_eq!(received, format!("{}\n", "x".repeat(256 * 1024)));
+            assert!(owner.upgrade().is_none());
+            assert!(matches!(
+                probe.as_file().try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            provider.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+        };
+        let request = serde_json::json!({"op":"write"});
+        // The bridge has 30 s for its request. Give the joined test 35 s
+        // so a transport deadline is reported before the test deadline.
+        let deadline = REQUEST_TIMEOUT + std::time::Duration::from_secs(5);
+        let (reply, ()) = tokio::time::timeout(deadline, async {
+            tokio::join!(bridge.send_raw(&request), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply.unwrap()["status"], "ok");
+        probe.as_file().try_lock().unwrap();
+    }
+
     async fn check_spawn_progress(route: &str) {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("refused");
@@ -4291,7 +4358,10 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let (reply, ()) = tokio::time::timeout(INIT_TIMEOUT, async {
+        // The bridge has 30 s for its request. Give the joined test 35 s
+        // so a transport deadline is reported before the test deadline.
+        let deadline = REQUEST_TIMEOUT + std::time::Duration::from_secs(5);
+        let (reply, ()) = tokio::time::timeout(deadline, async {
             tokio::join!(biased; bridge.send_raw(&request), check)
         })
         .await

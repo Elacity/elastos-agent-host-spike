@@ -367,6 +367,14 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
     browser_wallet_cors_response(&headers, response)
 }
 
+fn browser_wallet_error(err: anyhow::Error) -> (StatusCode, String) {
+    if err.is::<WalletLockedError>() {
+        wallet_locked_conflict()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+    }
+}
+
 async fn create_browser_wallet_account_access_request(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -386,9 +394,17 @@ async fn create_browser_wallet_account_access_request(
             "Browser account access requires a Runtime-supported eip155 chain".to_string(),
         ));
     }
-    let summary = system_wallet_accounts_summary(state, authority).await;
+    let summary = wallet_action_accounts(state, authority).await?;
     let account = browser_account_access_account(&summary, &input.chain_namespace).ok_or_else(
         || {
+            if summary.accounts.iter().any(|account| {
+                account.signing_status.as_deref() == Some("wallet_locked")
+                    && elastos_wallet_contract::account_serves_chain_namespace(
+                        &account.chain_namespace, &account.proof_type, &input.chain_namespace,
+                    )
+            }) {
+                return wallet_locked_conflict();
+            }
             (
                 StatusCode::FORBIDDEN,
                 "Browser account access requires a principal-owned EVM account for the selected chain"
@@ -437,7 +453,7 @@ async fn create_browser_wallet_account_access_request(
         },
     )
     .await
-    .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    .map_err(browser_wallet_error)?;
     let approval = data
         .get("approval_request")
         .filter(|value| value.is_object())
@@ -558,7 +574,7 @@ async fn create_browser_wallet_transaction_request(
             "Browser transaction approvals require a supported eip155 chain".to_string(),
         ));
     };
-    let accounts = system_wallet_accounts_summary(state, authority).await;
+    let accounts = wallet_action_accounts(state, authority).await?;
     let Some(account) = accounts.accounts.iter().find(|account| {
         account.account_id == account_id
             && account.chain_namespace.starts_with("eip155:")
@@ -571,6 +587,9 @@ async fn create_browser_wallet_transaction_request(
                 .to_string(),
         ));
     };
+    if account.signing_status.as_deref() == Some("wallet_locked") {
+        return Err(wallet_locked_conflict());
+    }
     if !account.chain_namespace.starts_with("eip155:") {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -815,7 +834,7 @@ async fn create_browser_wallet_signature_request(
             "invalid browser page URL".to_string(),
         ));
     }
-    let accounts = system_wallet_accounts_summary(state, authority).await;
+    let accounts = wallet_action_accounts(state, authority).await?;
     let Some(account) = accounts.accounts.iter().find(|account| {
         account.account_id == account_id
             && account.chain_namespace.starts_with("eip155:")
@@ -827,6 +846,9 @@ async fn create_browser_wallet_signature_request(
             "Browser wallet request account is not linked to this Runtime principal".to_string(),
         ));
     };
+    if account.signing_status.as_deref() == Some("wallet_locked") {
+        return Err(wallet_locked_conflict());
+    }
     if !account.chain_namespace.starts_with("eip155:") {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -869,7 +891,7 @@ async fn create_browser_wallet_signature_request(
         },
     )
     .await
-    .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    .map_err(browser_wallet_error)?;
     Ok(serde_json::json!({
         "schema": "elastos.browser.wallet-approval-result/v1",
         "requires_approval": true,
@@ -1286,7 +1308,7 @@ async fn browser_wallet_approval_status(
         },
     )
     .await
-    .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    .map_err(browser_wallet_error)?;
     let approvals = response
         .get("approval_requests")
         .and_then(|value| value.as_array())

@@ -1161,7 +1161,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/auth/recovery_archive_custody.rs",
-        "unlock",
+        "unlock_checked",
         "load_existing_did",
         1,
         mark("home-own", "device DID", "Home", "Home binds the wrapped recovery archive key to this device's DID"),
@@ -1679,6 +1679,27 @@ fn rows() -> Vec<HeldRow> {
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "Home", "The trust command reads this device's DID"),
+    ),
+    row(
+        "elastos-server/src/api/home_lock_gateway.rs",
+        "ask_managed",
+        "bearer_auth",
+        1,
+        mark("home-own", "managed Runtime shell token", "Home", "Home locks and unlocks its own managed Runtime with the shell token it attached"),
+    ),
+    row(
+        "elastos-server/src/security_cmd.rs",
+        "run_local_security",
+        "bearer_auth",
+        1,
+        mark("home-own", "operator shell token", "Home CLI", "The CLI changes key custody of its own running Home with the shell token it attached"),
+    ),
+    row(
+        "elastos-server/src/wallet_key_custody.rs",
+        "wallet_key_with_kek",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home", "Home binds the wrapped wallet key to the same device DID as the recovery archive"),
     ),
     // Upstream 2.0.2 sites (wallet sign-in, WalletConnect, custody pools,
     // the split protected-content runtime, Community status).

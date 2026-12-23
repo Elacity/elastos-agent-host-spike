@@ -47,6 +47,20 @@ pub const RUNTIME_KIND_GATEWAY: &str = "gateway";
 pub const RUNTIME_KIND_MANAGED_IDENTITY: &str = "managed-identity";
 pub const RUNTIME_KIND_MANAGED_CHAT: &str = "managed-chat";
 pub const RUNTIME_KIND_MANAGED_HOME: &str = "managed-home";
+pub fn serve_is_subordinate_runtime() -> bool {
+    std::env::var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+        .ok()
+        .as_deref()
+        == Some("1")
+        || std::env::var("ELASTOS_RUNTIME_KIND")
+            .ok()
+            .is_some_and(|kind| {
+                matches!(
+                    kind.as_str(),
+                    RUNTIME_KIND_MANAGED_IDENTITY | RUNTIME_KIND_MANAGED_CHAT
+                )
+            })
+}
 pub const OPERATOR_RUNTIME_REQUIRED_MESSAGE: &str =
     "This command requires a running runtime.\n\n  elastos serve\n\nThen run this command again.";
 pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TERMINAL";
@@ -1430,13 +1444,16 @@ async fn reuse_home_runtime_for_chat(data_dir: &Path) -> Option<RuntimeCoords> {
 /// this is a managed one-terminal bootstrap that hides runtime plumbing from
 /// the user-facing home surface.
 pub async fn ensure_runtime_for_home(data_dir: &Path) -> anyhow::Result<RuntimeCoords> {
-    ensure_managed_runtime(
+    let coords = ensure_managed_runtime(
         data_dir,
         RUNTIME_KIND_MANAGED_HOME,
         managed_home_allow_resources(),
         "home",
     )
-    .await
+    .await?;
+    #[cfg(unix)]
+    crate::api::home_lock_gateway::open_started_runtime(data_dir, &coords).await?;
+    Ok(coords)
 }
 
 // Retain the resource lists only as inputs to the managed Runtime reuse

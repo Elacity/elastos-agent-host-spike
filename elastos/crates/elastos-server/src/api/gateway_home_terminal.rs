@@ -132,9 +132,13 @@ fn home_terminal_guest_refusal() -> Response {
         .into_response()
 }
 
-/// A running terminal stays open only while the policy allows it and its
-/// principal still acts for the host; a demoted admin loses it.
+/// A running terminal stays open only while the policy allows it, its Home is
+/// open and its principal still acts for the host; a demoted admin loses it.
 fn home_terminal_session_allowed(data_dir: &FsPath, session: &HomeTerminalSession) -> bool {
+    #[cfg(unix)]
+    if crate::home_key_custody::apps_locked(data_dir) {
+        return false;
+    }
     home_terminal_policy_allows(data_dir)
         && acts_for_host(data_dir, session.proof_binding_id.as_deref())
 }
@@ -641,8 +645,12 @@ pub(super) async fn home_cli_terminal_input_socket(
         .input_stream_generation
         .fetch_add(1, Ordering::AcqRel)
         + 1;
-    socket.on_upgrade(move |socket| {
-        home_terminal_input_socket(socket, session, generation, state.data_dir)
+    socket.on_upgrade(move |socket| async move {
+        let dir = state.data_dir;
+        tokio::select! {
+            () = home_terminal_input_socket(socket, session, generation, dir.clone()) => {}
+            () = super::gateway_frontdoor::home_locked(&dir) => {}
+        }
     })
 }
 
@@ -1535,11 +1543,14 @@ fn spawn_home_terminal_waiter(session: Arc<HomeTerminalSession>) {
 }
 
 fn spawn_home_terminal_policy_watchdog(session_id: String, data_dir: PathBuf) {
+    let mut closings = crate::home_key_custody::CLOSINGS.subscribe();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(
-                HOME_TERMINAL_POLICY_CHECK_INTERVAL_SECS,
-            ))
+            // A lock ends the terminal at once.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(HOME_TERMINAL_POLICY_CHECK_INTERVAL_SECS),
+                closings.changed(),
+            )
             .await;
             let Some(session) = home_terminal_session(&session_id).await else {
                 break;
@@ -2501,6 +2512,42 @@ mod tests {
         .expect("policy revocation must close input after the blocked writer releases it");
         test_cleanup_terminal_artifacts(&session.session_id).await;
         drop(pty.reader);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_lock_ends_an_open_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        crate::auth::archive_custody::unlock_fixture(dir.path());
+        let mut command = Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        let session = test_terminal_session(command.spawn().unwrap(), None);
+        let mut cleanup = TestBlockedPtyCleanup {
+            child_pid: session.child_pid,
+            writer: None,
+        };
+        insert_home_terminal_session(session.clone()).await;
+        assert!(home_terminal_session_allowed(dir.path(), &session));
+        spawn_home_terminal_policy_watchdog(session.session_id.clone(), dir.path().to_path_buf());
+        crate::HomeKeyVault::lock(dir.path());
+        assert!(!home_terminal_session_allowed(dir.path(), &session));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while session.child.lock().await.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a lock must end the terminal's program");
+        cleanup.child_pid = None;
+        assert!(home_terminal_session(&session.session_id).await.is_none());
     }
 
     #[tokio::test]

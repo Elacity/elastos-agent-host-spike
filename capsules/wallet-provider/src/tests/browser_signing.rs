@@ -360,7 +360,8 @@ fn init_and_status_do_not_expose_internal_storage_paths() {
         Response::Ok { data: Some(data) } => {
             assert_eq!(data["protocol_version"], WALLET_PROTOCOL_VERSION);
             assert_eq!(data["storage_configured"], true);
-            assert_eq!(data["managed_wallets_configured"], true);
+            assert_eq!(data["managed_wallets_configured"], false);
+            assert_eq!(data["locked"], true);
             assert!(data.get("storage").is_none());
             assert!(data.get("managed_wallet_storage").is_none());
         }
@@ -372,7 +373,8 @@ fn init_and_status_do_not_expose_internal_storage_paths() {
             assert_eq!(data["protocol_version"], WALLET_PROTOCOL_VERSION);
             assert_eq!(data["supported_operations"], json!(["status"]));
             assert_eq!(data["storage_configured"], true);
-            assert_eq!(data["managed_wallets_configured"], true);
+            assert_eq!(data["managed_wallets_configured"], false);
+            assert_eq!(data["locked"], true);
             assert!(data.get("storage").is_none());
             assert!(data.get("managed_wallet_storage").is_none());
         }

@@ -11429,3 +11429,79 @@ async fn controller_wait_ready_reads_home_while_signed_archive_repair_waits_on_t
     drop(home);
     drop(root_dir);
 }
+
+/// Home keys move only on a version that Home accepted, with no update running.
+#[cfg(unix)]
+#[test]
+fn an_unfinished_update_keeps_the_key_files_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = root.join("elastos");
+    let refused = |binary: &Path| match accepted_binary(binary) {
+        Ok(_) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    assert!(accepted_binary(&binary).unwrap().is_some());
+    let journal =
+        crate::install_transaction::InstallTransaction::pending_recovery_path(&binary).unwrap();
+    fs::write(&journal, b"{}").unwrap();
+    assert_eq!(refused(&binary), UPDATE_UNFINISHED);
+    fs::remove_file(&journal).unwrap();
+    let writer = crate::install_transaction::InstallationGuard::acquire(&root).unwrap();
+    assert_eq!(refused(&binary), UPDATE_UNFINISHED);
+    drop(writer);
+    // A folder that everybody can write to has no lock Home can rely on.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o707)).unwrap();
+    assert_eq!(refused(&binary), UPDATE_UNCHECKED);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    // Nobody holds the lock and the folder is right, but the lock cannot open.
+    let lock = root.join(".elastos.install.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    assert_eq!(refused(&binary), UPDATE_UNCHECKED);
+    fs::remove_dir(&lock).unwrap();
+    let held = accepted_binary(&binary).unwrap();
+    // The next update waits while the keys move.
+    assert!(crate::install_transaction::InstallationGuard::acquire(&root).is_err());
+    drop(held);
+    assert!(crate::install_transaction::InstallationGuard::acquire(&root).is_ok());
+}
+
+/// A person's Home runs from a private copy of its program, as this test does.
+/// The question goes to the installed release that the data belongs to.
+#[cfg(unix)]
+#[test]
+fn the_installed_release_answers_whatever_program_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let bin = root.join("bin");
+    for folder in [&data, &bin] {
+        fs::create_dir(folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // Nothing is installed, so no update can start.
+    assert!(accepted_installation(&data).unwrap().is_none());
+    let binary = bin.join("elastos");
+    fs::write(&binary, b"program").unwrap();
+    crate::sources::save_trusted_sources(&data, &source_config(&binary)).unwrap();
+    assert_ne!(std::env::current_exe().unwrap(), binary);
+    let refused = || match accepted_installation(&data) {
+        Ok(_) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    assert!(accepted_installation(&data).unwrap().is_some());
+    let journal =
+        crate::install_transaction::InstallTransaction::pending_recovery_path(&binary).unwrap();
+    fs::write(&journal, b"{}").unwrap();
+    assert_eq!(refused(), UPDATE_UNFINISHED);
+    fs::remove_file(&journal).unwrap();
+    // A program that is not in its place says nothing about an update.
+    fs::rename(&binary, bin.join("elsewhere")).unwrap();
+    assert_eq!(refused(), UPDATE_UNCHECKED);
+    fs::rename(&bin, root.join("moved")).unwrap();
+    assert_eq!(refused(), UPDATE_UNCHECKED);
+}

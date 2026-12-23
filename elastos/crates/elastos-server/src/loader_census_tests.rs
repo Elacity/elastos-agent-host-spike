@@ -746,7 +746,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime.rs",
-            "run_signer",
+            "load_signer",
             "component.load_admitted",
             "WASM component; admitted release closure or signed local root",
             "CID+DID+closure",
@@ -755,7 +755,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime.rs",
-            "run_signer",
+            "load_signer",
             "provider.load",
             "capsule compute",
             "CID+DID+closure",
@@ -1943,7 +1943,7 @@ fn binds() -> Vec<Bind> {
         if row.check_id == "CORE-1 S7"
             || (row.checks == "CID+DID+closure"
                 && row.function != "start_loaded"
-                && !(row.function == "run_signer" && row.call == "component.load_admitted"))
+                && !(row.function == "load_signer" && row.call == "component.load_admitted"))
         {
             let agent_host = ["verify_agent_host"];
             let release_artifact = [
@@ -1988,6 +1988,7 @@ fn binds() -> Vec<Bind> {
                     | "run_local_with_signer"
                     | "start_local_with_signer"
                     | "run_signer"
+                    | "load_signer"
             ) {
                 "admit_folder_with_signer("
             } else if matches!(row.function, "run_serve" | "load_serve_microvm") {
@@ -2290,7 +2291,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     assert_eq!(
         rows()
             .iter()
-            .filter(|row| row.function == "run_signer" && row.checks == "CID+DID+closure")
+            .filter(|row| row.function == "load_signer" && row.checks == "CID+DID+closure")
             .count(),
         2
     );
@@ -2316,10 +2317,11 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     for bind in &binds {
         check_bind(&index, sources, bind);
     }
-    let signer = choose(&index, "run_signer", "elastos-server/src/runtime.rs").expect("run_signer");
+    let signer =
+        choose(&index, "load_signer", "elastos-server/src/runtime.rs").expect("load_signer");
     assert!(
         !signer.contains("admit_closure_member("),
-        "run_signer now admits a pinned member; bind the row to that call"
+        "load_signer now admits a pinned member; bind the row to that call"
     );
 }
 

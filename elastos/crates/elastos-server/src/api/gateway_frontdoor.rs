@@ -302,9 +302,9 @@ pub(super) async fn gateway_admission(
     {
         return refused();
     }
-    let public = read
-        && (public_read(path)
-            || public_publisher_bootstrap(&state.data_dir, path, request.uri().query()));
+    let bootstrap =
+        read && public_publisher_bootstrap(&state.data_dir, path, request.uri().query());
+    let public = bootstrap || read && public_read(path);
     let sign_in = sign_in_route(path, method) && same_gateway_origin(headers);
     let wallet_attempt = origin == Some("null")
         && gateway_walletconnect::attempt_route(path, method)
@@ -347,7 +347,10 @@ pub(super) async fn gateway_admission(
     let home_keys = method == Method::POST
         && matches!(
             path,
-            "/api/auth/home/lock" | "/api/auth/home/unlock" | "/api/auth/home/wrap-keys"
+            "/api/auth/home/lock"
+                | "/api/auth/home/later"
+                | "/api/auth/home/unlock"
+                | "/api/auth/home/wrap-keys"
         );
     #[cfg(not(unix))]
     let home_keys = false;
@@ -356,7 +359,7 @@ pub(super) async fn gateway_admission(
         && super::super::home_lock_gateway::owner_session(
             &state.data_dir,
             headers,
-            path == "/api/auth/home/wrap-keys",
+            matches!(path, "/api/auth/home/wrap-keys" | "/api/auth/home/later"),
         )
         .is_err()
     {
@@ -412,6 +415,25 @@ pub(super) async fn gateway_admission(
             Err(_) => return refused(),
         }
     }
+    #[cfg(unix)]
+    // Signing in with a phone wallet uses its own bounded attempt. A WebSocket
+    // cannot send headers, so the relay checks the attempt or the lock itself.
+    let opens = sign_in || home_keys || wallet_attempt || walletconnect_transport;
+    #[cfg(unix)]
+    let page = read
+        && page_while_locked(
+            request
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .map(|route| route.as_str()),
+            path,
+        );
+    #[cfg(unix)]
+    let needs_open_home = !page && !bootstrap && !opens && !open_while_locked(path, method);
+    #[cfg(unix)]
+    if needs_open_home && is_locked(&state.data_dir).await {
+        return locked_response();
+    }
     if (sign_in || home_keys) && method == Method::POST {
         let peer = request
             .extensions()
@@ -430,6 +452,10 @@ pub(super) async fn gateway_admission(
     } else {
         next.run(request).await
     };
+    #[cfg(unix)]
+    if needs_open_home {
+        response = end_with_the_home(&state.data_dir, read, response).await;
+    }
     if private_wallet {
         response
             .headers_mut()
@@ -447,6 +473,129 @@ pub(super) async fn gateway_admission(
     response
 }
 
+#[cfg(unix)]
+fn locked_response() -> Response {
+    let body = serde_json::json!({ "code": "home_locked", "error": "Unlock Home first." });
+    (StatusCode::LOCKED, Json(body)).into_response()
+}
+
+#[cfg(unix)]
+async fn is_locked(dir: &FsPath) -> bool {
+    if crate::HomeKeyVault::is_unlocked(dir) {
+        return false;
+    }
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::home_key_custody::apps_locked(&dir))
+        .await
+        .unwrap_or(true)
+}
+
+/// Returns when Home locks. Everything that stays open waits for this: each
+/// answer without a known end below, and each WebSocket in its own handler.
+pub(super) async fn home_locked(dir: &FsPath) {
+    let mut closings = crate::home_key_custody::CLOSINGS.subscribe();
+    loop {
+        #[cfg(unix)]
+        if is_locked(dir).await {
+            return;
+        }
+        #[cfg(not(unix))]
+        let _ = dir;
+        if closings.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// An answer that needed an open Home ends with it. A read that finishes after
+/// the lock is refused. Live updates have no last part and simply end. Any
+/// other stream breaks off, so nobody takes a part of a file for the whole.
+#[cfg(unix)]
+async fn end_with_the_home(dir: &FsPath, read: bool, response: Response) -> Response {
+    use axum::body::HttpBody as _;
+    use futures_lite::StreamExt as _;
+    if response.body().size_hint().exact().is_some() {
+        let refuse = read && is_locked(dir).await;
+        return if refuse { locked_response() } else { response };
+    }
+    let live = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok())
+        .is_some_and(|kind| kind.starts_with("text/event-stream"));
+    let dir = dir.to_path_buf();
+    let locked = Box::pin(async move { home_locked(&dir).await });
+    let (parts, body) = response.into_parts();
+    let open = Some((body.into_data_stream(), locked));
+    let body = futures_lite::stream::unfold(open, move |open| async move {
+        let (mut body, mut locked) = open?;
+        tokio::select! {
+            biased;
+            () = &mut locked => {
+                (!live).then(|| (Err(std::io::Error::other("Home locked")), None))
+            }
+            part = body.next() => match part? {
+                Ok(part) => Some((Ok(part), Some((body, locked)))),
+                Err(error) => Some((Err(std::io::Error::other(error)), None)),
+            },
+        }
+    });
+    Response::from_parts(parts, axum::body::Body::from_stream(body))
+}
+
+/// The pages a locked Home still serves, by route: its own pages, which hold no
+/// data, what this Home published for everybody, and content by its address,
+/// which checks the lock itself. A new route is closed until it is named here.
+#[cfg(unix)]
+fn page_while_locked(route: Option<&str>, path: &str) -> bool {
+    // The owner's public site also gets every address that no route names.
+    if path.starts_with("/api/") {
+        return false;
+    }
+    matches!(
+        route,
+        Some(
+            super::HOME_ROUTE
+                | "/home"
+                | "/home/*path"
+                | "/apps/home"
+                | "/apps/home/"
+                | "/apps/:app"
+                | "/apps/:app/"
+                | "/apps/:app/*path"
+                | "/"
+                | "/*path"
+                | "/healthz"
+                | "/install.sh"
+                | "/release.json"
+                | "/release-head.json"
+                | "/artifacts/*path"
+                | "/.well-known/elastos/site-head.json"
+                | "/s/:cid"
+                | "/s/:cid/"
+                | "/s/:cid/*path"
+                | "/content/:cid"
+                | "/content/:cid/*path"
+                | "/ipfs/:cid"
+                | "/ipfs/:cid/"
+                | "/ipfs/:cid/*path"
+        )
+    )
+}
+
+/// What a locked Home answers besides those pages and the exact sign-in and
+/// Home key routes: the session itself, and approving a command from this computer.
+/// Everything else is closed, so a new route is closed until it is named here.
+#[cfg(unix)]
+fn open_while_locked(path: &str, method: &Method) -> bool {
+    let session = method == Method::POST
+        && matches!(
+            path,
+            "/api/auth/sessions/refresh" | "/api/auth/sessions/sign-out"
+        );
+    session || path.starts_with("/api/home/cli-mint/")
+}
+
 /// Home-page provenance or an exported CLI grant, followed by human owner authority.
 pub(in crate::api) fn home_resident_owner_context(
     data_dir: &FsPath,
@@ -462,4 +611,87 @@ pub(in crate::api) fn home_resident_owner_context(
         gateway_home_token::require_resident_owner(data_dir, &context)?;
     }
     Ok(context)
+}
+
+/// Live updates simply end with the lock. A download breaks off, so nobody
+/// takes the part that arrived for the whole file.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_lock_ends_live_updates_and_breaks_off_a_download() {
+    use futures_lite::{stream, StreamExt as _};
+    for (kind, live) in [
+        ("text/event-stream; charset=utf-8", true),
+        ("application/octet-stream", false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        crate::auth::archive_custody::unlock_fixture(home.path());
+        let first = stream::once(Ok::<_, std::io::Error>("first part"));
+        let answer = Response::builder()
+            .header(axum::http::header::CONTENT_TYPE, kind)
+            .body(axum::body::Body::from_stream(
+                first.chain(stream::pending()),
+            ))
+            .unwrap();
+        let mut parts = end_with_the_home(home.path(), true, answer)
+            .await
+            .into_body()
+            .into_data_stream();
+        assert_eq!(parts.next().await.unwrap().unwrap(), "first part", "{kind}");
+        crate::HomeKeyVault::lock(home.path());
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), parts.next())
+            .await
+            .unwrap_or_else(|_| panic!("{kind} stayed open after the lock"));
+        if live {
+            assert!(end.is_none(), "{kind} did not end cleanly: {end:?}");
+        } else {
+            let error = end.expect("a download must not look complete").unwrap_err();
+            assert_eq!(error.to_string(), "Home locked", "{kind}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_locked_home_answers_only_sign_in_and_unlock() {
+    let open = |method: Method, path: &str| open_while_locked(path, &method);
+    assert!(page_while_locked(Some("/home/*path"), "/home/shell.js"));
+    assert!(page_while_locked(Some("/*path"), "/about.html"));
+    for (route, path) in [
+        (None, "/"),
+        (Some("/*path"), "/api/apps/a-later-app/anything"),
+        (Some("/launch/:id/page/*path"), "/launch/1/page/index.html"),
+        (
+            Some("/.well-known/elastos/carrier-bootstrap.json"),
+            "/.well-known/elastos/carrier-bootstrap.json",
+        ),
+        (Some("/a-later-page"), "/a-later-page"),
+    ] {
+        assert!(!page_while_locked(route, path), "{path}");
+    }
+    for (method, path) in [
+        (Method::POST, "/api/auth/sessions/refresh"),
+        (Method::POST, "/api/auth/sessions/sign-out"),
+        (Method::POST, "/api/home/cli-mint/waiting"),
+    ] {
+        assert!(open(method, path), "{path}");
+    }
+    for (method, path) in [
+        (Method::GET, "/.well-known/elastos/carrier-bootstrap.json"),
+        (Method::GET, "/api/auth/passkeys"),
+        (Method::POST, "/api/auth/passkey/add/begin"),
+        (Method::GET, "/api/auth/recovery/status"),
+        (Method::POST, "/api/auth/recovery/full-export"),
+        (Method::GET, "/api/auth/wallet-methods"),
+        (Method::POST, "/api/capsules/interfaces/invoke"),
+        (Method::GET, "/api/apps/wallet/wallet/inventory"),
+        (Method::POST, "/api/apps/system/wallet/default"),
+        (Method::POST, "/api/apps/browser/wallet/read"),
+        (Method::GET, "/api/apps/wallet-walletconnect/storage"),
+        (Method::POST, "/api/apps/wallet-walletconnect/internet"),
+        (Method::GET, "/api/apps/home/summary"),
+        (Method::POST, "/api/provider/object/read"),
+        (Method::GET, "/api/apps/a-later-app/anything"),
+    ] {
+        assert!(!open(method, path), "{path}");
+    }
 }

@@ -8745,6 +8745,8 @@ async fn test_root_only_recovery_export_preserves_later_profile_consent() {
     let _ = elastos_identity::load_or_create_did(dir.path()).unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("owner"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -8891,6 +8893,8 @@ async fn existing_profile_setup_protects_root_without_claiming_recovery() {
     }
     let _ = elastos_identity::load_or_create_did(dir.path()).unwrap();
     let authority = passkey_authority_with_name(dir.path(), Some("Private account label"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();

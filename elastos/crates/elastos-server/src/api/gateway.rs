@@ -412,7 +412,7 @@ pub(crate) async fn capsule_is_offered_async(data_dir: &std::path::Path, name: &
 pub(crate) fn capsule_is_offered(data_dir: &std::path::Path, name: &str) -> bool {
     name != SERVICES_CAPSULE_ID && ensure_wallet_connector_configured(data_dir, name).is_ok()
 }
-pub(super) use gateway_wallet_adapter::RuntimeWalletAdapter;
+pub(super) use gateway_wallet_adapter::{RuntimeWalletAdapter, WalletLockedError};
 
 /// Largest single file the gateway serves or Library accepts (100 MiB). Gateway
 /// reads ask the local store for at most this, below the transfer ceiling.
@@ -1271,6 +1271,10 @@ fn gateway_routes(
         .route(
             "/api/auth/home/wrap-keys",
             post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/auth/home/later",
+            post(super::home_lock_gateway::later),
         )
         .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
     #[cfg(unix)]
@@ -2506,7 +2510,22 @@ fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
     Some((status, message).into_response())
 }
 
+fn wallet_locked_conflict() -> (StatusCode, String) {
+    (
+        StatusCode::CONFLICT,
+        "Wallet is closed. Open Home keys to see why.".into(),
+    )
+}
+
+pub(super) fn wallet_locked_response(err: &anyhow::Error) -> Option<Response> {
+    err.is::<WalletLockedError>()
+        .then(|| wallet_locked_conflict().into_response())
+}
+
 fn inbox_error_response(err: anyhow::Error) -> Response {
+    if let Some(response) = wallet_locked_response(&err) {
+        return response;
+    }
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }
@@ -2569,6 +2588,9 @@ pub(super) fn protected_record_kept_elsewhere_response(err: &anyhow::Error) -> O
 }
 
 fn system_error_response(err: anyhow::Error) -> Response {
+    if let Some(response) = wallet_locked_response(&err) {
+        return response;
+    }
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }

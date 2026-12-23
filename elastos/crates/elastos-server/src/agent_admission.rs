@@ -343,10 +343,7 @@ pub(crate) fn admit_launch(
     // tested on its own, so deleting this verifier fails admission.
     #[cfg(unix)]
     let actor_did = {
-        let key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
-            data_dir,
-            &stored.protection,
-        )?);
+        let key = crate::auth::open_agent_root_data_key(data_dir, &stored.protection)?;
         crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?
     };
     #[cfg(not(unix))]

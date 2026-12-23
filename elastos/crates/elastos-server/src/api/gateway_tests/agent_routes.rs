@@ -559,7 +559,7 @@ mod off {
         let key_file = home
             .dir
             .path()
-            .join("ElastOS/System/Auth/recovery-archive.key");
+            .join("ElastOS/System/Auth/recovery-archive.key.enc");
         assert!(
             key_file.is_file(),
             "building the kit writes the archive key, so the import can be checked for creating one"
@@ -576,6 +576,11 @@ mod off {
             !key_file.exists(),
             "the decision opens no key and creates no key file"
         );
+        assert!(
+            !key_file.with_extension("").exists(),
+            "the decision creates no plaintext archive key either"
+        );
+        crate::auth::archive_custody::assert_no_archive_key_files(home.dir.path()).unwrap();
         assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), mixed);
     }
 

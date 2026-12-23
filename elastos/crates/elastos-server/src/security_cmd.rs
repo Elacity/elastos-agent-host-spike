@@ -50,8 +50,16 @@ pub enum SecurityCommand {
     Unlock,
     /// Lock Home
     Lock,
-    /// Wrap the recovery key and retain the object provider's copy
-    WrapKeys,
+    /// Set the Home passphrase and wrap this Home's keys with it
+    WrapKeys {
+        /// Go on without a saved Recovery Kit. If you lose the passphrase, your
+        /// private files and built-in Wallet accounts are lost for good.
+        #[arg(long)]
+        without_recovery_kit: bool,
+        /// You have the file of the Recovery Kit that Home made.
+        #[arg(long, conflicts_with = "without_recovery_kit")]
+        recovery_kit_saved: bool,
+    },
     /// Check this Home's signed audit record, or a signed review of the program's source
     ///
     /// Without a file, it checks the record this Home keeps of sign-ins, approvals and other
@@ -93,7 +101,10 @@ enum HomeLockCommand {
     Status,
     Unlock,
     Lock,
-    WrapKeys,
+    WrapKeys {
+        without_recovery_kit: bool,
+        recovery_kit_saved: bool,
+    },
 }
 
 pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
@@ -101,7 +112,16 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
         SecurityCommand::Status => run_home_lock_security(HomeLockCommand::Status).await,
         SecurityCommand::Unlock => run_home_lock_security(HomeLockCommand::Unlock).await,
         SecurityCommand::Lock => run_home_lock_security(HomeLockCommand::Lock).await,
-        SecurityCommand::WrapKeys => run_home_lock_security(HomeLockCommand::WrapKeys).await,
+        SecurityCommand::WrapKeys {
+            without_recovery_kit,
+            recovery_kit_saved,
+        } => {
+            run_home_lock_security(HomeLockCommand::WrapKeys {
+                without_recovery_kit,
+                recovery_kit_saved,
+            })
+            .await
+        }
         SecurityCommand::VerifyAudit {
             file,
             repo,
@@ -341,13 +361,38 @@ async fn run_home_lock_security(_: HomeLockCommand) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
-    use elastos_server::api::{gateway, home_lock_gateway::HomeLockStatus};
-    let (base, client) = running_home().await?;
+    use elastos_server::{
+        api::{gateway, home_lock_gateway::HomeLockStatus},
+        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
+    };
+    let dir = elastos_server::sources::default_data_dir();
+    let gateway = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway).await;
+    let Some(coords) = gateway else {
+        // A Home that runs without its pages has no passkey sign-in.
+        let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Operator)
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("Start Home first. This command needs a running Home.")
+            })?;
+        return run_local_security(&coords, cmd).await;
+    };
+    let (base, client) = home_client(&coords, std::time::Duration::from_secs(60))?;
+    // Before the first passkey there is no owner to approve the command.
+    if !matches!(cmd, HomeLockCommand::Status) && !home_has_owner(&client, &base).await {
+        return run_local_security(&coords, cmd).await;
+    }
     let action = match cmd {
         HomeLockCommand::Status => "lock-status",
         HomeLockCommand::Lock => "lock",
         HomeLockCommand::Unlock => "unlock",
-        HomeLockCommand::WrapKeys => "wrap-keys",
+        HomeLockCommand::WrapKeys { .. } => "wrap-keys",
+    };
+    let (without_recovery_kit, recovery_kit_saved) = match cmd {
+        HomeLockCommand::WrapKeys {
+            without_recovery_kit,
+            recovery_kit_saved,
+        } => (without_recovery_kit, recovery_kit_saved),
+        _ => (false, false),
     };
     let url = base.join(&format!("/api/auth/home/{action}"))?;
     let request = if matches!(cmd, HomeLockCommand::Status) {
@@ -364,10 +409,15 @@ async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
             #[derive(serde::Serialize)]
             struct Input<'a> {
                 passphrase: &'a str,
+                without_recovery_kit: bool,
+                recovery_kit_saved: bool,
             }
-            let phrase = read_passphrase().await?;
+            let line = read_passphrase().await?;
+            let phrase = elastos_server::HomePassphrase::from_stdin_line(&line)?;
             request.json(&Input {
-                passphrase: &phrase,
+                passphrase: phrase.as_str(),
+                without_recovery_kit,
+                recovery_kit_saved,
             })
         }
     };
@@ -386,22 +436,91 @@ pub(crate) async fn running_home() -> anyhow::Result<(
     elastos_server::local_http::LoopbackHttpBaseUrl,
     reqwest::Client,
 )> {
-    use elastos_server::{
-        local_http::LoopbackHttpBaseUrl,
-        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
-    };
+    use elastos_server::runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind};
     let dir = elastos_server::sources::default_data_dir();
     let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway)
         .await
         .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
-    let base =
-        LoopbackHttpBaseUrl::parse(coords.home_url.strip_suffix("/home/").unwrap_or_default())?;
+    home_client(&coords, std::time::Duration::from_secs(30))
+}
+
+#[cfg(unix)]
+fn home_client(
+    coords: &elastos_server::runtime_control::RuntimeCoords,
+    timeout: std::time::Duration,
+) -> anyhow::Result<(
+    elastos_server::local_http::LoopbackHttpBaseUrl,
+    reqwest::Client,
+)> {
+    let page = coords.home_url.strip_suffix("/home/").unwrap_or_default();
+    let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(page)?;
     let client = elastos_server::tls_provider::reqwest_client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(timeout)
         .build()?;
     Ok((base, client))
+}
+
+/// Anything but a clear "no owner yet" asks for the passkey.
+#[cfg(unix)]
+async fn home_has_owner(
+    client: &reqwest::Client,
+    base: &elastos_server::local_http::LoopbackHttpBaseUrl,
+) -> bool {
+    let status = async {
+        let url = base.join("/api/auth/passkey/status").ok()?;
+        let origin = url.origin().ascii_serialization();
+        let response = client.get(url).header("origin", origin).send().await.ok()?;
+        response.json::<serde_json::Value>().await.ok()
+    };
+    status
+        .await
+        .is_none_or(|status| status["setup_completed"] != serde_json::Value::Bool(false))
+}
+
+/// The private command listener of a Home that has no owner passkey to ask.
+#[cfg(unix)]
+async fn run_local_security(
+    coords: &elastos_server::runtime_control::RuntimeCoords,
+    cmd: HomeLockCommand,
+) -> anyhow::Result<()> {
+    let (action, body) = match cmd {
+        HomeLockCommand::Status => ("status", Vec::new()),
+        HomeLockCommand::Lock => ("lock", Vec::new()),
+        HomeLockCommand::Unlock => ("unlock", exact_passphrase().await?),
+        HomeLockCommand::WrapKeys { .. } => ("wrap-keys", exact_passphrase().await?),
+    };
+    let tokens = elastos_server::runtime_control::attach_to_runtime(coords).await?;
+    let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url)?;
+    let response = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?
+        .post(base.join(&format!("/api/security/{action}"))?)
+        .bearer_auth(&tokens.shell_token)
+        .body(axum::body::Bytes::from_owner(zeroize::Zeroizing::new(body)))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(security_refusal(action, response).await);
+    }
+    let home = response.json::<serde_json::Value>().await?;
+    let mut shown = serde_json::json!({ "locked": home["open"] != true });
+    // The files are open, and only the wallet is not. This says why.
+    if let Some(reason) = home.get("wallet_closed") {
+        shown["wallet_closed"] = reason.clone();
+    }
+    println!("{shown}");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn exact_passphrase() -> anyhow::Result<Vec<u8>> {
+    let line = read_passphrase().await?;
+    let phrase = elastos_server::HomePassphrase::from_stdin_line(&line)?;
+    Ok(phrase.as_str().as_bytes().to_vec())
 }
 
 #[cfg(unix)]
@@ -438,10 +557,7 @@ async fn security_refusal_preserves_bounded_gateway_guidance() {
             429,
             "Too many Home unlock attempts. Try again in 60 seconds.",
         ),
-        (
-            503,
-            "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)",
-        ),
+        (503, "This version of Home cannot unlock with a passphrase."),
     ] {
         let response = axum::http::Response::builder()
             .status(status)
@@ -628,7 +744,7 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
         stdin.lock().take(LIMIT as u64).read_line(&mut line)?;
     }
     anyhow::ensure!(
-        line.len() < LIMIT && (12..=128).contains(&line.trim().chars().count()),
+        line.len() < LIMIT && elastos_server::HomePassphrase::from_stdin_line(&line).is_ok(),
         "Use 12 to 128 characters"
     );
     Ok(line)

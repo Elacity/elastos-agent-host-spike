@@ -28,9 +28,9 @@ pub(super) struct SetDefaultAccountInput {
     pub(super) account_id: String,
 }
 
-pub(super) struct ImportManagedRecoveryKeyInput {
+pub(super) struct ImportManagedRecoveryKeyInput<'a> {
     pub(super) principal_id: String,
-    pub(super) recovery_key: Value,
+    pub(super) recovery_key: &'a Value,
     pub(super) label: Option<String>,
 }
 
@@ -175,7 +175,7 @@ impl SetDefaultAccountInput {
     }
 }
 
-impl ImportManagedRecoveryKeyInput {
+impl ImportManagedRecoveryKeyInput<'_> {
     pub(super) fn validate(&self) -> Result<(), String> {
         validate_opaque_id(&self.principal_id, "principal_id")?;
         if let Some(label) = &self.label {

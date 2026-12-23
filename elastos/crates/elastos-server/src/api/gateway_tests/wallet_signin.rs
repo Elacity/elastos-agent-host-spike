@@ -1801,7 +1801,7 @@ fn recovery_bundle_for_authority(
     .unwrap();
     json!({
         "schema":"elastos.full-recovery-bundle/v1", "bundle_id":"bundle:relay-retirement",
-        "principal_id":kit.principal_id, "localhost_root":kit.localhost_root,
+        "principal_id":kit.principal_id.clone(), "localhost_root":kit.localhost_root.clone(),
         "data_kit":kit, "wallet_recovery_keys":[]
     })
 }

@@ -179,6 +179,15 @@ async fn launch_home_app(
 
     // Old Home bookmarks resolve to an installed manifest name before lookup.
     let target = home_launch_manifest_name(req.target.trim());
+    #[cfg(unix)]
+    if !is_trusted_home_shell_id(target) && crate::home_key_custody::apps_locked(&state.data_dir) {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "code":"home_locked", "error":"Unlock Home to open an app."
+            })),
+        ));
+    }
     if target.is_empty() || target == HOME_CAPSULE_ID {
         return Err((
             StatusCode::BAD_REQUEST,
