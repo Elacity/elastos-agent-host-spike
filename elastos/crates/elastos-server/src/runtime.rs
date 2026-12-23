@@ -1092,6 +1092,7 @@ pub struct Runtime {
     /// through, set with the provider registry. `None` is a Runtime with no
     /// capability plane (the CLI): an ending there has nothing to settle.
     instance_authority: StdRwLock<Option<InstanceAuthority>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
     /// A detached activation's stop request, by its capsule id: the flag the
     /// bridge's wait loop reads and the cause its end records. It goes when
     /// the activation ends.
@@ -1647,6 +1648,47 @@ struct InstanceAuthority {
     data_dir: std::path::PathBuf,
     /// Home writes `capability_store/pending_revocations`. The plane does not.
     persist_revocations: bool,
+}
+
+/// Keep the issuing authority and exact row together until the guest accepts the event.
+pub(crate) struct FrameFileGrant {
+    authority: InstanceAuthority,
+    request: elastos_runtime::capability::pending::RequestId,
+    token: elastos_runtime::capability::CapabilityToken,
+}
+
+impl FrameFileGrant {
+    pub(crate) fn encode(&self) -> std::result::Result<(String, String), &'static str> {
+        let grant = self
+            .token
+            .to_base64()
+            .map_err(|_| "Home could not issue the grant")?;
+        Ok((grant, self.token.resource().to_string()))
+    }
+
+    pub(crate) fn token(&self) -> &elastos_runtime::capability::CapabilityToken {
+        &self.token
+    }
+
+    pub(crate) async fn revoke(&self, reason: &str) {
+        // A failed save still revokes in memory. Settle the row in both cases.
+        if let Err(error) = self
+            .authority
+            .capability_manager
+            .revoke(*self.token.id(), reason)
+            .await
+        {
+            tracing::error!(%error, "could not save the picker revocation");
+        }
+        self.authority
+            .pending_store
+            .revoke_request_by(
+                self.request.as_str(),
+                reason,
+                elastos_runtime::capability::Settler::Runtime,
+            )
+            .await;
+    }
 }
 
 impl InstanceAuthority {
@@ -2509,6 +2551,7 @@ struct ActivationContextHeld {
     /// The launch contents, by capsule id: a content launch's program reads
     /// its content from here until its end, and no other activation does.
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
     /// This activation's stop request, the same value the bridge and the stop
     /// route hold.
     stop: Arc<ActivationStop>,
@@ -2578,6 +2621,7 @@ impl ActivationContextHeld {
             activation_stops: runtime.activation_stops.clone(),
             unwiped_guests: runtime.unwiped_guests.clone(),
             launch_contents: runtime.launch_contents.clone(),
+            shared_files: runtime.shared_files.clone(),
             stop,
             authority,
             agent_sessions: runtime.agent_launches.clone(),
@@ -2764,6 +2808,7 @@ impl ActivationContextHeld {
                     self.stop.flag.guest.as_ref(),
                 )
                 .await;
+                self.shared_files.forget(&self.id.0);
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string(), true),
                     Err(miss) => {
@@ -2934,6 +2979,7 @@ impl ActivationContextHeld {
             activation_stops: self.activation_stops.clone(),
             unwiped_guests: self.unwiped_guests.clone(),
             launch_contents: self.launch_contents.clone(),
+            shared_files: self.shared_files.clone(),
             stop: self.stop.clone(),
             authority: self.authority.clone(),
             agent_sessions: self.agent_sessions.clone(),
@@ -3241,6 +3287,7 @@ struct ComponentBridgeTables {
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
     host_state: Option<Arc<elastos_compute::providers::HostState>>,
     plan_book: Arc<StdMutex<PlanBook>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
 }
 
 impl Runtime {
@@ -3273,6 +3320,98 @@ impl Runtime {
         self.component_provider.clone()
     }
 
+    pub(crate) fn browse_frame_files(
+        &self,
+        principal: &str,
+        directory: &str,
+        start: u16,
+    ) -> std::result::Result<serde_json::Value, &'static str> {
+        let authority = self.instance_authority.read().expect("instance authority");
+        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
+        let auth_dir = crate::api::gateway::home_launch_auth_data_dir(&authority.data_dir);
+        if crate::shared_files::home_is_locked(&auth_dir) {
+            return Err("unlock Home to choose a file");
+        }
+        crate::library::file_picker_entries(&auth_dir, principal, directory, start)
+            .map_err(|_| "Home could not open this folder")
+    }
+
+    pub(crate) fn grant_frame_file(
+        &self,
+        app: &str,
+        sharer: &crate::shared_files::Sharer,
+        relative: &str,
+    ) -> std::result::Result<FrameFileGrant, &'static str> {
+        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+
+        let authority = self.instance_authority.read().expect("instance authority");
+        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
+        if !sharer.shares() {
+            return Err("sign in again to share a file");
+        }
+        let (principal, auth_dir) = (sharer.person.as_str(), &sharer.auth_dir);
+        let (uri, path) = crate::library::file_picker_target(auth_dir, principal, relative)
+            .map_err(|_| "the selected file is not available")?;
+        if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+            return Err("the selected file is not available");
+        }
+        let ceilings = self
+            .bridge_manifest_capabilities
+            .read()
+            .expect("bridge capabilities");
+        if !ceilings.get(app).is_some_and(|caps| {
+            crate::resource_bridge::manifest_allows_resource(
+                caps,
+                &uri,
+                "read",
+                Some(principal),
+                Some(auth_dir),
+            )
+        }) {
+            return Err("the app cannot read this file");
+        }
+        let resource = ResourceId::new(uri);
+        let (request, token) = authority.pending_store.record_approved_session_grant(
+            elastos_runtime::session::SessionId(app.to_owned()),
+            resource.clone(),
+            Action::Read,
+            "Selected in the Home file picker".into(),
+            || {
+                authority.capability_manager.grant(
+                    app,
+                    resource,
+                    Action::Read,
+                    TokenConstraints::default(),
+                    None,
+                )
+            },
+        )?;
+        Ok(FrameFileGrant {
+            authority: authority.clone(),
+            request,
+            token,
+        })
+    }
+
+    /// The sign-in that answers a picker in Home's window.
+    pub(crate) fn picker_sharer(
+        &self,
+        person: &str,
+        session: &str,
+    ) -> Option<crate::shared_files::Sharer> {
+        let authority = self.instance_authority.read().expect("instance authority");
+        let data_dir = &authority.as_ref()?.data_dir;
+        Some(crate::shared_files::Sharer {
+            auth_dir: crate::api::gateway::home_launch_auth_data_dir(data_dir),
+            person: person.to_owned(),
+            session: session.to_owned(),
+        })
+    }
+
+    pub(crate) fn shared_files(&self) -> &crate::shared_files::SharedFiles {
+        &self.shared_files
+    }
+
     /// Create a new runtime with a single compute provider (backward compatible)
     pub fn new(storage: Arc<dyn StorageProvider>, compute: Arc<dyn ComputeProvider>) -> Self {
         Self {
@@ -3303,6 +3442,7 @@ impl Runtime {
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
+            shared_files: Arc::default(),
             activation_stops: Arc::default(),
             unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
@@ -3351,6 +3491,7 @@ impl Runtime {
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
+            shared_files: Arc::default(),
             activation_stops: Arc::default(),
             unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
@@ -3590,6 +3731,7 @@ impl Runtime {
                 launch_contents: self.launch_contents.clone(),
                 host_state: Some(self.host_state()),
                 plan_book: Arc::clone(&self.plan_book),
+                shared_files: Arc::clone(&self.shared_files),
             };
             // The provider owns the hostcall. A weak reference lets it release the closure.
             let launch_provider = Arc::downgrade(component);
@@ -3607,12 +3749,18 @@ impl Runtime {
                             .map_err(|message| crate::app_data::refusal(line, message)),
                         None => Ok(std::borrow::Cow::Borrowed(line)),
                     };
+                    let shared_files = Arc::clone(&tables.shared_files);
+                    let host_state = tables.host_state.clone();
+                    let app = capsule_id.to_owned();
                     Box::pin(async move {
                         let line = match line {
                             Ok(line) => line,
                             Err(refusal) => return Ok(refusal),
                         };
                         let component = launch_provider.upgrade();
+                        shared_files
+                            .end_signed_out(&app, host_state.as_deref(), component.as_deref())
+                            .await;
                         let response =
                             crate::resource_bridge::handle_component_resource_request_with_launch(
                                 &line,
@@ -3624,6 +3772,12 @@ impl Runtime {
                         serde_json::to_string(&response).map_err(|err| err.to_string())
                     })
                 });
+            let (host, files) = (self.host_state(), Arc::clone(&self.shared_files));
+            let guests = Arc::downgrade(component);
+            component.set_end_let_go(Arc::new(move || {
+                let (host, files, guests) = (host.clone(), files.clone(), guests.upgrade());
+                Box::pin(async move { files.end_let_go(&host, guests.as_deref()).await })
+            }));
             let bridge_for_v1 = bridge_call.clone();
             component.set_bus_hostcall_async(bridge_call);
             // v1 stays on the caller thread. The leg is Caller, so this does
@@ -5557,7 +5711,6 @@ impl Runtime {
     }
 
     /// The Home whose lock covers this Runtime's apps.
-    #[cfg(unix)]
     fn apps_home(&self) -> Option<PathBuf> {
         self.instance_authority
             .read()
@@ -5569,16 +5722,7 @@ impl Runtime {
     /// Whether this Runtime's Home is locked, so that no app may start or be
     /// prepared. A Runtime without a Home has no lock.
     fn home_is_locked(&self) -> bool {
-        #[cfg(unix)]
-        {
-            let home = self.apps_home();
-            home.as_deref()
-                .is_some_and(crate::home_key_custody::apps_locked)
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        (self.apps_home()).is_some_and(|home| crate::shared_files::home_is_locked(&home))
     }
 
     /// A start of a person's app by its CID: the same two checks as a start
@@ -5590,46 +5734,26 @@ impl Runtime {
         Ok(())
     }
 
-    /// Every app a person starts passes here. The second check follows the
-    /// registration, so a Home lock either lists this app or stops it here.
-    async fn run_signer(
+    /// The second check of a start. It follows the registration, so a Home lock
+    /// either lists this app or stops it here.
+    async fn unless_locked(
         &self,
-        path: &Path,
-        args: Vec<String>,
-        launch: (
-            Option<BridgePrincipal>,
-            Option<&str>,
-            Option<LaunchInput>,
-            FolderLaunchPolicy<'_>,
-        ),
-        admitted: Option<AdmittedComponentStart>,
-        mode: LaunchMode,
-        walk_hooks: (
-            impl FnOnce(&Path) + Send,
-            impl FnOnce(&CheckedBundle) + Send,
-        ),
-    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
-        let person = launch.0.is_some();
-        let locked = || person && self.home_is_locked();
-        if locked() {
-            return Err(ElastosError::PermissionDenied("home_locked".into()).into());
-        }
-        let started = self
-            .load_signer(path, args, launch, admitted, mode, walk_hooks)
-            .await?;
-        if locked() {
-            self.stop_capsule_with_reason(&started.0.id.0, "Home locked")
+        person: bool,
+        handle: CapsuleHandle,
+    ) -> std::result::Result<CapsuleHandle, LaunchError> {
+        if person && self.home_is_locked() {
+            self.stop_capsule_with_reason(&handle.id.0, "Home locked")
                 .await?;
             return Err(ElastosError::PermissionDenied("home_locked".into()).into());
         }
-        Ok(started)
+        Ok(handle)
     }
 
     /// Load one local start. `admitted` is the walked manifest and entrypoint
     /// when this start may hand the bridge a stored agent's id; nothing is read
     /// again for them. A start with no record reads the folder and refuses an
     /// agent's id.
-    async fn load_signer(
+    async fn run_signer(
         &self,
         path: &Path,
         args: Vec<String>,
@@ -5646,6 +5770,10 @@ impl Runtime {
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
+        let person = launch.0.is_some();
+        if person && self.home_is_locked() {
+            return Err(ElastosError::PermissionDenied("home_locked".into()).into());
+        }
         let (principal_id, grant_name, input, folder_policy) = launch;
         let force_signed = matches!(folder_policy, FolderLaunchPolicy::RequireSigned { .. });
         let expected_cid = match folder_policy {
@@ -6161,6 +6289,7 @@ impl Runtime {
                         false
                     };
                     if !open_fresh {
+                        let handle = self.unless_locked(person, handle).await?;
                         return Ok((handle, Signer::Reused(info.status)));
                     }
                 }
@@ -6263,6 +6392,7 @@ impl Runtime {
         .map_err(ElastosError::from)?;
         unstarted.0 = None;
 
+        let handle = self.unless_locked(person, handle).await?;
         Ok((handle, signer))
     }
 

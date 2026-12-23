@@ -26,6 +26,10 @@ MAIN = "elastos/crates/elastos-server/src/main.rs"
 BUILD_COMMAND = re.compile(r"build_cmd|BuildCapsule|CapsuleSubcommand|capsule_build")
 PREFIXES = (
     "elastos/crates/elastos-server/src/build_cmd/",
+    # elastos init writes these files into the starter app.
+    "elastos/crates/elastos-server/src/init/",
+    "elastos/crates/elastos-capsule-os/src/",
+    "elastos/crates/elastos-frame-rules/src/",
     "elastos/crates/elastos-bundle-identity/",
     "elastos/wit-bus-v2/",
     "tools/capsule-builder/",
@@ -37,6 +41,7 @@ FILES = frozenset({
     ".cargo/config.toml", "elastos/Cargo.toml", "elastos/crates/elastos-server/build.rs",
     # elastos init writes the starter app from these.
     "elastos/crates/elastos-server/src/init.rs", "elastos/crates/elastos-server/src/init_cmd.rs",
+    "elastos/crates/elastos-server/src/app_library.rs",
     "elastos/tests/fixtures/components/bus-v2/Cargo.lock",
     "rust-toolchain.toml",
     "scripts/cc2-cross-os-cid-check.sh",

@@ -7,6 +7,7 @@ use super::access::{proof_of, AccessError, AccessProof};
 use super::v2::elastos::bus::types::{Event, Grant, InvokeRequest, InvokeStatus};
 use super::*;
 use crate::providers::bus2_stream::{ReadHold, WindowRead};
+use crate::providers::bus2_ui::SELECTION;
 use elastos_common::worker_load::app::{
     pack, unpack, Answer, Ask, Context as AppContext, FromHome, FromWorker, Input, Refusal,
     Undelivered, MAX_CALLS, MAX_WORDS,
@@ -115,6 +116,8 @@ fn input_of(event: Event) -> (Input, Vec<u8>) {
         Event::ToggleChanged((action, on)) => Input::ToggleChanged(action, on),
         Event::SelectChanged((action, option)) => Input::SelectChanged(action, option),
         Event::GrantRevoked(grant) => Input::GrantRevoked(grant),
+        Event::FilePicked((action, grant)) => Input::FilePicked(action, grant),
+        Event::Cancelled(action) => Input::Cancelled(action),
         Event::UserInput(bytes) => return (Input::UserInput {}, bytes),
         Event::Message(bytes) => return (Input::Message { selector }, bytes),
     };
@@ -133,6 +136,8 @@ fn event_of(input: Input, bytes: Vec<u8>) -> Event {
         Input::ToggleChanged(action, on) => Event::ToggleChanged((action, on)),
         Input::SelectChanged(action, option) => Event::SelectChanged((action, option)),
         Input::GrantRevoked(grant) => Event::GrantRevoked(grant),
+        Input::FilePicked(action, grant) => Event::FilePicked((action, grant)),
+        Input::Cancelled(action) => Event::Cancelled(action),
         Input::UserInput {} => Event::UserInput(bytes),
         Input::Message { selector: true } => selector_event(bytes),
         Input::Message { selector: false } => Event::Message(bytes),
@@ -204,6 +209,14 @@ impl AppPort {
                 if let Input::GrantRevoked(grant) = &input {
                     // Before the guest polls, so a late chunk is not delivered.
                     self.grants.lock().expect("grant book").revoke(grant);
+                }
+                if let Input::FilePicked(_, grant) = &input {
+                    // The worker knows the name and nothing of the file. Home's
+                    // own book decides every read.
+                    self.grants
+                        .lock()
+                        .expect("grant book")
+                        .hold_picked(grant, grant, SELECTION);
                 }
                 if let Some(events) = &self.calls.lock().expect("app calls").events {
                     let _ = events.send(event_of(input, bytes));
@@ -982,7 +995,17 @@ async fn grant(
         })
         .map_err(v2_error)?;
     let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
-    let grant = locked(state).finish_grant(pending, raw).map_err(v2_error)?;
+    let (grant, end) = {
+        let mut state = locked(state);
+        let grant = state.finish_grant(pending, raw);
+        let let_go = state.grants.lock().expect("grant book").take_let_go();
+        (grant, state.end_let_go.clone().filter(|_| let_go))
+    };
+    // The new grant can push out a shared file, as a newer file does.
+    if let Some(end) = end {
+        end().await;
+    }
+    let grant = grant.map_err(v2_error)?;
     let answer = Answer::Granted {
         id: grant.id,
         expires_at_ms: grant.expires_at_ms,

@@ -31,7 +31,7 @@ import {
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 import { WEB_ACCESS_OPERATION, confirmWebAccess, requestedHosts } from "./web-access-confirm.js";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-app-title-submit-choice-1";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-app-title-picker-media-4";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -62,7 +62,7 @@ import {
   FORM_FACTOR_MESSAGE,
   applyPhoneViewport,
   bindKeyboardInsetRelay,
-} from "./home-keyboard-inset.js?v=home-20260924a";
+} from "./home-keyboard-inset.js?v=home-20261222a";
 import { createHomeLinkStatus } from "./home-link-status.js?v=home-20260924a";
 import {
   createHomeExternalLinkPrompt,
@@ -299,17 +299,26 @@ function showV2App(id, title = "") {
   const changed = next !== shownV2App;
   shownV2App = next;
   if (!homeV2Frame) return;
-  if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   if (shownV2App) {
     homeV2Frame.dataset.app = shownV2App;
     homeV2Frame.dataset.title = typeof title === "string" ? title : "";
+  } else {
+    delete homeV2Frame.dataset.app;
+    delete homeV2Frame.dataset.title;
+  }
+  if (changed) {
+    homeV2Frame.dataset.frameEpoch = String(Number(homeV2Frame.dataset.frameEpoch || 0) + 1);
+    if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+    if (homeV2Frame.querySelector?.('[data-frame-part="body"]')) {
+      paintFrame(homeV2Frame, { revision: 0, nodes: [] });
+    }
+  }
+  if (shownV2App) {
     homeV2Frame.hidden = false;
     if (typeof refreshV2Frame === "function") refreshV2Frame();
     const close = homeV2CloseButton(homeV2Frame);
     if (changed && close && typeof close.focus === "function") close.focus();
   } else {
-    delete homeV2Frame.dataset.app;
-    delete homeV2Frame.dataset.title;
     homeV2Frame.hidden = true;
     if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   }
@@ -341,6 +350,8 @@ function acceptDesktopEscape(context, data) {
 function onHomeV2FrameEscape(event) {
   if (!shownV2App || !homeV2Frame || homeV2Frame.hidden) return;
   if (!event || event.key !== "Escape") return;
+  // Let the open picker or confirmation receive its native cancel event.
+  if (homeV2Frame.querySelector?.("dialog[open]")) return;
   if (typeof event.preventDefault === "function") event.preventDefault();
   dismissHomeV2Frame();
 }
@@ -3387,15 +3398,19 @@ if (homeV2Frame) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(3000),
   });
-  startHomeFrame(homeV2Frame, (signal) => {
+  startHomeFrame(homeV2Frame, (signal, after) => {
     const app = homeV2Frame.dataset.app || "";
     if (!app) return Promise.resolve({ revision: 0, nodes: [] });
-    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
+    const query = new URLSearchParams({ app });
+    if (after !== undefined) query.set("after", String(after));
+    return fetchJson("/api/apps/home/frame?" + query, { signal, cache: "no-store" });
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
+    watchMedia: true,
     press: pressHomeV2Frame,
     submit: (body) => sendFrameInput("submit", body),
     change: (body) => sendFrameInput("change", body),
+    picker: (body) => sendFrameInput("picker", body),
     status: homeV2FrameStatus,
     onRefresh: (repoll) => {
       refreshV2Frame = repoll;

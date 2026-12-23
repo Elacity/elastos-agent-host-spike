@@ -113,14 +113,14 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/runtime.rs",
-            "load_signer",
+            "run_signer",
             label_of("component", &admitted),
             1,
             "folder start: admitted walk CID, signer; requires refused",
         ),
         place(
             "elastos-server/src/runtime.rs",
-            "load_signer",
+            "run_signer",
             label_of("provider", &load),
             1,
             "folder CID, publisher and closure; source Home exception",
@@ -1150,6 +1150,20 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "app_provider",
         1,
         "builds the provider for check_admitted_app",
+    ),
+    (
+        "elastos-server/src/dev_host.rs",
+        "preview_workers",
+        "app_provider",
+        1,
+        "builds the provider; its Runtime admits each start",
+    ),
+    (
+        "elastos-server/src/dev_host.rs",
+        "preview_workers",
+        "in_workers",
+        1,
+        "a system without workers: refuses every app",
     ),
     (
         "elastos-server/src/main.rs",

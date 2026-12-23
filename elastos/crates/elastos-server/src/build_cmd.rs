@@ -9,19 +9,21 @@ use elastos_common::{
 use elastos_module_record::ModuleDependency;
 #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
 use elastos_module_record::MAX_DEPENDENCIES;
+use elastos_server::build_list;
 use sha2::{Digest, Sha256};
 
 mod encode;
 mod hermetic;
 mod modules;
-mod source_digest;
+mod parts;
 #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
 use modules::module_name;
-use modules::{scan_forbidden_host_paths, Modules};
+use modules::{path_text, scan_forbidden_host_paths, Modules};
 
 // Both binaries compile the same signer beside the same Bus encoder.
 #[path = "../../../tools/componentize/src/sign.rs"]
 mod sign;
+mod source_digest;
 
 const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
@@ -40,6 +42,10 @@ pub struct BuildOptions {
     /// Print bundle_cid, bundle_dir and component_sha256 as JSON
     #[arg(long)]
     pub json: bool,
+
+    /// Build this app again over its earlier build
+    #[arg(long)]
+    pub replace: bool,
 
     /// Sign the component and its dependency pins with a 32-byte key file
     #[arg(long)]
@@ -75,7 +81,9 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (manifest, _) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
-    let component = build_component(&dir, &manifest, &Modules::new())?;
+    let contract = checked_contract(&dir, &manifest)?;
+    let program = build_core(&dir, Path::new(""))?;
+    let component = encode_and_scan(&program.wasm, &contract, &program.forbidden_paths)?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -83,6 +91,100 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
         out.display()
     );
     Ok(())
+}
+
+/// Put the finished bundle in place and write its list, which describes the
+/// private work folder. With `replace`, a folder that has the name moves aside
+/// first. It is deleted only at the end, and only when it is exactly what an
+/// earlier build and signature of this app made.
+///
+/// A build locks nothing. Whoever puts a folder at the bundle's name between the
+/// check here and the move may find it under its kept name; it is never deleted.
+fn publish(
+    staging: tempfile::TempDir,
+    dir: &Path,
+    dest: &Path,
+    app: &str,
+    replace: bool,
+) -> anyhow::Result<()> {
+    let list = build_list::BuildList::of(app, staging.path())?.prepare(dest)?;
+    // The rule from before the build, asked again for what is there now.
+    bundle_place(dir, dest, app, replace)?;
+    let earlier = build_list::read(dest);
+    let aside = match std::fs::symlink_metadata(dest) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(_) if !replace => None, // It appeared just now; the move below fails.
+        found => found.map(|_| free_name(dest))?.map(Some)?,
+    };
+    swap(staging, list, dest, aside.as_deref())?;
+    let Some(aside) = aside else {
+        return Ok(());
+    };
+    if earlier.is_some_and(|earlier| earlier.matches(app, &aside)) {
+        std::fs::remove_dir_all(&aside)?;
+    } else {
+        eprintln!(
+            "{} was not exactly what the last build made, so nothing in it was deleted. \
+             It is now {}",
+            dest.display(),
+            aside.display()
+        );
+    }
+    Ok(())
+}
+
+/// Move the earlier folder aside, and give the new one and its list their names.
+/// If any step fails, the earlier folder and its list are as they were.
+fn swap(
+    staging: tempfile::TempDir,
+    list: build_list::Prepared,
+    dest: &Path,
+    aside: Option<&Path>,
+) -> anyhow::Result<()> {
+    if let Some(aside) = aside {
+        std::fs::rename(dest, aside)?;
+    }
+    // A folder that is not empty is never replaced by a rename, so a build that
+    // got the name a moment ago stays.
+    let placed = std::fs::rename(staging.path(), dest).and_then(|()| {
+        list.place().inspect_err(|_| {
+            let _ = std::fs::rename(dest, staging.path());
+        })
+    });
+    let new = staging.keep();
+    placed.map_err(|error| put_back(&new, aside, dest, error))
+}
+
+/// `<name>.kept-1` beside `dest`, or the next number that is free.
+fn free_name(dest: &Path) -> anyhow::Result<PathBuf> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("expected a bundle directory name"))?;
+    for number in 1..1000 {
+        let mut kept = name.to_os_string();
+        kept.push(format!(".kept-{number}"));
+        let kept = dest.with_file_name(kept);
+        if std::fs::symlink_metadata(&kept).is_err() {
+            return Ok(kept);
+        }
+    }
+    anyhow::bail!("too many kept folders beside {}", dest.display())
+}
+
+/// Give the earlier folder its name again. Both stay on disk, and the message
+/// says where.
+fn put_back(new: &Path, aside: Option<&Path>, dest: &Path, error: std::io::Error) -> anyhow::Error {
+    let earlier = match aside {
+        Some(aside) if std::fs::rename(aside, dest).is_err() => aside,
+        _ => dest,
+    };
+    let mut said = format!("cannot put the new build at {}: {error}.", dest.display());
+    for (what, place) in [("earlier", earlier), ("new", new)] {
+        if place.exists() {
+            said += &format!(" The {what} one is at {}.", place.display());
+        }
+    }
+    anyhow::anyhow!(said)
 }
 
 pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
@@ -106,42 +208,71 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     if options.json && out.to_str().is_none() {
         anyhow::bail!("JSON output requires a UTF-8 bundle path");
     }
+    // First, because an app with an older interface is refused right after it.
+    if let Some(hint) = elastos_server::app_library::renewal_hint(&dir)? {
+        eprintln!("{hint}");
+    }
     let (manifest, bytes) = checked_entry(&dir)?;
     // Check before Cargo and again at assembly in case the path changed.
-    checked_bundle_path(&dir, &out)?;
+    bundle_place(&dir, &out, &manifest.name, options.replace)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
-    let entry = Path::new(&manifest.entrypoint);
+    let mut modules = collect_modules(&dir)?;
+    modules::check_sizes(&modules)?;
+    // A part that somebody else built keeps the same rule as one compiled here.
+    for (name, bytes) in &modules {
+        parts::check_module(bytes).map_err(|error| error.context(format!("the part {name}")))?;
+    }
+    let parts = parts::names(&dir)?;
+    if let Some(name) = parts.iter().find(|name| modules.contains_key(*name)) {
+        anyhow::bail!("the part {name} is in parts/ and in modules/; keep one of them");
+    }
     let key = options.sign_key_file.as_deref();
-    let seed = key.map(sign::read_seed_file).transpose()?;
+    let mut seed = key.map(sign::read_seed_file).transpose()?;
+    let entry = Path::new(&manifest.entrypoint);
     let scratch;
-    let (mut component, inputs, modules) = if let Some(image) = image {
+    let mut inputs = dir.clone();
+    let core: Box<CompileCrate> = if let Some(image) = image {
         scratch = tempfile::tempdir()?;
         let root = scratch.path().canonicalize()?;
         anyhow::ensure!(
             !root.starts_with(&dir),
             "the build directory must stay outside the capsule"
         );
-        let workspace = root.join("workspace");
-        hermetic::stage_hermetic_source(&dir, &workspace, entry)?;
+        inputs = root.join("workspace");
+        hermetic::stage_hermetic_source(&dir, &inputs, entry)?;
         anyhow::ensure!(
-            checked_entry(&workspace)?.1 == bytes,
+            checked_entry(&inputs)?.1 == bytes,
             "capsule.json changed during staging"
         );
-        let contract = checked_contract(&workspace, &manifest)?;
-        let modules = checked_modules(&workspace, seed.is_some())?;
-        let vendor = options.vendor.as_deref();
-        let component =
-            hermetic::run_hermetic_cargo(&dir, &root, vendor, image, &modules, &contract)?;
-        (component, workspace, modules)
+        anyhow::ensure!(
+            parts::names(&inputs)? == parts,
+            "parts/ changed during staging"
+        );
+        let (dir, vendor) = (dir.clone(), options.vendor);
+        Box::new(move |krate| {
+            hermetic::run_hermetic_cargo(&dir, &root, vendor.as_deref(), &image, krate)
+        })
     } else {
-        let modules = checked_modules(&dir, seed.is_some())?;
-        (
-            build_component(&dir, &manifest, &modules)?,
-            dir.clone(),
-            modules,
-        )
+        let dir = dir.clone();
+        Box::new(move |krate| build_core(&dir, krate))
     };
+    let contract = checked_contract(&inputs, &manifest)?;
+    for name in parts {
+        // A part that does not compile is named too.
+        let part = core(&Path::new("parts").join(&name)).and_then(parts::check);
+        let part = part.map_err(|error| error.context(format!("the part {name}")))?;
+        modules.insert(name, part);
+    }
+    modules::check_sizes(&modules)?;
+    let program = core(Path::new(""))?;
+    modules::check_paths(&modules, &program.forbidden_paths)?;
+    let mut component = encode_and_scan(&program.wasm, &contract, &program.forbidden_paths)?;
+    if seed.is_none() && !modules.is_empty() {
+        // Home installs parts only under a signed record inside the app.
+        seed = Some(parts::own_seed()?);
+        eprintln!("Signed the app together with its parts, with your own key.");
+    }
     if let Some(seed) = seed {
         let deps: Vec<_> = modules
             .iter()
@@ -152,7 +283,12 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
         debug_assert!(signed.wasm.ends_with(&signed.record));
         component = signed.wasm;
     }
-    let cid = assemble_clean_bundle(&dir, &inputs, &manifest, &bytes, &component, &modules, &out)?;
+    let built = Built {
+        inputs: &inputs,
+        component: &component,
+        modules: &modules,
+    };
+    let cid = assemble_clean_bundle(&dir, &manifest, &bytes, built, &out, options.replace)?;
     if options.json {
         let mut receipt = serde_json::json!({
             "bundle_cid": cid,
@@ -172,19 +308,6 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The app's parts from the folder that is built, within the Runtime's limits.
-fn checked_modules(dir: &Path, signed: bool) -> anyhow::Result<Modules> {
-    let modules = collect_modules(dir)?;
-    modules::check_sizes(&modules)?;
-    if !modules.is_empty() && !signed {
-        eprintln!(
-            "This app has parts, and no Home installs them unsigned. \
-             Build again with --sign-key-file <publisher key>; `elastos keys publisher` prints its path."
-        );
-    }
-    Ok(modules)
-}
-
 fn check_legacy_wit(dir: &Path) -> anyhow::Result<()> {
     // One byte past the embedded contract is enough to tell a longer file
     // from a match, and the read stops there.
@@ -195,7 +318,10 @@ fn check_legacy_wit(dir: &Path) -> anyhow::Result<()> {
         Ok(bytes) if bytes.as_slice() == BUS_V2_WIT => {}
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
         Ok(_) | Err(_) => {
-            anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
+            anyhow::bail!(
+                "{WIT_FILE} does not match the embedded Bus v2 WIT; \
+                 if you did not edit it, run elastos capsule renew"
+            );
         }
     }
     Ok(())
@@ -223,21 +349,27 @@ fn checked_contract(dir: &Path, manifest: &CapsuleManifest) -> anyhow::Result<St
     Ok(pins.join("+"))
 }
 
-fn build_component(
-    dir: &Path,
-    manifest: &CapsuleManifest,
-    modules: &Modules,
-) -> anyhow::Result<Vec<u8>> {
-    let contract = checked_contract(dir, manifest)?;
-    let cdylib = one_cdylib(dir)?;
+/// Compiles the crate at a path inside the project, here or in the pinned builder.
+type CompileCrate = dyn Fn(&Path) -> anyhow::Result<Core>;
+
+/// One crate of the project, compiled to a core module.
+struct Core {
+    wasm: Vec<u8>,
+    /// Text of this computer that no built file may hold.
+    forbidden_paths: Vec<String>,
+}
+
+/// Compile the crate at `krate` inside the project `dir`; empty is the app itself.
+fn build_core(dir: &Path, krate: &Path) -> anyhow::Result<Core> {
+    let krate = dir.join(krate);
+    let cdylib = one_cdylib(&krate)?;
     let scratch = tempfile::tempdir()?;
     let target_dir = scratch.path().canonicalize()?;
     if target_dir.starts_with(dir) {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
     let remaps = remap_rustflags(dir, &target_dir, home_folder)?;
-    modules::check_paths(modules, &remaps.forbidden_paths)?;
-    let built = cargo(dir)
+    let built = cargo(&krate)
         .args([
             "build",
             "--locked",
@@ -247,7 +379,7 @@ fn build_component(
             "--release",
             "--manifest-path",
         ])
-        .arg(dir.join("Cargo.toml"))
+        .arg(krate.join("Cargo.toml"))
         .env("CARGO_ENCODED_RUSTFLAGS", remaps.encoded)
         .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .env("CARGO_TARGET_DIR", &target_dir)
@@ -259,9 +391,12 @@ fn build_component(
         .join(TARGET)
         .join("release")
         .join(format!("{cdylib}.wasm"));
-    let core = std::fs::read(&core_path)
+    let wasm = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
-    encode_and_scan(&core, &contract, &remaps.forbidden_paths)
+    Ok(Core {
+        wasm,
+        forbidden_paths: remaps.forbidden_paths,
+    })
 }
 
 fn encode_and_scan(core: &[u8], contract: &str, forbidden: &[String]) -> anyhow::Result<Vec<u8>> {
@@ -398,37 +533,74 @@ fn checked_bundle_path(dir: &Path, out: &Path) -> anyhow::Result<(PathBuf, PathB
     if dest.starts_with(dir) && dest != dir.join("dist/bundle") {
         anyhow::bail!("choose a bundle directory outside the capsule or use dist/bundle");
     }
-    if dest.try_exists()? {
-        anyhow::bail!("bundle directory {} already exists", out.display());
-    }
     Ok((root, relative.to_owned()))
 }
 
-fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
+/// The checked place for the bundle. It is free, or `replace` may use it: the
+/// project's own `dist/bundle`, or a folder that is exactly an earlier build.
+fn bundle_place(
+    dir: &Path,
+    out: &Path,
+    app: &str,
+    replace: bool,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
     let (root, relative) = checked_bundle_path(dir, out)?;
+    let dest = root.join(&relative);
+    anyhow::ensure!(
+        build_list::may_write(&dest)?,
+        "{} is not a list that a build wrote; the build needs that name",
+        build_list::list_path(&dest)?.display()
+    );
+    let meta = match std::fs::symlink_metadata(&dest) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((root, relative)),
+        meta => meta?,
+    };
+    if !replace {
+        anyhow::bail!(
+            "bundle directory {} already exists; add --replace to build this app again",
+            out.display()
+        );
+    }
+    let built = || build_list::read(&dest).is_some_and(|list| list.matches(app, &dest));
+    anyhow::ensure!(
+        meta.is_dir() && (dest == dir.join("dist/bundle") || built()),
+        "{} is not what a build of this app made there, so --replace leaves it as it is",
+        out.display()
+    );
+    Ok((root, relative))
+}
+
+fn bundle_destination(dir: &Path, out: &Path, app: &str, replace: bool) -> anyhow::Result<PathBuf> {
+    let (root, relative) = bundle_place(dir, out, app, replace)?;
     create_missing_parents(&root, &relative, "bundle destination")?;
     Ok(root.join(relative))
 }
 
+/// What one build made, and the tree its icons come from.
+struct Built<'a> {
+    inputs: &'a Path,
+    component: &'a [u8],
+    modules: &'a Modules,
+}
+
 fn assemble_clean_bundle(
     dir: &Path,
-    inputs: &Path,
     manifest: &CapsuleManifest,
     manifest_bytes: &[u8],
-    component_bytes: &[u8],
-    modules: &Modules,
+    built: Built<'_>,
     out_dir: &Path,
+    replace: bool,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
     use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
     use std::io::{Read, Write};
 
-    let dest = bundle_destination(dir, out_dir)?;
+    let dest = bundle_destination(dir, out_dir, &manifest.name, replace)?;
     let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
     let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
     for (path, bytes) in [
         ("capsule.json", manifest_bytes),
-        (&manifest.entrypoint, component_bytes),
+        (&manifest.entrypoint, built.component),
     ] {
         left = left
             .checked_sub(bytes.len() as u64)
@@ -438,7 +610,7 @@ fn assemble_clean_bundle(
     if let Some(icon) = &manifest.icon {
         for size in [32, 64, 128, 256] {
             let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
-            let file = bundle_file(inputs, &path, false)
+            let file = bundle_file(built.inputs, &path, false)
                 .with_context(|| format!("cannot open icon {}", path.display()))?;
             let meta = file.metadata()?;
             anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
@@ -450,7 +622,7 @@ fn assemble_clean_bundle(
             anyhow::ensure!(copied == meta.len(), "icon size changed during build");
         }
     }
-    for (name, bytes) in modules {
+    for (name, bytes) in built.modules {
         left = left
             .checked_sub(bytes.len() as u64)
             .context("bundle exceeds byte budget")?;
@@ -458,8 +630,7 @@ fn assemble_clean_bundle(
         bundle_file(staging.path(), &path, true)?.write_all(bytes)?;
     }
     let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
-    std::fs::rename(staging.path(), dest)?;
-    let _ = staging.keep();
+    publish(staging, dir, &dest, &manifest.name, replace)?;
     Ok(cid)
 }
 
@@ -1253,10 +1424,8 @@ mod tests {
                     dir.join("dist/bundle")
                 };
                 let key = dir.with_file_name("test key");
-                let pins = [
-                    ("HELPERS", b"first".as_slice()),
-                    ("myHelper.v2", b"second".as_slice()),
-                ];
+                let (first, second) = (real_part("first"), real_part("second"));
+                let pins = [("HELPERS", &first[..]), ("myHelper.v2", &second[..])];
                 if signed {
                     std::fs::write(&key, [7; 32]).unwrap();
                     args.extend(["--sign-key-file", key.to_str().unwrap()]);
@@ -1815,6 +1984,21 @@ exit 1
             "",
             "cannot inspect the local builder image digest for docker.io/library/rust@sha256:",
         );
+        // The refusal names the engine it found and the command that fetches this image.
+        refuse(
+            "",
+            "fetch it: docker pull --platform=linux/amd64 docker.io/library/rust@sha256:",
+        );
+        // The engine cannot start an amd64 program. Only a computer that is not x86-64 is told so.
+        fs::write(root.join("exec-format"), "").unwrap();
+        refuse(&image, "hermetic cargo build failed");
+        let said = String::from_utf8(invoke(&image).stderr).unwrap();
+        assert_eq!(
+            said.contains("must be able to run amd64 programs"),
+            std::env::consts::ARCH != "x86_64",
+            "{said}"
+        );
+        fs::remove_file(root.join("exec-format")).unwrap();
         refuse("builder:latest", "sha256");
         let link = project.join("src/link");
         symlink("lib.rs", &link).unwrap();
@@ -1963,6 +2147,8 @@ if args[:2] == ['image', 'inspect']:
     print(json.dumps([{'RepoDigests': [image + '0' if Path('wrong').exists() else image]}]))
     sys.exit()
 assert not Path('wrong').exists()
+if Path('exec-format').exists():
+    sys.exit(1)
 assert args[0] == 'run'
 for flag in ['--rm', '--pull=never', '--platform=linux/amd64', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges']:
     assert flag in args, flag
@@ -2146,6 +2332,256 @@ else:
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn replace_deletes_only_what_the_last_build_made() {
+        use std::fs;
+        with_fake_cargo(&bus_v2_core(), |project| {
+            let dir = project.canonicalize().unwrap();
+            let build_at = |out: Option<&Path>, replace| {
+                super::run_with_options(super::BuildOptions {
+                    dir: dir.clone(),
+                    out: out.map(Path::to_owned),
+                    replace,
+                    ..Default::default()
+                })
+            };
+            let build = |replace| build_at(None, replace);
+            let dist = dir.join("dist");
+            let out = dist.join("bundle");
+            let kept = |number: u32| dist.join(format!("bundle.kept-{number}"));
+            build(true).unwrap();
+            assert!(build(false).unwrap_err().to_string().contains("--replace"));
+            build(true).unwrap();
+            assert!(!kept(1).exists());
+
+            // One more file, one changed file, one missing file: nothing is deleted.
+            fs::create_dir(out.join("modules")).unwrap();
+            fs::write(out.join("modules/part.wasm"), "mine").unwrap();
+            build(true).unwrap();
+            let part = kept(1).join("modules/part.wasm");
+            assert_eq!(fs::read_to_string(part).unwrap(), "mine");
+            assert!(!out.join("modules").exists());
+            fs::write(out.join("capsule.json"), "mine").unwrap();
+            build(true).unwrap();
+            assert_eq!(
+                fs::read_to_string(kept(2).join("capsule.json")).unwrap(),
+                "mine"
+            );
+            let list = dist.join("bundle.built.json");
+            fs::write(&list, "my notes").unwrap();
+            build(true).unwrap_err();
+            assert_eq!(fs::read_to_string(&list).unwrap(), "my notes");
+            fs::remove_file(&list).unwrap();
+            build(true).unwrap();
+            assert!(kept(3).join("capsule.json").is_file());
+
+            // Outside dist/bundle, a folder that no build made stays where it is.
+            let other = dir.with_file_name("other");
+            fs::create_dir(&other).unwrap();
+            for name in ["capsule.json", "Cargo.toml"] {
+                fs::copy(dir.join(name), other.join(name)).unwrap();
+            }
+            for source in [&dir, &other] {
+                build_at(Some(source), true).unwrap_err();
+                assert!(source.join("Cargo.toml").is_file());
+            }
+            let elsewhere = dir.with_file_name("elsewhere");
+            build_at(Some(&elsewhere), false).unwrap();
+            build_at(Some(&elsewhere), true).unwrap();
+            fs::write(elsewhere.join("notes.txt"), "mine").unwrap();
+            build_at(Some(&elsewhere), true).unwrap_err();
+            assert!(elsewhere.join("notes.txt").is_file());
+
+            // A failed build leaves the earlier one as it was.
+            fs::rename(dir.join("Cargo.toml"), dir.join("Cargo.away")).unwrap();
+            build(true).unwrap_err();
+            assert!(out.join("capsule.json").is_file());
+            assert!(!kept(4).exists());
+        });
+    }
+
+    /// Every state of the bundle's name and of its list's name, with and without
+    /// `--replace`: whatever a build cannot prove to be its own stays on disk.
+    #[test]
+    fn a_build_takes_away_only_what_a_build_of_this_app_made() {
+        use super::build_list::{list_path, BuildList};
+        use std::fs;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Found {
+            Nothing,
+            Mine,
+            MineChanged,
+            AnotherApps,
+            /// It appears after the checks and before the last step.
+            SecondBuild,
+            Link,
+            NoList,
+            NotesInsteadOfList,
+        }
+        use Found::*;
+        // The bytes a person would miss, at `root` or in any folder below it.
+        fn holds(root: &Path, text: &str) -> bool {
+            fs::read_dir(root).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                match path.is_dir() && !path.is_symlink() {
+                    true => holds(&path, text),
+                    false => fs::read_to_string(&path).is_ok_and(|now| now == text),
+                }
+            })
+        }
+        for (found, plain, replaced, kept) in [
+            // What was there; does a build work without and with --replace; and
+            // does the old folder stay as bundle.kept-1 then.
+            (Nothing, true, true, false),
+            (Mine, false, true, false),
+            (MineChanged, false, true, true),
+            (AnotherApps, false, true, true),
+            (SecondBuild, false, false, false),
+            (Link, false, false, false),
+            (NoList, false, true, true),
+            (NotesInsteadOfList, false, false, false),
+        ] {
+            for own_place in [true, false] {
+                for replace in [false, true] {
+                    let case = format!("{found:?} own place {own_place} replace {replace}");
+                    let temp = tempfile::tempdir().unwrap();
+                    let root = temp.path().canonicalize().unwrap();
+                    let dir = root.join("project");
+                    let dist = if own_place {
+                        dir.join("dist")
+                    } else {
+                        root.join("elsewhere")
+                    };
+                    let dest = dist.join("bundle");
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::create_dir_all(&dist).unwrap();
+                    let put = |text: &str| {
+                        fs::create_dir(&dest).unwrap();
+                        fs::write(dest.join("app"), text).unwrap();
+                    };
+                    let list = |app| BuildList::of(app, &dest).unwrap().save(&dest).unwrap();
+                    match found {
+                        Nothing | SecondBuild => {}
+                        Link => {
+                            fs::create_dir(root.join("target")).unwrap();
+                            fs::write(root.join("target/app"), "earlier").unwrap();
+                            #[cfg(unix)]
+                            std::os::unix::fs::symlink(root.join("target"), &dest).unwrap();
+                            #[cfg(not(unix))]
+                            continue;
+                        }
+                        _ => put("earlier"),
+                    }
+                    match found {
+                        Mine => list("demo"),
+                        MineChanged => {
+                            list("demo");
+                            fs::write(dest.join("mine"), "added").unwrap();
+                        }
+                        AnotherApps => list("other"),
+                        NotesInsteadOfList => {
+                            fs::write(list_path(&dest).unwrap(), "my notes").unwrap()
+                        }
+                        _ => {}
+                    }
+                    let staging = tempfile::tempdir_in(&dist).unwrap();
+                    fs::write(staging.path().join("app"), "new").unwrap();
+                    let built = super::bundle_place(&dir, &dest, "demo", replace).and_then(|_| {
+                        if found == SecondBuild {
+                            put("second");
+                        }
+                        super::publish(staging, &dir, &dest, "demo", replace)
+                    });
+                    // Outside the project only an unchanged build of this app may go.
+                    let works = match (replace, own_place) {
+                        (false, _) => plain,
+                        (true, true) => replaced || found == SecondBuild,
+                        (true, false) => matches!(found, Nothing | Mine),
+                    };
+                    assert_eq!(built.is_ok(), works, "{case}: {built:?}");
+                    if works {
+                        assert_eq!(
+                            fs::read_to_string(dest.join("app")).unwrap(),
+                            "new",
+                            "{case}"
+                        );
+                        let list = super::build_list::read(&dest).unwrap();
+                        assert!(list.matches("demo", &dest), "{case}");
+                    }
+                    let aside = dist.join("bundle.kept-1").exists();
+                    let expected = works && replace && (kept || found == SecondBuild);
+                    assert_eq!(aside, expected, "{case}");
+                    if !matches!(found, Nothing | SecondBuild) {
+                        // Only a proven build of this app is gone, and only after it worked.
+                        let gone = found == Mine && works;
+                        assert_eq!(holds(&root, "earlier"), !gone, "{case}");
+                    }
+                    for (state, text) in [
+                        (MineChanged, "added"),
+                        (SecondBuild, "second"),
+                        (NotesInsteadOfList, "my notes"),
+                    ] {
+                        assert!(found != state || holds(&root, text), "{case}: lost {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_that_cannot_get_its_name_brings_the_earlier_build_back() {
+        use std::fs;
+        for earlier in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dest = temp.path().join("bundle");
+            let staging = tempfile::tempdir_in(temp.path()).unwrap();
+            fs::write(staging.path().join("app"), "new").unwrap();
+            let list = super::build_list::BuildList::of("demo", staging.path()).unwrap();
+            let list = list.prepare(&dest).unwrap();
+            let notes = super::build_list::list_path(&dest).unwrap();
+            fs::write(&notes, "my notes").unwrap();
+            let aside = earlier.then(|| super::free_name(&dest).unwrap());
+            if earlier {
+                fs::create_dir(&dest).unwrap();
+                fs::write(dest.join("app"), "earlier").unwrap();
+            }
+            let new = staging.path().to_owned();
+            let said = super::swap(staging, list, &dest, aside.as_deref()).unwrap_err();
+            assert!(
+                said.to_string().contains(&new.display().to_string()),
+                "{said}"
+            );
+            assert_eq!(said.to_string().contains("earlier"), earlier, "{said}");
+            assert_eq!(fs::read_to_string(new.join("app")).unwrap(), "new");
+            assert_eq!(fs::read_to_string(&notes).unwrap(), "my notes");
+            let now = fs::read_to_string(dest.join("app")).ok();
+            assert_eq!(now.as_deref(), earlier.then_some("earlier"));
+        }
+    }
+
+    #[test]
+    fn a_failed_swap_keeps_both_builds_and_says_where() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let (dest, new) = (temp.path().join("bundle"), temp.path().join("new"));
+        fs::create_dir(&new).unwrap();
+        for taken in [false, true] {
+            let aside = super::free_name(&dest).unwrap();
+            fs::create_dir(&aside).unwrap();
+            fs::write(aside.join("app"), "earlier").unwrap();
+            if taken {
+                fs::write(dest.join("app"), "another build").unwrap();
+            }
+            let error = std::io::Error::other("no room");
+            let said = super::put_back(&new, Some(&aside), &dest, error).to_string();
+            let place = if taken { &aside } else { &dest };
+            assert!(said.contains(&format!("earlier one is at {}", place.display())));
+            assert!(said.contains(&new.display().to_string()), "{said}");
+            assert_eq!(fs::read_to_string(place.join("app")).unwrap(), "earlier");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn bundle_destination_accepts_mac_temp_paths_outside_the_source() {
@@ -2156,10 +2592,10 @@ else:
             std::fs::create_dir(&source).unwrap();
             let dir = source.canonicalize().unwrap();
             assert_eq!(
-                super::bundle_destination(&dir, &root.join("out")).unwrap(),
+                super::bundle_destination(&dir, &root.join("out"), "app", false).unwrap(),
                 root.canonicalize().unwrap().join("out")
             );
-            assert!(super::bundle_destination(&dir, &source.join("out")).is_err());
+            assert!(super::bundle_destination(&dir, &source.join("out"), "app", false).is_err());
         }
     }
 
@@ -2191,7 +2627,7 @@ else:
         let link = root.join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         for out in [&dir, &dir.join("src/out"), &link, &link.join("missing/out")] {
-            assert!(super::bundle_destination(&dir, out).is_err());
+            assert!(super::bundle_destination(&dir, out, "app", false).is_err());
         }
         assert!(!dir.join("src").exists());
         assert!(!root.join("missing").exists());
@@ -2205,7 +2641,7 @@ else:
                 .unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
-            "259264e628b41cce6932c4b7e8d29d7e809bb5191712ef16f402d04dd25aa11f"
+            "829ca3705f8d988ce4e96e256e46fda73c25d32704685dc9fe19763b22aac774"
         );
     }
 
@@ -2995,6 +3431,24 @@ fail("unexpected cargo command " + command)
         assert!(!dir.path().join("hello/hello.component.wasm").exists());
     }
 
+    /// A part that Home would run, with a mark that makes its bytes differ.
+    #[cfg(unix)]
+    fn real_part(mark: &str) -> Vec<u8> {
+        use wasm_encoder::Section;
+        let mut part = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 0)
+                (func (export "run") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        wasm_encoder::CustomSection {
+            name: "mark".into(),
+            data: mark.as_bytes().into(),
+        }
+        .append_to(&mut part);
+        part
+    }
+
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn capsule_build_copies_modules_and_refuses_a_symlink_by_name() {
@@ -3004,8 +3458,8 @@ fail("unexpected cargo command " + command)
             let out = dir.with_file_name("out");
             let helper = dir.join("modules/helper.wasm");
             fs::create_dir(dir.join("modules")).unwrap();
-            let bytes = b"\0asm\x01\0\0\0";
-            fs::write(&helper, bytes).unwrap();
+            let bytes = real_part("helper");
+            fs::write(&helper, &bytes).unwrap();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
@@ -3204,7 +3658,13 @@ fail("unexpected cargo command " + command)
             fs::create_dir(&helper).unwrap();
             refuse(None, "modules/helper.wasm must be a regular file");
             fs::remove_dir(&helper).unwrap();
-            fs::write(&helper, dir.to_str().unwrap()).unwrap();
+            // A ready part keeps the rule of a compiled one, before anything is signed.
+            fs::write(&key, [7; 32]).unwrap();
+            for bytes in [&b"first"[..], b"\0asm\x01\0\0\0"] {
+                fs::write(&helper, bytes).unwrap();
+                refuse(Some(key.clone()), "the part helper");
+            }
+            fs::write(&helper, real_part(dir.to_str().unwrap())).unwrap();
             refuse(None, "module helper contains an unremapped host path");
             let limit = elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes;
             fs::File::create(&helper)

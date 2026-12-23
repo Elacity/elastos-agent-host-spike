@@ -19,6 +19,7 @@ exit-provider = { path = "../../../capsules/exit-provider", default-features = f
 elastos-runtime = { path = "../elastos-runtime" }
 elastos-bundle-identity = { path = "../elastos-bundle-identity" }
 elastos-common = { path = "../elastos-common" }
+elastos-module-record = { path = "../elastos-module-record" }
 elastos-namespace = { path = "../elastos-namespace" }
 elastos-storage = { path = "../elastos-storage" }
 elastos-compute = { path = "../elastos-compute" }
@@ -43,7 +44,6 @@ elastos-protected-content-rights = { path = "../elastos-protected-content-rights
 elastos-protected-content-custody = { path = "../elastos-protected-content-custody" }
 elastos-protected-content-provider-contracts = { path = "../elastos-protected-content-provider-contracts" }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts" }
-elastos-module-record = { path = "../elastos-module-record" }
 elastos-model-contract = { path = "../elastos-model-contract" }
 
 # HTTP server

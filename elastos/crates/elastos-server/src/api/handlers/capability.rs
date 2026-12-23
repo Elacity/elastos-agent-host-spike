@@ -598,7 +598,7 @@ pub async fn create_request_retiring(
     action: Action,
     reason: String,
 ) -> PendingCapabilityRequest {
-    retire_dead_grants(store, manager, guests).await;
+    retire_dead_grants(store, manager, guests, store.list_requests().await).await;
     if plan_submit_reuses_its_card(&resource) {
         if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
             request.is_pending()
@@ -629,12 +629,12 @@ fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
 /// cleanup drops only records older than one second, so a grant spent in the
 /// same second as the next request is retired but still holds its slot until
 /// the second turns.
-async fn retire_dead_grants(
+pub(crate) async fn retire_dead_grants(
     store: &PendingRequestStore,
     manager: &CapabilityManager,
     guests: Option<&elastos_compute::providers::HostState>,
+    held: Vec<PendingCapabilityRequest>,
 ) {
-    let held = store.list_requests().await;
     if held.len() < MAX_PENDING_REQUESTS {
         return;
     }

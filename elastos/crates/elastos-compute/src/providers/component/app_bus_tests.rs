@@ -847,3 +847,38 @@ async fn an_app_is_tried_in_a_worker_before_its_install() {
     assert!(why.contains("could not be compiled"), "{why}");
     assert_eq!(provider.testing_held().await, (0, 0));
 }
+
+#[test]
+fn an_apps_process_cannot_name_a_picture_or_its_file() {
+    let present = |more: serde_json::Value| {
+        let mut surface = json!({"grant": "shared-file:1", "alt": "Photo"});
+        let fields = surface.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        let blocks = json!([{ "MediaSurface": surface }]);
+        let ask = json!({"ask": {"id": 1, "ask": {"present": {"blocks": blocks}}}});
+        unpack::<FromWorker<Block>>(pack(&ask, &[]).unwrap())
+    };
+    assert!(present(json!({})).is_ok());
+    for named in [
+        json!({"media": null}),
+        json!({"media": {"mime": "image/png", "size": [1, 1], "bytes": ""}}),
+        json!({"resource": "localhost://Users/self/Documents/photo"}),
+    ] {
+        assert!(present(named.clone()).is_err(), "{named}");
+    }
+}
+
+#[test]
+fn an_apps_process_holds_a_picked_file_until_home_ends_it() {
+    let start = pack(&FromHome::Start(AppContext::default()), &[]).unwrap();
+    let port = AppPort::new(start, |_| {}).unwrap();
+    let name = "shared-file:1";
+    let tell = |input| {
+        let event = pack(&FromHome::Event(input), &[]).unwrap();
+        port.receive(event).unwrap();
+        port.grants.lock().unwrap().blocks_read(name)
+    };
+    assert!(tell(Input::Cancelled("open".into())));
+    assert!(!tell(Input::FilePicked("open".into(), name.into())));
+    assert!(tell(Input::GrantRevoked(name.into())));
+}

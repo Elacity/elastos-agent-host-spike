@@ -203,6 +203,10 @@ pub enum Input {
     ToggleChanged(String, bool),
     SelectChanged(String, String),
     GrantRevoked(String),
+    /// The action, and the name of the grant for the one file a person chose.
+    FilePicked(String, String),
+    /// The person closed the file picker of this action.
+    Cancelled(String),
     /// The bytes are the input.
     UserInput {},
     /// The bytes are the message. `selector` marks a launch selector.

@@ -130,6 +130,25 @@ test("the relay retries while no shell takes it and re-sends when the shell relo
   unbind();
 });
 
+test("the page itself knows the inset and keeps the app panel's field in sight", () => {
+  const view = fakeView({ height: 844, visual: { height: 844, offsetTop: 0 } });
+  const set = [];
+  let scrolled = 0;
+  const field = { closest: (where) => where === "#home-v2-frame", scrollIntoView: () => { scrolled += 1; } };
+  view.document = {
+    activeElement: field,
+    documentElement: { style: { setProperty: (name, value) => set.push([name, value]) } },
+  };
+  // No shell takes the message; the page is told all the same.
+  const unbind = bindKeyboardInsetRelay({ post: () => false, view });
+  view.visualViewport.height = 508;
+  view.visualViewport.fire("resize");
+  view.visualViewport.fire("scroll");
+  assert.deepEqual(set, [["--home-keyboard-inset", "0px"], ["--home-keyboard-inset", "336px"]]);
+  assert.equal(scrolled, 1);
+  unbind();
+});
+
 test("the relay unbinds every listener", () => {
   const view = fakeView({ height: 844, visual: { height: 844, offsetTop: 0 } });
   const frame = listenerTarget();

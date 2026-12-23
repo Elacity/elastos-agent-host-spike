@@ -20,6 +20,30 @@ enforces the v2 refusal before provider dispatch. Runtime-internal services reta
 their named local owner. New general provider calls, network locators, sockets and routing operations
 are outside the agreed capsule scope.
 
+## Versions of the app interface
+
+`elastos/wit-bus-v2/elastos-bus-v2.wit` is the source. An app names it by the
+SHA-256 of the whole file, so every change means that every app is built again.
+The packages under `elastos/wit/packages/` carry their own digests and say the
+same as the source. The file may change until ElastOS 3.0 is released. After
+that release it is frozen: a change gets a new version beside it.
+
+## Files and pictures
+
+An app asks for a file with `file-picker-intent`. Home shows the person's own
+files and the person chooses one or cancels. The app gets `file-picked` with a
+grant for that one file, read through `elastos://picker/selection`. It never
+gets a name, a folder or a path. The right to read ends when it is revoked, when
+the app stops, when the app has been handed 32 newer files, and when the person
+who shared the file signs out.
+
+`media-surface` shows one PNG, JPEG or WebP picture of at most 12 KiB per
+screen, from a file the app may read and has read. Home refuses a larger one,
+so a normal photo does not fit. The picture may measure at most 2048 by 2048
+pixels. Home reads that from the file's framing and unpacks nothing. A file
+that cannot be read so, that names two sizes, or that moves is refused. The
+picture disappears when the right to read the file ends.
+
 ## Addressing decision (8 December 2026)
 
 Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.
@@ -44,7 +68,8 @@ This closes the two former OPEN items on short numbers and on typed DID invoke.
 - Agent ids are not Bus addresses in v3. An agent is reached through its
   Home's DID.
 
-The WIT details (`type did = string`, `identity-context.principal-did`, and the
+`identity-context.principal-did` is part of the app interface. It answers none
+until Home fills it in. The other WIT details (`type did = string` and the
 refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
 
 ## An app's own folder

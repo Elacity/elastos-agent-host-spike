@@ -9,6 +9,7 @@ mod capsule_publish_cmd;
 mod chat_cmd;
 mod config_cmd;
 mod content_cmd;
+mod dev_cmd;
 mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
@@ -112,6 +113,11 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
 #[cfg(unix)]
 fn should_isolate_process_group(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "__update-controller") {
+        return false;
+    }
+    // The preview runs its app in this process and removes its own store on
+    // Ctrl+C, which only the terminal's foreground group receives.
+    if matches!(argv, [first, second, ..] if first == "capsule" && second == "dev") {
         return false;
     }
     !is_interactive_frontdoor_command(argv)
@@ -746,10 +752,59 @@ enum CapsuleSubcommand {
         /// Parent directory for the project (defaults to the current directory)
         #[arg(long)]
         dir: Option<PathBuf>,
+
+        /// Start with an app that runs a part of its own
+        #[arg(long)]
+        with_part: bool,
+    },
+
+    /// Replace a project's copy of the app library with the one of this elastos
+    Renew {
+        /// Capsule directory
+        #[arg(default_value = ".")]
+        dir: PathBuf,
     },
 
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
     Build(build_cmd::BuildOptions),
+
+    /// Sign a built capsule with your own publisher key
+    Sign {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        folder: PathBuf,
+
+        /// Signature file to write, outside the folder (defaults to <FOLDER>.sig.json)
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Print cid, signer_did, fingerprint and signature_file as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview a capsule you built and signed, on this computer only
+    Dev {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        bundle: PathBuf,
+
+        /// Signature file (defaults to <BUNDLE>.sig.json)
+        #[arg(long)]
+        signature: Option<PathBuf>,
+
+        /// Local port (defaults to any free port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+
+        /// Print the address without opening a browser
+        #[arg(long)]
+        no_open: bool,
+
+        /// Print the address and what was verified as one JSON line
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Install a staged app in the running Home, or update to it
     Install {
@@ -1886,11 +1941,35 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             lifecycle,
             interactive,
         } => match command {
-            Some(CapsuleSubcommand::Init { name, dir }) => {
-                init_cmd::run_capsule_init(name, dir)?;
+            Some(CapsuleSubcommand::Init {
+                name,
+                dir,
+                with_part,
+            }) => {
+                init_cmd::run_capsule_init(name, dir, with_part)?;
             }
+            Some(CapsuleSubcommand::Renew { dir }) => init_cmd::run_capsule_renew(dir)?,
             Some(CapsuleSubcommand::Build(options)) => {
                 build_cmd::run_with_options(options)?;
+            }
+            Some(CapsuleSubcommand::Sign { folder, out, json }) => {
+                dev_cmd::run_sign(folder, out, json)?;
+            }
+            Some(CapsuleSubcommand::Dev {
+                bundle,
+                signature,
+                port,
+                no_open,
+                json,
+            }) => {
+                return dev_cmd::run_dev(dev_cmd::DevOptions {
+                    bundle,
+                    signature,
+                    port,
+                    no_open,
+                    json,
+                })
+                .await;
             }
             Some(CapsuleSubcommand::Install { cid }) => app_cmd::install(&cid).await?,
             Some(CapsuleSubcommand::Remove { name, publisher }) => {
@@ -3649,6 +3728,10 @@ mod tests {
             assert_eq!(super::should_isolate_process_group(&args), !interactive);
         }
         assert!(super::should_isolate_process_group(&["serve".to_string()]));
+        // The preview stays in the terminal's group; the other capsule commands do not.
+        let capsule = |word: &str| ["capsule", word].map(str::to_string);
+        assert!(!super::should_isolate_process_group(&capsule("dev")));
+        assert!(super::should_isolate_process_group(&capsule("build")));
         // Installer setup has stdin from /dev/null; a watched terminal still
         // keeps it in the foreground group so Ctrl+C stops it.
         assert_eq!(

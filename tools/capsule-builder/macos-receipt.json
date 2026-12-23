@@ -4,13 +4,13 @@
   "host_arch": "arm64",
   "github_run": "",
   "commit": "",
-  "starter_source_sha256": "8a7a82215d19f102f69c717210ce50e87a8e73fd3821e2813d65fd32faef3e1c",
-  "cargo_lock_sha256": "7a010f1e7b6b1d8e54d08fff49ae5d003541df92db49566971abbaa0abe12a06",
+  "starter_source_sha256": "5f3805dfaca2f27259cc5f0bb2487aedb4d16c9fc7ac14815d27f590f9781228",
+  "cargo_lock_sha256": "39c3e88a3b24752ba71e828dc061a7b0eeb1bcaa3505031367daef37eb89f338",
   "elastos_version": "elastos 2.0.2-dev",
   "builder_pin_sha256": "3aa8c2feaaba39ed6db4407b4e5228ffdc745adebbced1b72ddb2e95c50c385b",
-  "builder_source_sha256": "cffaea56b388aad06eb66e11f50f68308eb3b1a2cd24d77525457ed579c2a4f2",
+  "builder_source_sha256": "259e0a773178312bd96c438eeea16d2b9331cc0cb59af849b2d24ae72ae003a1",
   "wasm_std_tree_sha256": "b70df955babe746256000867d493d72d9a3e6eb63eb51aefa5fc11e4ad3ab049",
   "builder_image": "docker.io/library/rust@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb",
-  "bundle_cid": "bafybeidisbxm7syhfxro26wanjbjg3xolb4w663ib6uchslhx5ieycqqq4",
-  "component_sha256": "78521c1dc8ced8805bff4e48fe1b38a7a6ba9b12427aa82cea68fd4a1dc1f8d4"
+  "bundle_cid": "bafybeigkt4yjoikax6ikeiiwu4w365aeqbay7omt76b3c5s7vruka4lyae",
+  "component_sha256": "81dac6a230345b7fd676fdd58ce48b188f75875bffecd354a84a652e3209b00d"
 }

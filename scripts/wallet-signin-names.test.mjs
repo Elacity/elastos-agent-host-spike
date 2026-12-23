@@ -66,7 +66,14 @@ test('Home and System load the current sign-in module graph after an update',asy
   const homePage=await readFile(new URL('index.html',home),'utf8');
   const host=await readFile(new URL('home-shell-host.js',home),'utf8');
   const systemPage=await readFile(new URL('../capsules/system/browser/index.html',import.meta.url),'utf8');
-  assert.match(homePage,/home-shell-host\.js\?v=home-web-access-app-title-1/);
+  const frameVersion = 'home-frame-app-title-picker-media-4';
+  const loadsFrame = (page, shell) =>
+    page.includes(`./home-shell-host.js?v=${frameVersion}"`) &&
+    shell.includes(`./home-frame.js?v=${frameVersion}"`);
+  const stale = (source) => source.replaceAll(frameVersion, 'home-frame-app-title-picker-media-3');
+  assert.equal(loadsFrame(homePage, host), true);
+  assert.equal(loadsFrame(stale(homePage), host), false);
+  assert.equal(loadsFrame(homePage, stale(host)), false);
   assert.match(host,/shell-auth\.js\?v=home-sync202-2/);
   assert.match(systemPage,/system\.js\?v=wallet-signin-2/);
 });
