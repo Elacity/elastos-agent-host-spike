@@ -357,6 +357,7 @@
 // and Delete keeps its own direction. The stored name stays unchanged.
 (function () {
   const MARK = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+  const RTL_LETTER = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/;
   function visible(value) {
     return String(value ?? "").replace(MARK, "\uFFFD");
   }
@@ -385,6 +386,57 @@
       .replaceAll("'", "&#39;");
     return `<bdi dir="auto">${escaped}</bdi>`;
   }
+  function wrapMixedRtl(textNode) {
+    const parent = textNode.parentNode;
+    if (!parent || parent.tagName === "BDI") {
+      return;
+    }
+    const text = textNode.nodeValue || "";
+    if (!RTL_LETTER.test(text) || !/[A-Za-z0-9]/.test(text)) {
+      return;
+    }
+    if (
+      typeof document === "undefined" ||
+      typeof document.createElement !== "function" ||
+      typeof document.createTextNode !== "function" ||
+      typeof parent.insertBefore !== "function" ||
+      typeof parent.removeChild !== "function"
+    ) {
+      return;
+    }
+    const parts = [];
+    let buf = "";
+    let rtl = null;
+    const flush = () => {
+      if (!buf) {
+        return;
+      }
+      if (rtl) {
+        const isolated = document.createElement("bdi");
+        isolate(isolated);
+        isolated.appendChild(document.createTextNode(buf));
+        parts.push(isolated);
+      } else {
+        parts.push(document.createTextNode(buf));
+      }
+      buf = "";
+    };
+    for (const ch of text) {
+      const isRtl = RTL_LETTER.test(ch);
+      if (rtl === null) {
+        rtl = isRtl;
+      } else if (isRtl !== rtl) {
+        flush();
+        rtl = isRtl;
+      }
+      buf += ch;
+    }
+    flush();
+    for (const part of parts) {
+      parent.insertBefore(part, textNode);
+    }
+    parent.removeChild(textNode);
+  }
   function rewrite(node) {
     if (!node) {
       return;
@@ -394,6 +446,7 @@
       if (next !== node.nodeValue) {
         node.nodeValue = next;
       }
+      wrapMixedRtl(node);
       return;
     }
     if (node.nodeType !== 1) {
@@ -409,6 +462,14 @@
     const children = node.childNodes ? [...node.childNodes] : [];
     for (const child of children) {
       rewrite(child);
+    }
+    if (
+      node.childNodes &&
+      node.childNodes.length === 1 &&
+      node.childNodes[0].nodeType === 3 &&
+      RTL_LETTER.test(node.childNodes[0].nodeValue || "")
+    ) {
+      isolate(node);
     }
   }
   window.elastosName = { visible, isolate, fill, html };

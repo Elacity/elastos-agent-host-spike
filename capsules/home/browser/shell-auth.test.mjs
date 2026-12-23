@@ -62,6 +62,7 @@ globalThis.document = {
   createElement: () => new FakeElement(),
 };
 globalThis.location = new URL("http://localhost:61180/home/");
+const windowListeners = new Map();
 globalThis.window = {
   PublicKeyCredential: function PublicKeyCredential() {},
   location: globalThis.location,
@@ -71,7 +72,11 @@ globalThis.window = {
   clearTimeout,
   setInterval: () => 1,
   clearInterval() {},
-  addEventListener() {},
+  addEventListener(type, callback) {
+    const listeners = windowListeners.get(type) || [];
+    listeners.push(callback);
+    windowListeners.set(type, listeners);
+  },
   dispatchEvent() { return true; },
   dispatchEvent() { return true; },
   atob,
@@ -618,4 +623,45 @@ test("opening Home keeps wallet identities out of browser storage", async () => 
   routes['/api/auth/passkey/status']=()=>({body:{registered:true}});
   await showHomeUnlock(()=>{});assert.deepEqual([...values.keys()],[]);
  } finally {delete globalThis.localStorage;}
+});
+
+function pressEscape() {
+  for (const listener of windowListeners.get("keydown") || []) {
+    listener({ key: "Escape", preventDefault() {} });
+  }
+}
+
+test("Escape cancels a waiting terminal grant", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  cliMintRoutes();
+  routes["/api/home/cli-mint/cancel"] = () => ({
+    body: {
+      schema: "elastos.home.cli-mint.cancel.result/v1",
+      request_id: CLI_REQUEST,
+      status: "cancelled",
+    },
+  });
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  requests.length = 0;
+  await refreshHomeCliMintPrompt();
+  assert.equal(prompt.hidden, false);
+  pressEscape();
+  await settle();
+  assert.equal(prompt.hidden, true);
+  assert.equal(requests.some((request) => request.url === "/api/home/cli-mint/cancel"), true);
+});
+
+test("Escape closes the terminal picker without approving", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  waitingRoute([CLI_REQUEST, OTHER_REQUEST]);
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  delete prompt.dataset.requestId;
+  delete prompt.dataset.mode;
+  delete prompt.dataset.choiceKey;
+  await refreshHomeCliMintPrompt();
+  assert.equal(prompt.dataset.mode, "pick");
+  pressEscape();
+  assert.equal(prompt.hidden, true);
 });

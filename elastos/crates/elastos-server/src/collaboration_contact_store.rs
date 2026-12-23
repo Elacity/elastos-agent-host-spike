@@ -178,6 +178,19 @@ pub(crate) struct CollaborationRemovedContact {
 }
 
 impl CollaborationRemovedContact {
+    #[cfg(test)]
+    pub(crate) fn for_test(remote_profile_did: &str, display_name: &str) -> Self {
+        Self {
+            remote_profile_did: remote_profile_did.to_string(),
+            remote_presence_device_did: String::new(),
+            display_name: display_name.to_string(),
+            handle: None,
+            conversation_id: String::new(),
+            removed_at: 0,
+            removed_by_local: true,
+        }
+    }
+
     pub(crate) fn remote_profile_did(&self) -> &str {
         &self.remote_profile_did
     }
@@ -645,6 +658,13 @@ impl CollaborationContactReadSnapshot<'_> {
         {
             return Ok(Some(contact.remote_display_name().to_string()));
         }
+        if let Some(removed) = snapshot
+            .removed()
+            .iter()
+            .find(|removed| removed.remote_profile_did() == remote_profile_did)
+        {
+            return Ok(Some(removed.display_name().to_string()));
+        }
         if let Some(request) = self
             .pending_incoming_requests()?
             .into_iter()
@@ -659,13 +679,6 @@ impl CollaborationContactReadSnapshot<'_> {
             .and_then(|request| request.display_name)
         {
             return Ok(Some(name));
-        }
-        if let Some(removed) = snapshot
-            .removed()
-            .iter()
-            .find(|removed| removed.remote_profile_did() == remote_profile_did)
-        {
-            return Ok(Some(removed.display_name().to_string()));
         }
         Ok(self
             .declined_relationships()?
@@ -5735,6 +5748,43 @@ mod tests {
         assert_eq!(after.removed()[0].display_name(), "Remote");
         assert_eq!(after.removed()[0].handle(), Some("remote"));
         assert_eq!(fixture.store.snapshot().unwrap(), before);
+
+        let renamed = signed_profile_for_device(
+            &profile_signer,
+            &device_key,
+            "Remote Renamed",
+            Some("renamed"),
+            2,
+            Some(&profile_hash(&head1)),
+            NOW + 6,
+        );
+        let local_ad =
+            advertisement_with_profile(&fixture.local_key, &fixture.local_profile, NOW + 6);
+        fixture
+            .store
+            .store_local_advertisement(&local_ad, NOW + 6)
+            .unwrap();
+        let incoming = outgoing_request_with_profile(
+            &device_key,
+            &renamed,
+            &fixture.local_profile.document().profile_did,
+            &collaboration_message_envelope_sha256(&local_ad),
+            NOW + 6,
+        );
+        fixture
+            .store
+            .record_incoming_contact_request(&incoming, NOW + 6)
+            .unwrap();
+        let read = fixture.store.read_only_snapshot().unwrap();
+        let pending = read.pending_incoming_requests().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].display_name(), "Remote Renamed");
+        assert_eq!(
+            read.display_name_for(&remote_did, NOW + 6)
+                .unwrap()
+                .as_deref(),
+            Some("Remote")
+        );
     }
 
     #[test]

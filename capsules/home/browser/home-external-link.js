@@ -233,9 +233,15 @@ export function createHomeExternalLinkPrompt({
     host.textContent = "";
     address.hidden = true;
     address.textContent = "";
-    title.textContent = state === "local" ? "Open this file?"
-      : state === "not_contact" ? "Only contacts can send you files"
-      : sender ? `Get this file from ${sender}?` : "Get this file?";
+    if (state === "local") {
+      title.textContent = "Open this file?";
+    } else if (state === "not_contact") {
+      title.textContent = "Only contacts can send you files";
+    } else if (sender) {
+      setTitleWithOutsideName(title, "Get this file from ", sender, "?", windowRef);
+    } else {
+      title.textContent = "Get this file?";
+    }
     const ready = ["local", "available", "getting"].includes(state);
     size.textContent = ready && value?.size_bytes !== undefined ? formatSize(value.size_bytes) : "";
     size.hidden = !size.textContent;
@@ -454,7 +460,8 @@ export function createHomeExternalLinkPrompt({
         if (title) title.textContent = "Open this link?";
         if (appName.parentElement) appName.parentElement.hidden = false;
         if (asker) asker.textContent = inBrowser ? " wants to open this address in the Browser app." : " wants to open this address in your browser.";
-        appName.textContent = checked.appTitle;
+        if (windowRef.elastosName) windowRef.elastosName.fill(appName, checked.appTitle);
+        else appName.textContent = checked.appTitle;
         host.hidden = false;
         host.textContent = checked.host;
         address.hidden = false;
@@ -503,4 +510,18 @@ export function createHomeExternalLinkPrompt({
       close();
     },
   };
+}
+
+function setTitleWithOutsideName(title, prefix, name, suffix, windowRef) {
+  const api = windowRef?.elastosName || globalThis.elastosName;
+  const doc = windowRef?.document;
+  if (title && typeof title.replaceChildren === "function" && doc && typeof doc.createElement === "function") {
+    const isolated = doc.createElement("bdi");
+    if (api) api.fill(isolated, name);
+    else isolated.textContent = name;
+    title.replaceChildren(prefix, isolated, suffix);
+    return;
+  }
+  const shown = api ? api.visible(name) : String(name || "");
+  title.textContent = `${prefix}${shown}${suffix}`;
 }

@@ -5,7 +5,7 @@ import {
   formatBytes,
   previewKind,
   shortUri,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-outside-name-2";
 
 const PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 const TEXT_PREVIEW_MAX_BYTES = 1 * 1024 * 1024;

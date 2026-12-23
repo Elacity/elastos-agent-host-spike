@@ -3177,10 +3177,17 @@ function confirmPasskeyRemoval(button) {
   const item = removeAccount ? "account" : "passkey";
   passkeyRemoveDialog.querySelector('#passkey-remove-title').textContent = removeAccount ? "Remove account?" : "Remove passkey?";
   passkeyRemoveDialog.querySelector('button[value="remove"]').textContent = removeAccount ? "Remove account" : "Remove passkey";
-  passkeyRemoveDialog.querySelector('[data-field="passkey-remove-person"]').textContent =
-    ownAccount ? `Remove your ${item} from this Home?`
-      : accountName ? `Remove the ${item} for ${accountName} from this Home?`
-        : `Remove this ${item} from this Home?`;
+  const personLine = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-person"]');
+  if (ownAccount) {
+    personLine.textContent = `Remove your ${item} from this Home?`;
+  } else if (accountName) {
+    const name = document.createElement("bdi");
+    if (window.elastosName) window.elastosName.fill(name, accountName);
+    else name.textContent = accountName;
+    personLine.replaceChildren(`Remove the ${item} for `, name, " from this Home?");
+  } else {
+    personLine.textContent = `Remove this ${item} from this Home?`;
+  }
   const walletNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-wallets"]');
   walletNote.hidden = !removeAccount;
   walletNote.textContent = "Home will remove this account’s passkeys and wallet sign-in access. All windows signed in to this account will be signed out.";

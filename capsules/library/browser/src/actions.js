@@ -17,11 +17,12 @@ import {
   isWebSpaceUri,
   libraryErrorText,
   parentUri,
+  outsideNameHtml,
   publishFailureText,
   publishedLink,
   viewerForProtectedContent,
   viewerOptions,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-outside-name-2";
 
 export function createLibraryActions({
   clearSelection,
@@ -578,9 +579,9 @@ export function createLibraryActions({
     const trash = inTrash(object);
     const confirmed = await confirmDestructive({
       title: "Delete permanently?",
-      message: trash
-        ? `${object.name} will be removed from Trash and cannot be restored.`
-        : `${object.name} will be permanently removed from this location. This cannot be restored.`,
+      messageHtml: trash
+        ? `${outsideNameHtml(object.name)} will be removed from Trash and cannot be restored.`
+        : `${outsideNameHtml(object.name)} will be permanently removed from this location. This cannot be restored.`,
       confirmLabel: "Delete Permanently",
       targetUris: [object.uri],
     });
@@ -733,9 +734,9 @@ export function createLibraryActions({
     const allTrash = objects.every(inTrash);
     const confirmed = await confirmDestructive({
       title: "Delete permanently?",
-      message: allTrash
-        ? `${describeObjects(objects)} will be removed from Trash and cannot be restored.`
-        : `${describeObjects(objects)} will be permanently removed. This cannot be restored.`,
+      messageHtml: allTrash
+        ? `${describeObjectsHtml(objects)} will be removed from Trash and cannot be restored.`
+        : `${describeObjectsHtml(objects)} will be permanently removed. This cannot be restored.`,
       confirmLabel: "Delete Permanently",
       targetUris: objects.map((object) => object.uri),
     });
@@ -850,6 +851,13 @@ export function createLibraryActions({
 function describeObjects(objects, limit = 3) {
   const count = `${objects.length} item${objects.length === 1 ? "" : "s"}`;
   const names = objects.slice(0, limit).map((object) => object.name || object.uri);
+  const more = objects.length - names.length;
+  return `${count} (${names.join(", ")}${more ? ` and ${more} more` : ""})`;
+}
+
+function describeObjectsHtml(objects, limit = 3) {
+  const count = `${objects.length} item${objects.length === 1 ? "" : "s"}`;
+  const names = objects.slice(0, limit).map((object) => outsideNameHtml(object.name || object.uri));
   const more = objects.length - names.length;
   return `${count} (${names.join(", ")}${more ? ` and ${more} more` : ""})`;
 }

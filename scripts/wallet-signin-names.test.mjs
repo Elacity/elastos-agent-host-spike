@@ -66,9 +66,9 @@ test('Home and System load the current sign-in module graph after an update',asy
   const homePage=await readFile(new URL('index.html',home),'utf8');
   const host=await readFile(new URL('home-shell-host.js',home),'utf8');
   const systemPage=await readFile(new URL('../capsules/system/browser/index.html',import.meta.url),'utf8');
-  assert.match(homePage,/home-shell-host\.js\?v=home-person-switch-1/);
-  assert.match(host,/shell-auth\.js\?v=home-sync202-2/);
-  assert.match(systemPage,/system\.js\?v=wallet-signin-2/);
+  assert.match(homePage,/home-shell-host\.js\?v=home-person-switch-2/);
+  assert.match(host,/shell-auth\.js\?v=home-person-switch-2/);
+  assert.match(systemPage,/system\.js\?v=home-outside-name-2/);
 });
 
 test('the browser fixture replaces the current Home entry module',async()=>{

@@ -669,6 +669,63 @@ test("pool_address_purpose_accepts_up_to_its_cap_and_has_its_own_prompt", async 
 });
 
 
+test("Escape cancels the clipboard prompt and Cancel holds focus", async () => {
+  function node() {
+    const listeners = new Map();
+    return {
+      hidden: true,
+      textContent: "",
+      focused: false,
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
+      },
+      click() {
+        listeners.get("click")?.();
+      },
+      setAttribute() {},
+      focus() {
+        this.focused = true;
+      },
+    };
+  }
+  const windowListeners = [];
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    addEventListener(type, listener) {
+      windowListeners.push({ type, listener });
+    },
+  };
+  try {
+    const root = node();
+    const allowButton = node();
+    const cancelButton = node();
+    const prompt = createHomeClipboardPrompt({
+      root,
+      title: node(),
+      copy: node(),
+      allowButton,
+      cancelButton,
+    });
+    const decision = prompt.request({
+      requestId: "secret:escape",
+      targetId: "wallet",
+      operation: "write",
+      purpose: "wallet.recovery-key",
+      text: "private_key_hex:do-not-render",
+    });
+    assert.equal(cancelButton.focused, true, "Cancel holds focus");
+    assert.equal(allowButton.focused, false);
+    const escape = windowListeners.find((entry) => entry.type === "keydown");
+    assert.ok(escape, "the clipboard prompt listens for Escape");
+    escape.listener({ key: "Escape", preventDefault() {} });
+    assert.equal(await decision, false, "Escape means no");
+    assert.equal(root.hidden, true);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
 test("Home sign-in copies only bounded connection links from the top-level page", async () => {
   const top = {}; top.top = top;
   const writes = [];

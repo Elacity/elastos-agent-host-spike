@@ -19,7 +19,7 @@ import {
   publishedCid,
   visibilityContract,
   viewerOptions,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-outside-name-2";
 
 export function createLibraryDialog({
   allVisible,
@@ -568,20 +568,21 @@ export function createLibraryDialog({
     const price = String(form.elements?.price?.value || "").trim();
     const summary = form.querySelector("[data-protect-and-list-summary]");
     if (!summary) return;
-    summary.textContent = copies && price
-      ? `Protect ${objectName} and request a listing for ${copies} ${copies === "1" ? "copy" : "copies"} at ${price} base units each.`
-      : `Protect ${objectName}, then create one listing with the copies and price shown here.`;
+    const isolated = outsideNameHtml(objectName);
+    summary.innerHTML = copies && price
+      ? `Protect ${isolated} and request a listing for ${escapeHtml(copies)} ${copies === "1" ? "copy" : "copies"} at ${escapeHtml(price)} base units each.`
+      : `Protect ${isolated}, then create one listing with the copies and price shown here.`;
   }
 
-  function confirmDestructive({ title, message, confirmLabel, targetUris = [] }) {
-    return confirmDecision({ eyebrow: "Confirm", title, message, confirmLabel, confirmClass: "btn-danger", targetUris });
+  function confirmDestructive({ title, message, messageHtml, confirmLabel, targetUris = [] }) {
+    return confirmDecision({ eyebrow: "Confirm", title, message, messageHtml, confirmLabel, confirmClass: "btn-danger", targetUris });
   }
 
   // A file no installed app opens is offered as a download, never as text.
   function offerDownload(object) {
     return confirmDecision({
       eyebrow: "Open",
-      title: object.name || "File",
+      titleHtml: outsideNameHtml(object.name || "File"),
       message: "No app in Home opens this kind of file. Download it to open it with an app on this computer.",
       confirmLabel: "Download",
       confirmClass: "btn-primary",
@@ -594,15 +595,17 @@ export function createLibraryDialog({
   function confirmPublish({ files, excluded = [] }) {
     const names = files.map((object) => object.name || object.uri);
     const lines = [];
-    if (files.length > 1) lines.push({ text: compactNames(names), attribute: "data-publish-files" });
+    if (files.length > 1) lines.push({ html: compactNameHtml(names), attribute: "data-publish-files" });
     if (excluded.length) {
       lines.push({
-        text: `Not included: ${compactNames(excluded.map((object) => `${object.name || object.uri} (${publishExclusionReason(object)})`))}`,
+        html: `Not included: ${compactNameHtml(excluded.map((object) => object.name || object.uri), excluded.map(publishExclusionReason))}`,
         attribute: "data-publish-excluded",
       });
     }
     return confirmDecision({
-      title: files.length === 1 ? `Share "${names[0]}" with your contacts?` : `Share ${files.length} files with your contacts?`,
+      titleHtml: files.length === 1
+        ? `Share ${outsideNameHtml(names[0])} with your contacts?`
+        : `Share ${files.length} files with your contacts?`,
       message: PUBLISH_CONFIRM_BODY,
       lines,
       confirmLabel: "Share",
@@ -617,8 +620,11 @@ export function createLibraryDialog({
     return "can't be shared";
   }
 
-  function compactNames(names, limit = 5) {
-    const shown = names.slice(0, limit).join(", ");
+  function compactNameHtml(names, reasons = [], limit = 5) {
+    const shown = names.slice(0, limit).map((name, index) => {
+      const isolated = outsideNameHtml(name);
+      return reasons[index] ? `${isolated} (${escapeHtml(reasons[index])})` : isolated;
+    }).join(", ");
     return names.length > limit ? `${shown} and ${names.length - limit} more` : shown;
   }
 
@@ -648,7 +654,7 @@ export function createLibraryDialog({
     input?.select();
   }
 
-  function confirmDecision({ eyebrow = "", title, message, lines = [], confirmLabel, confirmClass, targetUris }) {
+  function confirmDecision({ eyebrow = "", title, titleHtml, message, messageHtml, lines = [], confirmLabel, confirmClass, targetUris }) {
     hideMenu();
     hideDialog();
     decisionTargetUris = targetUris;
@@ -658,9 +664,9 @@ export function createLibraryDialog({
         <div class="dialog-card">
           <div>
             ${eyebrow ? `<p class="eyebrow">${escapeHtml(eyebrow)}</p>` : ""}
-            <h2>${escapeHtml(title)}</h2>
-            <p class="subtitle">${escapeHtml(message)}</p>
-            ${lines.map(({ text, attribute }) => `<p class="subtitle" ${attribute}>${escapeHtml(text)}</p>`).join("")}
+            <h2>${titleHtml ?? escapeHtml(title)}</h2>
+            <p class="subtitle">${messageHtml ?? escapeHtml(message)}</p>
+            ${lines.map(({ text, html, attribute }) => `<p class="subtitle" ${attribute}>${html ?? escapeHtml(text)}</p>`).join("")}
           </div>
           <div class="button-row">
             <button class="btn" type="button" data-dialog-close>Cancel</button>

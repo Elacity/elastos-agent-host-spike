@@ -1,7 +1,7 @@
 import {
   inTrash,
   isDirectory,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-outside-name-2";
 
 export function bindLibraryEvents({
   bindDialogEvents,

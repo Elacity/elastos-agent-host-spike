@@ -1,0 +1,27 @@
+A person switch refreshes Home authority, and outside names stay isolated.
+
+When another tab signs in a different person, Home closes the old event
+stream, terminal watch and web-access sheet, clears the old Home token,
+and loads a fresh token before the desktop launch. Clipboard and terminal
+approval sheets treat Escape as no, and Cancel holds focus on the
+clipboard sheet. Inbox ignores a second confirm while its sheet is open.
+
+Outside names on Delete, Share, Protect, Remove, Get-file and Share-listing
+sheets sit in an isolated name. The shared helper also isolates an RTL
+name that sits inside mixed confirmation text. After a contact is removed,
+Home keeps the name recorded at removal when that person later announces
+presence or sends a new request.
+
+Finding 3 named capsules/home/browser/home-shell-host.js line 2043,
+capsules/marketplace/browser/marketplace.js lines 3018-3031,
+capsules/custody/browser/src/view.js lines 273 and 918, and
+capsules/services/browser/services.js lines 476-502; those lines print
+transaction fields, badges, pool copy and service status, with no outside
+name beside Approve or Delete.
+
+The first-round notes file evidence/COMMIT_MSG-pagefaults1.txt is removed,
+and Home, Library, Inbox, Marketplace and System load the current helper
+and page pins.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>

@@ -178,3 +178,13 @@ test("Cancel and closing every Inbox confirm sheet mean no", async () => {
   browser.closeWith();
   assert.equal(await browserAgain, false, "Escape after a prior turn-off still means no");
 });
+
+test("a second confirm while the sheet is open means no", async () => {
+  const dialog = new FakeDialog();
+  const context = inboxContext(new Map([["#public-metadata-confirm", dialog]]));
+  const first = context.confirmPublicMetadataStop();
+  assert.equal(dialog.open, true);
+  assert.equal(await context.confirmPublicMetadataStop(), false);
+  dialog.closeWith("stop");
+  assert.equal(await first, true);
+});

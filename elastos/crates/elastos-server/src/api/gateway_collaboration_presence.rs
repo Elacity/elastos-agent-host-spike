@@ -177,13 +177,38 @@ pub(super) async fn people_collaboration_presence(
         Ok(snapshot) => snapshot,
         Err(error) => return home_error_response(error),
     };
+    let removed_names = gateway_home_system::load_configured_contact_authority_for_context(
+        &state.data_dir,
+        &context,
+        state.collaboration_discovery_service.as_ref(),
+    )
+    .ok()
+    .flatten()
+    .and_then(|authority| authority.store.snapshot().ok())
+    .map(|contact_snapshot| {
+        contact_snapshot
+            .removed()
+            .iter()
+            .map(|removed| {
+                (
+                    removed.remote_profile_did().to_string(),
+                    removed.display_name().to_string(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    })
+    .unwrap_or_default();
     let online = snapshot
         .records()
         .iter()
         .filter(|record| record.sender_profile_did() != local_profile_did)
         .map(|record| PeopleCollaborationPresenceRecord {
             profile_did: record.sender_profile_did().to_string(),
-            display_name: record.display_name().to_string(),
+            display_name: frozen_or_live_presence_name(
+                record.sender_profile_did(),
+                record.display_name(),
+                &removed_names,
+            ),
             handle: record.handle().map(str::to_string),
             last_seen_at: record.last_seen_at(),
             expires_at: record.expires_at(),
@@ -197,6 +222,17 @@ pub(super) async fn people_collaboration_presence(
         online,
     })
     .into_response()
+}
+
+fn frozen_or_live_presence_name(
+    profile_did: &str,
+    live_name: &str,
+    removed_names: &std::collections::HashMap<String, String>,
+) -> String {
+    removed_names
+        .get(profile_did)
+        .cloned()
+        .unwrap_or_else(|| live_name.to_string())
 }
 
 pub(super) fn authenticated_presence_presentation_for_context(
@@ -1584,5 +1620,19 @@ mod tests {
         };
         assert_eq!(presentation.display_name, "Stored Presence");
         assert_eq!(presentation.principal_id, principal.principal_id);
+    }
+
+    #[test]
+    fn a_removed_contact_presence_keeps_the_frozen_name() {
+        let mut removed = std::collections::HashMap::new();
+        removed.insert("did:key:zbob".to_string(), "Bob".to_string());
+        assert_eq!(
+            frozen_or_live_presence_name("did:key:zbob", "Bob Renamed", &removed),
+            "Bob"
+        );
+        assert_eq!(
+            frozen_or_live_presence_name("did:key:zalice", "Alice", &removed),
+            "Alice"
+        );
     }
 }

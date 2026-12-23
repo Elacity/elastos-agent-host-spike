@@ -1645,9 +1645,25 @@ fn participant_card_directory(
         }
     }
     if let Some(store) = read_snapshot {
+        if let Ok(snapshot) = store.snapshot() {
+            stamp_removed_presence_names(&mut directory.present, snapshot.removed());
+        }
         directory.relationships = gateway_home_system::contact_relationships(store, now);
     }
     directory
+}
+
+/// A removed contact keeps the name recorded at removal, even when Community
+/// presence later announces a new one.
+fn stamp_removed_presence_names(
+    present: &mut std::collections::HashMap<String, PresentMember>,
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+) {
+    for contact in removed {
+        if let Some(member) = present.get_mut(contact.remote_profile_did()) {
+            member.display_name = contact.display_name().to_string();
+        }
+    }
 }
 
 /// The signed Profile display names this Home holds for Community members,
@@ -2855,5 +2871,33 @@ mod stored_root_tests {
                 .to_string(),
             "signed Profile is unavailable"
         );
+    }
+}
+
+#[cfg(test)]
+mod removed_presence_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_contact_keeps_the_name_recorded_at_removal() {
+        let mut present = std::collections::HashMap::new();
+        present.insert(
+            "did:key:zbob".to_string(),
+            PresentMember {
+                display_name: "Bob Renamed".to_string(),
+                last_seen_at: 10,
+            },
+        );
+        stamp_removed_presence_names(
+            &mut present,
+            &[
+                crate::collaboration_contact_store::CollaborationRemovedContact::for_test(
+                    "did:key:zbob",
+                    "Bob",
+                ),
+            ],
+        );
+        assert_eq!(present["did:key:zbob"].display_name, "Bob");
+        assert_eq!(present["did:key:zbob"].last_seen_at, 10);
     }
 }

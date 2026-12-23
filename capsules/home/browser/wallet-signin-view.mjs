@@ -1,6 +1,6 @@
 import {renderWalletSigninManagement} from './wallet-signin-management.mjs?v=wallet-signin-2';
 import {createWalletSigninFlow,connectorName,walletNetwork,shortWalletAddress,walletSigninOriginAllowed} from './wallet-signin-flow.mjs?v=wallet-signin-2';
-import {copyHomeWalletConnectionLink} from './home-clipboard-host.js?v=home-20261111a';
+import {copyHomeWalletConnectionLink} from './home-clipboard-host.js?v=home-person-switch-2';
 import {signinBrowserWallets} from './home-wallet-connector-host.js?v=home-sync202-1';
 import {selectSigninWallet,currentConnectedSigninMethods} from './wallet-signin-signers.mjs?v=wallet-signin-2';
 import {readSigninChoice,saveSigninChoice,signinChoiceId,optionId,availableSigninOptions} from './wallet-signin-options.mjs?v=wallet-signin-2';

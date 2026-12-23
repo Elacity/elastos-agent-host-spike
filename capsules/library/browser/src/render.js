@@ -10,7 +10,7 @@ import {
   isDirectory,
   isProtectedContent,
   visibilityContract,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-outside-name-2";
 
 const LARGE_RENDER_THRESHOLD = 240;
 const INITIAL_RENDER_LIMIT = 120;

@@ -425,6 +425,17 @@ function bindHomeCliMintPrompt() {
   cliMintCancel.addEventListener("click", () => {
     cancelShownHomeCliMint().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
   });
+  window.addEventListener("keydown", (event) => {
+    if (!cliMintPrompt || cliMintPrompt.hidden || event?.key !== "Escape") {
+      return;
+    }
+    event.preventDefault?.();
+    if (cliMintPrompt.dataset.mode === "pick") {
+      hideHomeCliMintPrompt();
+      return;
+    }
+    cancelShownHomeCliMint().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
+  });
 }
 
 function setCliMintStatus(message, tone) {

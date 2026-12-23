@@ -13,6 +13,7 @@ const read = (path) => readFileSync(new URL(path, root), "utf8");
 const RLO = "\u202E";
 const SPOOF = `invoice_${RLO}fdp.exe`;
 const SHOWN = "invoice_\uFFFDfdp.exe";
+const RTL = "שלום";
 const ORDINARY = [
   "Ada Lovelace",
   "file: notes.txt",
@@ -47,6 +48,9 @@ function themeContext({ body = null } = {}) {
         return null;
       },
     },
+    MutationObserver: class {
+      observe() {}
+    },
     addEventListener() {},
   };
   context.window = context;
@@ -62,6 +66,7 @@ test("the shared helper shows direction marks and leaves ordinary names unchange
     assert.equal(elastosName.visible(name), name);
   }
   assert.equal(elastosName.html("Ada Lovelace"), `<bdi dir="auto">Ada Lovelace</bdi>`);
+  assert.equal(elastosName.html(RTL), `<bdi dir="auto">${RTL}</bdi>`);
   assert.equal(elastosName.html("file: notes.txt"), `<bdi dir="auto">file: notes.txt</bdi>`);
   assert.equal(elastosName.html("Notes 📁"), `<bdi dir="auto">Notes 📁</bdi>`);
   assert.equal(
@@ -82,6 +87,124 @@ test("the shared helper shows direction marks and leaves ordinary names unchange
   assert.equal(node.textContent, SHOWN);
   assert.equal(node.attrs.dir, "auto");
   assert.equal(node.style.unicodeBidi, "isolate");
+});
+
+test("the shared helper isolates an RTL name that sits alone in its element", () => {
+  const rtlNode = {
+    nodeType: 1,
+    tagName: "DIV",
+    childNodes: [{ nodeType: 3, nodeValue: RTL }],
+    style: {},
+    attrs: {},
+    setAttribute(name, value) {
+      this.attrs[name] = value;
+    },
+  };
+  const latinNode = {
+    nodeType: 1,
+    tagName: "DIV",
+    childNodes: [{ nodeType: 3, nodeValue: "Ada Lovelace" }],
+    style: {},
+    attrs: {},
+    setAttribute(name, value) {
+      this.attrs[name] = value;
+    },
+  };
+  themeContext({
+    body: { nodeType: 1, tagName: "BODY", childNodes: [rtlNode, latinNode] },
+  });
+  assert.equal(rtlNode.attrs.dir, "auto");
+  assert.equal(rtlNode.style.unicodeBidi, "isolate");
+  assert.equal(latinNode.attrs.dir, undefined);
+});
+
+test("the shared helper isolates an RTL name inside mixed confirmation text", () => {
+  function textNode(value, parent) {
+    return { nodeType: 3, nodeValue: value, parentNode: parent };
+  }
+  function element(tag) {
+    return {
+      nodeType: 1,
+      tagName: tag,
+      childNodes: [],
+      style: {},
+      attrs: {},
+      parentNode: null,
+      setAttribute(name, value) {
+        this.attrs[name] = value;
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.childNodes.push(child);
+        return child;
+      },
+      insertBefore(child, before) {
+        child.parentNode = this;
+        const index = this.childNodes.indexOf(before);
+        this.childNodes.splice(index < 0 ? this.childNodes.length : index, 0, child);
+        return child;
+      },
+      removeChild(child) {
+        this.childNodes = this.childNodes.filter((entry) => entry !== child);
+        child.parentNode = null;
+        return child;
+      },
+    };
+  }
+  const title = element("H2");
+  title.childNodes = [textNode(`Share ${RTL} with your contacts?`, title)];
+  const body = element("BODY");
+  body.childNodes = [title];
+  title.parentNode = body;
+  const documentElement = {
+    style: { setProperty() {}, removeProperty() {} },
+    setAttribute() {},
+    removeAttribute() {},
+  };
+  const context = {
+    console,
+    JSON,
+    Object,
+    String,
+    Number,
+    Math,
+    document: {
+      readyState: "complete",
+      documentElement,
+      body,
+      addEventListener() {},
+      createElement(tag) {
+        return element(String(tag).toUpperCase());
+      },
+      createTextNode(value) {
+        return textNode(value, null);
+      },
+      getElementById() {
+        return null;
+      },
+    },
+    MutationObserver: class {
+      observe() {}
+    },
+    addEventListener() {},
+  };
+  context.window = context;
+  vm.runInNewContext(read("capsules/_shared/elastos-theme.js"), context);
+  const isolated = title.childNodes.find((child) => child.tagName === "BDI");
+  assert.ok(isolated, "mixed confirmation text wraps the RTL name");
+  assert.equal(isolated.attrs.dir, "auto");
+  assert.equal(isolated.childNodes[0].nodeValue, RTL);
+  const shown = title.childNodes
+    .map((child) => (child.nodeType === 3 ? child.nodeValue : child.childNodes[0].nodeValue))
+    .join("");
+  assert.equal(shown, `Share ${RTL} with your contacts?`);
+  const ordinary = element("H2");
+  ordinary.childNodes = [textNode("Share notes.txt with your contacts?", ordinary)];
+  body.childNodes = [ordinary];
+  ordinary.parentNode = body;
+  vm.runInNewContext(read("capsules/_shared/elastos-theme.js"), context);
+  assert.equal(ordinary.childNodes.length, 1);
+  assert.equal(ordinary.childNodes[0].nodeValue, "Share notes.txt with your contacts?");
 });
 
 test("every Home page copy of the shared helper matches the source", () => {
@@ -126,9 +249,61 @@ test("Library prints an outside filename through the shared helper", () => {
       size: 12,
     });
     assert.match(dialog.innerHTML, /<bdi dir="auto">Ada Lovelace<\/bdi>/);
+    const decision = {
+      classList: { remove() {}, add() {} },
+      innerHTML: "",
+      querySelector() { return null; },
+      dataset: {},
+    };
+    const decisions = createLibraryDialog({
+      dialog: decision,
+      roots: () => [],
+      hideMenu() {},
+      onBeforeClose() {},
+      allVisible: () => true,
+    });
+    decisions.confirmDestructive({
+      title: "Delete permanently?",
+      messageHtml: `${outsideNameHtml(RTL)} will be permanently removed from this location. This cannot be restored.`,
+      confirmLabel: "Delete Permanently",
+    });
+    assert.match(decision.innerHTML, new RegExp(`<bdi dir="auto">${RTL}</bdi>`));
+    decisions.confirmPublish({ files: [{ uri: "localhost://Users/fixture/Documents/note", name: RTL }], excluded: [] });
+    assert.match(decision.innerHTML, new RegExp(`Share <bdi dir="auto">${RTL}</bdi> with your contacts\\?`));
+    decisions.showProtectAndListDialog({
+      uri: "localhost://Users/fixture/Documents/note",
+      name: RTL,
+    });
+    assert.match(decision.innerHTML, new RegExp(`<bdi dir="auto">${RTL}</bdi>`));
   } finally {
     delete globalThis.elastosName;
   }
+});
+
+test("Marketplace, System, and Home isolate outside names on Share and Remove", () => {
+  const marketplace = read("capsules/marketplace/browser/marketplace.js");
+  const system = read("capsules/system/browser/system.js");
+  const home = read("capsules/home/browser/home-external-link.js");
+  const share = /Share \$\{outsideNameHtml\(listing\.displayName\)\}/;
+  const remove = /window\.elastosName\.fill\(name, accountName\)/;
+  const sender = /setTitleWithOutsideName\(title, "Get this file from ", sender, "\?", windowRef\)/;
+  assert.match(marketplace, share);
+  assert.match(system, remove);
+  assert.match(home, sender);
+  assert.equal(share.test('Share ${escapeHtml(listing.displayName)}'), false);
+  assert.equal(remove.test("personLine.textContent = accountName"), false);
+  assert.equal(sender.test("title.textContent = `Get this file from ${sender}?`"), false);
+});
+
+test("Community presence keeps a removed contact's frozen name", () => {
+  const room = read("elastos/crates/elastos-server/src/api/gateway_room.rs");
+  const presence = read("elastos/crates/elastos-server/src/api/gateway_collaboration_presence.rs");
+  const stamp = /stamp_removed_presence_names\(&mut directory\.present, snapshot\.removed\(\)\)/;
+  const frozen = /frozen_or_live_presence_name\(/;
+  assert.match(room, stamp);
+  assert.match(presence, frozen);
+  assert.equal(stamp.test("member.display_name = record.display_name().to_string();"), false);
+  assert.equal(frozen.test("display_name: record.display_name().to_string()"), false);
 });
 
 class InboxNode {

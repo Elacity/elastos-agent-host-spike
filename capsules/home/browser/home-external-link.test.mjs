@@ -338,6 +338,29 @@ test('an unnamed sender uses natural contact instructions', () => {
   assert.equal(h.status.textContent, 'Add this person as a contact to get this file.');
 });
 
+test('a sender name with RTL letters stays isolated in the Get-file title', () => {
+  const h = harness();
+  const isolated = { textContent: '', setAttribute() {}, style: {} };
+  h.title.replaceChildren = function (...children) {
+    this.children = children;
+    this.textContent = children.map((child) => (typeof child === 'string' ? child : child.textContent)).join('');
+  };
+  h.windowRef.document = { createElement: () => isolated };
+  h.windowRef.elastosName = {
+    fill(node, value) {
+      node.textContent = value;
+      node.dir = 'auto';
+    },
+    visible(value) { return value; },
+  };
+  const rtl = 'שלום';
+  assert.equal(h.prompt.show(h.begin(), { ...result(), sender_display_name: rtl }), true);
+  assert.equal(h.title.children[1], isolated);
+  assert.equal(isolated.textContent, rtl);
+  assert.equal(isolated.dir, 'auto');
+  assert.equal(h.title.textContent, `Get this file from ${rtl}?`);
+});
+
 test('Home opens binary shared content in Library by CID', async () => {
   const { openHomeSharedFile } = await import('./home-external-link.js');
   const opens = [];

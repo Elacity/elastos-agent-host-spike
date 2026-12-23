@@ -845,6 +845,7 @@
     }
 
     function confirmInboxSheet(dialog, yesValue) {
+      if (dialog.open) return Promise.resolve(false);
       return new Promise(resolve => {
         dialog.returnValue = "cancel";
         dialog.addEventListener("close", () => resolve(dialog.returnValue === yesValue), {once:true});

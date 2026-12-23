@@ -43,7 +43,8 @@ import {
   manageWalletSignin,
   signOutHome,
   startHomeCliMintWatch,
-} from "./shell-auth.js?v=home-sync202-2";
+  stopHomeCliMintWatch,
+} from "./shell-auth.js?v=home-person-switch-2";
 import {
   handleHomeWalletConnectorEffect,
   connectInventoryWallet,
@@ -55,7 +56,7 @@ import {
   createHomeClipboardHost,
   createHomeClipboardPrompt,
   homeClipboardTargetSupported,
-} from "./home-clipboard-host.js?v=home-20261111a";
+} from "./home-clipboard-host.js?v=home-person-switch-2";
 import { loadOrCreateHomeBrowserContextId } from "./home-browser-context.js?v=home-20260805a";
 import {
   FORM_FACTOR_MESSAGE,
@@ -70,7 +71,7 @@ import {
   EXTERNAL_LINK_REQUEST_SCHEMA,
   HOME_OPEN_EXTERNAL_TYPE,
   MAX_EXTERNAL_LINK_LENGTH,
-} from "./home-external-link.js?v=download-progress-20261112";
+} from "./home-external-link.js?v=home-person-switch-2";
 
 // Home binds the permission return to the verified Browser frame that asked.
 let browserInternetRequester = null;
@@ -3006,7 +3007,14 @@ function signedHomePersonChanged(previous, next) {
     || (previousSession !== "" && nextSession !== "" && previousSession !== nextSession);
 }
 
-function retireOpenWindowsForPersonChange() {
+async function retireOpenWindowsForPersonChange() {
+  stopHomeEventChannel();
+  stopHomeCliMintWatch();
+  const webAccess = document.querySelector("#home-web-access");
+  if (webAccess?.open) {
+    webAccess.close("");
+  }
+  clearHomeAuthorityToken();
   clearLaunchedAppContexts();
   resetActiveShellReadyState();
   shellState.activeShellRootLaunchSeq += 1;
@@ -3015,6 +3023,8 @@ function retireOpenWindowsForPersonChange() {
   if (activeShellFrame) {
     clearActiveShellFrameSource();
   }
+  await refreshHomeSession();
+  startHomeCliMintWatch();
 }
 
 function homeSummaryHasProofBoundSession(summary) {
@@ -3086,13 +3096,13 @@ async function refreshShellSummary({
   syncHomeUpdateBar(summary);
   shellState.requestSummaryRefresh = refreshShellSummary;
   document.body.dataset.homeAuthority = homeSummarySignedIn(summary) ? "signed" : "unsigned";
+  if (personChanged) {
+    await retireOpenWindowsForPersonChange();
+  }
   if (homeSummarySignedIn(summary)) {
     ensureHomeEventChannel();
   } else {
     stopHomeEventChannel();
-  }
-  if (personChanged) {
-    retireOpenWindowsForPersonChange();
   }
 
   const activeShellMode = await syncActiveShellRoot(summary, {

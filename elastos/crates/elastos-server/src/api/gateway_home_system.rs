@@ -1133,19 +1133,34 @@ fn apply_contact_request_notification_projection_from_snapshot(
         _ => anyhow::bail!("Home notification snapshot does not match its contact authority"),
     };
     let pending = match read {
-        Some(read) => read
-            .pending_incoming_requests()?
-            .iter()
-            .map(
-                |request| crate::notifications::PendingContactRequestNotification {
-                    request_hash: request.request_hash().to_string(),
-                    display_name: request.display_name().to_string(),
-                    handle: request.handle().map(ToOwned::to_owned),
-                    created_at: request.created_at(),
-                    expires_at: request.expires_at(),
-                },
-            )
-            .collect::<Vec<_>>(),
+        Some(read) => {
+            let frozen = read
+                .snapshot()?
+                .removed()
+                .iter()
+                .map(|removed| {
+                    (
+                        removed.remote_profile_did().to_string(),
+                        removed.display_name().to_string(),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            read.pending_incoming_requests()?
+                .iter()
+                .map(
+                    |request| crate::notifications::PendingContactRequestNotification {
+                        request_hash: request.request_hash().to_string(),
+                        display_name: frozen
+                            .get(request.requester_profile_did())
+                            .cloned()
+                            .unwrap_or_else(|| request.display_name().to_string()),
+                        handle: request.handle().map(ToOwned::to_owned),
+                        created_at: request.created_at(),
+                        expires_at: request.expires_at(),
+                    },
+                )
+                .collect::<Vec<_>>()
+        }
         None => Vec::new(),
     };
     let mut summary = crate::notifications::load_summary(data_dir)?;

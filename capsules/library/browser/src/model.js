@@ -1,4 +1,4 @@
-import { formatBytes } from "../byte-format.js?v=download-progress-20261112";
+import { formatBytes } from "../byte-format.js?v=home-outside-name-2";
 export function escapeHtml(value) {
   const shown = globalThis.elastosName
     ? globalThis.elastosName.visible(String(value || ""))

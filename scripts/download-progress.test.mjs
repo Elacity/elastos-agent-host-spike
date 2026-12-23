@@ -116,8 +116,8 @@ test("update admission handles a missing candidate with an error", async () => {
 test("changed capsule entry points retain download progress and current cache versions", async () => {
   const { readFile } = await import("node:fs/promises");
   for (const [name, entry, version, progressModule] of [
-    ["system", "system.js", "wallet-signin-2", "transfer-progress.js?v=download-progress-20261112"],
-    ["library", "src/app.js", "download-progress-20261112", "model.js?v=download-progress-20261112"],
+    ["system", "system.js", "home-outside-name-2", "transfer-progress.js?v=download-progress-20261112"],
+    ["library", "src/app.js", "home-outside-name-2", "model.js?v=home-outside-name-2"],
     ["archive-manager", "archive-manager.js", "download-progress-20261112", "byte-format.js?v=download-progress-20261112"],
     ["browser", "browser.js", "download-progress-20261112", "browser-status.js?v=browser-20261222a"],
   ]) {
@@ -163,7 +163,7 @@ for (const [size, expected] of [[undefined, "Size unknown"], [null, "Size unknow
 test("Library loads the current properties and list renderers", async () => {
   const { readFile } = await import("node:fs/promises");
   const app = await readFile(new URL("../capsules/library/browser/src/app.js", import.meta.url), "utf8");
-  for (const module of ["dialog", "render"]) assert(app.includes(`./${module}.js?v=download-progress-20261112`));
+  for (const module of ["dialog", "render"]) assert(app.includes(`./${module}.js?v=home-outside-name-2`));
 });
 
 for (const [done, total, percent] of [[99949999, 100000000, 99], [99950000, 100000000, 99],

@@ -3225,7 +3225,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
-          <div class="modal-title">Share ${escapeHtml(listing.displayName)}</div>
+          <div class="modal-title">Share ${outsideNameHtml(listing.displayName)}</div>
           <div class="modal-developer">Anyone with this link can add your listing and buy a copy.</div>
         </div>
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
@@ -4771,6 +4771,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#039;");
+  }
+
+  function outsideNameHtml(value) {
+    if (window.elastosName) return window.elastosName.html(value);
+    return escapeHtml(value);
   }
 
   function escapeAttr(value) {

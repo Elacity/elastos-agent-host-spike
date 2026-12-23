@@ -196,6 +196,16 @@ export function createHomeClipboardPrompt({
 
   allowButton.addEventListener("click", () => settle(true));
   cancelButton.addEventListener("click", () => settle(false));
+  const windowRef = globalThis.window;
+  if (windowRef && typeof windowRef.addEventListener === "function") {
+    windowRef.addEventListener("keydown", (event) => {
+      if (!active || event?.key !== "Escape") {
+        return;
+      }
+      event.preventDefault?.();
+      settle(false);
+    });
+  }
 
   const promptCopy = {
     "browser:browser.text:read": [
@@ -314,7 +324,7 @@ export function createHomeClipboardPrompt({
       root.hidden = false;
       root.setAttribute("aria-hidden", "false");
       [title.textContent, copy.textContent, allowButton.textContent] = presentation;
-      allowButton.focus({ preventScroll: true });
+      cancelButton.focus({ preventScroll: true });
       return new Promise((resolve, reject) => {
         active = { requestId, resolve, reject };
       });
