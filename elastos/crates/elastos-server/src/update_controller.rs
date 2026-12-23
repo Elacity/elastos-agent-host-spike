@@ -4010,11 +4010,19 @@ fn check_browser_home_port(data_dir: &Path, port: u16, output: impl Write) -> Re
     ]
     .into_iter()
     .any(|ip| {
+        use crate::api::gateway::{port_retry_wait, PORT_TRIES};
         // Same address reuse as Home's own bind, so a closed earlier Home never counts.
-        matches!(
-            std::net::TcpListener::bind((ip, port)),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
-        )
+        // Another start may hold the port for the moment of this same check.
+        (1..=PORT_TRIES).all(|asked| {
+            let busy = matches!(
+                std::net::TcpListener::bind((ip, port)),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
+            );
+            if busy && asked < PORT_TRIES {
+                std::thread::sleep(port_retry_wait());
+            }
+            busy
+        })
     });
     if in_use {
         let error = port_in_use_error(port);

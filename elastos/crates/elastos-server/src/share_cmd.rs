@@ -176,7 +176,7 @@ async fn publish_share(
 
 pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::Result<()> {
     if let Some(subpath) = crate::site_cmd::parse_public_site_uri(&uri) {
-        let addr = crate::choose_local_open_addr(port)?;
+        let addr = crate::local_open_addr(port);
         return crate::site_cmd::open_public_site(subpath, addr, browser).await;
     }
 
@@ -221,7 +221,7 @@ async fn open_fetched_share(
     let (capsule_dir, preview_cid) =
         materialize_admitted_share_preview(content_registry, &catalog, cid).await?;
     let expected_cid = share_preview_identity(cid, preview_cid.as_ref())?;
-    let addr = crate::choose_local_open_addr(port)?;
+    let addr = crate::local_open_addr(port);
     open_capsule_dir(
         capsule_dir.path().to_path_buf(),
         &addr,

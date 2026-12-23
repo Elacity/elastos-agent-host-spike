@@ -176,6 +176,29 @@ async fn bind_resolved(
     Ok(listeners)
 }
 
+/// Linux can refuse a free port to two starts that ask for it at the same
+/// moment, both of them. So a refused start asks again a few times, each after
+/// a short wait of its own. A port that is really in use stays refused.
+pub(crate) const PORT_TRIES: u32 = 6;
+
+pub(crate) fn port_retry_wait() -> std::time::Duration {
+    std::time::Duration::from_micros(5_000 + u64::from(rand::random::<u16>() / 2))
+}
+
+async fn asking_again<T, F: std::future::Future<Output = io::Result<T>>>(
+    mut bind: impl FnMut() -> F,
+) -> io::Result<T> {
+    for _ in 1..PORT_TRIES {
+        match bind().await {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(port_retry_wait()).await;
+            }
+            result => return result,
+        }
+    }
+    bind().await
+}
+
 pub(crate) async fn bind_gateway(addr: &str) -> io::Result<GatewayListeners> {
     #[cfg(windows)]
     Err::<(), _>(std::io::Error::new(
@@ -183,7 +206,7 @@ pub(crate) async fn bind_gateway(addr: &str) -> io::Result<GatewayListeners> {
         "gateway child ownership and private local control are unsupported on Windows",
     ))?;
     let addresses: Vec<_> = tokio::net::lookup_host(addr).await?.collect();
-    let listeners = bind_resolved(&addresses, TcpListener::bind)
+    let listeners = asking_again(|| bind_resolved(&addresses, TcpListener::bind))
         .await
         .map_err(|error| {
             if error.kind() == io::ErrorKind::AddrInUse {
@@ -744,6 +767,28 @@ mod trusted_gateway_tests {
                 )
                 .await
                 .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_refused_with_another_one_asks_again_and_a_busy_port_stays_refused() {
+        for (refusals, wins) in [(1, true), (PORT_TRIES - 1, true), (PORT_TRIES, false)] {
+            let mut asked = 0;
+            let result = asking_again(|| {
+                asked += 1;
+                std::future::ready(match asked <= refusals {
+                    true => Err(io::ErrorKind::AddrInUse.into()),
+                    false => Ok(asked),
+                })
+            })
+            .await;
+            match result {
+                Ok(asked) => assert!(wins && asked == refusals + 1, "{refusals}"),
+                Err(error) => {
+                    assert!(!wins, "{refusals}");
+                    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+                }
             }
         }
     }

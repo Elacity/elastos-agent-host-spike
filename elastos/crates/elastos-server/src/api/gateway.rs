@@ -292,17 +292,16 @@ pub(super) use gateway_home_token::{
     home_session_cookie_header, issue_home_launch_token_for_verified_grant,
     issue_home_projection_launch_token_with_context, issue_home_resident_launch_token,
     issue_launch_page_token, require_app_runtime_wallet_authority,
-    require_carried_home_launch_token, require_home_launch_token,
-    require_home_launch_token_binding, require_home_launch_token_context,
-    require_home_launch_token_for_any_app_context, require_home_launch_token_for_any_context,
-    require_home_page_or_cli_launch_context, require_home_projection_launch_token_context,
-    require_home_runtime_wallet_authority, require_home_token, require_home_token_context,
-    require_home_viewer_launch_token_context, require_internal_shell_agent_launch_grant,
-    require_internal_shell_content_open_context, require_internal_shell_launch_grant_principal,
-    require_internal_shell_projection_context, require_internal_shell_resident_principal,
-    require_internal_shell_runtime_wallet_authority, require_launch_bound_token,
-    require_runtime_wallet_authority, runtime_wallet_authority, HomeLaunchContext,
-    RequiredHomeLaunchToken,
+    require_carried_home_launch_token, require_home_launch_token_binding,
+    require_home_launch_token_context, require_home_launch_token_for_any_app_context,
+    require_home_launch_token_for_any_context, require_home_page_or_cli_launch_context,
+    require_home_projection_launch_token_context, require_home_runtime_wallet_authority,
+    require_home_token, require_home_token_context, require_home_viewer_launch_token_context,
+    require_internal_shell_agent_launch_grant, require_internal_shell_content_open_context,
+    require_internal_shell_launch_grant_principal, require_internal_shell_projection_context,
+    require_internal_shell_resident_principal, require_internal_shell_runtime_wallet_authority,
+    require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
+    HomeLaunchContext, RequiredHomeLaunchToken,
 };
 pub(crate) use gateway_home_token::{RuntimeWalletAuthority, VerifiedLaunchGrant};
 use gateway_home_update::*;
@@ -383,7 +382,7 @@ pub(crate) use gateway_server::start_gateway_server_with_ready;
 pub use gateway_server::GatewayCollaborationContext;
 pub(crate) use gateway_server::{advertised_gateway_urls, shutdown_signal};
 #[cfg(unix)]
-pub(crate) use gateway_server::{bind_gateway, serve_gateway};
+pub(crate) use gateway_server::{bind_gateway, port_retry_wait, serve_gateway, PORT_TRIES};
 use gateway_site::*;
 pub(super) use gateway_site::{content_type, validate_file_path};
 use gateway_transaction_effects::*;

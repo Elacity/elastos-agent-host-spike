@@ -2940,15 +2940,10 @@ pub(crate) async fn start_operator_public_share_tunnel(
     }
 }
 
-pub(crate) fn choose_local_open_addr(port: Option<u16>) -> anyhow::Result<String> {
-    if let Some(port) = port {
-        return Ok(format!("127.0.0.1:{}", port));
-    }
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(format!("127.0.0.1:{}", port))
+/// Without a chosen port the preview takes a free one as it binds and prints
+/// it, so no other program can take it in between.
+pub(crate) fn local_open_addr(port: Option<u16>) -> String {
+    format!("127.0.0.1:{}", port.unwrap_or(0))
 }
 
 async fn print_share_open_warnings(
