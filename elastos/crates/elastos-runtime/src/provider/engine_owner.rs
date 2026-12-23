@@ -967,7 +967,7 @@ async fn actor(
                     let failed = r.child.process.exit_watch().borrow().is_some();
                     let abandoned = !r.ready && !r.retry_unhealthy && waiters.is_empty();
                     let expired = !r.ready && !r.retry_unhealthy && Instant::now() >= r.deadline;
-                    let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); read_memory().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
+                    let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); (host.memory)().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
                     if failed || abandoned || expired || pressure {
                         let retry = failed && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
                         requeue = retry.then(|| r.offer.clone());
