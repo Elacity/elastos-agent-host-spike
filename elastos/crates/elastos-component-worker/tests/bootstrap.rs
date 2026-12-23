@@ -1126,33 +1126,58 @@ async fn confined_worker_loses_home() {
     kill_home("confined_worker_loses_home").await;
 }
 
-// The disposable Home has one worker. Its only write-only pipe above stdio
-// feeds that worker. Open it through Home, since the worker is non-dumpable.
+/// The write-only pipes above stdio that `home` holds now, by pipe number.
 #[cfg(target_os = "linux")]
-fn hold_worker_input(home: u32) -> std::fs::File {
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+fn input_pipes(home: u32) -> std::collections::BTreeMap<u64, std::path::PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let root = std::path::PathBuf::from(format!("/proc/{home}"));
-    let mut writers = Vec::new();
+    let mut writers = std::collections::BTreeMap::new();
     for entry in std::fs::read_dir(root.join("fd")).unwrap() {
         let path = entry.unwrap().path();
         let fd = path.file_name().unwrap().to_str().unwrap();
-        if fd.parse::<u32>().unwrap() <= 2 || !path.metadata().unwrap().file_type().is_fifo() {
+        // A file that is closed while this looks is not one that lasts.
+        let (Ok(file), Ok(info)) = (
+            path.metadata(),
+            std::fs::read_to_string(root.join("fdinfo").join(fd)),
+        ) else {
+            continue;
+        };
+        if fd.parse::<u32>().unwrap() <= 2 || !file.file_type().is_fifo() {
             continue;
         }
-        let info = std::fs::read_to_string(root.join("fdinfo").join(fd)).unwrap();
         let flags = info
             .lines()
             .find_map(|line| line.strip_prefix("flags:"))
             .unwrap();
         if i32::from_str_radix(flags.trim(), 8).unwrap() & libc::O_ACCMODE == libc::O_WRONLY {
-            writers.push(path);
+            writers.insert(file.ino(), path);
         }
+    }
+    writers
+}
+
+// The disposable Home has one worker. Its only lasting write-only pipe above
+// stdio feeds that worker. Open it through Home, since the worker is
+// non-dumpable. While Home starts a program it holds one more pipe for a
+// moment, so only the pipes that every look finds count. A second one that
+// lasts is still there at the end and fails the test.
+#[cfg(target_os = "linux")]
+fn hold_worker_input(home: u32) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut writers = input_pipes(home);
+    for _ in 0..100 {
+        if writers.len() <= 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let now = input_pipes(home);
+        writers.retain(|pipe, _| now.contains_key(pipe));
     }
     assert_eq!(writers.len(), 1, "expected only the worker stdin writer");
     std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(&writers[0])
+        .open(writers.values().next().unwrap())
         .unwrap()
 }
 

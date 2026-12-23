@@ -798,7 +798,8 @@ async fn an_app_too_large_to_open_says_so() {
     let fits = workers.kept.lock().unwrap()[0].1.program.len();
     assert!(limit / 3 < fits && fits < limit, "{fits}");
 
-    let large = wide_guest(1200);
+    // Three times a program over a third of the limit is over the limit.
+    let large = wide_guest(900);
     let file = large.len();
     assert!(file < elastos_compute::providers::COMPONENT_MAX_BYTES);
     let refused = |error: elastos_common::ElastosError| {
