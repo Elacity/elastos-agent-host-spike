@@ -549,23 +549,23 @@ fn a_locked_home_starts_no_app_from_the_command_line() {
     give_it_a_passphrase(&data_dir);
     let start_home = "Start it with `elastos home --browser` and unlock it.";
     refused(start_home);
-    // These would start a Runtime for apps that nobody could unlock.
-    for form in ["home", "chat"] {
-        let refused = command(home.path(), &[form]);
-        assert!(!refused.status.success(), "{form} {}", text(&refused));
-        assert!(
-            text(&refused).contains(start_home),
-            "{form} {}",
-            text(&refused)
-        );
-    }
-    assert!(!data_dir.join("home-runtime-coords.json").exists());
+    // A Runtime for apps that these commands start would never get Home's key.
+    let starts_none = |says: &str| {
+        for form in ["home", "chat"] {
+            let run = command(home.path(), &[form]);
+            assert!(!run.status.success(), "{form} {}", text(&run));
+            assert!(text(&run).contains(says), "{form} {}", text(&run));
+        }
+        assert!(!data_dir.join("home-runtime-coords.json").exists());
+    };
+    starts_none(start_home);
     home_that_answers(&data_dir, &bundle, Some(false));
     refused("or run `elastos security unlock`.");
     // A failure says nothing about a lock, so nobody is sent to unlock.
     home_that_answers(&data_dir, &bundle, None);
     refused("Home did not say whether it is open, so it starts no");
     home_that_answers(&data_dir, &bundle, Some(true));
+    starts_none("Open Home in your browser once.");
     // An installed Home runs only the apps of its release as capsules.
     for form in &forms[..2] {
         let run = command(home.path(), form);

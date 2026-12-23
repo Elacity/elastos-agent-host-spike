@@ -39,7 +39,10 @@ async fn runtime_for_capsule(
                 return Ok(coords);
             }
         }
-        return crate::runtime_control::ensure_runtime_for_home(&data_dir).await;
+        return match crate::runtime_control::runtime_of_an_open_home(&data_dir).await? {
+            Some(coords) => Ok(coords),
+            None => crate::runtime_control::ensure_runtime_for_home(&data_dir).await,
+        };
     }
 
     crate::runtime_control::read_operator_runtime_coords(&coords_path)

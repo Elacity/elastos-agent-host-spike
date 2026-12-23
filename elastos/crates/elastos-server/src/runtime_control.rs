@@ -1310,6 +1310,7 @@ pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<S
 
 const UNLOCK_FIRST: &str = "Home is locked, so it starts no app. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
 const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home --browser` and unlock it. Then run this command again.";
+const OPEN_HOME_FIRST: &str = "Home is unlocked, but it has not started its apps yet. Open Home in your browser once. Then run this command again.";
 const HOME_LOCKED_NOW: &str = "Home is locked, so this app has ended. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
 const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start it with `elastos home --browser` and unlock it. Then run this command again.";
 const HOME_SILENT: &str = "Home did not say whether it is open, so it starts no app. Run this command again in a moment. If this goes on, restart Home.";
@@ -1337,6 +1338,22 @@ pub async fn refuse_start_while_home_is_locked(data_dir: &Path) -> anyhow::Resul
         UNLOCK_FIRST
     );
     Ok(())
+}
+
+/// The Runtime that Home started for its apps, for a command that uses it too.
+/// Only an open Home can give that Runtime its key, so on a Home with a
+/// passphrase no command starts it. `None`: no passphrase, start it as needed.
+pub async fn runtime_of_an_open_home(data_dir: &Path) -> anyhow::Result<Option<RuntimeCoords>> {
+    refuse_start_while_home_is_locked(data_dir).await?;
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    if !only_home_knows_whether_it_is_open(&home).await {
+        return Ok(None);
+    }
+    let coords = read_runtime_coords(&home_runtime_coord_path(data_dir)).await;
+    let coords = coords.filter(|coords| coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME);
+    coords
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!(OPEN_HOME_FIRST))
 }
 
 /// For a command that cannot run beside Home and never opens its keys, so on a
@@ -1414,9 +1431,7 @@ async fn only_home_knows_whether_it_is_open(home: &Path) -> bool {
 }
 
 /// The Home that a command asks, the same one for all of them: the one with
-/// pages, or the one that runs without. Only these two take a passphrase. The
-/// Runtime that `ensure_runtime_for_home` starts is no Home: it gets its key
-/// from one, so on a Home with a passphrase no command starts it alone.
+/// pages, or the one that runs without. Only these two take a passphrase.
 pub async fn running_home(home: &Path) -> Option<RuntimeCoords> {
     match read_attachable_runtime_coords(home, AttachableRuntimeKind::Gateway).await {
         Some(coords) => Some(coords),
