@@ -2918,6 +2918,15 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertFalse(evaluate(field(concurrency, "cancel-in-progress"), context))
             self.assertEqual(len(set(groups)), 1 if shared else 3, (event, ref))
 
+    def test_the_installed_paths_get_a_browser_only_with_its_libraries(self):
+        source = (WORKFLOW.parent / "v3-installed-paths.yml").read_text()
+        libraries = source.split("- name: install Playwright system libraries\n", 1)[1].split("\n      - ", 1)[0]
+        browser = source.split("- name: install the browser of the paths that click through a page\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("        id: playwright-libraries\n", libraries)
+        # Both may fail without failing the job. "conclusion" would say success all the same; "outcome" tells the truth.
+        self.assertIn("        continue-on-error: true\n", libraries)
+        self.assertIn("        if: steps.playwright-libraries.outcome == 'success'\n", browser)
+
     def test_a_run_of_the_installed_paths_on_the_branch_always_finishes(self):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
         job = jobs(source)["v3-installed-paths"]

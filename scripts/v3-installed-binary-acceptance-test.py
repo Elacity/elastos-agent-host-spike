@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +63,29 @@ LAUNCHER = RAN + """home = c.homes[0]; home.port = 1
   home.open_from_launcher("app", "bafy")
   proven("opened")
 """
+
+
+class PortTest(unittest.TestCase):
+    def test_a_machine_without_ipv6_still_answers_whether_the_port_is_free(self):
+        place = Path(__file__).resolve().parent / "v3-acceptance/v3home.py"
+        spec = importlib.util.spec_from_file_location("v3home_port", place)
+        v3home = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v3home)
+        real = socket.socket
+
+        def only_ipv4(family=socket.AF_INET, *rest, **named):
+            if family == socket.AF_INET6:
+                raise OSError(97, "Address family not supported by protocol")
+            return real(family, *rest, **named)
+
+        with real() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            port = held.getsockname()[1]
+            with mock.patch.object(socket, "socket", only_ipv4):
+                self.assertFalse(v3home.port_is_free(port))
+        with mock.patch.object(socket, "socket", only_ipv4):
+            self.assertTrue(v3home.port_is_free(port))
 
 
 class TableTest(unittest.TestCase):
