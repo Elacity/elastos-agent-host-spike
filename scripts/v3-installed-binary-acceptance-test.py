@@ -480,6 +480,21 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         every = [(system, one, {}) for system in systems]
         self.assertEqual(self.combine(*every)[1]["CC-4"], "PASS")
         self.assertEqual(self.combine(*every, ("Linux-aarch64", {"CC-4": "FAIL"}, {}))[1]["CC-4"], "FAIL")
+        # Linux ARM64 from the lab and from GitHub: a run that found nothing out takes nothing from a pass and is named.
+        # It hides no failure and no missing part, whatever the order, and it does not make a quick pass count.
+        lab, github = ("Linux-aarch64", {"CC-4": "NO RESULT"}, {}), ("Linux-aarch64", one, {})
+        others = [result for result in every if result[0] != "Linux-aarch64"]
+        for both in ((lab, github), (github, lab)):
+            done, rows = self.combine(*others, *both)
+            self.assertEqual(rows["CC-4"], "PASS", done.stderr)
+            self.assertRegex(done.stdout, r"(?m)^CC-4 on Linux ARM64: result-\d\.json found nothing out; another run passed\.$")
+            for state in ("FAIL", "NOT CONNECTED"):
+                found = ("Linux-aarch64", {"CC-4": state}, {})
+                for three in ((*both, found), (found, *both), (both[0], found, both[1])):
+                    self.assertEqual(self.combine(*others, *three)[1]["CC-4"], state)
+        self.assertEqual(self.combine(*others, lab)[1]["CC-4"], "NO RESULT")
+        self.assertEqual(self.combine(*others, lab, ("Linux-aarch64", one, {"build": "quick"}))[1]["CC-4"], "NO RESULT")
+        self.assertIn("different commits", self.combine(*others, ("Linux-aarch64", one, {"commit": "d" * 40}))[0].stderr)
         # With the quick start a pass is shown and counts for nothing. A failure counts, and a pass with the person's
         # start beside it counts too.
         quick, system = {"start": "gateway"}, "Linux-aarch64"
