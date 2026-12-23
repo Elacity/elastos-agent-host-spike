@@ -15043,7 +15043,8 @@ pub(crate) mod tests {
                     "type": "request_capability", "resource": resource, "action": "read",
                 });
                 let line = serde_json::json!({"id": 44, "request": request}).to_string();
-                let asked = handle_request(&line, &Some(ctx.clone()));
+                let asker = Some(ctx.clone());
+                let asked = handle_request(&line, &asker);
                 let within = std::time::Duration::from_secs(10);
                 let answer = tokio::time::timeout(within, asked).await.unwrap().unwrap();
                 assert_eq!(answer["response"]["code"], code, "{answer}");
