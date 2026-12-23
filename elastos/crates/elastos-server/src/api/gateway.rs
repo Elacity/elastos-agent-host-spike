@@ -2820,7 +2820,16 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
             break;
         }
     }
-    assert_eq!(rows[0]["announcement"], published);
+    // The publisher's Home repeats its offer now and then, signed again with the
+    // time of that moment. Everything else in it stays as published.
+    let mut offered = rows[0]["announcement"].clone();
+    crate::marketplace_capsule_discovery::verify_capsule_announcement(&serde_json::from_value(
+        offered.clone(),
+    )?)?;
+    let first_time = &published["payload"]["published_at"];
+    assert!(offered["payload"]["published_at"].as_u64() >= first_time.as_u64());
+    offered["payload"]["published_at"] = first_time.clone();
+    assert_eq!(offered["payload"], published["payload"]);
     assert_eq!(rows[0]["trust_state"], "untrusted");
     assert_eq!(rows[0]["human_asks"], "Read all of the acme-notes service.");
     let refusal = call(&buyer, "/install", published.clone(), 409).await?;
