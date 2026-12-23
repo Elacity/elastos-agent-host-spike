@@ -183,6 +183,10 @@ fn run(data_dir: &Path, context: &LibraryContext<'_>, mut request: Value) -> Val
         .unwrap()
 }
 
+fn is_protected(authority: &crate::object_authority::ObjectAuthorityV1) -> bool {
+    authority.access_kind() == crate::object_authority::AuthorityAccess::Protected
+}
+
 #[test]
 fn row_a_list_and_trash_use_injected_stored_roots_without_auth() {
     for kind in [PrincipalKind::Human, PrincipalKind::Agent] {
@@ -511,7 +515,7 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
         json!({"mode":"stored_unprotected"}),
     ))
     .unwrap();
-    assert!(!crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    assert!(!is_protected(&context.authority));
     let revision = format!("rev:{}", hex::encode(Sha256::digest(b"plain bytes")));
     let list = run(dir.path(), &context, json!({"op":"list", "uri":documents}));
     assert_eq!(list["objects"][0]["uri"], uri);
@@ -636,7 +640,7 @@ fn row_e_metadata_authority_refuses_content_io() {
         json!({"mode":"metadata"}),
     ))
     .unwrap();
-    assert!(!crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    assert!(!is_protected(&context.authority));
     let before = snapshot(dir.path());
     for (target_uri, target_path) in [(&uri, &path), (&new_uri, &new_path)] {
         for error in content_errors(dir.path(), &context, target_uri, target_path) {
@@ -679,7 +683,7 @@ fn row_f_protected_authority_fails_closed() {
         json!({"mode":"protected", "data_key_id":format!("pdek:{}", "0a".repeat(16))}),
     ))
     .unwrap();
-    assert!(crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    assert!(is_protected(&context.authority));
     let before = snapshot(dir.path());
     for (target_uri, target_path) in [(&uri, &path), (&new_uri, &new_path)] {
         for error in content_errors(dir.path(), &context, target_uri, target_path) {

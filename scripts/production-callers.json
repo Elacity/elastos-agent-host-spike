@@ -114,7 +114,7 @@
   {
    "check": "SEC-NSU",
    "file": "elastos/crates/elastos-server/src/home_key_custody.rs",
-   "fn": "lock_and_record"
+   "fn": "record_lock"
   },
   {
    "check": "BUS-2",
