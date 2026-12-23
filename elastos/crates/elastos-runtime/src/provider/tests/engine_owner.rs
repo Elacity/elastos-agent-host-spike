@@ -422,7 +422,7 @@ async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
     }
     let refusals = Refusals(Arc::default());
     let subscriber = tracing_subscriber::registry().with(refusals.clone());
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let fixture = Fixture::new();
     for changed in [false, true] {
         let mut authority = authority();
