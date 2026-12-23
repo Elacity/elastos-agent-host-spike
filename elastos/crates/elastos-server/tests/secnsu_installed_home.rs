@@ -1210,6 +1210,24 @@ async fn installed_home_destroys_the_setup_key_and_keeps_its_keys_locked() -> Re
         change(&page, &owner, "wrap-keys").await?;
         let status = change(&page, &owner, "unlock").await?;
         ensure!(status["locked"] == false && status["kek_backend"] == "passphrase-argon2id");
+        // The public name of the account form is enough: the owner has their
+        // identity at once, without a second sign-in.
+        let people = app_token(&page, &owner, "people").await?;
+        let (status, _, body) = page
+            .send("/api/apps/people/summary", Some(&people), true, None, None)
+            .await?;
+        ensure!(
+            status == 200 && body["profile_id"].is_string(),
+            "no identity after setup {status} {body}"
+        );
+        // Their apps can save at once too.
+        let first = library(&page, &owner).await?;
+        let (status, body) = write_note(&page, &first).await?;
+        ensure!(
+            status == 200 && body["status"] != "error",
+            "no app saves after setup {status} {body}"
+        );
+        ensure!(read_note(&page, &first).await?.as_deref() == Some(SECRET));
         let (status, body) = page
             .app_post(
                 "/api/apps/people/profile",

@@ -425,7 +425,7 @@ pub(crate) async fn unlock(
     Json(body): Json<UnlockBody>,
 ) -> Response {
     let wrap = uri.path() == "/api/auth/home/wrap-keys";
-    let dir = state.data_dir;
+    let dir = state.data_dir.clone();
     // Acquire the FIFO gate and KDF capacity before occupying a blocking
     // worker. Shutdown can close admission while either wait is pending.
     let gate = wallet::operation(&dir).lock_owned().await;
@@ -451,7 +451,7 @@ pub(crate) async fn unlock(
                     return (StatusCode::PRECONDITION_REQUIRED, question).into_response();
                 }
             }
-            let result = change_keys(&dir, &headers, &body.passphrase, wrap, registry, || {
+            let result = change_keys(&state, &headers, &body.passphrase, wrap, || {
                 // During shutdown a detached, vault-only change drains before
                 // the final lock. Provider delivery always needs a live request.
                 request.is_closed()
@@ -503,13 +503,13 @@ pub(crate) async fn lock(
 }
 
 fn change_keys(
-    dir: &Path,
+    state: &GatewayState,
     headers: &HeaderMap,
     passphrase: &str,
     wrap: bool,
-    registry: Option<&ProviderRegistry>,
     cancelled: impl Fn() -> bool,
 ) -> Result<()> {
+    let (dir, registry) = (&*state.data_dir, state.provider_registry.as_deref());
     anyhow::ensure!(
         cfg!(feature = "passphrase-unlock"),
         PASSPHRASE_UNLOCK_DISABLED
@@ -583,12 +583,13 @@ fn change_keys(
         let _ = session.set(owner.session_id.clone());
         Ok((owner.principal_id().to_owned(), owner.session_id))
     })?;
-    // The owner signed in while nobody could read their Profile. Home is open
-    // now, whatever becomes of this.
+    // The owner signed in while nobody could read or make their Profile. Home
+    // is open now, whatever becomes of this.
     if let Some(session) = session.get() {
-        let auth_dir = gateway::home_launch_auth_data_dir(dir);
-        if let Err(error) = crate::principal_did::bind_active(&auth_dir, session) {
-            tracing::warn!("the session has no identity until it is refreshed: {error:#}");
+        if let Err(error) = super::auth_gateway::owner_opened_home(state, session) {
+            tracing::warn!(
+                "the owner's account is not finished until they sign in again: {error:#}"
+            );
         }
     }
     Ok(())

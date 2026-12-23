@@ -5987,29 +5987,58 @@ fn bind_session(
     Ok((grant, home_token, system_token))
 }
 
+/// Make the Profile and the storage protection of a person who gave a public
+/// name when their account was made. Nothing happens when they have them.
+fn finish_account_setup(
+    state: &GatewayState,
+    grant: &AuthSessionGrantV1,
+    principal: &crate::auth::PrincipalRecord,
+) -> anyhow::Result<()> {
+    let Some(name) = crate::auth::confirmed_initial_profile_name(&state.data_dir, grant)? else {
+        return Ok(());
+    };
+    // A saved Profile that cannot be read is no setup: it keeps nobody
+    // out, and the session has no identity.
+    let saved = crate::collaboration_profile_authority::load_profile_authority(
+        &state.data_dir,
+        &principal.principal_id,
+        &principal.localhost_root,
+    );
+    if saved.is_err() {
+        return Ok(());
+    }
+    initialize_local_profile(state, principal, &grant.session_id, &name)
+}
+
+/// The owner opened Home. A new Home has no key before this, so their account
+/// was made without a Profile and without a place for the files of their apps.
+/// Each unlock asks, so a setup that was cut off goes on at the next one.
+#[cfg(unix)]
+pub(in crate::api) fn owner_opened_home(
+    state: &GatewayState,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+    let grant = crate::auth::load_active_session_grant(&dir, session_id, crate::auth::now_ts())?;
+    let principal =
+        crate::auth::load_principal_for_proof_binding(&state.data_dir, &grant.proof_binding_id)?;
+    let finished = finish_account_setup(state, &grant, &principal);
+    crate::principal_did::bind(&dir, grant)?;
+    finished
+}
+
 fn passkey_response_for_grant(
     state: &GatewayState,
     grant: AuthSessionGrantV1,
 ) -> anyhow::Result<PasskeyVerifyResponse> {
     let principal =
         crate::auth::load_principal_for_proof_binding(&state.data_dir, &grant.proof_binding_id)?;
-    if let Some(name) = crate::auth::confirmed_initial_profile_name(&state.data_dir, &grant)? {
-        // Sign-in lets the owner approve an unlock. Profile initialization
-        // can resume at the next sign-in. Other setup errors still propagate.
-        // A saved Profile that cannot be read is no setup: it keeps nobody
-        // out, and the session has no identity.
-        let saved = crate::collaboration_profile_authority::load_profile_authority(
-            &state.data_dir,
-            &principal.principal_id,
-            &principal.localhost_root,
-        );
-        if saved.is_ok() {
-            match initialize_local_profile(state, &principal, &grant.session_id, &name) {
-                #[cfg(unix)]
-                Err(err) if err.is::<crate::home_key_custody::HomeLockedError>() => {}
-                result => result?,
-            }
-        }
+    // Sign-in lets the owner approve an unlock, which then finishes the setup.
+    // Other setup errors still propagate.
+    match finish_account_setup(state, &grant, &principal) {
+        #[cfg(unix)]
+        Err(err) if err.is::<crate::home_key_custody::HomeLockedError>() => {}
+        result => result?,
     }
     let (grant, home_token, system_token) = bind_session(state, grant)?;
     let profile_readiness = super::gateway::profile_readiness_for_principal(
@@ -6296,6 +6325,10 @@ mod tests {
     #[cfg(unix)]
     fn test_gateway_state(data_dir: &std::path::Path) -> GatewayState {
         crate::auth::archive_custody::unlock_fixture(data_dir);
+        new_home_state(data_dir)
+    }
+
+    fn new_home_state(data_dir: &std::path::Path) -> GatewayState {
         GatewayState {
             provider_registry: None,
             collaboration_chat_product_port: None,
@@ -11761,6 +11794,107 @@ mod tests {
         let unlocked = crate::auth::load_active_session_grant(dir, &session, now).unwrap();
         assert!(unlocked.principal_did.is_some());
         crate::HomeKeyVault::lock(dir);
+    }
+
+    /// A new Home has no key while its owner's account is made. The owner's
+    /// passphrase finishes that account, once, also when Home stopped on the way.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn the_owners_passphrase_finishes_the_account_of_a_new_home() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        let _auth = super::super::gateway::set_test_home_launch_auth_data_dir(dir);
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let state = new_home_state(dir);
+        let (_, grant) = local_profile_owner_grant(dir);
+        let owner = passkey_response_for_grant(&state, grant.clone()).unwrap();
+        assert_eq!(owner.principal_did, None);
+        crate::auth::set_guest_registration_enabled(dir, true, crate::auth::now_ts()).unwrap();
+        let guest_credential = test_credential_2();
+        store_test_credential(dir, guest_credential.clone());
+        let guest = crate::auth::grant_passkey_session(
+            dir,
+            crate::auth::PasskeySessionRequest {
+                credential: &guest_credential,
+                origin: "http://localhost:61180",
+                user_verified: true,
+                display_name: Some("Guest"),
+                profile_display_name: Some("Guest"),
+                reason: "guest registration fixture",
+                purpose: crate::auth::PasskeySessionPurpose::GuestRegistration,
+            },
+        )
+        .unwrap();
+        let guest = passkey_response_for_grant(&state, guest).unwrap();
+        let account = |proof: &str| {
+            let person = crate::auth::load_principal_for_proof_binding(dir, proof).unwrap();
+            let (id, files) = (&person.principal_id, &person.localhost_root);
+            let profile =
+                crate::collaboration_profile_authority::load_profile_authority(dir, id, files)
+                    .ok()
+                    .flatten()
+                    .map(|profile| profile.document().revision);
+            let place = crate::auth::load_principal_root_protection(dir, id, files).unwrap();
+            (profile, place.is_some())
+        };
+        let app = super::super::gateway::gateway_router(state.clone());
+        let post = |action: &str, token: &str, phrase: &str| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/auth/home/{action}"))
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("referer", "http://localhost/home/")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-elastos-home-token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "passphrase": phrase }).to_string(),
+                ))
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let phrase = "test Home passphrase";
+        let none = (None, false);
+        let made = post("wrap-keys", &owner.home_token, phrase).await;
+        assert_eq!(made, StatusCode::OK);
+        assert_eq!(account(&grant.proof_binding_id), none);
+        // A second person and a wrong passphrase finish nothing.
+        let other = post("unlock", &guest.home_token, phrase).await;
+        assert_eq!(other, StatusCode::FORBIDDEN);
+        let wrong = post("unlock", &owner.home_token, "another passphrase").await;
+        assert_eq!(wrong, StatusCode::UNAUTHORIZED);
+        assert_eq!(account(&grant.proof_binding_id), none);
+
+        // Home stops between the place for files and the Profile.
+        crate::HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(phrase.to_owned()))
+            .unwrap();
+        LOCAL_PROFILE_SETUP_FAULT
+            .with(|slot| *slot.borrow_mut() = Some((dir.into(), "after-root")));
+        assert!(owner_opened_home(&state, &owner.session_id).is_err());
+        assert_eq!(account(&grant.proof_binding_id), (None, true));
+        crate::HomeKeyVault::lock(dir);
+
+        // The next unlock finishes it, and the one after that changes nothing.
+        let mut kept = None;
+        for _ in 0..2 {
+            let opened = post("unlock", &owner.home_token, phrase).await;
+            assert_eq!(opened, StatusCode::OK);
+            assert_eq!(account(&grant.proof_binding_id), (Some(1), true));
+            let now = crate::auth::now_ts();
+            let session = crate::auth::load_active_session_grant(dir, &owner.session_id, now);
+            let did = session.unwrap().principal_did;
+            assert!(did.is_some(), "the session knows who the owner is");
+            let places = crate::auth::load_auth_state(dir).unwrap();
+            let places = serde_json::to_value(places.principal_root_protections).unwrap();
+            let before = kept.replace((did.clone(), places.clone()));
+            assert!(before.is_none_or(|before| before == (did, places)));
+            crate::HomeKeyVault::lock(dir);
+        }
+        assert_eq!(account(&guest.proof_binding_id), none, "nor for the guest");
     }
 
     #[cfg(unix)]
