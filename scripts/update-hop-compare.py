@@ -4280,7 +4280,10 @@ def cli_publisher_approval(home_url, stages, browser, named):
             return cli_json_text(response.read(65536).decode())
 
     asked = ask("request", {"requester_secret": secret, "did": named["signer_did"], "app_name": "asks-nothing"})
-    write(stages / "publisher-request.json", {"fingerprint": named["fingerprint"]})
+    # The page reads this file as soon as it is there, so it appears whole.
+    partial = stages / "publisher-request.json.partial"
+    write(partial, {"fingerprint": named["fingerprint"]})
+    os.replace(partial, stages / "publisher-request.json")
     deadline = time.monotonic() + 240
     while browser.poll() is None and not (stages / "publisher-approved.json").exists() and time.monotonic() < deadline:
         time.sleep(.2)

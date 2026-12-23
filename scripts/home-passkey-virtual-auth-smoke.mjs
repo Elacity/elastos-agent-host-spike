@@ -4792,6 +4792,7 @@ async function checkSystemUpdate(page, passkey) {
     // key on Home's card and approves it with the passkey.
     const asked = join(SYSTEM_UPDATE_DIR, "publisher-request.json"), deadline = Date.now() + 240_000;
     while (!existsSync(asked) && Date.now() < deadline) await delay(1_000);
+    assert(existsSync(asked), "The runner did not ask for the publisher's approval");
     const { fingerprint } = JSON.parse(readFileSync(asked, "utf8"));
     const card = page.locator("#home-publisher-trust-prompt");
     await card.getByText(`Fingerprint: ${fingerprint}`).waitFor({ timeout: 60_000 });
