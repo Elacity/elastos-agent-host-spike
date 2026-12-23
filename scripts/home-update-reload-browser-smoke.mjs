@@ -408,6 +408,9 @@ try {
   await notice.filter({ hasText: "Home is finishing the update." }).waitFor({ timeout: 10_000 });
   home = "refusing";
   await notice.filter({ hasText: "System could not be loaded." }).waitFor({ timeout: 20_000 });
+  // Longer than one poll: a System that did not start asks no more.
+  await new Promise((done) => setTimeout(done, 6_000));
+  assert.equal(await system.locator('[data-field="community-status"]').filter({ hasText: "unavailable" }).count(), 0);
   assert.deepEqual(errors, []);
   assert.deepEqual(systemFixture.requestFailures, []);
   console.log("PASS Home update reload: one Reload bar after a version change (not on first load, same version, under a sheet or signed out), Reload reloads Home; System reloaded by its update says to reload Home");

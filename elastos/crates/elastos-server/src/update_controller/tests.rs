@@ -10637,7 +10637,7 @@ async fn check_update_settles(case: Unsettled) {
         let gate = signed_archive_cutover_gate(&data).unwrap();
         wait_for_fixture("repair did not reach the gate", || gate.try_read().is_err()).await;
         tokio::time::pause();
-        tokio::time::advance(UPDATE_UNSETTLED_LIMIT - Duration::from_secs(1)).await;
+        tokio::time::advance(signed_archive_repair_budget() - Duration::from_secs(1)).await;
         assert!(home_update_unsettled(&data));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(signed_archive_repair_pending(&data));
@@ -10688,7 +10688,7 @@ async fn check_update_settles(case: Unsettled) {
             "the update settled while Home drained for the second start"
         );
         tokio::time::pause();
-        tokio::time::advance(UPDATE_UNSETTLED_LIMIT).await;
+        tokio::time::advance(signed_archive_repair_budget()).await;
         assert!(
             home_update_unsettled(&data),
             "the limit ended the hold while a second start was planned"
@@ -10706,24 +10706,27 @@ async fn check_update_settles(case: Unsettled) {
     assert!(home_restart().restart.is_none());
 }
 
-/// Both waits of System's window last as long as the longest update can.
+/// An open System window asks 150 times, 2 s apart, and then gives up. So does
+/// the published 2.0.2, which no later release can change. Its longest update
+/// must end within that wait.
 #[test]
-fn system_waits_for_the_longest_second_start() {
-    let longest = format!(
-        "{}_000 + {}_000 + 30_000;",
-        UPDATE_UNSETTLED_LIMIT.as_secs(),
-        READY_TIMEOUT.as_secs()
-    );
-    let page = include_str!("../../../../../capsules/system/browser/index.html");
-    assert!(
-        page.contains(&format!("Date.now() + {longest}")),
-        "{longest}"
-    );
+fn the_longest_update_fits_into_the_wait_of_an_open_system_window() {
+    const PUBLISHED_POLLS: u64 = 150;
     let system = include_str!("../../../../../capsules/system/browser/system.js");
-    assert!(
-        system.contains(&format!("const UPDATE_END_MS = {longest}")),
-        "{longest}"
-    );
+    let polls = system
+        .split_once("const RUNTIME_UPDATE_RESTART_POLLS = ")
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .map(|(polls, _)| polls.parse::<u64>().unwrap())
+        .unwrap();
+    let wait = Duration::from_secs(2 * polls.min(PUBLISHED_POLLS));
+    // The old Home stops and its files are replaced: 11 s measured, at most
+    // 14 s of it for the stop.
+    let before_first_start = Duration::from_secs(30);
+    // Home drains for 2 s and ends its helpers. A stop from outside gets 15 s
+    // for the same work.
+    let stop = Duration::from_secs(15);
+    let longest = before_first_start + signed_archive_repair_budget() + stop + READY_TIMEOUT;
+    assert!(longest <= wait, "{longest:?} is longer than {wait:?}");
 }
 
 #[test]

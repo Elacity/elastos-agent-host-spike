@@ -576,8 +576,7 @@ if (!window.__elastosSystemCutover) {
       }
       // A reload while Home is down leaves a browser error page, and no script runs there.
       // A refused token reads like a Home that is down, but then Home still serves this page's files.
-      // The longest wait for the repair, the second start, and the stop between them.
-      const until = Date.now() + 240_000 + 120_000 + 30_000;
+      const until = Date.now() + 300_000;
       let refused = 0;
       while (!homeAnswers && refused < 3 && Date.now() < until) {
         try {

@@ -147,7 +147,7 @@ test("the page reloads itself only when Home answers again", async () => {
 test("a Home that does not come back leaves a message, not a browser error page", async () => {
   const { events, node, waited } = await runPageRetry(["down"]);
   assert.equal(events.includes("reload"), false);
-  assert.equal(waited >= 390_000 && waited < 400_000, true);
+  assert.equal(waited >= 300_000 && waited < 310_000, true);
   assert.equal(node.hidden, false);
   assert.match(node.textContent, /Reload Home to try again/);
 });
@@ -160,4 +160,28 @@ test("a window without a usable token shows the message at once", async () => {
   const missing = await runPageRetry(["down"], { token: "" });
   assert.deepEqual(missing.events, []);
   assert.equal(missing.node.hidden, false);
+});
+
+test("System opened during an update asks as long as an open window does, then stops", async () => {
+  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const wait = system.slice(system.indexOf("function homeEndsUpdate("), system.indexOf("function runtimeUpdatePollLimit("));
+  const run = (answer) => {
+    const held = Object.assign(new Error("held"), { status: 503, detail: "Home is finishing the update." });
+    const seen = { asks: 0, waited: 0, reloads: 0, notice: { hidden: true } };
+    const start = new Function("RUNTIME_UPDATE_RESTART_POLLS", "window", "errorNode", "shellHeaders", "fetch",
+      "fetchRuntimeUpdateJson", "reloadForRuntimeUpdate",
+      `let runtimeUpdateActive = true; ${wait}; return (error) => reloadWhenUpdateEnds(error).finally(() => {
+        if (runtimeUpdateActive) throw new Error("System still polls"); });`)(
+      150, { setTimeout: (resume, delay) => { seen.waited += delay; queueMicrotask(resume); } }, seen.notice, () => ({}),
+      async () => { throw new TypeError("Failed to fetch"); },
+      async () => { seen.asks += 1; if (seen.asks > 1_000) return new Promise(() => {}); return answer(seen.asks, held); },
+      () => { seen.reloads += 1; });
+    return { seen, held, ended: start(held) };
+  };
+  const stuck = run((_ask, held) => { throw held; });
+  await assert.rejects(stuck.ended, (error) => error === stuck.held);
+  assert.deepEqual([stuck.seen.asks, stuck.seen.waited, stuck.seen.reloads], [150, 300_000, 0]);
+  const late = run((ask, held) => { if (ask < 150) throw held; return {}; });
+  await Promise.race([late.ended, new Promise((resolve) => { setTimeout(resolve, 200); })]);
+  assert.deepEqual([late.seen.asks, late.seen.reloads], [150, 1]);
 });

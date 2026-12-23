@@ -1077,11 +1077,6 @@ const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const BROWSER_ARCHIVE_REPAIR_WAIT: Duration = Duration::from_secs(45);
 
-/// A second start is planned within this time or not in this run at all.
-/// The published System asks for 300 s before it gives up.
-#[cfg(unix)]
-const UPDATE_UNSETTLED_LIMIT: Duration = Duration::from_secs(240);
-
 /// After the journal is gone, the updater may still be dropping its lock.
 const SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS: u32 = 200;
 
@@ -1301,7 +1296,7 @@ pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
 /// Set or end the answer of [`home_update_unsettled`] in a test's own process.
 #[cfg(all(test, unix))]
 pub(crate) fn set_home_update_unsettled_for_test(data: Option<&Path>) {
-    let until = tokio::time::Instant::now() + UPDATE_UNSETTLED_LIMIT;
+    let until = tokio::time::Instant::now() + signed_archive_repair_budget();
     home_restart().unsettled = data.map(|data| (fs::canonicalize(data).unwrap(), until));
 }
 
@@ -1425,7 +1420,9 @@ fn schedule_signed_archive_repair_after_cutover(
     });
     #[cfg(unix)]
     {
-        let until = tokio::time::Instant::now() + UPDATE_UNSETTLED_LIMIT;
+        // A second start is planned within the repair's budget or not in this
+        // run: a later one would outlast the wait of an open System window.
+        let until = tokio::time::Instant::now() + signed_archive_repair_budget();
         home_restart().unsettled = Some((data.clone(), until));
     }
     tokio::spawn(async move {

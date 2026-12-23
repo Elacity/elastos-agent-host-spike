@@ -168,8 +168,6 @@ let runtimeUpdateFeedback = "";
 const RUNTIME_UPDATE_RESTART_TEXT = "Restarting to finish the update. Home is usually back within two minutes.";
 // Polls are 2 s apart while Home restarts: 150 polls outlast the controller's 120 s restart budget with margin.
 const RUNTIME_UPDATE_RESTART_POLLS = 150;
-// The longest wait for Home's repair, its second start, and the stop between them.
-const UPDATE_END_MS = 240_000 + 120_000 + 30_000;
 const runtimeUpdateRequests = new Set();
 const DEFAULT_BACKGROUND_IMAGE_URL = "/apps/home-gui/wallpaper.webp";
 const BACKGROUND_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
@@ -4572,15 +4570,14 @@ function homeEndsUpdate(error) {
 // Other reads of this page can meet that start too, so load the page whole afterwards.
 async function reloadWhenUpdateEnds(error) {
   if (!homeEndsUpdate(error)) throw error;
-  window.clearTimeout(runtimeUpdateTimer);
+  runtimeUpdateActive = false;
   if (errorNode) {
     errorNode.hidden = false;
     errorNode.textContent = "Home is finishing the update. System opens when Home is ready.";
   }
-  const until = Date.now() + UPDATE_END_MS;
   let failure = error;
   // A refused session reads like a Home that is down, but then Home still serves this page's files.
-  for (let refused = 0; refused < 3 && Date.now() < until;) {
+  for (let ask = 0, refused = 0; ask < RUNTIME_UPDATE_RESTART_POLLS && refused < 3; ask += 1) {
     await new Promise((resolve) => { window.setTimeout(resolve, 2_000); });
     try {
       await fetchRuntimeUpdateJson({ headers: shellHeaders() });
@@ -4593,7 +4590,6 @@ async function reloadWhenUpdateEnds(error) {
         .then((file) => file.ok, () => false) ? refused + 1 : 0;
     }
   }
-  scheduleRuntimeUpdateRefresh();
   throw failure;
 }
 

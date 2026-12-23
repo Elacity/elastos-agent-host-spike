@@ -25,8 +25,8 @@ const BROWSER_CAPSULE_DOCUMENT_CORP: &str = "cross-origin";
 /// Script-src has no unsafe-inline. The second hash is the same script with
 /// the leading newline removed, which some browsers hash instead.
 const SYSTEM_CUTOVER_RETRY_SCRIPT_HASH: &str = concat!(
-    "'sha256-kIPpjD7JUBahP+tbtOC35uwrvnYgqflEAMDb74P4lro=' ",
-    "'sha256-nfi1ScIM3JA5dwqRZmjCH4H44yE8mjU8FfXn6hlio3o='"
+    "'sha256-6SMAyvqq2hjfRdIl0qkd8YG4s4NmqdD78qAExQMKd50=' ",
+    "'sha256-iRLx+r5z/L9V3WFd0tN+/Do8bl5SKRSl8C2XbAk1Gks='"
 );
 const BROWSER_CAPSULE_ASSET_CORP: &str = "cross-origin";
 const BROWSER_CAPSULE_OPAQUE_ORIGIN: &str = "null";
