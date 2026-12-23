@@ -162,7 +162,11 @@ def table_of_processes():
 def port_is_free(port):
     """Whether Home could listen on this port: the same question the program asks before it starts."""
     for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-        with contextlib.closing(socket.socket(family)) as probe:
+        try:
+            made = socket.socket(family)
+        except OSError:
+            continue  # this machine has no such addresses, so nobody listens on one
+        with contextlib.closing(made) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((address, port))

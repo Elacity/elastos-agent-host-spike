@@ -69,6 +69,7 @@ jobs:
       # The browser of paths 9, 11, 13 and 15: Playwright and Chromium as ci.yml pins them. Its installer
       # hangs under Node 26, so Node 24 does that. Without a browser those checks are NO RESULT.
       - name: install Playwright system libraries
+        id: playwright-libraries
         continue-on-error: true
         timeout-minutes: 13
         env:
@@ -93,6 +94,8 @@ jobs:
         with:
           node-version: '24'
       - name: install the browser of the paths that click through a page
+        # A browser without its libraries would look like a fault of the product.
+        if: steps.playwright-libraries.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 20
         run: |
