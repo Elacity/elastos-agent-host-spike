@@ -10700,20 +10700,7 @@ where
         );
     }
 
-    let mut mode = PrincipalRootScanMode::Plan;
-    #[cfg(unix)]
-    if reads::locked_for_an_update(data_dir)? {
-        // The updater is its own process and has no passphrase. Files that are
-        // all protected already need no key, so the update goes on.
-        mode = PrincipalRootScanMode::LockedReadiness;
-    }
-    let preflight = preflight_declared_principal_root_upgrade(data_dir, &declarations, mode)?;
-    anyhow::ensure!(
-        mode == PrincipalRootScanMode::Plan || preflight.unencrypted.is_none(),
-        "This version must first protect some older files. Open and unlock Home, save those files again, then update."
-    );
-    let notices: Vec<String> = preflight.notices.iter().map(ToString::to_string).collect();
-    let plans = preflight.plans;
+    let (notices, plans) = reads::roots_to_protect(data_dir, &declarations)?;
     if plans.is_empty() {
         return Ok(PrincipalRootUpgradeReceiptV1 {
             schema: PRINCIPAL_ROOT_UPGRADE_RECEIPT_SCHEMA.to_string(),

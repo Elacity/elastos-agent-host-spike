@@ -141,8 +141,129 @@ struct Journal {
 }
 
 impl Journal {
+    /// Nothing is activated and no restart is planned, or the updater was already
+    /// going back from there.
     fn before_restart(&self) -> bool {
-        self.restart.is_none() && matches!(self.phase, Phase::Staging | Phase::Prepared)
+        self.restart.is_none()
+            && matches!(
+                self.phase,
+                Phase::Staging | Phase::Prepared | Phase::Recovering
+            )
+    }
+
+    /// The restart phase, or before a restart is planned the phase of the files.
+    #[cfg(all(test, unix))]
+    pub(crate) fn state(&self) -> String {
+        match &self.restart {
+            Some(restart) => serde_json::to_value(restart.phase),
+            None => serde_json::to_value(self.phase),
+        }
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned()
+    }
+
+    /// The one answer to who can finish this journal. The hand-off to the update
+    /// controller and every sentence for the owner follow it.
+    fn recovery(&self, has_active_request: bool) -> Recovery {
+        match self.restart.as_ref().map(|restart| restart.phase) {
+            Some(RestartPhase::CandidateStartClaimed | RestartPhase::PreviousStartClaimed) => {
+                Recovery::ByHand
+            }
+            Some(_) => Recovery::Home,
+            // Only a consumed request distinguishes Home's update from the CLI's here.
+            None if self.before_restart() && has_active_request => Recovery::Home,
+            None if self
+                .entries
+                .iter()
+                .all(|entry| entry.id != ReleaseFile::Components) =>
+            {
+                Recovery::Installer
+            }
+            None => Recovery::CommandLine,
+        }
+    }
+
+    /// What the owner must do to finish it: the command that works, after moving
+    /// aside a folder that would stop it.
+    fn recovery_sentence(&self) -> String {
+        let requested = crate::update_controller::has_active_request(&self.data_dir);
+        let step = match self.recovery(requested) {
+            // Every file stays where it is, also one in the way of a clean-up.
+            Recovery::ByHand => return "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, keep all recovery files: no command can finish this update, it needs repair by hand.".into(),
+            Recovery::Home => self
+                .restart
+                .as_ref()
+                // A Home recorded as ready only waits for the last clean-up.
+                .filter(|restart| {
+                    !matches!(
+                        restart.phase,
+                        RestartPhase::CandidateReady | RestartPhase::PreviousReady
+                    )
+                })
+                .and_then(|restart| {
+                    crate::update_controller::previous_start_limit(
+                        &self.data_dir,
+                        &restart.plan.request_id,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    "Home restart recovery is pending. Run `elastos home --browser` to finish it."
+                        .into()
+                }),
+            Recovery::Installer => "An interrupted installation requires recovery. Run install.sh again before starting Home.".into(),
+            Recovery::CommandLine => "An interrupted command-line update requires recovery. Run `elastos update` again. After it succeeds, run `elastos home --browser`.".into(),
+        };
+        match support::cleanup_obstacle(&self.data_dir, self) {
+            Some(path) => format!("First move \"{}\" to another place. {step}", path.display()),
+            None => step,
+        }
+    }
+}
+
+/// Who can finish a pending journal.
+enum Recovery {
+    /// The retained update controller, through `elastos home --browser`.
+    Home,
+    CommandLine,
+    Installer,
+    ByHand,
+}
+
+/// What an owner must do about the update pending beside `binary`, if any.
+pub(crate) fn recovery_instruction(binary: &Path) -> Option<String> {
+    match read_journal_file(&binary.parent()?.join(JOURNAL)) {
+        Ok(journal) => journal.map(|journal| journal.recovery_sentence()),
+        Err(_) => Some(
+            "This version cannot read the record of an interrupted update. Keep all recovery files; they need repair by hand.".into(),
+        ),
+    }
+}
+
+/// Whether the update open beside `binary` is this Home's. Another Home can use
+/// that program's folder. A record that cannot be read may be ours, so it counts.
+pub(crate) fn has_own_pending_recovery(data_dir: &Path, binary: &Path) -> bool {
+    let Some(parent) = binary.parent() else {
+        return false;
+    };
+    match read_journal_file(&parent.join(JOURNAL)) {
+        Ok(None) => false,
+        Ok(Some(journal)) => {
+            fs::canonicalize(data_dir).is_ok_and(|data| data == journal.data_dir)
+                && binary
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy() == journal.binary_basename)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Put that instruction first in an error that leaves an update pending.
+pub(crate) fn explain_recovery(binary: &Path, error: anyhow::Error) -> anyhow::Error {
+    match recovery_instruction(binary) {
+        Some(sentence) if !format!("{error:#}").contains(&sentence) => error.context(sentence),
+        _ => error,
     }
 }
 
@@ -169,6 +290,11 @@ pub(crate) enum RestartPhase {
     CandidatePending,
     CandidateStartClaimed,
     CandidateRunning,
+    /// The candidate proved itself ready. Whether it still runs with this record
+    /// on disk is not decided, so a start that finds it goes back. An updater
+    /// that does not know this word refuses the journal and keeps every file.
+    CandidateUndecided,
+    /// Decided: the candidate is good, and its rollback copy may go.
     CandidateReady,
     Restoring,
     Restored,
@@ -192,7 +318,8 @@ pub(crate) struct RestartRecord {
 pub(crate) enum WriterUnavailable {
     #[cfg(unix)]
     Busy,
-    PendingRecovery,
+    /// With what the owner must do.
+    PendingRecovery(String),
 }
 
 impl std::fmt::Display for WriterUnavailable {
@@ -200,8 +327,9 @@ impl std::fmt::Display for WriterUnavailable {
         match self {
             #[cfg(unix)]
             Self::Busy => f.write_str("another writer owns the installation lock"),
-            Self::PendingRecovery => f.write_str(
-                "A signed update requires recovery; preserve its release files and support.",
+            Self::PendingRecovery(instruction) => write!(
+                f,
+                "A signed update requires recovery; preserve its release files and support. {instruction}"
             ),
         }
     }
@@ -398,7 +526,9 @@ pub(crate) fn acquire_installed_writer(
     #[cfg(windows)]
     let guard = InstallationGuard::acquire(&parent)?;
     match fs::symlink_metadata(parent.join(JOURNAL)) {
-        Ok(_) => bail!(WriterUnavailable::PendingRecovery),
+        Ok(_) => bail!(WriterUnavailable::PendingRecovery(
+            recovery_instruction(&binary).unwrap_or_default()
+        )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -736,7 +866,7 @@ impl InstallTransaction {
             return Ok(());
         };
         if journal.restart.is_some() && !rollback_committed {
-            bail!("Home restart recovery is pending. Run `elastos home --browser` to finish it.");
+            bail!("{}", journal.recovery_sentence());
         }
         // Every finalized scratch file is hash/mode bound before any release
         // restoration. Partial writes have distinct names and only staging owns them.
@@ -1109,7 +1239,10 @@ impl InstallTransaction {
             return Ok(false);
         }
         if !journal.before_restart() {
-            bail!("Pending release has no controller restart receipt; use its original recovery owner.");
+            bail!(
+                "Pending release has no controller restart receipt. {}",
+                journal.recovery_sentence()
+            );
         }
         self.recover()?;
         Ok(true)
@@ -1164,18 +1297,68 @@ impl InstallTransaction {
         self.write_journal(&journal)
     }
 
+    /// The first of a candidate's two records. It changes nothing for a later
+    /// start: that still goes back.
+    pub(crate) fn record_undecided(&self, generation: &str, pid: u32) -> anyhow::Result<()> {
+        self.advance_ready(
+            generation,
+            pid,
+            &[(
+                RestartPhase::CandidateRunning,
+                RestartPhase::CandidateUndecided,
+            )],
+        )
+    }
+
     pub(crate) fn record_ready(&self, generation: &str, pid: u32) -> anyhow::Result<()> {
+        self.advance_ready(
+            generation,
+            pid,
+            &[
+                (
+                    RestartPhase::CandidateUndecided,
+                    RestartPhase::CandidateReady,
+                ),
+                (RestartPhase::PreviousRunning, RestartPhase::PreviousReady),
+            ],
+        )
+    }
+
+    fn advance_ready(
+        &self,
+        generation: &str,
+        pid: u32,
+        steps: &[(RestartPhase, RestartPhase)],
+    ) -> anyhow::Result<()> {
         let mut journal = self.read_journal()?.context("restart journal missing")?;
         let restart = journal.restart.as_mut().context("restart record missing")?;
         if restart.generation != generation || restart.pid != Some(pid) {
             bail!("ready Home differs from the claimed generation");
         }
+        let Some((_, next)) = steps.iter().find(|(from, _)| *from == restart.phase) else {
+            bail!("restart process is not awaiting readiness");
+        };
+        restart.phase = *next;
+        self.write_journal(&journal)
+    }
+
+    /// The Home ended after all. Take a record that says ready back, so any later
+    /// step, also a new controller, treats it as a start that failed.
+    pub(crate) fn withdraw_ready(&self) -> anyhow::Result<()> {
+        let mut journal = self.read_journal()?.context("restart journal missing")?;
+        let restart = journal.restart.as_mut().context("restart record missing")?;
         restart.phase = match restart.phase {
-            RestartPhase::CandidateRunning => RestartPhase::CandidateReady,
-            RestartPhase::PreviousRunning => RestartPhase::PreviousReady,
-            _ => bail!("restart process is not awaiting readiness"),
+            RestartPhase::CandidateReady => RestartPhase::CandidateUndecided,
+            RestartPhase::PreviousReady => RestartPhase::PreviousRunning,
+            _ => return Ok(()),
         };
         self.write_journal(&journal)
+    }
+
+    /// [`Self::restore_for_restart`], then check the restored support.
+    pub(crate) fn auto_rollback_failed_generation(&self) -> anyhow::Result<()> {
+        self.restore_for_restart()?;
+        crate::update::verify_restart_support(self)
     }
 
     /// Caller first stops and reaps its exact candidate generation and acquires the host lock.
@@ -1247,6 +1430,15 @@ impl InstallTransaction {
             )?;
         }
         support::require_installed(self, &journal.support, previous)?;
+        if previous {
+            // The previous Home is verified and ready. This record informs the
+            // owner; losing it must not keep that Home from starting again.
+            if let Err(error) =
+                crate::update_controller::record_automatic_rollback(&self.data_dir, restart)
+            {
+                eprintln!("Home returned to its previous version, but could not save a record of it: {error:#}");
+            }
+        }
         // The release is final here: support verification is done and no
         // rollback can follow, so each support folder that is a component
         // capsule keeps this release's walk CID.
@@ -1484,7 +1676,21 @@ impl InstallTransaction {
         let mut file = open_new(&temporary, 0o600)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        #[cfg(all(test, unix))]
+        let fault = journal_fault(journal);
+        #[cfg(all(test, unix))]
+        match fault {
+            Some(JournalFault::NotSaved) => bail!("fixture could not save the journal"),
+            Some(JournalFault::StopBefore) => panic!("fixture stopped before the journal"),
+            _ => {}
+        }
         fs::rename(&temporary, self.journal_path())?;
+        #[cfg(all(test, unix))]
+        match fault {
+            Some(JournalFault::SyncLost) => bail!("fixture lost the journal folder's sync"),
+            Some(JournalFault::StopAfter) => panic!("fixture stopped after the journal"),
+            _ => {}
+        }
         sync_directory(self.binary.parent().unwrap())
     }
 
@@ -1915,9 +2121,9 @@ fn validate_restart_record(journal: &Journal) -> anyhow::Result<()> {
             ),
         ),
         RestartPhase::CandidateStartClaimed => (true, false, journal.phase == Phase::Committed),
-        RestartPhase::CandidateRunning | RestartPhase::CandidateReady => {
-            (true, true, journal.phase == Phase::Committed)
-        }
+        RestartPhase::CandidateRunning
+        | RestartPhase::CandidateUndecided
+        | RestartPhase::CandidateReady => (true, true, journal.phase == Phase::Committed),
         RestartPhase::Restoring | RestartPhase::Restored => {
             (false, false, journal.phase == Phase::Recovering)
         }
@@ -2061,18 +2267,17 @@ fn claim_host_start_journal(
         return Ok(false);
     };
     if journal.restart.is_none() {
-        bail!("{}", pending_home_recovery_hint(&journal));
+        bail!("{}", journal.recovery_sentence());
     }
-    let restart = journal
-        .restart
-        .context("Home restart recovery is pending. Run `elastos home --browser` to finish it.")?;
+    let sentence = journal.recovery_sentence();
+    let restart = journal.restart.context("restart record missing")?;
     validate_restart_plan(&restart.plan)?;
     let generation = generation.unwrap_or_default();
     if generation.len() != 32
         || generation != restart.generation
         || restart.pid.is_some_and(|pid| pid != process_id)
     {
-        bail!("Home start differs from the controller's claimed generation. Run `elastos home --browser` to finish Home restart recovery.");
+        bail!("Home start differs from the controller's claimed generation. {sentence}");
     }
     let previous = match restart.phase {
         RestartPhase::CandidateStartClaimed | RestartPhase::CandidateRunning => false,
@@ -2135,7 +2340,7 @@ fn private_host_exec_copy(binary: &Path) -> bool {
 pub(crate) fn refuse_pending_home_start(data_dir: &Path, binary: &Path) -> anyhow::Result<()> {
     // Controller preflight already selects its installed binary and can repair a prior receipt.
     if let Some(journal) = read_host_start_journal_at(data_dir, binary)? {
-        bail!("{}", pending_home_recovery_hint(&journal));
+        bail!("{}", journal.recovery_sentence());
     }
     Ok(())
 }
@@ -2153,21 +2358,11 @@ pub(crate) fn pending_restart_recovery(
     let Some(journal) = read_host_start_journal_at(data_dir, binary)? else {
         return Ok(false);
     };
-    Ok(journal.restart.is_some() || (journal.before_restart() && has_active_request()?))
-}
-
-fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
-    if journal.restart.is_some() {
-        "Home restart recovery is pending. Run `elastos home --browser` to finish it."
-    } else if journal
-        .entries
-        .iter()
-        .all(|entry| entry.id != ReleaseFile::Components)
-    {
-        "An interrupted installation requires recovery. Run install.sh again before starting Home."
-    } else {
-        "An interrupted command-line update requires recovery. Run `elastos update` again. After it succeeds, run `elastos home --browser`."
-    }
+    // The controller also explains a claim that no command can finish.
+    Ok(matches!(
+        journal.recovery(journal.restart.is_none() && has_active_request()?),
+        Recovery::Home | Recovery::ByHand
+    ))
 }
 
 fn read_host_start_journal(
@@ -2195,7 +2390,7 @@ fn read_host_start_journal(
         {
             bail!(
                 "Home start differs from the installation retained for recovery. {}",
-                pending_home_recovery_hint(&journal)
+                journal.recovery_sentence()
             );
         }
         return Ok(Some(HostStartJournal {
@@ -2334,6 +2529,40 @@ thread_local! {
 thread_local! {
     /// ETXTBSY results observed on this thread, so tests prove the retry ran.
     pub(crate) static TEXT_FILE_BUSY_SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// One-shot faults of the journal: the state it records, how many such
+    /// records pass first, and what goes wrong.
+    pub(crate) static JOURNAL_FAULTS: std::cell::RefCell<Vec<(&'static str, u32, JournalFault)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum JournalFault {
+    NotSaved,
+    SyncLost,
+    /// The controller dies.
+    StopBefore,
+    StopAfter,
+}
+
+#[cfg(all(test, unix))]
+fn journal_fault(journal: &Journal) -> Option<JournalFault> {
+    let state = journal.state();
+    JOURNAL_FAULTS.with(|faults| {
+        let mut faults = faults.borrow_mut();
+        let mut due = None;
+        for (index, (at, pass, fault)) in faults.iter_mut().enumerate() {
+            if *at == state {
+                if *pass == 0 && due.is_none() {
+                    due = Some((index, *fault));
+                }
+                *pass = pass.saturating_sub(1);
+            }
+        }
+        due.map(|(index, fault)| {
+            faults.remove(index);
+            fault
+        })
+    })
 }
 
 #[cfg(all(test, windows))]

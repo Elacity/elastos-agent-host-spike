@@ -83,10 +83,14 @@ update code refuses them. Through the pages, old's System installs new although 
 support changed (#246) and Home reconnects on it; new's System refuses a tampered
 offer, shows the install command for a release with an unknown component kind (#89)
 and applies next. After a plain update to old is refused, explicit Undo restores
-new from next. An explicit rollback to old is refused because old has no signed
+new from next. There v3's own protections are checked with the installed commands: an app
+from an unknown publisher and a changed app are refused, the signed app is staged and
+runs, the Home keeps its identity, and a crashed update to next keeps all of it. An
+explicit rollback to old is refused because old has no signed
 capsule records. A second rollback to an unsigned copy of old fails the signer
 check. The running Home and its installed files stay unchanged.
-check-result is the CI verdict on result.json.
+check-result is the CI verdict on result.json. It catches broken runs and mixed-up
+records, not evidence written to deceive.
 `selectors` uses m1-install/old and m2-discovery/new with the same refusal list.
 
 `holder.files` maps Home-relative destinations to inventoried public payload
@@ -160,6 +164,7 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -171,6 +176,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import typing
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -615,6 +621,8 @@ def run(config, output):
 
 
 CLI_MODE = "cli-install-update"
+CLI_APPROVAL = "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202"
+CLI_BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
 CLI_REFUSALS = ("wrong-signer-head", "wrong-signer-release", "tampered-binary", "wrong-platform", "wrong-version")
 # A signed release whose components name a kind this Runtime does not know needs the
 # publisher's install command (#89); it is offered only to an installed Home.
@@ -966,7 +974,7 @@ def cli_admit(config, local_rehearsal=None):
         build = cli_json(cli_path(root, manifest["build"]))
         need(build["schema"] == "elastos.update-hop.build/v1" and build["status"] == "passed"
              and build["cleanup"]["passed"] and build["source"] == manifest["source"]
-             and build["command"] == ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"], "compiled CI hop provenance differs")
+             and build["command"] == CLI_BUILD_COMMAND, "compiled CI hop provenance differs")
         need(build.get("proof_scope", "ci-rehearsal") == scope, "compiled hop proof scope differs")
         if local_rehearsal is not None:
             need(build.get("reference") == local_rehearsal, "compiled local hop reference differs")
@@ -1246,7 +1254,7 @@ def cli_build_hop(root, runtime, previous, local_rehearsal=None, target_version=
     old.chmod(0o755)
     cli_native_executable(old, release_platform)
     processes = CliProcesses(root)
-    command = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
+    command = CLI_BUILD_COMMAND
     receipt = {"schema": "elastos.update-hop.build/v1", "source": source, "command": command,
                "target_version": new_version, "status": "failed"}
     if local_rehearsal is not None:
@@ -1403,9 +1411,24 @@ CLI_WEB_CAPSULES = ("home", "home-gui", "system", "library")
 CLI_PROTECTED_PROVIDERS = ("protected-content-protect-provider", "protected-content-decrypt-provider")
 # The installed Home must start its confined DID helper on each release host.
 CLI_DID_SETUP = ("did-provider",)
+CLI_OPTIONAL_ON_PREVIOUS = (*CLI_DID_SETUP, "elastos-component-worker")
+CLI_BUNDLE_STORE = "capsules/by-cid"
+CLI_ARCHIVE_KEY = "ElastOS/System/Auth/recovery-archive.key.enc"
+CLI_V3_DATA = (CLI_ARCHIVE_KEY, "ElastOS/SystemServices/Wallet/wallet-key.hex",
+               "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", CLI_BUNDLE_STORE)
+CLI_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+# A signed component app that asks for nothing and ends by itself.
+CLI_SIGNED_APP = Path(__file__).resolve().parents[1] / "elastos/tests/fixtures/components/asks-nothing/bundle"
+CLI_UNTRUSTED_REFUSALS = ("bundle_trust_set_empty", "bundle_signature_not_accepted")
+# The owner wraps the recovery key in the live journey after the upgrade.
+CLI_KEY_BACKEND = "passphrase-argon2id"
+# From killing the new release to the previous Home being ready. Well under the 120 s a
+# silent release is given, so passing shows that the crash itself started the rollback.
+CLI_CRASH_RETURN_SECONDS = 60
+CLI_CHANGED_REFUSAL = "bundle_signature_names_another_cid"
 CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
 CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider")
-CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS)
+CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_OPTIONAL_ON_PREVIOUS, *CLI_PROTECTED_PROVIDERS)
 CLI_SETUP_COMPONENTS = (*CLI_WEB_CAPSULES, *CLI_NATIVE_SETUP)
 CLI_SETUP_ARTIFACTS = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in CLI_SETUP_COMPONENTS)
 CLI_HOME_CACHE = (".elastos-cid", ".elastos-artifact-sha256")
@@ -1493,7 +1516,7 @@ def cli_view_setup_components(manifest):
         return CLI_SETUP_COMPONENTS
     artifacts = manifest["setup"]["artifacts"]
     return tuple(name for name, artifact in zip(CLI_SETUP_COMPONENTS, CLI_SETUP_ARTIFACTS)
-                 if name not in CLI_DID_SETUP or artifact in artifacts)
+                 if name not in CLI_OPTIONAL_ON_PREVIOUS or artifact in artifacts)
 
 
 def cli_support_view(manifest, release):
@@ -1561,15 +1584,15 @@ def cli_admit_previous(root, manifest, env):
     # fetch- or install-previous-release checked the archives (Kubo, capsules) by their signed hashes.
     published = cli_json(cli_path(root, previous["published_components"]))
     platform_name = cli_component_platform(manifest["platform"])
-    for name in ("ipfs-provider", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS):
-        if name in CLI_DID_SETUP and name not in published["external"]:
-            need("bin/" + name not in previous["support"], "old support has an unpublished DID helper")
+    for name in ("ipfs-provider", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_OPTIONAL_ON_PREVIOUS, *CLI_PROTECTED_PROVIDERS):
+        if name in CLI_OPTIONAL_ON_PREVIOUS and name not in published["external"]:
+            need("bin/" + name not in previous["support"], "old support has an unpublished helper")
             continue
         signed = cli_platform_entry(published["external"][name], platform_name)
         need(manifest["files"][previous["support"]["bin/" + name]]["sha256"] == signed["checksum"].removeprefix("sha256:"),
              "old native support differs from the published release")
-        if name in CLI_DID_SETUP:
-            need(name in previous["setup"]["artifacts"], "old DID helper is absent from setup")
+        if name in CLI_OPTIONAL_ON_PREVIOUS:
+            need(name in previous["setup"]["artifacts"], "old helper is absent from setup")
 
 
 def cli_home_archive(root, manifest, mapping, name="home"):
@@ -1738,7 +1761,7 @@ def cli_previous_components(published):
     """Require the older release's established components and retain a DID helper if it shipped one."""
     external = published["external"]
     for name in CLI_PREVIOUS_COMPONENTS:
-        need(name in external or name in CLI_DID_SETUP, "previous release component is absent: " + name)
+        need(name in external or name in CLI_OPTIONAL_ON_PREVIOUS, "previous release component is absent: " + name)
     return tuple(name for name in CLI_PREVIOUS_COMPONENTS if name in external)
 
 
@@ -2302,9 +2325,9 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         support = support.resolve()
         qualified = cli_json(support / "components.json")
         native_names = tuple(name for name in CLI_NATIVE_SETUP
-                             if not old or name not in CLI_DID_SETUP or name in qualified["external"])
+                             if not old or name not in CLI_OPTIONAL_ON_PREVIOUS or name in qualified["external"])
         setup_components = tuple(name for name in CLI_SETUP_COMPONENTS
-                                 if not old or name not in CLI_DID_SETUP or name in qualified["external"])
+                                 if not old or name not in CLI_OPTIONAL_ON_PREVIOUS or name in qualified["external"])
         capsules, paths = {}, []
         for name in CLI_WEB_CAPSULES:
             entry, found, localhost_descriptor = cli_qualified_home(support, component_platform, name)
@@ -2371,7 +2394,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
     manifest = {"schema": "elastos.update-hop.fixture/v1", "mode": CLI_MODE,
                 "target_version": new_version,
                 "proof_scope": "local-rehearsal" if local_rehearsal is not None else "ci-rehearsal", "proof_kind": "real-runtime",
-                "approval": "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202",
+                "approval": CLI_APPROVAL,
                 "reference": local_rehearsal if local_rehearsal is not None else "ci-rehearsal:" + os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"],
                 "source": source, "channel": "canary", "platform": release_platform,
                 "files": {}, "publications": {}, "holder": {"files": {}, "content": {}},
@@ -2452,7 +2475,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             external[name] = {"install_path": "capsules/" + name, "platforms": {component_platform: {
                 "release_path": name + ".tar.gz", "extract_path": name, "install_path": "capsules/" + name,
                 "cid": binding["cid"], "checksum": "sha256:" + binding["sha256"], "size": binding["bytes"]}}}
-        for name in ("ipfs-provider", "kubo", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS):
+        for name in ("ipfs-provider", "kubo", *CLI_DATA_PROVIDERS, *CLI_OPTIONAL_ON_PREVIOUS, *CLI_PROTECTED_PROVIDERS):
             if name not in native:
                 continue
             relative = native[name]
@@ -2658,7 +2681,29 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                 if path.is_file():
                     relative = str(path.relative_to(scratch / "ipfs-repo"))
                     manifest["holder"]["files"][CLI_DATA + "/ipfs-repo/" + relative] = add("repository/" + relative, path)
+        # An app staged before the update: the signed app under another name. The
+        # built Runtime names it, and the signature covers that name's bare bytes.
+        # Home itself wraps its recovery key after cutover.
+        _, wallet, revocations, agents, store = CLI_V3_DATA
+        folder = scratch / "earlier-app"
+        shutil.copytree(CLI_SIGNED_APP, folder)
+        described = cli_json(folder / "capsule.json")
+        write(folder / "capsule.json", {**described, "name": "earlier-app"})
+        cid = json.loads(execute([str(next_copy), "stage-bundle", str(folder)]))["cid"]
+        signature = json.loads(execute([str(next_copy), "sign-payload", "--domain", "elastos.capsule.bundle.v1",
+                                        "--key", str(keys[0])], cid.encode()))
+        staged = {f"{store}/{cid}/{path.name}": add("consumer/earlier-app/" + path.name, path)
+                  for path in sorted(folder.iterdir())}
+        staged[f"{store}/{cid}.sig.json"] = add("consumer/earlier-app.sig.json", {
+            "schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signature})
         manifest["consumer"] = {"files": {"config/fixture.json": add("consumer/config.json", {"owner": "isolated local rehearsal" if local_rehearsal is not None else "isolated CI refusal test"}),
+                                           # The wallet provider reads this key at every start; it never writes a key it can read.
+                                           wallet: add("consumer/wallet-key.hex", (secrets.token_hex(32) + "\n").encode()),
+                                           revocations: add("consumer/bundle-revocations.json", {
+                                               "schema": "elastos.capsule.revocation-store/v1", "revocations": []}),
+                                           agents: add("consumer/agent-records.json", {
+                                               "schema": "elastos.agent.records/v1", "sequence": 1, "enabled": None, "agents": []}),
+                                           **staged,
                                            "state/sentinel": add("consumer/state", b"preserve user data"),
                                            "capsules/sentinel/data": add("consumer/support", b"preserve support"),
                                            CLI_OPENER: opener, **new["support"]}}
@@ -2718,6 +2763,7 @@ class CliProcesses:
         self.streams.extend((stdout, stderr))
         proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=stdout, stderr=stderr, start_new_session=True, umask=umask)
+        proc.label = label
         self.processes.append(proc)
         identity = self.process_identity(proc.pid)
         if identity is not None:
@@ -2739,21 +2785,22 @@ class CliProcesses:
         expected = self.providers.get(pid) if start is None else start
         identity = self.process_identity(pid)
         if identity is None:
-            return
+            return False
         if expected is None or identity["start"] != expected:
             self.ended.append({"pid": pid, "reason": "process identity changed"})
-            return
+            return False
         need(pid > 1 and pid != os.getpid() and (not group or identity["group"] != os.getpgrp()),
              "cleanup reached observer process")
         if group and identity["group"] != pid:
-            return
+            return False
         try:
             if group:
                 os.killpg(pid, sig)
             else:
                 os.kill(pid, sig)
+            return True
         except ProcessLookupError:
-            pass
+            return False
 
     def command(self, argv, env, cwd, label, timeout=90, umask=-1):
         started = time.monotonic()
@@ -2786,7 +2833,29 @@ class CliProcesses:
                 if identity is not None:
                     self.providers[row["pid"]] = identity["start"]
 
-    def cleanup(self):
+    def gateway_groups(self, home, errors):
+        """Read this fixture's gateway records, including children orphaned before observation."""
+        data = home / CLI_DATA
+        directory = data / "gateway-owned-runtimes"
+        for path in directory.rglob("*.json"):
+            try:
+                inside(self.output / "homes", path.relative_to(self.output / "homes"))
+                record = cli_private_json(path, limit=64 * 1024)
+                need(isinstance(record, dict) and set(record) == {"pid", "process_start", "coords_path"},
+                     "invalid gateway ownership record")
+                pid, start, coords = record["pid"], record["process_start"], record["coords_path"]
+                need(type(pid) is int and pid > 1 and path.name == f"{pid}.json"
+                     and isinstance(start, str) and 0 < len(start) <= 256
+                     and isinstance(coords, str) and Path(coords).is_absolute()
+                     and ".." not in Path(coords).parts and Path(coords).is_relative_to(data),
+                     "invalid gateway ownership identity")
+                yield pid, start
+            except FileNotFoundError:
+                continue  # The controller can retire a record during shutdown.
+            except (OSError, ValueError) as error:
+                errors.append(cli_safe_error(error))
+
+    def cleanup(self, failed_homes=()):
         errors, owned = [], []
         retained = {}
         def signature(row):
@@ -2795,6 +2864,7 @@ class CliProcesses:
         def census():
             live_groups = {proc.pid for proc in self.processes if proc.poll() is None}
             historical = {proc.pid for proc in self.processes}
+            gateway_groups = {entry for home in failed_homes for entry in self.gateway_groups(home, errors)}
             rows = cli_census()
             descendants = cli_descendant_pids(rows, live_groups)
             verified_groups = set(live_groups)
@@ -2822,6 +2892,10 @@ class CliProcesses:
                                      if os.path.realpath(executable) == os.path.realpath(path)), None)
                 if root:
                     need(digest(root) in self.roots[root], "cleanup executable hash differs")
+                    verified_groups.add(row["group"])
+                    verified_pids.add(row["pid"])
+                elif (row["group"] == row["pid"] == identity["group"]
+                      and (row["pid"], identity["start"]) in gateway_groups):
                     verified_groups.add(row["group"])
                     verified_pids.add(row["pid"])
                 elif row["pid"] in self.providers:
@@ -2876,7 +2950,7 @@ class CliProcesses:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 errors.append("owned process survived cleanup")
-            owned.append({"pid": proc.pid, "exit": proc.returncode})
+            owned.append({"label": getattr(proc, "label", ""), "pid": proc.pid, "exit": proc.returncode})
         for stream in self.streams:
             stream.close()
         try:
@@ -3302,6 +3376,26 @@ def cli_legacy_installed_metadata(home_path):
     return snapshot
 
 
+def cli_preserve(manifest, directory):
+    groups = manifest["preserve"]
+    return {**groups, "data": groups["data"] + [p for p in CLI_V3_DATA if cli_path(directory, p).exists()]}
+
+
+def cli_check_v3_data(before, current, *, cutover=False):
+    # Only the first signed cutover adds the archive key. Never re-baseline
+    # other files, or let two missing paths compare equal.
+    expected = dict(before)
+    if cutover:
+        expected.setdefault(CLI_ARCHIVE_KEY, current.get(CLI_ARCHIVE_KEY))
+    empty = hashlib.sha256(b"").hexdigest()
+    verified = [path for path in CLI_V3_DATA if current.get(path) and current[path] == expected.get(path)
+                and empty not in current[path].values()]
+    need(len(verified) == len(CLI_V3_DATA), "Home lost or changed v3 update data")
+    if cutover:
+        before[CLI_ARCHIVE_KEY] = current[CLI_ARCHIVE_KEY]
+    return verified
+
+
 def cli_state(manifest, home_path, coordination=True):
     """This Home's installed files and data. The Runtime lock last written by an offline CLI
     upgrade is admitted (coordination=True); after a Home gateway ran, the lock names that
@@ -3319,7 +3413,7 @@ def cli_state(manifest, home_path, coordination=True):
                      if relative not in ("sources.json", "components.json", "model-catalog.json", "host-process.lock", *CLI_INSTALLED_METADATA)
                      and not relative.startswith(("backups/principal-root-upgrade-", *CLI_RELEASE_SUPPORT))},
             "preserved": {key: {relative: files(cli_path(directory, relative)) for relative in paths}
-                          for key, paths in manifest["preserve"].items()}}
+                          for key, paths in cli_preserve(manifest, directory).items()}}
 
 
 
@@ -3412,9 +3506,13 @@ def cli_install_gateway(home_path, present):
     os.replace(partial, path)
 
 
+def cli_refusal_boundary(case):
+    return {"tampered-binary": "SHA-256", "wrong-platform": "platform", "wrong-version": "version",
+            CLI_INSTALLER_CASE: "installer"}.get(case, "sign")
+
+
 def cli_refusal(case, command, stdout, stderr, unchanged):
-    boundary = {"tampered-binary": "SHA-256", "wrong-platform": "platform", "wrong-version": "version",
-                CLI_INSTALLER_CASE: "installer"}.get(case, "sign")
+    boundary = cli_refusal_boundary(case)
     binary_started = any(label in stdout for label in ("Downloading binary", "Downloading ElastOS for"))
     components_started = any(label in stdout for label in ("Downloading components", "Downloading the update file list"))
     # An unavailable holder, invalid CID or an unrelated failure is not a refusal proof.
@@ -3432,7 +3530,7 @@ def cli_refusal(case, command, stdout, stderr, unchanged):
         evidence = ("Signer DID mismatch" in stderr or "Envelope signer differs from the pinned maintainer DID" in stderr)
         release_reached = "Fetching release:" in stdout or "Verifying release signature" in stdout
         evidence = evidence and release_reached == (case == "wrong-signer-release") and not binary_started
-    return {"status": "passed" if command["exit"] not in (0, 124) and evidence and unchanged else "failed",
+    return {"status": "passed" if command["exit"] == 1 and evidence and unchanged else "failed",
             "boundary": boundary, "preserved": unchanged, **command}
 
 
@@ -3572,13 +3670,15 @@ def cli_executable_matches(pid, installed, binding):
 def cli_private_json(path, limit=256 * 1024, private=True):
     """A Home record the observer reads. Private records are exactly 0600; the host lock
     (private=False) follows the person's umask and must only be closed to others' writes."""
-    for attempt in range(2):
+    for attempt in range(3):
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
-            # The controller publishes status by rename. If it retired our inode
-            # between open and fstat, discard it and validate the new file once.
-            if attempt == 0 and info.st_nlink == 0 and Path(path).parts[-2:] == ("update-controller", "status.json"):
+            # A checkpoint rename can retire the inode between open and fstat.
+            # Validate each replacement, with at most three opens in total.
+            if attempt < 2 and info.st_nlink == 0 and (
+                    Path(path).parts[-2:] == ("update-controller", "status.json")
+                    or Path(path).name == ".elastos.update-journal.json"):
                 continue
             mode = stat.S_IMODE(info.st_mode)
             need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
@@ -3592,6 +3692,43 @@ def cli_private_json(path, limit=256 * 1024, private=True):
         need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
         return dict(pairs)
     return json.loads(raw, object_pairs_hook=unique)
+
+
+def cli_restart_record(journal):
+    try:
+        return cli_private_json(journal, 65536).get("restart") or {}
+    except FileNotFoundError:
+        # The transaction can retire its journal between any two observations.
+        return {}
+
+
+def cli_crash_candidate(processes, manifest, binary, process, browser):
+    # A missing or superseded journal cannot authorize a signal. Both reads
+    # share one 420 s polling deadline, including any atomic replacement.
+    journal = binary.parent / ".elastos.update-journal.json"
+    deadline = time.monotonic() + 420
+    while time.monotonic() < deadline and process.poll() is None and browser.poll() is None:
+        record = cli_restart_record(journal)
+        if record.get("phase") == "candidate_running":
+            plan = record["plan"]
+            child = cli_process_identity(record["pid"])
+            binding = manifest["files"][manifest["publications"][CLI_SYSTEM_PHASE]["binary"]]
+            need(child and child["parent"] == process.pid and child["group"] == child["pid"]
+                 and child["start"] == record["process_start"]
+                 and plan["candidate_version"] == manifest[CLI_SYSTEM_PHASE]["version"]
+                 and plan["previous_version"] == manifest["new"]["version"]
+                 and digest(binary) == binding["sha256"] and cli_executable_matches(child["pid"], binary, binding),
+                 "candidate differs from the signed update")
+            latest = cli_restart_record(journal)
+            if time.monotonic() >= deadline:
+                break
+            if latest == record:
+                started = time.monotonic_ns()
+                need(processes.signal_process(child["pid"], signal.SIGKILL, start=child["start"], group=True),
+                     "candidate ended or changed before the crash test")
+                return plan, started, journal
+        time.sleep(.02)
+    raise ValueError("signed update did not start a candidate")
 
 
 def cli_home_base(value, public=False):
@@ -3629,15 +3766,15 @@ def cli_home_snapshot(manifest, home_path):
             "installed_metadata": cli_installed_metadata(home_path),
             "publisher": files(directory / CLI_PUBLISHER),
             "preserved": {key: {relative: files(cli_path(directory, relative)) for relative in paths}
-                          for key, paths in manifest["preserve"].items()}}
+                          for key, paths in cli_preserve(manifest, directory).items()}}
 
 
-def cli_rollback_release_snapshot(home_path):
+def cli_rollback_release_snapshot(home_path, roots=None):
     """Bind the installed and kept release files, including update recovery files."""
     data = home_path / CLI_DATA
     # Match the transaction destinations and support roots in install_transaction.rs
     # and install_transaction/support.rs. Home writes logs and state outside these roots.
-    roots = (home_path / ".local/bin",
+    roots = roots or (home_path / ".local/bin",
              *(data / name for name in (
                  "components.json", "sources.json", "model-catalog.json", "installation", CLI_PUBLISHER, "releases",
                  "bin", "capsules", "libexec", "tools", "scripts",
@@ -3687,7 +3824,7 @@ def cli_home_identity_detail(pid, status, controller, host, sample_ns, executabl
     return json.dumps(detail, separators=(",", ":"))
 
 
-def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", recovery_id=None, *, no_open=False):
+def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", recovery_id=None, *, no_open=False, failed="new"):
     directory = home_path / CLI_DATA
     binding = manifest["files"][manifest["publications"][release]["binary"]]
     expected = binding["sha256"]
@@ -3728,7 +3865,7 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     generation = status["generation"]
     need(re.fullmatch(r"[0-9a-f]{32}", generation) and status["phase"] == ("restored" if recovery_id else "ready")
          and status["current_version"] == manifest[release]["version"] and status["id"] == recovery_id
-         and status["new_version"] == (manifest["new"]["version"] if recovery_id else None),
+         and status["new_version"] == (manifest[failed]["version"] if recovery_id else None),
          "controller initial readiness status differs")
     coords_path = directory / "gateway-runtime-coords.json"
     coords = cli_private_json(coords_path)
@@ -3754,6 +3891,8 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     need(cli_process_identity(process.pid) == controller_identity and cli_process_identity(host_identity["pid"]) == host_identity
          and cli_private_json(coords_path) == coords and process.poll() is None, "Home generation changed during readiness proof")
     processes.roots[str(controller)] = {expected}
+    # A gateway can outlive its controller with only an fd or private copy in argv.
+    processes.providers[host_identity["pid"]] = host_identity["start"]
     processes.observe_providers(host_identity["pid"])
     return {"status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home",
             "controller": controller_identity, "host": host_identity, "generation": generation,
@@ -3788,20 +3927,23 @@ def cli_check_user_data(proof, stages):
          "Home lacks matching user document checksums")
     required = {"before", "rollback", "cutover", "next", "undo"}
     need(set(proof) == required | {"localhost_file_sha256_matches"}, "Home user data checks are incomplete")
-    flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"}
     for name in required:
-        row = proof[name]
-        need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "theme", "revision"}
-             and all(row[key] is True for key in flags) and row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256
-             and row["theme"] == ("light" if name == "undo" else "auto")
-             and type(row["revision"]) is int and row["revision"] > 0,
-             "Home user data changed at " + name)
+        cli_check_data_row(name, proof[name])
     revision = proof["before"]["revision"]
     written = stages.get("post-update-item")
     need(all(proof[key]["revision"] == revision for key in required - {"undo"})
          and proof["undo"]["revision"] > revision and isinstance(written, dict)
          and written.get("theme") == "light" and type(written.get("revision")) is int
          and written["revision"] == proof["undo"]["revision"], "Home preference revision changed")
+
+
+def cli_check_data_row(name, row):
+    flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"}
+    need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "theme", "revision"}
+         and all(row[key] is True for key in flags) and row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256
+         and row["theme"] == ("light" if name == "undo" else "auto")
+         and type(row["revision"]) is int and row["revision"] > 0,
+         "Home user data changed at " + name)
 
 
 def cli_interrupt_update(process, directory, manifest, stop, existing=()):
@@ -3831,7 +3973,359 @@ def cli_interrupt_update(process, directory, manifest, stop, existing=()):
     raise ValueError("System did not stage candidate support")
 
 
-def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None):
+# The published v2.0.2 `elastos update` journals its release files and catalogue, then
+# replaces installed support in place without a journal entry. "cli" stops it as soon as
+# the journal exists. It does not cover a stop during that replacement: offline recovery in
+# v2.0.2 leaves those files, and its next Home start has to fetch its own support again.
+# System updates, and this source's own command, stage support first. Likewise the v2.0.2
+# controller, which runs the first update, deletes a replaced app folder in place: a power
+# cut in the middle of that can need manual repair. This source moves the folder aside.
+CLI_CRASH_CASES = {
+    "staging": (("downloading", "verifying"), "controller-group", ("restored", "offline", "retained-controller")),
+    "automatic": (("candidate_running",), "candidate", ("restored",)),
+    "cold": (("candidate_running",), "controller-group", ("retained-controller",)),
+    "cli": (("staging", "prepared", "committing"), "cli-group", ("offline",)),
+}
+
+
+def cli_check_crash_rollback(crash, old, new):
+    need(isinstance(crash, dict) and crash.get("snapshot_sha256_matches") is True
+         and crash.get("user_data_preserved") is True, "missing crash rollback proof")
+    for name, (phases, killed, routes) in CLI_CRASH_CASES.items():
+        row = crash.get(name)
+        need(isinstance(row, dict) and row.get("phase") in phases and row.get("sigkill") == killed
+             and row.get("recovery") in routes and row.get("version") == old
+             and row.get("snapshot_sha256_matches") is True and row.get("user_data_preserved") is True
+             and isinstance(row.get("snapshot_sha256"), str) and re.fullmatch("[0-9a-f]{64}", row["snapshot_sha256"])
+             and row.get("restored_sha256") == row["snapshot_sha256"], "invalid crash rollback: " + name)
+        if row["recovery"] == "offline":
+            need(row.get("pending_hint") is True, "missing pending CLI recovery refusal")
+    need(crash["staging"]["snapshot_sha256"] == crash["automatic"]["snapshot_sha256"]
+         == crash["cold"]["snapshot_sha256"], "System rollback baseline changed")
+    cutover = crash.get("cutover")
+    need(crash["cli"].get("clean_teardown") is True and isinstance(cutover, dict)
+         and cutover.get("version") == new and cutover.get("user_data_preserved") is True
+         and cutover.get("clean_teardown") is True, "missing clean cutover after recovery")
+
+
+def cli_confirm_rollback(home, roots, original):
+    restored = cli_rollback_release_snapshot(home, roots)
+    need(restored == original, "crash recovery changed release or support checksums")
+    def checksum(snapshot):
+        return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+    return {"snapshot_sha256": checksum(original), "restored_sha256": checksum(restored),
+            "snapshot_sha256_matches": True}
+
+
+def cli_crash_rollback_journey(processes, manifest, home, root, session):
+    """One isolated CLI Home and one System Home. Only a durable checkpoint authorizes a kill."""
+    data, binary = home / CLI_DATA, home / ".local/bin/elastos"
+    journal = binary.parent / ".elastos.update-journal.json"
+    controller = data / "update-controller"
+    old, new = manifest["old"]["version"], manifest["new"]["version"]
+    release = dict(runtime_binary=binary, components=data / "components.json", sources=data / "sources.json",
+                   release_head=data / CLI_INSTALLED_METADATA[0], release_manifest=data / CLI_INSTALLED_METADATA[1])
+    roots = (*release.values(), *(data / key for key in ("model-catalog.json", "bin", "capsules", "libexec", "tools", "scripts")))
+    original = cli_rollback_release_snapshot(home, roots)
+    hashes = {key: original[str(path.relative_to(home))][-1] for key, path in release.items()}
+    need(hashes["runtime_binary"] == manifest["old"]["binary_sha256"], "wrong crash baseline")
+    before = cli_home_snapshot(manifest, home)
+    proof = {}
+
+    def checkpoint(proc, name):
+        deadline = time.monotonic() + 420
+        while proc.poll() is None and time.monotonic() < deadline:
+            if name == "staging":
+                status = cli_private_json(controller / "status.json")
+                if status["phase"] in CLI_CRASH_CASES[name][0]:
+                    need(status["controller_pid"] == proc.pid and status["controller_start"] == processes.providers[proc.pid]
+                         and status["current_version"] == old and status["new_version"] == new and status["id"]
+                         and status["host_pid"] == session.identities[-1]["pid"], "wrong staging controller")
+                    return status
+            elif journal.exists():
+                record = cli_private_json(journal)
+                restart = record.get("restart", {})
+                if name == "cli" or restart.get("phase") == "candidate_running":
+                    entries = {entry["id"]: entry for entry in record["entries"]}
+                    need(record["data_dir"] == str(data) and record["binary_basename"] == binary.name
+                         and len(record["entries"]) == 5 and {k: v["original_sha256"] for k, v in entries.items()} == hashes
+                         and entries["runtime_binary"]["staged_sha256"] == manifest["new"]["binary_sha256"],
+                         "journal does not bind the installed snapshot and candidate")
+                    if name == "cli":
+                        need(not restart and record["phase"] in CLI_CRASH_CASES[name][0], "missed CLI staging")
+                        return record
+                    plan = restart["plan"]
+                    need(record["phase"] == "committed" and record.get("support") and plan["previous_version"] == old
+                         and plan["candidate_version"] == new and plan["controller_sha256"] == hashes["runtime_binary"]
+                         and plan["request_id"] == cli_private_json(controller / "active-request.json")["id"],
+                         "wrong candidate restart plan")
+                    return record
+                need(restart.get("phase") in (None, "candidate_pending", "candidate_start_claimed"), "missed candidate start")
+            try:
+                proc.wait(timeout=.02)
+            except subprocess.TimeoutExpired:
+                continue
+        raise ValueError("missed crash checkpoint: " + name)
+
+    def kill_group(proc):
+        need(processes.signal_process(proc.pid, signal.SIGKILL, group=True), "crash process ownership changed")
+        need(proc.wait(timeout=10) == -signal.SIGKILL, "fixture group missed SIGKILL")
+
+    def verify_backups(record):
+        # The dead controller leaves immutable rollback copies until the next Home starts.
+        for key, path in release.items():
+            need(digest(path.parent / ".elastos.update-rollback" / key) == hashes[key], "rollback hash differs")
+        for index, entry in enumerate(record["support"]):
+            staged = data / ".elastos.update-support" / ("rollback-" + str(index))
+            saved = cli_rollback_release_snapshot(home, (staged,))
+            relative = str((data / entry["path"]).relative_to(home))
+            expected = {k: v for k, v in original.items() if k == relative or k.startswith(relative + "/")}
+            actual = {str(Path(relative) / (home / k).relative_to(staged)): v for k, v in saved.items()}
+            need(bool(expected) == (entry["original"] is not None) and actual == expected,
+                 "staged support differs from the original Home")
+
+    def offline(name, pending):
+        # A frozen controller cannot hand off a journal written before prepare_restart.
+        refused = session.command(name + "-pending", ["home", "--browser"])
+        need(refused["exit"] > 0 and not refused["timed_out"] and cli_private_json(journal) == pending
+             and "interrupted command-line update requires recovery. Run `elastos update`"
+             in processes.text(name + "-pending", "stderr"), "Home skipped the pending update hint")
+        session.publish(None)
+        result = session.command(name + "-offline", ["update"])
+        need(result["exit"] > 0 and not result["timed_out"] and not journal.exists()
+             and "Checking for updates" in processes.text(name + "-offline"), "offline recovery did not finish before discovery")
+        cli_confirm_rollback(home, roots, original)
+        session.publish("new")
+
+    def staging_recovery(request):
+        if not journal.exists():
+            return "restored"
+        # v2.0.2 writes CandidatePending before status changes to restarting.
+        pending = cli_private_json(journal)
+        restart = pending.get("restart")
+        if restart is None:
+            need(pending.get("phase") in ("staging", "prepared"), "missed staging journal")
+            # Newer Homes can hand the active System request to the retained controller before restart.
+            if cli_version_order(old) > cli_version_order("2.0.2"):
+                return "retained-controller"
+            offline("staging", pending)
+            return "offline"
+        need(pending.get("phase") == "prepared" and isinstance(restart, dict)
+             and restart.get("phase") == "candidate_pending" and restart.get("plan", {}).get("request_id") == request,
+             "wrong staging restart plan")
+        return "retained-controller"
+
+    for name in (("cli",) if session.cli_only else ("staging", "automatic", "cold")):
+        need(not journal.exists(), "stale crash journal")
+        proc = session.current()
+        if name == "cli":
+            need(session.stop() == 0, "CLI fixture Home failed to stop")
+            session.released()
+            proc = processes.spawn([str(binary), "update", "--yes"], cli_environment(home), home, "cli-interrupt")
+        else:
+            write(session.stages / (name + "-ready.json"), {"version": old})
+        record = checkpoint(proc, name)
+        phase, recovery = record["phase"], "restored"
+        if name == "cli":
+            kill_group(proc)
+            need(journal.exists(), "CLI retired the journal before the kill")
+            stopped = cli_private_json(journal)
+            # Support preparation can add the support list and cycle through staging again.
+            fixed = ("schema", "transaction_id", "data_dir", "binary_basename", "entries")
+            need(stopped.get("phase") in CLI_CRASH_CASES[name][0] and stopped.get("restart") is None
+                 and all(key in record and stopped.get(key) == record[key] for key in fixed)
+                 and (not record.get("support") or stopped.get("support") == record["support"]),
+                 "CLI transaction changed or passed cutover")
+            phase = stopped["phase"]
+            offline(name, stopped)
+            recovery = "offline"
+            ready = session.start("cli-restored", "old")
+        else:
+            child = session.identities[-1]
+            if name == "staging":
+                request = record["id"]
+                processes.providers[child["pid"]] = child["start"]
+            else:
+                restart = record["restart"]
+                phase, request = restart["phase"], restart["plan"]["request_id"]
+                child = cli_process_identity(restart["pid"])
+                candidate = manifest["files"][manifest["publications"]["new"]["binary"]]
+                # An in-place executable path is the same for both releases.
+                need(digest(binary) == candidate["sha256"], "installed candidate Runtime hash differs")
+                need(child and child["parent"] == proc.pid and child["group"] == child["pid"]
+                     and child["start"] == restart["process_start"] and cli_executable_matches(child["pid"], binary, candidate)
+                     and cli_private_json(journal) == record, "candidate birth or restart phase changed")
+                session.identities.append(child)
+                processes.providers[child["pid"]] = child["start"]
+                processes.observe_providers(child["pid"])
+            if name == "automatic":
+                need(processes.signal_process(child["pid"], signal.SIGKILL, child["start"]), "candidate exited before kill")
+                ready = session.wait_ready("old", request)
+                # The controller publishes restored before it retires the request.
+                deadline = time.monotonic() + 5
+                while (controller / "active-request.json").exists():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(.05, remaining))
+            else:
+                kill_group(proc)
+                # Each census runs ps with a 5 s timeout. Pace retries within the 35 s group wait.
+                deadline = time.monotonic() + 35
+                while any(row["group"] == child["group"] for row in cli_census()):
+                    remaining = deadline - time.monotonic()
+                    need(remaining > 0, "owned Home child survived controller death")
+                    time.sleep(min(.05, remaining))
+                if name == "cold":
+                    need(cli_private_json(journal) == record, "controller reached readiness before crash")
+                    verify_backups(record)
+                    recovery = "retained-controller"
+                else:
+                    stopped = cli_private_json(controller / "status.json")
+                    need(stopped["id"] == request and stopped["phase"] in CLI_CRASH_CASES[name][0], "missed download")
+                    phase = stopped["phase"]
+                    recovery = staging_recovery(request)
+                ready = session.start(name + "-restored", "old", request)
+                if recovery == "retained-controller":
+                    need("Finishing the interrupted Home restart" in processes.text(name + "-restored", "stderr"),
+                         "Home skipped retained controller handoff")
+        need(not (controller / "active-request.json").exists() and not any(
+            path for parent in (binary.parent, data, data / "installation") for path in parent.glob(".elastos.update-*"))
+            and cli_home_snapshot(manifest, home) == before, "crash recovery left pending work or changed user state")
+        row = cli_confirm_rollback(home, roots, original)
+        cli_verify_setup_support(root, cli_support_view(manifest, "old"), home)
+        write(session.stages / ("restart-" + name + ".json"), {"generation": ready["generation"]})
+        session.reached("data-" + name, 420, "browser did not verify " + name)
+        session.observe_data(name)
+        if name != "cli":
+            session.reached(name + "-offer", 180, "same update missing after " + name)
+        proof[name] = dict(row, phase=phase, sigkill=CLI_CRASH_CASES[name][1], recovery=recovery,
+                           version=old, user_data_preserved=True)
+        if recovery == "offline":
+            proof[name]["pending_hint"] = True
+    return proof
+
+
+def cli_base58(raw):
+    value, text = int.from_bytes(raw, "big"), ""
+    while value:
+        value, digit = divmod(value, 58)
+        text = CLI_BASE58[digit] + text
+    return "1" * (len(raw) - len(raw.lstrip(b"\0"))) + text
+
+
+def cli_did_public_key(did):
+    """The Ed25519 key a did:key names, as config.toml lists it."""
+    prefix = "did:key:z"
+    need(isinstance(did, str) and did.startswith(prefix), "unexpected publisher identity")
+    value = 0
+    for letter in did[len(prefix):]:
+        digit = CLI_BASE58.find(letter)
+        need(digit >= 0, "unexpected publisher identity")
+        value = value * 58 + digit
+    raw = value.to_bytes(34, "big")
+    need(raw[:2] == b"\xed\x01" and prefix + cli_base58(raw) == did, "unexpected publisher identity")
+    return raw[2:].hex()
+
+
+def cli_v3_protections(processes, manifest, home_path, command, before, did):
+    """With Home stopped on the upgraded release, use its own commands to check what v3
+    adds: only a signed app from an accepted publisher enters, and it runs. The staged app
+    then joins `before`, so the automatic rollback that follows must keep it."""
+    directory = home_path / CLI_DATA
+    store = cli_path(directory, CLI_BUNDLE_STORE)
+    kept = before["preserved"]["data"].get(CLI_BUNDLE_STORE, {})
+
+    def stored():
+        return files(store) if store.exists() else {}
+
+    need(stored() == kept, "the upgrade changed the staged apps")
+    identity = command("v3-did", ["keys", "node-id"])
+    need(identity["exit"] == 0 and processes.text("v3-did").strip() == did, "the upgrade changed this Home's identity")
+    key = cli_path(directory, "identity/device.key").lstat()
+    need(stat.S_ISREG(key.st_mode) and key.st_uid == os.geteuid() and stat.S_IMODE(key.st_mode) == 0o600,
+         "the device key is not private to its owner")
+    worker = cli_path(directory, "bin/elastos-component-worker")
+    need(worker.is_file() and os.access(worker, os.X_OK), "the upgraded Home has no component worker")
+    # Start it with the launcher's opening line, then close its input: it must report
+    # ready and end cleanly. Home gives it apps and its confinement later (CORE-3).
+    try:
+        opened = subprocess.run([str(worker)], input=b'{"op":"launch_verified"}\n', capture_output=True,
+                                env=cli_environment(home_path), cwd=home_path, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("the installed component worker did not start") from error
+    need(opened.returncode == 0 and opened.stdout == b'{"ready":true}\n',
+         "the installed component worker did not start")
+    work = processes.output / "v3-signed-app"
+    work.mkdir(mode=0o700)
+    app, changed, signature = work / "app", work / "changed", work / "app.sig.json"
+    shutil.copytree(CLI_SIGNED_APP, app)
+    shutil.copytree(CLI_SIGNED_APP, changed)
+    with (changed / "capsule.json").open("a") as stream:
+        stream.write("\n")
+
+    def answer(label):
+        return cli_json_text(processes.text(label))
+
+    def refused(label, folder, codes):
+        result = command(label, ["stage-bundle", str(folder), "--signature", str(signature)])
+        output = processes.text(label, "stderr") + processes.text(label)
+        code = next((code for code in codes if code + ":" in output), None)
+        need(result["exit"] > 0 and not result["timed_out"] and code and stored() == kept, "the upgraded Home did not refuse the "
+             + label.removeprefix("v3-bundle-") + " app" + cli_ci_stderr_detail(processes, manifest, label, "stage"))
+        return code
+
+    signed = command("v3-bundle-sign", ["sign-bundle", str(app), "--out", str(signature)])
+    need(signed["exit"] == 0, "the upgraded Home could not sign an app")
+    named = answer("v3-bundle-sign")
+    untrusted = refused("v3-bundle-untrusted", app, CLI_UNTRUSTED_REFUSALS)
+    trust = command("v3-trust-mode", ["config", "set", "dev_mode", "false"])
+    config = Path(processes.text("v3-trust-mode").strip().removeprefix("Set dev_mode in "))
+    need(trust["exit"] == 0 and config == directory / "config.toml" and "trusted_keys" not in config.read_text(),
+         "the upgraded Home keeps its settings somewhere else")
+    # First, so it stays a setting of its own when the file ends in a table.
+    config.write_text('trusted_keys = ["' + cli_did_public_key(named["signer_did"]) + '"]\n' + config.read_text())
+    altered = refused("v3-bundle-changed", changed, (CLI_CHANGED_REFUSAL,))
+    staged = command("v3-bundle-stage", ["stage-bundle", str(app), "--signature", str(signature)])
+    need(staged["exit"] == 0 and answer("v3-bundle-stage").get("cid") == named["cid"],
+         "the upgraded Home did not accept the signed app")
+    ran = command("v3-bundle-run", ["run", "--bundle", named["cid"]])
+    need(ran["exit"] == 0, "the upgraded Home did not run the signed app"
+         + cli_ci_stderr_detail(processes, manifest, "v3-bundle-run", "run"))
+    ended = answer("v3-bundle-run")
+    need(ended.get("cid") == named["cid"] and ended.get("ended") == "ok", "the signed app did not end well")
+    after = cli_home_snapshot(manifest, home_path)
+    held = after["preserved"]["data"].pop(CLI_BUNDLE_STORE, {})
+    rest = {**before, "preserved": {**before["preserved"], "data": {
+        name: value for name, value in before["preserved"]["data"].items() if name != CLI_BUNDLE_STORE}}}
+    added = set(held) - set(kept)
+    need(added and all(name.startswith((named["cid"] + "/", named["cid"] + ".")) for name in added)
+         and {name: held.get(name) for name in kept} == kept and after == rest,
+         "staging an app changed another app, the installed release or user data")
+    before["preserved"]["data"][CLI_BUNDLE_STORE] = held
+    return {"admission": {"cid": named["cid"], "untrusted_refused": untrusted, "changed_refused": altered, "accepted": True},
+            "key_custody": {"did_unchanged": True, "device_key_private": True},
+            "workers": {"component_worker_installed": True, "component_worker_ready": True}, "app_kit": {"signed_app_ended": ended["ended"]}}
+
+
+def cli_check_v3_migration(home):
+    proof, message = home.get("v3_migration"), "missing or invalid v3 protections after the upgrade: "
+    need(isinstance(proof, dict) and set(proof) == {"admission", "key_custody", "workers", "app_kit"}
+         and all(isinstance(row, dict) for row in proof.values()), message + "groups")
+    admission, keys, workers, apps = (proof[name] for name in ("admission", "key_custody", "workers", "app_kit"))
+    need(isinstance(admission.get("cid"), str) and admission["cid"].startswith("baf")
+         and admission.get("untrusted_refused") in CLI_UNTRUSTED_REFUSALS
+         and admission.get("changed_refused") == CLI_CHANGED_REFUSAL
+         and admission.get("accepted") is True and admission.get("kept_after_rollback") is True, message + "admission")
+    need(keys.get("did_unchanged") is True and keys.get("device_key_private") is True
+         and keys.get("locked") is False and keys.get("kek_backend") == CLI_KEY_BACKEND, message + "key custody")
+    need(workers.get("did_provider_started") is True and workers.get("component_worker_installed") is True
+         and workers.get("component_worker_ready") is True, message + "workers")
+    need(apps.get("signed_app_ended") == "ok" and apps.get("library_document_stages")
+         == sorted(("before", "rollback", "cutover", "next", "undo")), message + "apps")
+
+
+def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None, *, cli_only=False):
     """Run the installed entrypoint; Runtime alone admits and owns its child. A real-runtime
     fixture then runs the supported update path through the pages (cli_home_system_journey)
     and undoes it, starting Home again on the first release with signed records."""
@@ -3866,7 +4360,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     process, proof, failure, cleanup_failure, exit_code, identities = None, None, None, None, None, []
     evidence = {} if evidence is None else evidence
     binary = home_path / ".local/bin/elastos"
-    stages = processes.output / "home-system" if hasattr(processes, "output") else None
+    label = "cli-crash-home" if cli_only else "initial-home-start"
+    stages = processes.output / ("cli-system" if cli_only else "home-system") if hasattr(processes, "output") else None
 
     def head(release):
         return manifest["files"][manifest["publications"][release]["head"]]["cid"]
@@ -3879,17 +4374,22 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         before["sources"]["sources"][0].update(installed_version=manifest[release]["version"], head_cid=head(release))
 
     def command(label, args):
-        return processes.command([str(binary), *args], cli_environment(home_path), home_path, label, timeout=300)
+        environment = env if args[0] == "home" else cli_environment(home_path)
+        return processes.command([str(binary), *args], environment, home_path, label, timeout=300)
 
     def start(label, release, recovery_id=None):
         nonlocal process
         process = processes.spawn([str(binary), "home", "--browser"], env, home_path, label)
-        deadline = time.monotonic() + 150
+        return wait_ready(release, recovery_id)
+
+    def wait_ready(release, recovery_id):
+        deadline = time.monotonic() + 210
         while process.poll() is None and time.monotonic() < deadline:
             status_path = directory / "update-controller/status.json"
             if status_path.exists():
                 status = cli_private_json(status_path)
-                if status.get("phase") == ("restored" if recovery_id else "ready") and status.get("controller_pid") == process.pid:
+                if (status.get("phase") == ("restored" if recovery_id else "ready")
+                        and status.get("controller_pid") == process.pid and status.get("id") == recovery_id):
                     ready = cli_observe_initial_home(processes, manifest, home_path, process, status, release, recovery_id)
                     identities.extend((ready["controller"], ready["host"]))
                     return ready
@@ -3920,11 +4420,11 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         write(stages / ("restart-" + name + ".json"), {"version": manifest[release]["version"], "generation": ready["generation"]})
         return ready
 
-    user_data = {}
+    user_data, home_did = {}, None
     existing = set(directory.glob(".tmp*"))
 
     def recover_home():
-        request, stage, phase, target = recover(process, directory, manifest, stop, existing)
+        request, stage, phase, target = cli_interrupt_update(process, directory, manifest, stop, existing)
         need(digest(binary) == before["binary"], "interruption missed cutover")
         released()
         ready = start("rollback-home-start", "old", request)
@@ -3937,8 +4437,55 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
 
     def observe_data(name):
         cli_check_sentinels(manifest, directory)
+        if name in ("cutover", "next", "undo"):
+            cli_check_v3_data(before["preserved"]["data"], cli_home_snapshot(manifest, home_path)["preserved"]["data"],
+                              cutover=name == "cutover")
         row = cli_private_json(stages / ("data-" + name + ".json"), limit=1024)
-        user_data[name] = {**row, "sentinels_match": True}
+        checked = {**row, "sentinels_match": True}
+        cli_check_data_row(name, checked)
+        if name in CLI_CRASH_CASES:
+            need(checked == user_data["before"], "recovered Home user data differs at " + name)
+        else:
+            user_data[name] = checked
+
+    def crashes(reached):
+        session = SimpleNamespace(current=lambda: process, start=start, wait_ready=wait_ready, stop=stop,
+                                  released=released, command=command, identities=identities, stages=stages,
+                                  reached=reached, observe_data=observe_data, publish=publish, cli_only=cli_only)
+        proof["crash_rollback"] = recover(processes, manifest, home_path, root, session)
+
+    def post_update_rollback(browser):
+        # One approved retry after Undo runs under this source's retained controller.
+        # Observe its journal for at most 420 s, then time the crash to the restored status.
+        def v3_data():
+            return cli_check_v3_data(before["preserved"]["data"], cli_home_snapshot(manifest, home_path)["preserved"]["data"])
+
+        v3_data()
+        publish(CLI_SYSTEM_PHASE)
+        plan, started, journal = cli_crash_candidate(processes, manifest, binary, process, browser)
+        while process.poll() is None and time.monotonic_ns() - started <= CLI_CRASH_RETURN_SECONDS * 1_000_000_000:
+            status = cli_private_json(directory / "update-controller/status.json")
+            if status["id"] == plan["request_id"] and status["phase"] == "restored":
+                break
+            time.sleep(.05)
+        else:
+            raise ValueError(f"previous Home did not return within {CLI_CRASH_RETURN_SECONDS} seconds")
+        elapsed = (time.monotonic_ns() - started + 999999) // 1000000
+        ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new", plan["request_id"],
+                                         failed=CLI_SYSTEM_PHASE)
+        identities.append(ready["host"])
+        receipt = cli_private_json(directory / "update-controller/last-rollback.json")
+        need(elapsed <= CLI_CRASH_RETURN_SECONDS * 1000 and receipt == {"event": "update.rollback.automatic", "request_id": plan["request_id"],
+             "generation": ready["generation"], "from": plan["candidate_version"], "to": plan["previous_version"]}
+             and not journal.exists() and cli_home_snapshot(manifest, home_path) == before,
+             "automatic rollback proof differs")
+        cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
+        write(stages / "restart-crash.json", {"generation": ready["generation"]})
+        need(browser.wait(timeout=420) == 0 and cli_private_json(stages / "data-crash.json", 1024)
+             == cli_private_json(stages / "data-undo.json", 1024), "Home lost account data during automatic rollback")
+        return {"event": receipt["event"], "from": receipt["from"], "to": receipt["to"], "elapsed_ms": elapsed,
+                "authenticated_health": ready["authenticated_health"], "preserved": True,
+                "v3_paths": v3_data()}
 
     def undo(browser):
         """Refuse a plain downgrade, then Undo to the signed release with the same data
@@ -3966,12 +4513,23 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         expect("new")
         need(cli_home_snapshot(manifest, home_path) == before, "Undo changed user data or installed another release")
         cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
+        protections = proof["v3_migration"] = cli_v3_protections(processes, manifest, home_path, command, before, home_did)
         ready = restart("undo", "undo-home-start", "new")
-        need(browser.wait(timeout=420) == 0 and (stages / "undone.json").exists(),
+        deadline = time.monotonic() + 420
+        while browser.poll() is None and not (stages / "undone.json").exists() and time.monotonic() < deadline:
+            time.sleep(.2)
+        need((stages / "undone.json").exists(),
              "Home did not reconnect the same account and preference on the previous release"
              + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
         observe_data("undo")
         need(cli_home_snapshot(manifest, home_path) == before, "the previous release changed data written after the update")
+        lock = command("v3-lock-status", ["security", "status"])
+        need(lock["exit"] == 0, "the upgraded Home did not report its key status"
+             + cli_ci_stderr_detail(processes, manifest, "v3-lock-status", "security status"))
+        state = cli_json_text(processes.text("v3-lock-status"))
+        need(state.get("locked") is False and state.get("kek_backend") == CLI_KEY_BACKEND,
+             "the upgraded Home reported unusable keys")
+        protections["key_custody"].update(locked=False, kek_backend=state["kek_backend"])
 
         def refused_rollback(phase, label, boundary):
             publish(phase)
@@ -3997,25 +4555,38 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
                 "refused_pre_records": legacy, "refused_unsigned_rollback": unsigned,
                 "readiness": {key: ready[key] for key in ("generation", "controller_sha256", "authenticated_health")},
                 "user_data": {"before_update": sorted(relative for group in before["preserved"].values() for relative in group),
-                              "after_update": ["state/written-after-update"]},
+                              "after_update": ["state/written-after-update", CLI_BUNDLE_STORE + "/" + protections["admission"]["cid"]]},
                 "account": {"written": cli_json(stages / "post-update-item.json"), "after_undo": cli_json(stages / "undone.json")}}
 
     try:
-        proof = start("initial-home-start", "old")
+        if manifest["proof_kind"] == "real-runtime" and not cli_only:
+            need(command("previous-did", ["keys", "node-id"])["exit"] == 0, "the published release did not show its identity")
+            home_did = processes.text("previous-did").strip()
+        proof = start(label, "old")
         need(cli_home_snapshot(manifest, home_path) == before, "initial Home changed installed trust, identity or preserved data")
-        if manifest["proof_kind"] == "real-runtime":
+        if cli_only:
+            cli_home_system_journey(processes, manifest, home_path, publish, root, observe_data, recover_home, crashes, True)
+        elif manifest["proof_kind"] == "real-runtime":
             need(callable(recover), "installed System journey requires pre-cutover recovery")
             proof["system"], browser = cli_home_system_journey(processes, manifest, home_path, publish, root,
-                                                               observe_data, recover_home)
+                                                               observe_data, recover_home, crashes)
             identities.extend((proof["system"]["published_system"]["host"], proof["system"]["host"]))
             # The System update replaced the installed release; shutdown must keep exactly that.
             expect(CLI_SYSTEM_PHASE)
             cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
             proof["undo"] = undo(browser)
+            proof["post_update_rollback"] = post_update_rollback(browser)
             user_data["localhost_file_sha256_matches"] = all(
                 row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256 for row in user_data.values())
             cli_check_user_data(user_data, proof["system"]["stages"])
             proof["user_data_zero_loss"] = user_data
+            # The rollback above compared the staged app's files with `before`.
+            protections = proof["v3_migration"]
+            protections["admission"]["kept_after_rollback"] = protections["admission"]["cid"] + ".sig.json" in before[
+                "preserved"]["data"][CLI_BUNDLE_STORE]
+            protections["workers"]["did_provider_started"] = proof["system"]["did_provider_started"]
+            protections["app_kit"]["library_document_stages"] = sorted(
+                name for name, row in user_data.items() if isinstance(row, dict))
     except Exception as error:
         failure = error
         # Before the stop below rewrites controller status: the failed start as it was.
@@ -4030,7 +4601,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     if hasattr(processes, "output"):
         try:
             for stream in ("stdout", "stderr"):
-                evidence["controller_" + stream + "_sha256"] = digest(processes.output / ("initial-home-start." + stream))
+                evidence["controller_" + stream + "_sha256"] = digest(processes.output / (label + "." + stream))
         except OSError:
             if cleanup_failure is None:
                 cleanup_failure = ValueError("initial Home log evidence is unavailable")
@@ -4039,7 +4610,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         detail += "; controller exit " + str(exit_code)
         if cleanup_failure is not None:
             detail += "; cleanup: " + str(cleanup_failure)
-        detail += cli_ci_stderr_detail(processes, manifest, "initial-home-start", "controller")
+        detail += cli_ci_stderr_detail(processes, manifest, label, "controller")
         raise ValueError(detail) from failure
     need(proof is not None, "initial Home readiness proof is absent")
     released()
@@ -4051,7 +4622,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     return proof
 
 
-def cli_home_system_journey(processes, manifest, home_path, publish, root, observe_data, recover):
+def cli_home_system_journey(processes, manifest, home_path, publish, root, observe_data, recover, crashes, cli_only=False):
     """Through the real pages, the supported update path from the published release:
     create the first account and see Home up to date; the published release's System installs
     this source although its support changed and Home reconnects; this source's System
@@ -4061,17 +4632,19 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     need(publish is not None, "installed System journey requires the fixture publisher")
     node = shutil.which("node")
     need(node is not None and "PLAYWRIGHT_BROWSERS_PATH" in os.environ, "installed System journey requires Node and Playwright")
-    output = processes.output / "home-system"
+    label = "cli-system" if cli_only else "home-system"
+    output = processes.output / label
     output.mkdir(mode=0o700)
     env = cli_environment(home_path)
     env.update(PLAYWRIGHT_BROWSERS_PATH=os.environ["PLAYWRIGHT_BROWSERS_PATH"],
                HOME_VIRTUAL_AUTH_PROFILE=str(output / "browser-profile"), HOME_VIRTUAL_AUTH_CLEANUP="0",
                HOME_VIRTUAL_AUTH_SHELL_SWITCH="0", HOME_VIRTUAL_AUTH_UPDATE_DIR=str(output),
                HOME_VIRTUAL_AUTH_UPDATE_VERSIONS=" ".join(manifest[name]["version"] for name in ("old", "new", CLI_SYSTEM_PHASE)),
-               HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK="1",
+               HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK="1", HOME_VIRTUAL_AUTH_CRASH="cli" if cli_only else "system",
+               HOME_VIRTUAL_AUTH_CRASH_ROLLBACK="1",
                HOME_VIRTUAL_AUTH_UPDATE_INSTALL_COMMAND=CLI_INSTALL_COMMAND)
     browser = processes.spawn([node, str(Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs"))],
-                              env, home_path, "home-system")
+                              env, home_path, label)
     binary = home_path / ".local/bin/elastos"
     status_path = home_path / CLI_DATA / "update-controller/status.json"
     coords_path = home_path / CLI_DATA / "gateway-runtime-coords.json"
@@ -4081,12 +4654,38 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     for path in (binary, home_path / CLI_DATA / "update-controller/runtime"):
         processes.roots[str(path)] = {binding["sha256"] for binding in binaries.values()}
 
-    def reached(stage, seconds, message):
+    def reached(stage, seconds, message, update=None):
         deadline = time.monotonic() + seconds
-        while browser.poll() is None and not (output / (stage + ".json")).exists() and time.monotonic() < deadline:
+        result = output / (stage + ".json")
+        if update:
+            name, version = update
+            signal = output / ("controller-" + name + ".json")
+
+            def failure(observed):
+                return ValueError(message + f"; expected controller updated {version}, observed {observed}, "
+                                  f"browser stage {stage} absent or stopped"
+                                  + cli_ci_stderr_detail(processes, manifest, label, "System"))
+
+            def controller_state():
+                try:
+                    status = cli_private_json(status_path)
+                    return status["phase"], status["current_version"]
+                except FileNotFoundError:
+                    return None
+                except (ValueError, KeyError, TypeError) as error:
+                    raise failure("invalid status") from error
+
+        while browser.poll() is None and not result.exists() and time.monotonic() < deadline:
+            # A System frame can disappear while Home restarts. Only the controller
+            # knows when this release has finished. The browser still proves the account.
+            if update and not signal.exists() and controller_state() == ("updated", version):
+                write(signal, {"version": version})
             time.sleep(.2)
-        need((output / (stage + ".json")).exists() and browser.poll() is None,
-             message + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
+        if not result.exists() or (browser.poll() is not None and stage != "data-cli"):
+            if update:
+                state = controller_state()
+                raise failure(f"{state[0]} {state[1]}" if state else "status absent")
+            raise ValueError(message + cli_ci_stderr_detail(processes, manifest, label, "System"))
 
     def installed(release):
         return digest(binary) == binaries[release]["sha256"] and source() == manifest[release]["version"]
@@ -4094,6 +4693,10 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     reached("up-to-date", 240, "installed Home sign-up or up-to-date System state failed")
     observe_data("before")
     publish("new")
+    if cli_only:
+        crashes(reached)
+        need(browser.wait(timeout=90) == 0, "CLI recovery browser failed")
+        return
     reached("new-offer", 180, "System did not offer the first update")
     recover()
     need(installed("old"), "pre-cutover recovery did not restore the published release")
@@ -4101,13 +4704,15 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     reached("data-rollback", 420, "the restored Home did not keep user data")
     observe_data("rollback")
     reached("retry-offer", 180, "the restored Home did not offer the upgrade")
+    crashes(reached)
     runtime_log = home_path / CLI_DATA / "update-controller/runtime.log"
     log_before = runtime_log.read_text(errors="replace")
     warnings_before = cli_provider_warnings_text(log_before)
     # The published release's System installs a release whose support changed (#246): it
     # stages it while Home runs, restarts Home once and the page reconnects the same account.
     write(output / "retry-ready.json", {"version": source()})
-    reached("updated", 480, "the published release's System did not install the release with changed support and reconnect the same account")
+    reached("updated", 480, "the published release's System did not install the release with changed support and reconnect the same account",
+            ("updated", manifest["new"]["version"]))
     reached("data-cutover", 300, "Home lost user data after cutover")
     observe_data("cutover")
     published = cli_private_json(status_path)
@@ -4116,6 +4721,9 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
          and installed("new") and published_host is not None
          and cli_executable_matches(published_host["pid"], binary, binaries["new"]),
          "the published release's System did not restart Home on the new release")
+    version = processes.command([str(binary), "--version"], cli_environment(home_path), home_path, "cutover-version")
+    need(version["exit"] == 0 and processes.text("cutover-version") == "elastos " + published["current_version"] + "\n",
+         "System cutover installed the wrong Runtime")
     processes.observe_providers(published_host["pid"])
     cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
     # alpha.6: the updated Runtime refused the installed protected-content providers
@@ -4163,7 +4771,8 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     # The next release's update writes these gateways back; Undo and shutdown compare sources.json.
     cli_install_gateway(home_path, False)
     publish(CLI_SYSTEM_PHASE)
-    reached("post-update-item", 420, "System did not update to the next release, reconnect and store the account preference")
+    reached("post-update-item", 420, "System did not update to the next release, reconnect and store the account preference",
+            ("next-updated", manifest[CLI_SYSTEM_PHASE]["version"]))
     observe_data("next")
     status = cli_private_json(status_path)
     host = cli_process_identity(status["host_pid"]) if status.get("host_pid") else None
@@ -4181,6 +4790,13 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
             "did_provider_started": did_provider_started,
             "provider_warnings": {"before": warnings_before, "after": warnings_after,
                                   "new": new_warnings}}, browser
+
+
+def cli_json_text(text):
+    """The one JSON object a command printed."""
+    value = json.loads(text)
+    need(isinstance(value, dict), "command did not print one JSON object")
+    return value
 
 
 def cli_provider_warnings(home_path):
@@ -4315,6 +4931,9 @@ def cli_run(config, output, local_rehearsal=None):
             processes.signal_process(host.pid, signal.SIGTERM, group=True)
             host.wait(timeout=10)
             need(lock_state(holder_data / "host-process.lock") != "held", "holder lock survives phase stop")
+        if name is None:
+            host = published = None
+            return
         publication = manifest["publications"][name]
         snapshot = {CLI_PUBLISHER + "/release-head.json": publication["head"],
                     CLI_PUBLISHER + "/release.json": publication["release"],
@@ -4425,6 +5044,7 @@ def cli_run(config, output, local_rehearsal=None):
         cli_ubuntu_layout(processes, manifest, home_path, evidence,
                           SimpleNamespace(phase=phase, install=install, setup=setup, verify=verify, prepare=prepare, command=command))
 
+    failed_homes = []
     try:
         holder_mapping = manifest["holder"]["files"]
         binaries = {target: relative for target, relative in holder_mapping.items() if "/ipfs-repo/" not in target}
@@ -4467,6 +5087,19 @@ def cli_run(config, output, local_rehearsal=None):
         prepare(consumer, "main", "old")
         before = cli_state(manifest, consumer)
         if "initial_home" in manifest:
+            if "previous" in manifest and manifest["proof_kind"] == "real-runtime":
+                offline = output / "homes/cli-crash"
+                offline.mkdir(mode=0o700)
+                processes.roots[str(offline / ".local/bin/elastos")] = processes.roots[main_bin].copy()
+                need(cli_success(processes, "crash-install", install(offline, "crash-install", "old")), "crash install failed")
+                setup(offline, "crash-setup", "old")
+                verify(offline, "old", "crash-version", fresh=True)
+                prepare(offline, "crash", "old")
+                cli_proof = cli_initial_home(processes, manifest, offline, {}, phase, root,
+                                             recover=cli_crash_rollback_journey, cli_only=True)
+                result["crash_rollback"] = cli_proof["crash_rollback"]
+                result["crash_rollback"]["cli"]["clean_teardown"] = cli_proof["cleanup"]["reaped"]
+                phase("old")
             initial = output / "homes/initial-home"
             initial.mkdir(mode=0o700)
             processes.roots[str(initial / ".local/bin/elastos")] = {manifest["files"][manifest["publications"]["old"]["binary"]]["sha256"]}
@@ -4480,7 +5113,16 @@ def cli_run(config, output, local_rehearsal=None):
                 "status": "failed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home"}
             result["paths"]["m1-install"]["checks"]["initial-home"] = cli_initial_home(
                 processes, manifest, initial, result["paths"]["m1-install"]["checks"]["initial-home"], phase, root,
-                recover=cli_interrupt_update)
+                recover=cli_crash_rollback_journey)
+            if "crash_rollback" in result:
+                home = result["paths"]["m1-install"]["checks"]["initial-home"]
+                crash = result["crash_rollback"]
+                crash.update(home.pop("crash_rollback"))
+                crash["cutover"] = {"version": home["system"]["published_system"]["to"],
+                                    "user_data_preserved": home["user_data_zero_loss"]["localhost_file_sha256_matches"],
+                                    "clean_teardown": home["cleanup"]["reaped"]}
+                for field in ("snapshot_sha256_matches", "user_data_preserved"):
+                    crash[field] = all(row[field] for case, row in crash.items() if case in CLI_CRASH_CASES)
         result["paths"]["m2-discovery"] = {"status": "failed", "checks": {}}
         if result["proof_scope"] in ("production-positive", "ci-rehearsal", "local-rehearsal"):
             phase("new")
@@ -4563,10 +5205,10 @@ def cli_run(config, output, local_rehearsal=None):
             entry["status"] = "passed"
     except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError, KeyboardInterrupt) as error:
         result["failure"] = cli_safe_error(error)
-        homes = sorted(path for path in (output / "homes").iterdir() if path.is_dir()) if (output / "homes").is_dir() else []
-        result["diagnostics"] = cli_failure_diagnostics(processes, manifest, homes, "after-failure")
+        failed_homes = sorted(path for path in (output / "homes").iterdir() if path.is_dir()) if (output / "homes").is_dir() else []
+        result["diagnostics"] = cli_failure_diagnostics(processes, manifest, failed_homes, "after-failure")
     finally:
-        result["cleanup"] = processes.cleanup()
+        result["cleanup"] = processes.cleanup(failed_homes=failed_homes)
         try:
             if installer_bootstrap is not None:
                 installer_bootstrap.close()
@@ -4610,7 +5252,351 @@ def cli_staged_inventory_file(path, inventory):
     return False
 
 
+class CliRule(typing.NamedTuple):
+    """A leaf that differs between good runs: its name, and the test it must pass."""
+    name: str
+    test: typing.Callable
+
+
+class CliEach(typing.NamedTuple):
+    """A list with at least `least` rows, each matching `row`."""
+    row: object
+    least: int = 1
+
+
+def cli_rule(name, test, kind=str):
+    # bool is an int in Python; a leaf keeps its own kind.
+    return CliRule(name, lambda value: type(value) is kind and bool(test(value)))
+
+
+def cli_pattern(name, pattern):
+    return cli_rule(name, lambda value: re.fullmatch(pattern, value))
+
+
+CLI_SHA256 = cli_pattern("a SHA-256", "[0-9a-f]{64}")
+CLI_GENERATION = cli_pattern("a generation", "[0-9a-f]{32}")
+CLI_CID = cli_pattern("a content id", "baf[a-z2-7]{4,}")
+CLI_TEXT = cli_rule("some text", lambda value: value.strip())
+CLI_PID = cli_rule("a process number", lambda value: 0 < value <= 0x7fffffff, int)
+CLI_COUNT = cli_rule("a duration", lambda value: value >= 0, int)
+CLI_PATH = cli_rule("a relative path", lambda value: re.fullmatch(r"[A-Za-z0-9._@+/-]+", value)
+                    and not any(part in ("", ".", "..") for part in value.split("/")))
+
+
+def cli_differences(value, wanted, path="result"):
+    """Every place where `value` is not the described good result."""
+    if isinstance(wanted, CliRule):
+        try:
+            matches = wanted.test(value)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            yield path + " is not " + wanted.name
+    elif isinstance(wanted, CliEach):
+        if type(value) is not list or len(value) < wanted.least:
+            yield path + " is not a list of at least " + str(wanted.least)
+        else:
+            for index, row in enumerate(value):
+                yield from cli_differences(row, wanted.row, f"{path}[{index}]")
+    elif type(wanted) is dict:
+        if type(value) is not dict:
+            yield path + " is not a record"
+            return
+        for key in sorted(set(value) ^ set(wanted), key=str):
+            yield path + "." + str(key) + (" is unknown" if key in value else " is missing")
+        for key in wanted:
+            if key in value:
+                yield from cli_differences(value[key], wanted[key], path + "." + str(key))
+    elif type(wanted) is list:
+        if type(value) is not list or len(value) != len(wanted):
+            yield path + " is not a list of " + str(len(wanted))
+        else:
+            for index, (row, good) in enumerate(zip(value, wanted)):
+                yield from cli_differences(row, good, f"{path}[{index}]")
+    elif type(value) is not type(wanted) or value != wanted:
+        yield path + " is not " + json.dumps(wanted)
+
+
+CLI_HOME_RECORD = "paths.m1-install.checks.initial-home"
+
+
+def cli_at(result, path):
+    """The value at a dotted path. `@label` picks the row of a command, `~` is the initial Home."""
+    value = result
+    for key in path.replace("~", CLI_HOME_RECORD).split("."):
+        value = next(row for row in value if row["label"] == key[1:]) if key.startswith("@") else value[key]
+    return value
+
+
+def cli_ties(result):
+    """Which fields of one run must be equal, and which must differ. Every row is a name and its
+    fields; the description below says only what each field may look like by itself."""
+    linux, seeds = result["platform"].endswith("-linux"), (*CLI_REFUSALS, CLI_INSTALLER_CASE)
+    own = "cleanup.owned_processes.@"
+    replies = {**{"setup." + label: label for label in result["setup"]}, "paths.m1-install.checks.positive": "m1-install",
+               **{"paths.m1-install.checks." + case: "m1-" + case for case in CLI_REFUSALS},
+               **{"paths.m2-discovery.checks." + case: "m2-" + case for case in ("check", "apply", "repeat", "repeat-noop", *seeds)},
+               **{"paths.m2-discovery.checks." + case + "-check": "m2-check-" + case for case in ("wrong-signer-head", "wrong-signer-release")},
+               "~.undo.refused_plain_update": "undo-plain-update", "~.undo.rollback": "undo-rollback",
+               "~.undo.refused_pre_records": "undo-pre-records", "~.undo.refused_unsigned_rollback": "undo-unsigned-rollback"}
+    # The lock of a Home names the installer's own child until an update of that Home takes it.
+    installed = {"m1": ("m1-install", "m1-setup", "m1-version", "main-identity", "m2-check"),
+                 **{home: (home + "-install", home + "-setup", home + "-version", home + "-identity") for home in ("crash", "initial-home")},
+                 **{case: ("seed-" + case, "seed-setup-" + case, "seed-version-" + case, "seed-" + case + "-identity", "m2-" + case,
+                           *(("m2-check-" + case,) if case.startswith("wrong-signer-") else ())) for case in seeds},
+                 **({"ubuntu": ("ubuntu-install", "ubuntu-setup", "ubuntu-version", "ubuntu-identity")} if linux else {})}
+    updated = {"m2-apply": ("m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop"),
+               **({"ubuntu-update": ("ubuntu-update", "ubuntu-updated-version")} if linux else {})}
+
+    def locks(labels):
+        return ["coordination." + label + ".pid" for label in labels]
+    before, after = "~.user_data_zero_loss.before.revision", "~.system.stages.post-update-item.revision"
+    hosts = ("~.host", "~.system.published_system.host", "~.system.host")
+    equal = [
+        ("the tested source", ["source", "new.source", "build.source", "build.new.source", "build." + CLI_SYSTEM_PHASE + ".source",
+                               *(["build.intermediates.source"] if "intermediates" in result["build"] else [])]),
+        ("the source of the pinned release", ["old.source", "build.old.source"]),
+        ("the program of the pinned release", ["build.old.sha256", "old.binary_sha256", "~.controller_sha256"]),
+        ("the program of the new release", ["build.new.sha256", "new.binary_sha256", "~.undo.readiness.controller_sha256"]),
+        ("the preference before the update", [before, *("~.user_data_zero_loss." + name + ".revision" for name in ("rollback", "cutover", "next"))]),
+        ("the preference after the update", [after, "~.undo.account.written.revision", "~.undo.account.after_undo.revision",
+                                             "~.user_data_zero_loss.undo.revision"]),
+        ("the System Home before and after each crash", ["crash_rollback." + name + "." + key for name in ("staging", "automatic", "cold")
+                                                         for key in ("snapshot_sha256", "restored_sha256")]),
+        ("the CLI Home before and after its crash", ["crash_rollback.cli.snapshot_sha256", "crash_rollback.cli.restored_sha256"]),
+        *(("the process of " + label, [record + ".pid", own + label + ".pid"]) for record, label in replies.items()),
+        ("the first controller", ["~.controller.pid", "~.controller.group", "~.host.parent", own + "initial-home-start.pid"]),
+        ("the controller of both upgrades", ["~.system.published_system.host.parent", "~.system.host.parent", own + "cold-restored.pid"]),
+        *(("the group of " + host, [host + ".pid", host + ".group"]) for host in hosts),
+        *(("the lock of the installed " + home, locks(labels)) for home, labels in installed.items()),
+        *(("the lock of " + label, [own + label + ".pid", *locks(labels)]) for label, labels in updated.items())]
+    if "reference" in result["build"]:
+        equal.append(("the reference of a local run", ["reference", "build.reference"]))
+    different = [
+        ("the three programs", ["build.old.sha256", "build.new.sha256", "build." + CLI_SYSTEM_PHASE + ".sha256"]),
+        ("the two sources", ["source", "old.source"]),
+        ("the releases that Undo was given", ["~.undo.head_cid", "~.undo.refused_pre_records.head_cid", "~.undo.refused_unsigned_rollback.head_cid"]),
+        ("the processes of Home", ["~.controller.pid", own + "cold-restored.pid", *(host + ".pid" for host in hosts)]),
+        ("the start times of Home", ["~.controller.start", *(host + ".start" for host in hosts)]),
+        ("the starts of Home", ["~.generation", "~.undo.readiness.generation",
+                                *(["paths.m2-discovery.checks." + CLI_UBUNTU_CASE + ".home.generation"] if linux else [])]),
+        ("the two preferences", [before, after]),
+        ("the locks of the Homes", ["coordination." + labels[0] + ".pid" for labels in (*installed.values(), *updated.values())])]
+    return equal, different
+
+
+def cli_broken_ties(result):
+    equal, different = cli_ties(result)
+    for name, paths in equal:
+        values = [cli_at(result, path) for path in paths]
+        if any(value != values[0] for value in values):
+            yield name + " differs between " + ", ".join(paths)
+    for name, paths in different:
+        values = [cli_at(result, path) for path in paths]
+        if any(value in values[:index] for index, value in enumerate(values)):
+            yield name + " are not all different: " + ", ".join(paths)
+
+
+def cli_good_result(result, target, next_version):
+    """One closed description of a good result: every leaf is a fixed value or a named rule.
+    cli_differences refuses anything missing, unknown or different, so a record that a run
+    starts to write must be described here first. It covers what real Linux runs on both
+    processors, a Mac run and a local rehearsal write."""
+    pin, build, linux = cli_previous_pin(), result["build"], result["platform"].endswith("-linux")
+    home = result["paths"]["m1-install"]["checks"]["initial-home"]
+    old, local = pin["version"], result["proof_scope"] == "local-rehearsal"
+    source = {"commit": cli_pattern("a commit", "[0-9a-f]{40}"), "tree": cli_pattern("a tree", "[0-9a-f]{40}")}
+
+    def program(version, **fields):
+        return {"version": version, "sha256": CLI_SHA256, "source": source, **fields}
+
+    # Every command by its label. A refusal ends with 1; the journey kills three on purpose.
+    crash = result["crash_rollback"]
+    waiting = [name for name in ("staging", "cli") if crash[name]["recovery"] == "offline"]
+    refused = {*("m1-" + case for case in CLI_REFUSALS), *("m2-" + case for case in (*CLI_REFUSALS, CLI_INSTALLER_CASE)),
+               "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", "undo-plain-update", "undo-pre-records",
+               "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed",
+               *(name + end for name in waiting for end in ("-pending", "-offline"))}
+    ends = {**dict.fromkeys(refused, 1), "rollback-home-start": -9, "staging-restored": -9, "cli-interrupt": -9}
+    owned = {row["label"]: row for row in result["cleanup"]["owned_processes"]}
+
+    def reply(label, **fields):
+        return {"exit": ends.get(label, 0), "timed_out": False, "pid": CLI_PID, "elapsed_ms": CLI_COUNT,
+                "stdout_sha256": CLI_SHA256, "stderr_sha256": CLI_SHA256, **fields}
+
+    def cleanup(labels):
+        def ended(row):
+            return type(row) is dict and set(row) == {"label", "pid", "exit"} and type(row["exit"]) is int \
+                and row["exit"] == ends.get(row["label"], 0)
+        rows = cli_rule("every command once, each with its expected exit", lambda rows: all(ended(row) and CLI_PID.test(row["pid"])
+                        and CLI_TEXT.test(row["label"]) for row in rows) and len({row["label"] for row in rows}) == len(rows)
+                        and labels({row["label"] for row in rows}), list)
+        return {"passed": True, "errors": [], "remaining_pids": [], "owned_processes": rows,
+                "ended": CliEach({"pid": CLI_PID, "reason": cli_rule("a known reason", lambda value: value in (
+                    "gone, zombie or not owned", "process identity changed"))}, 0)}
+
+    process = {"pid": CLI_PID, "group": CLI_PID, "parent": CLI_PID,
+               "start": cli_pattern("a kernel start time", r"linux:[0-9a-f-]{36}:[0-9]+" if linux else r"macos:[0-9]+:[0-9]+")}
+
+    def stage(current, offer=None, changes="", status=CLI_TEXT, same_window=False):
+        return {"shown": True, "frame": True, "offer": offer is not None, "can_apply": offer is not None, "changes": changes,
+                "current_version": current, "installed_version": current, "new_version": offer or "", "same_window": same_window,
+                "status": status}
+
+    def updated(name, version):
+        # A reloaded System asks for a reload of Home. A new window may only say that Home is up to date.
+        reload = f"Updated to {version}. Reload Home to finish."
+        return stage(version, status=cli_rule("an update to " + version, lambda value: value in (reload, "Home is up to date.")),
+                     same_window=cli_rule("a new window, or one that asks for a reload", lambda value: not value
+                                          or system["stages"][name]["status"] == reload, bool))
+
+    install = cli_rule("the install command", lambda value: value.endswith(CLI_INSTALL_COMMAND) and "not valid" not in value)
+    system = home["system"]
+    revision = cli_rule("a saved revision", lambda value: value > 0, int)
+    data = {name: {**dict.fromkeys(("same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"), True),
+                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "theme": "light" if name == "undo" else "auto", "revision": revision}
+            for name in ("before", "rollback", "cutover", "next", "undo")}
+    later = {"theme": "light", "revision": cli_rule("a later revision", lambda value: value > home["user_data_zero_loss"]["before"]["revision"], int)}
+    older = {"version": old, "head_cid": CLI_CID, "release_files_unchanged": True, "home_kept": True}
+
+    def rolled_back(name):
+        phases, killed, routes = CLI_CRASH_CASES[name]
+        return {"phase": cli_rule("a phase before the cutover", lambda value: value in phases), "sigkill": killed, "version": old,
+                "recovery": cli_rule("a known recovery", lambda value: value in routes), "snapshot_sha256": CLI_SHA256, "restored_sha256": CLI_SHA256,
+                "snapshot_sha256_matches": True, "user_data_preserved": True,
+                **({"pending_hint": True} if crash[name]["recovery"] == "offline" else {}), **({"clean_teardown": True} if name == "cli" else {})}
+
+    # The runs' own setups, and the Runtime lock that each installed Home left behind.
+    seeds = (*CLI_REFUSALS, CLI_INSTALLER_CASE)
+    setups = {"m1-setup": "old", "crash-setup": "old", "initial-home-setup": "old", **{"seed-setup-" + case: "new" for case in seeds},
+              **({"ubuntu-setup": "new"} if linux else {})}
+    locks = {*setups, "m1-install", "m1-version", "main-identity", "crash-install", "crash-version", "crash-identity", "initial-home-install",
+             "initial-home-version", "initial-home-identity", "m2-check", "m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop",
+             "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", *("m2-" + case for case in seeds),
+             *(start + case + end for case in seeds for start, end in (("seed-", ""), ("seed-version-", ""), ("seed-", "-identity"))),
+             *(("ubuntu-install", "ubuntu-version", "ubuntu-identity", "ubuntu-update", "ubuntu-updated-version") if linux else ())}
+    lock = {"addr": "offline", "pid": CLI_PID, "role": "principal-root-upgrade", "status": "released"}
+    commands = {*locks, *refused, *ends, "initial-home-start", "undo-home-start", "undo-rollback", "undo-version", "cold-restored",
+                "home-system", "cli-crash-home", "cli-system", "cli-restored", "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage",
+                "v3-bundle-run", "v3-lock-status", "holder-identity", "holder-kubo-init", "cutover-version", "previous-did",
+                *(("ubuntu-home",) if linux else ())}
+    holders = {label for label in owned if re.fullmatch("holder-[0-9]+", label)}
+
+    def refusal(label, case):
+        return reply(label, status="passed", preserved=True, boundary=cli_refusal_boundary(case))
+    apps = {path.split("/")[1] for path in result["candidate_support"] if path.startswith("capsules/")}
+    m1 = {"positive": reply("m1-install", status="passed"), **{case: refusal("m1-" + case, case) for case in CLI_REFUSALS}}
+    m2 = {"check": reply("m2-check", status="passed"), "apply": reply("m2-apply", status="passed"),
+          "repeat": reply("m2-repeat", status="passed", custody_additions=cli_rule(
+              "one archive and one receipt for each app of the release, and their ledger", lambda rows: rows == sorted(set(rows))
+              and len(rows) == 2 * len(apps) + 2 and sum(re.fullmatch(r"capsules/\.archives/[0-9a-f]{64}", row) is not None for row in rows) == len(apps)
+              and {"capsules/install-cids.json", "capsules/.install-cids.lock", *("capsules/." + app + ".elastos-install-cid" for app in apps)}
+              <= set(rows), list)),
+          "repeat-noop": reply("m2-repeat-noop", status="passed"), **{case: refusal("m2-" + case, case) for case in seeds},
+          **{case + "-check": refusal("m2-check-" + case, case) for case in ("wrong-signer-head", "wrong-signer-release")}}
+    if linux:
+        m2[CLI_UBUNTU_CASE] = {"status": "passed", "umask": "002", "group_writable": [".local", ".local/bin", ".local/share"], "home_exit": 0,
+                               "home": {"generation": CLI_GENERATION, "authenticated_health": True, "no_open": True},
+                               "update": {"from": target, "to": next_version}}
+    released = dict.fromkeys(("reaped", "groups_absent", "ports_released", "locks_released", "coordinates_removed", "data_preserved"), True)
+    optional = {"target_version": target} if "target_version" in result else {}
+    reference = cli_pattern("this run's reference", ("local-rehearsal:" if local else "ci-rehearsal:") + "[A-Za-z0-9._:/-]+")
+    return {
+        "schema": "elastos.update-hop.result/v1", "status": "passed", "mode": CLI_MODE, "proof_kind": "real-runtime", **optional,
+        "proof_scope": "local-rehearsal" if local else "ci-rehearsal", "approval": CLI_APPROVAL, "channel": "canary",
+        "platform": cli_rule("a release platform", lambda value: value in CLI_PLATFORMS), "reference": reference, "retrieval_reference": "",
+        "signer_did": cli_pattern("a publisher identity", "did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}"), "manifest_sha256": CLI_SHA256,
+        "started_at": cli_pattern("a time in UTC", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\.[0-9]+)?\+00:00"), "source": source,
+        "previous_release": {key: pin[key] for key in ("version", "release_cid", "release_sha256")},
+        "old": {"version": old, "source": source, "binary_sha256": CLI_SHA256, "version_environment": None},
+        "new": {"version": target, "source": source, "binary_sha256": CLI_SHA256, "version_environment": target},
+        "build": {"schema": "elastos.update-hop.build/v1", "status": "passed", "command": CLI_BUILD_COMMAND, "source": source, **optional,
+                  **({"proof_scope": "local-rehearsal", "reference": reference} if local else {}),
+                  # The Mac job adds these after its build (source-home-macos in ci.yml).
+                  **({} if linux or local else {"intermediates": {
+                      "directory": cli_pattern("the Mac build folder", "/.+/source-home-macos-build"), "initially_absent": True,
+                      "target_directory": cli_pattern("the Mac target folder", "/.+/source-home-macos-target"), "source": source}}),
+                  "cleanup": cleanup(lambda labels: labels == {"old-version", "build-next", "new-version", "build-system", CLI_SYSTEM_PHASE + "-version"}),
+                  "old": program(old, release_sha256=pin["release_sha256"], version_environment=None),
+                  "new": program(target, version_environment=target),
+                  CLI_SYSTEM_PHASE: program(next_version, version_environment=next_version)},
+        "candidate_support": cli_rule("the sorted files of the new release", lambda rows: len(rows) > 0 and rows == sorted(set(rows))
+                                      and all(CLI_PATH.test(row) for row in rows), list),
+        "transport": {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0},
+        "holder_output": cli_rule("the clean output of every publisher phase", lambda rows: len(rows) > 0 and all(
+            set(row) == {"label", "clean", "stdout_sha256", "stderr_sha256"} and row["clean"] is True and CLI_SHA256.test(row["stdout_sha256"])
+            and CLI_SHA256.test(row["stderr_sha256"]) for row in rows) and sorted(row["label"] for row in rows) == sorted(holders), list),
+        "cleanup": cleanup(lambda labels: labels == commands | holders),
+        "setup": {label: reply(label, status="passed", release=release) for label, release in setups.items()},
+        # A refused fresh install leaves no Home, so no lock either.
+        "coordination": {**dict.fromkeys(locks, lock), **{"m1-" + case: {"status": "absent"} for case in CLI_REFUSALS}},
+        "crash_rollback": {**{name: rolled_back(name) for name in CLI_CRASH_CASES}, "snapshot_sha256_matches": True, "user_data_preserved": True,
+                           "cutover": {"version": target, "user_data_preserved": True, "clean_teardown": True}},
+        "paths": {"m2-discovery": {"status": "passed", "checks": m2}, "m1-install": {"status": "passed", "checks": {**m1, "initial-home": {
+            "status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home", "authenticated_health": True,
+            "home_url": "http://localhost:8090/home/", "api_url": cli_pattern("a loopback address", r"http://127\.0\.0\.1:[1-9][0-9]{3,4}"),
+            "generation": CLI_GENERATION, "controller": process, "host": process, "controller_sha256": CLI_SHA256,
+            **dict.fromkeys(("controller_receipt_sha256", "gateway_coords_sha256", "home_sha256", "controller_stdout_sha256",
+                             "controller_stderr_sha256"), CLI_SHA256),
+            "controller_exit": 0, "cleanup": {"controller_exit": 0, **released},
+            "desktop_opener": {"suppressed": True, "sha256": CLI_SHA256, "manual_ux": "requires operator acceptance"},
+            "interruption": {"phase": cli_rule("a phase before the cutover", lambda value: value in ("downloading", "verifying")), "cleaned": True,
+                             "staged": cli_rule("a file of the new release", lambda value: cli_staged_inventory_file(value, result["candidate_support"]))},
+            "system": {
+                "did_provider_started": True, "host": process,
+                "published_system": {"phase": "updated", "from": old, "to": target, "host": process},
+                "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True, "message": install},
+                "provider_warnings": {"before": CliEach(CLI_TEXT, 0), "new": [], "after": CliEach(cli_rule(
+                    "a warning from before the update", lambda value: value in system["provider_warnings"]["before"]), 0)},
+                "stages": {
+                    "up-to-date": stage(old, status="Home is up to date."), "new-offer": stage(old, target, "Fixture new"),
+                    "retry-offer": stage(old, target, "Fixture new"), "updated": updated("updated", target),
+                    "tampered-offer": stage(target, next_version, "Fixture tampered-binary"),
+                    "refused": stage(target, next_version, "Fixture tampered-binary", cli_rule("a new message", lambda value:
+                                     value.strip() and value != system["stages"]["tampered-offer"]["status"]), True),
+                    "installer-offer": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, same_window=True),
+                    "installer-required": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, install, True),
+                    "next-offer": stage(target, next_version, "Fixture " + CLI_SYSTEM_PHASE, same_window=True),
+                    "next-updated": updated("next-updated", next_version), "post-update-item": later}},
+            "undo": {
+                "status": "passed", "from": next_version, "version": target, "head_cid": CLI_CID,
+                "refused_plain_update": reply("undo-plain-update", boundary="older than installed release"), "rollback": reply("undo-rollback"),
+                "refused_pre_records": reply("undo-pre-records", boundary=CLI_PRE_RECORDS_REFUSAL, **older),
+                "refused_unsigned_rollback": reply("undo-unsigned-rollback", boundary=CLI_UNSIGNED_REFUSAL, **older),
+                "readiness": {"generation": CLI_GENERATION, "controller_sha256": CLI_SHA256, "authenticated_health": True},
+                "user_data": {"before_update": sorted(("capsules/sentinel", "config", "fixture-tools", "state", *CLI_V3_DATA)),
+                              "after_update": ["state/written-after-update", cli_rule("the staged app", lambda value:
+                                               value == CLI_BUNDLE_STORE + "/" + home["v3_migration"]["admission"]["cid"])]},
+                "account": {"written": later, "after_undo": {**later, "same_account": True}}},
+            "post_update_rollback": {"event": "update.rollback.automatic", "from": next_version, "to": target, "authenticated_health": True,
+                                     "preserved": True, "v3_paths": list(CLI_V3_DATA), "elapsed_ms": cli_rule(
+                                         "within the time for a crash", lambda value: 0 <= value <= CLI_CRASH_RETURN_SECONDS * 1000, int)},
+            "user_data_zero_loss": {**data, "localhost_file_sha256_matches": True},
+            "v3_migration": {
+                "admission": {"cid": CLI_CID, "accepted": True, "kept_after_rollback": True, "changed_refused": CLI_CHANGED_REFUSAL,
+                              "untrusted_refused": cli_rule("a refusal of trust", lambda value: value in CLI_UNTRUSTED_REFUSALS)},
+                "key_custody": {"did_unchanged": True, "device_key_private": True, "locked": False, "kek_backend": CLI_KEY_BACKEND},
+                "workers": dict.fromkeys(("did_provider_started", "component_worker_installed", "component_worker_ready"), True),
+                "app_kit": {"signed_app_ended": "ok", "library_document_stages": sorted(("before", "rollback", "cutover", "next", "undo"))}}}}}}}
+
+
+def cli_check_good_result(result, target, next_version):
+    differences = list(cli_differences(result, cli_good_result(result, target, next_version))) or list(cli_broken_ties(result))
+    need(not differences, "the result is not the described good one: " + "; ".join(differences[:8])
+         + (f"; and {len(differences) - 8} more" if len(differences) > 8 else ""))
+
+
 def cli_check_result(result, platform):
+    """The verdict on a run: it catches broken runs and records that were mixed up. It does not
+    detect evidence written to deceive; whoever can write a whole result can write a good one.
+    A damaged record is a refusal too, never a crash of the checker."""
+    try:
+        return cli_judge_result(result, platform)
+    except (AttributeError, IndexError, KeyError, TypeError) as error:
+        raise ValueError("the result lacks a record or holds one of another kind: " + repr(error)) from error
+
+
+def cli_judge_result(result, platform):
     """The CI verdict on a run's result.json, which the job summary shows: the journey passed
     along the supported path from the pinned published release (its System installed the
     release with changed support), this source's System refused a tampered offer, showed the
@@ -4620,6 +5606,7 @@ def cli_check_result(result, platform):
          "update hop failed: " + str(result.get("failure", "status " + str(result.get("status")))))
     need(platform in CLI_PLATFORMS and result.get("platform") == platform,
          "the result is not for this host's release platform")
+    need(set(result["paths"]) == {"m1-install", "m2-discovery"}, "unknown or missing path")
     home = result["paths"]["m1-install"]["checks"]["initial-home"]
     need(home["system"].get("did_provider_started") is True,
          "the updated Home did not start the confined DID helper")
@@ -4635,9 +5622,8 @@ def cli_check_result(result, platform):
         need(previous["version"] == cli_previous_pin()["version"], "hop target requires the pinned starting version")
     target = cli_next_version(previous["version"], result.get("target_version"))
     need(result["new"]["version"] == target, "installed release differs from the hop target version")
-    if "build" in result:
-        need(cli_recorded_target(result, previous["version"]) == target, "result target version differs")
-        cli_check_build_versions(result["build"], target, previous["version"])
+    need(cli_recorded_target(result, previous["version"]) == target, "result target version differs")
+    cli_check_build_versions(result.get("build"), target, previous["version"])
     published = home["system"].get("published_system", {})
     need(published.get("phase") == "updated" and published.get("from") == previous["version"]
          and published.get("to") == result["new"]["version"],
@@ -4664,6 +5650,9 @@ def cli_check_result(result, platform):
     need(all(path["checks"][case]["status"] == "passed" for path in result["paths"].values() for case in CLI_REFUSALS)
          and result["paths"]["m2-discovery"]["checks"].get(CLI_INSTALLER_CASE, {}).get("status") == "passed",
          "a CLI refusal did not hold")
+    applied = result["paths"]["m2-discovery"]["checks"]
+    need(all(isinstance(applied.get(case), dict) and applied[case].get("status") == "passed" and applied[case].get("exit") == 0
+             for case in ("apply", "repeat", "repeat-noop")), "the command-line update did not install and repeat")
     # A Linux hop also proves the default Ubuntu account layout. The result names this runner's
     # release platform, so a missing or other platform cannot skip the Ubuntu case.
     ubuntu = result["paths"]["m2-discovery"]["checks"].get(CLI_UBUNTU_CASE, {})
@@ -4672,7 +5661,8 @@ def cli_check_result(result, platform):
          "the default Ubuntu account layout (umask 002, group-writable ~/.local) did not install, start and update")
     undo = home.get("undo", {})
     need(undo.get("status") == "passed" and undo.get("from") == next_version and undo["version"] == result["new"]["version"]
-         and undo["refused_plain_update"]["exit"] != 0 and undo["rollback"]["exit"] == 0,
+         and undo["refused_plain_update"]["exit"] != 0 and undo["refused_plain_update"].get("timed_out") is False
+         and undo["rollback"]["exit"] == 0,
          "the explicit Undo between releases with signed records did not pass")
     for key, boundary in (("refused_pre_records", CLI_PRE_RECORDS_REFUSAL), ("refused_unsigned_rollback", CLI_UNSIGNED_REFUSAL)):
         refusal = undo.get(key)
@@ -4680,7 +5670,18 @@ def cli_check_result(result, platform):
              and refusal.get("timed_out") is False and refusal.get("version") == previous["version"]
              and refusal.get("boundary") == boundary and refusal.get("release_files_unchanged") is True
              and refusal.get("home_kept") is True, "missing or invalid rollback refusal: " + key)
+    crash = home.get("post_update_rollback", {})
+    need(crash.get("event") == "update.rollback.automatic" and crash.get("from") == next_version
+         and crash.get("v3_paths") == list(CLI_V3_DATA)
+         and crash.get("to") == target and type(crash.get("elapsed_ms")) is int and 0 <= crash["elapsed_ms"] <= CLI_CRASH_RETURN_SECONDS * 1000
+         and crash.get("authenticated_health") is True and crash.get("preserved") is True, "automatic rollback proof differs")
     cli_check_user_data(home.get("user_data_zero_loss"), stages)
+    cli_check_v3_migration(home)
+    cli_check_crash_rollback(result.get("crash_rollback"), previous["version"], target)
+    cleanup = result.get("cleanup")
+    need(isinstance(cleanup, dict) and cleanup.get("passed") is True and cleanup.get("remaining_pids") == [],
+         "crash journey left fixture processes behind")
+    cli_check_good_result(result, target, next_version)
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
             "cli_installer_required": CLI_INSTALLER_CASE, "system_installer_required": CLI_INSTALLER_CASE,

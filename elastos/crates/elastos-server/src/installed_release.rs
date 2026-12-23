@@ -352,7 +352,10 @@ impl std::error::Error for PendingRecoveryOwner {}
 
 fn require_no_pending(binary: &Path) -> Result<()> {
     if InstallTransaction::has_pending_recovery(binary) {
-        return Err(PendingRecoveryOwner.into());
+        let next = crate::install_transaction::recovery_instruction(binary).unwrap_or_default();
+        return Err(anyhow::Error::from(PendingRecoveryOwner).context(format!(
+            "An interrupted update must be finished before installed-input migration. {next}"
+        )));
     }
     Ok(())
 }

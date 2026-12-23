@@ -224,6 +224,7 @@
     "crosvm",
     "debugfs",
     "shell",
+    "elastos-component-worker",
     "localhost-provider",
     "elastos-component-worker",
     "did-provider",

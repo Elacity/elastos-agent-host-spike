@@ -556,26 +556,42 @@ fn verify_installed_binary_version_output(
     Ok(())
 }
 
+fn source_binary(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let sources = load_trusted_sources(data_dir)?;
+    Ok(sources.default_source().map(|source| {
+        if source.install_path.is_empty() {
+            default_install_path()
+        } else {
+            PathBuf::from(&source.install_path)
+        }
+    }))
+}
+
+/// The programs beside which an update of this Home is open: what a failure
+/// names and what the next `elastos update` finishes. This command works where
+/// the trusted source points. The controller's receipt can name another place,
+/// and is all there is while the sources are replaced.
+fn pending_binaries(data_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let retained = crate::update_controller::installed_writer_binary(data_dir);
+    [source_binary(data_dir), retained]
+        .into_iter()
+        .filter_map(|found| found.ok().flatten())
+        .filter(|binary| crate::install_transaction::has_own_pending_recovery(data_dir, binary))
+}
+
 /// Restore an interrupted offline installation before opening release transport.
 /// Check-only callers retain their read-only behavior by omitting this hook.
 pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
-    let sources = load_trusted_sources(data_dir)?;
-    let Some(source) = sources.default_source() else {
-        return Ok(());
-    };
-    let binary = if source.install_path.is_empty() {
-        default_install_path()
-    } else {
-        PathBuf::from(&source.install_path)
-    };
-    if InstallTransaction::has_pending_recovery(&binary) {
+    for binary in pending_binaries(data_dir) {
         let transaction = InstallTransaction::acquire(data_dir, &binary)?;
         let _offline = crate::host_lock::acquire_host_process_lock(
             transaction.data_dir(),
             "update-recovery",
             "offline",
         )?;
-        transaction.recover()?;
+        transaction
+            .recover()
+            .map_err(|error| crate::install_transaction::explain_recovery(&binary, error))?;
     }
     Ok(())
 }
@@ -940,6 +956,8 @@ pub(crate) trait RestartOwner: Send {
         record: RestartRecord,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
     fn stop<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+    /// An error when the Home that `start` proved ready has ended since.
+    fn started_home_runs(&self) -> anyhow::Result<()>;
 }
 
 pub(crate) async fn run_restarting_update(
@@ -996,6 +1014,13 @@ async fn run_update_for_data_dir_with_mode(
         )
     })
     .await
+    .map_err(|error| match pending_binaries(data_dir).next() {
+        // A refused release changed nothing, and its own words are the answer.
+        Some(binary) if !error.is::<ReleaseRefused>() => {
+            crate::install_transaction::explain_recovery(&binary, error)
+        }
+        _ => error,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1422,6 +1447,28 @@ async fn run_upgrade_with_restart(
                 &source.publisher_dids,
             )?;
         }
+        // Every release with signed app records can open keys the owner protected
+        // with a Home passphrase. An older one would make new keys and lose access.
+        if explicit_rollback
+            && version_order == Ordering::Less
+            && records
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::capsule_record::UpdateRequired>())
+        {
+            #[cfg(unix)]
+            let protected = crate::wallet_key_custody::passphrase_set(data_dir);
+            #[cfg(not(unix))]
+            let protected = false;
+            let reason = if protected {
+                "That version cannot open keys protected by a Home passphrase, so your private files and wallet would not open."
+            } else {
+                "That version has no signed app records, so Home cannot check its apps."
+            };
+            anyhow::bail!(
+                "This Home cannot go back from {installed_version} to {version} with Undo. {reason} Nothing was changed. ({})",
+                crate::capsule_record::UpdateRequired
+            );
+        }
         records
     })())?;
     if version_order == Ordering::Equal && !force && !repair_version {
@@ -1806,6 +1853,8 @@ async fn run_upgrade_with_restart(
             (ReleaseFile::ReleaseHead, head_bytes),
             (ReleaseFile::ReleaseManifest, release_bytes.as_slice()),
         ];
+        #[cfg(unix)]
+        crate::api::auth_gateway::verify_locked_home_ready(data_dir)?;
         transaction.preflight_prepare(&files, &previous.head, &previous.release)?;
         on_heap(|| verify_candidate_before_migration(&transaction, &binary_data, version)).await?;
         crate::installed_release::load_or_migrate_for_update(
@@ -2114,7 +2163,9 @@ async fn run_upgrade_with_restart(
         let candidate = match activation {
             Ok(()) => {
                 let record = transaction.claim_start(false)?;
-                owner.start(&transaction, record).await
+                // Until the new release is recorded as good, any failure goes
+                // back to the previous one.
+                start_and_record(&mut **owner, &transaction, record).await
             }
             Err(error) => Err(error),
         };
@@ -2128,15 +2179,18 @@ async fn run_upgrade_with_restart(
                 "update-recovery",
                 "offline",
             )?;
-            transaction.restore_for_restart()?;
-            verify_restart_support(&transaction)?;
+            transaction.withdraw_ready()?;
+            transaction.auto_rollback_failed_generation()?;
             drop(offline);
             let previous = transaction.claim_start(true)?;
-            if let Err(previous_error) = owner.start(&transaction, previous).await {
+            if let Err(previous_error) =
+                start_and_record(&mut **owner, &transaction, previous).await
+            {
                 owner
                     .stop()
                     .await
                     .context("previous Home cleanup failed; retain recovery journal")?;
+                transaction.withdraw_ready()?;
                 // No later owner can prove a claim without a process receipt gone.
                 if transaction.restart_record()?.phase == RestartPhase::PreviousStartClaimed {
                     retire_stopped_previous_start(&transaction)?;
@@ -2144,13 +2198,11 @@ async fn run_upgrade_with_restart(
                 return Err(previous_error
                     .context("previous Home did not become ready; retain recovery journal"));
             }
-            finish_ready_restart(&transaction)?;
             transaction.finish_restart()?;
             return Err(
                 error.context("previous release restored and Home restarted; user data preserved")
             );
         }
-        finish_ready_restart(&transaction)?;
         transaction.finish_restart()?;
         return Ok(());
     }
@@ -2223,11 +2275,61 @@ pub(crate) fn verify_restart_support(transaction: &InstallTransaction) -> anyhow
     Ok(())
 }
 
-pub(crate) fn finish_ready_restart(transaction: &InstallTransaction) -> anyhow::Result<()> {
+/// Start a Home and record it as good: one attempt, for the new release and for
+/// the previous one. After any error the caller stops that Home; it never keeps
+/// one whose record failed.
+pub(crate) async fn start_and_record(
+    owner: &mut dyn RestartOwner,
+    transaction: &InstallTransaction,
+    record: RestartRecord,
+) -> anyhow::Result<()> {
+    owner.start(transaction, record).await?;
+    finish_ready_restart(transaction, || owner.started_home_runs())
+}
+
+/// Record a Home that proved itself ready as good, in two steps on disk. A start
+/// that finds the first, "undecided", goes back to the previous release. With it
+/// saved and read back, the Home must still run: that is the decision. Only then
+/// is it recorded as ready, and only after that may the rollback copy go. A Home
+/// that ends while that second record is saved is taken back too.
+///
+/// The restored previous release needs no such step: there is nothing older to
+/// go back to.
+pub(crate) fn finish_ready_restart(
+    transaction: &InstallTransaction,
+    still_runs: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     verify_restart_support(transaction)?;
-    let record = transaction.restart_record()?;
-    let pid = record.pid.context("ready host identity is missing")?;
-    transaction.record_ready(&record.generation, pid)
+    let started = transaction.restart_record()?;
+    let pid = started.pid.context("ready host identity is missing")?;
+    let saved = |phases: &[RestartPhase]| {
+        let recorded = transaction.restart_record()?;
+        anyhow::ensure!(
+            phases.contains(&recorded.phase)
+                && recorded.generation == started.generation
+                && recorded.pid == started.pid
+                && recorded.process_start == started.process_start,
+            "The record of the ready Home differs from the Home that was started."
+        );
+        Ok(())
+    };
+    let decided = (|| {
+        if started.phase == RestartPhase::CandidateRunning {
+            transaction.record_undecided(&started.generation, pid)?;
+            saved(&[RestartPhase::CandidateUndecided])?;
+        }
+        still_runs()?;
+        transaction.record_ready(&started.generation, pid)?;
+        saved(&[RestartPhase::CandidateReady, RestartPhase::PreviousReady])?;
+        still_runs()
+    })();
+    if decided.is_err() {
+        // The caller tries again once the Home is stopped.
+        if let Err(error) = transaction.withdraw_ready() {
+            eprintln!("Home could not correct its update record: {error:#}");
+        }
+    }
+    decided
 }
 
 /// The owner stopped its failed previous Home, which proves that generation gone,
@@ -4225,6 +4327,9 @@ mod tests {
 
         struct Owner;
         impl RestartOwner for Owner {
+            fn started_home_runs(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
             fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
                 Ok(())
             }
@@ -5565,10 +5670,7 @@ mod tests {
                     .unwrap()]),
                     "Capsule record is not signed by an accepted publisher",
                 ),
-                (
-                    serde_json::json!([]),
-                    &crate::capsule_record::UpdateRequired.to_string(),
-                ),
+                (serde_json::json!([]), UNDO_WITHOUT_RECORDS),
             ];
         for (records, expected) in cases {
             for check in [true, false] {
@@ -5609,6 +5711,171 @@ mod tests {
                 );
                 assert_eq!(release_files(&data, &binary), before);
             }
+        }
+    }
+
+    /// Undo from the fixture's 0.7.0 to its 0.6.9 without signed app records.
+    #[cfg(unix)]
+    const UNDO_WITHOUT_RECORDS: &str = "This Home cannot go back from 0.7.0 to 0.6.9 with Undo. \
+        That version has no signed app records, so Home cannot check its apps. Nothing was changed. \
+        (update required: this Home's release predates signed capsule records)";
+
+    /// The owner protected this Home's keys with a passphrase. An Undo from a
+    /// terminal is a process of its own, so it finds the Home locked. It works
+    /// without a key when every file is protected, and otherwise stops before it
+    /// activates anything.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_terminal_undo_works_on_a_locked_home_and_activates_nothing_too_early() {
+        const FOLDER: &str = "ELASTOS_TEST_LOCKED_UNDO";
+        if let Some(folder) = std::env::var_os(FOLDER).map(PathBuf::from) {
+            let (head, content): (String, std::collections::HashMap<String, Vec<u8>>) =
+                serde_json::from_slice(&std::fs::read(folder.join("published")).unwrap()).unwrap();
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = content.get(&cid).unwrap().clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let data = folder.join("data");
+            // release_cmd maps --rollback-to to this head override and force=true.
+            let result = run_update_for_data_dir(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(head),
+                "0.7.1",
+                true,
+                true,
+                false,
+            )
+            .await;
+            let result = result.map_or_else(|error| format!("{error:#}"), |()| "undone".into());
+            std::fs::write(folder.join("result"), result).unwrap();
+            return;
+        }
+        // The reason names what is left to do; the journal is a move of files
+        // that stopped after its last file and before its own end.
+        for refusal in [
+            None,
+            Some("not protected yet"),
+            Some("migration is incomplete"),
+        ] {
+            let (fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+            let previous_binary = std::fs::read(&binary).unwrap();
+            let previous =
+                published_release_with_version(&previous_binary, EMPTY_COMPONENTS, None, "0.7.0");
+            let next = published_release(NEXT_EXECUTABLE, EMPTY_COMPONENTS, None);
+            update_from_published(&data, &binary, &next)
+                .await
+                .0
+                .unwrap();
+            let (_, document) =
+                crate::auth::reads::locked_startup::locked_root(&data.canonicalize().unwrap())
+                    .unwrap();
+            match refusal {
+                Some("not protected yet") => {
+                    std::fs::write(document.with_file_name("plain.md"), b"not protected").unwrap()
+                }
+                Some(_) => std::fs::write(
+                    data.join("ElastOS/System/Auth/principal-root-migration-journal.json"),
+                    b"{}",
+                )
+                .unwrap(),
+                None => {}
+            }
+            let key = data.join("ElastOS/System/Auth/recovery-archive.key.enc");
+            let kept = [document, key].map(|path| (std::fs::read(&path).unwrap(), path));
+            let installed = release_files(&data, &binary);
+            let published = serde_json::to_vec(&(&previous.head_cid, &previous.content)).unwrap();
+            std::fs::write(fixture.path().join("published"), published).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::tests::a_terminal_undo_works_on_a_locked_home_and_activates_nothing_too_early",
+                    "--nocapture",
+                ])
+                .env(FOLDER, fixture.path().canonicalize().unwrap())
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let result = std::fs::read_to_string(fixture.path().join("result")).unwrap();
+            assert!(printed.contains("Fetching release:"), "{printed}");
+            // The update prints this line once it has activated the files.
+            assert_eq!(
+                printed.contains("Installed binary:"),
+                refusal.is_none(),
+                "{result}\n{printed}"
+            );
+            if let Some(refusal) = refusal {
+                assert!(result.contains(refusal), "{result}");
+                assert_eq!(release_files(&data, &binary), installed);
+            } else {
+                assert_eq!(result, "undone", "{printed}");
+                assert_eq!(std::fs::read(&binary).unwrap(), previous_binary);
+            }
+            assert!(!InstallTransaction::has_pending_recovery(&binary));
+            for (bytes, path) in kept {
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
+            }
+        }
+    }
+
+    /// v2.0.2 has no signed app records and does not know keys protected by a
+    /// passphrase. Undo gives the reason that fits this Home and changes nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn undo_to_a_release_without_app_records_says_why_in_plain_words() {
+        for (protected, unreadable) in [(false, false), (true, false), (false, true)] {
+            let (fixture, data, _binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+            let key = data.join("ElastOS/System/Auth/recovery-archive.key.enc");
+            std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+            if protected {
+                std::fs::write(&key, b"{}").unwrap();
+            } else if unreadable {
+                // Undo cannot tell, so it names the reason that costs more.
+                let elsewhere = key.with_file_name("elsewhere");
+                std::fs::write(&elsewhere, b"{}").unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &key).unwrap();
+            }
+            let before = installer::files(fixture.path(), false);
+            let publication = pre_v2_fixture(EMPTY_COMPONENTS, None);
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = publication.content.get(&cid).unwrap().clone();
+                Box::pin(async move { Ok(bytes) })
+            });
+            let error = run_update_for_data_dir_with_mode(
+                &data,
+                &fetch,
+                None,
+                false,
+                Some(publication.head_cid),
+                "0.7.0",
+                true,
+                true,
+                false,
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::Normal,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.is::<ReleaseRefused>(), "{error:#}");
+            let text = error.to_string();
+            assert_eq!(
+                text.contains("cannot open keys protected by a Home passphrase"),
+                protected || unreadable,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("has no signed app records"),
+                !protected && !unreadable,
+                "{text}"
+            );
+            assert!(
+                text.starts_with("This Home cannot go back from 0.7.0 to 0.6.9 with Undo.")
+                    && text.contains(&crate::capsule_record::UpdateRequired.to_string()),
+                "{text}"
+            );
+            assert_eq!(installer::files(fixture.path(), false), before);
         }
     }
 
@@ -5704,10 +5971,7 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert!(error.is::<ReleaseRefused>(), "{error:#}");
-                assert_eq!(
-                    error.to_string(),
-                    crate::capsule_record::UpdateRequired.to_string()
-                );
+                assert_eq!(error.to_string(), UNDO_WITHOUT_RECORDS);
                 assert_eq!(installer::files(fixture.path(), false), whole_tree);
             })
             .await;
@@ -5931,10 +6195,14 @@ mod tests {
                     "{error:#}"
                 );
             } else if matches!(records, "missing v2" | "no records") {
-                assert_eq!(
-                    error.to_string(),
-                    crate::capsule_record::UpdateRequired.to_string()
-                );
+                if version == "0.6.9" {
+                    assert_eq!(error.to_string(), UNDO_WITHOUT_RECORDS);
+                } else {
+                    assert_eq!(
+                        error.to_string(),
+                        crate::capsule_record::UpdateRequired.to_string()
+                    );
+                }
             } else if records == "bad v1" {
                 assert_eq!(error.to_string(), "Capsule record envelope refused");
             }
@@ -6949,10 +7217,7 @@ mod tests {
             .await
             .unwrap_err();
             assert!(error.is::<ReleaseRefused>(), "{error:#}");
-            assert_eq!(
-                error.to_string(),
-                crate::capsule_record::UpdateRequired.to_string()
-            );
+            assert_eq!(error.to_string(), UNDO_WITHOUT_RECORDS);
             assert_eq!(files(fixture.path(), false), before);
             assert!(InstallTransaction::has_pending_recovery(&binary));
         }
@@ -7426,6 +7691,10 @@ mod tests {
 
             // The installer stops after activating; recovery leaves the old Home working.
             interrupt(&data, &binary, &new_key, true);
+            assert_eq!(
+                crate::install_transaction::recovery_instruction(&binary).unwrap(),
+                "An interrupted installation requires recovery. Run install.sh again before starting Home."
+            );
             recover_pending_installation(&data).unwrap();
             assert_eq!(files(fixture.path(), true), old_install);
             let recovered = candidates.path().join("recovered/elastos");

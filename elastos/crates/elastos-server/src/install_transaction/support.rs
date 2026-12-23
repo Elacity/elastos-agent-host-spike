@@ -389,9 +389,9 @@ pub(super) fn require_installed(
                 } else {
                     entry.candidate.clone()
                 },
-            "installed release support changed at {}. Keep recovery files and run `elastos {}` to finish recovery.",
+            "installed release support changed at {}. Keep recovery files. {}",
             tx.data_dir.join(&entry.path).display(),
-            if tx.restart_record_if_any()?.is_some() { "home --browser" } else { "update" }
+            super::recovery_instruction(&tx.binary).unwrap_or_default()
         );
     }
     Ok(())
@@ -428,8 +428,13 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                             && entry.original.is_some()
                             && journal.phase != Phase::Prepared
                             && item.path() == delivery(tx, index, false);
+                        // Restore moves a failed folder here only to delete it. Power can
+                        // fail halfway through that; nothing reads it again.
+                        let discarded = candidate
+                            && journal.phase == Phase::Recovering
+                            && item.path() == delivery(tx, index, true);
                         anyhow::ensure!(
-                            state(&item.path())?
+                            discarded || state(&item.path())?
                                 == if candidate {
                                     entry.candidate.clone()
                                 } else {
@@ -624,15 +629,27 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
                 anyhow::ensure!(state(&parked)? == entry.original, "rollback changed");
                 Ok(())
             };
+            // Take a folder off its live path in one step; cleanup deletes it later.
+            // Deleting it in place could leave half of it there after a power cut,
+            // and recovery refuses a folder it does not recognize.
+            let discard = || -> anyhow::Result<()> {
+                let discarded = delivery(tx, index, true);
+                if state(&destination)?.is_some() {
+                    remove(&discarded)?;
+                    fs::rename(&destination, &discarded)?;
+                    sync_directory(discarded.parent().unwrap())?;
+                }
+                Ok(())
+            };
             if entry.original.is_some() && state(&parked)? != entry.original {
                 refill()?;
             }
-            remove(&destination)?;
+            discard()?;
             if entry.original.is_some() {
                 fs::rename(&parked, &destination)?;
                 if state(&destination)? != entry.original {
                     refill()?;
-                    remove(&destination)?;
+                    discard()?;
                     fs::rename(&parked, &destination)?;
                 }
                 sync_directory(recorded.parent().unwrap())?;
@@ -704,6 +721,14 @@ pub(super) fn repair_installed(
     require_installed(tx, entries, previous)
 }
 
+/// A folder in the place where the last clean-up puts the support copies.
+pub(super) fn cleanup_obstacle(data_dir: &Path, journal: &Journal) -> Option<PathBuf> {
+    let scratch = data_dir.join(SCRATCH);
+    let retired = scratch.with_added_extension(&journal.transaction_id);
+    (!journal.support.is_empty() && scratch.exists() && retired.symlink_metadata().is_ok())
+        .then_some(retired)
+}
+
 pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Result<()> {
     validate_scratch(tx, journal)?;
     let scratch = tx.data_dir.join(SCRATCH);
@@ -716,7 +741,11 @@ pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Res
     }
     let retired = scratch.with_added_extension(&journal.transaction_id);
     if scratch.exists() {
-        anyhow::ensure!(!retired.try_exists()?, "cleanup path occupied");
+        anyhow::ensure!(
+            !retired.try_exists()?,
+            "cleanup path occupied: {}",
+            retired.display()
+        );
         fs::rename(scratch, &retired)?;
         sync_directory(&tx.data_dir)?;
     }

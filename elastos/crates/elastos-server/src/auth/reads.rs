@@ -873,6 +873,39 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
     }
 }
 
+/// The command that protects old files needs the key, which a locked Home has not.
+#[cfg(unix)]
+pub(crate) fn explain_locked_home(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<super::PrincipalRootMigrationRequiredV1>() {
+        return anyhow!("This Home is locked and some of its files are not protected yet. Open and unlock Home, save those files again, then try again.");
+    }
+    error
+}
+
+/// What an update or an Undo still has to protect. Either can run from a
+/// terminal, in a process of its own that has no passphrase. Files that are all
+/// protected already need no key, so a locked Home goes on when nothing is left
+/// to do. The question whether it is locked writes nothing.
+pub(super) fn roots_to_protect(
+    data_dir: &Path,
+    declarations: &[PrincipalRootUpgradeDeclarationV1],
+) -> anyhow::Result<(Vec<String>, Vec<PrincipalRootMigrationPlanV1>)> {
+    let mut mode = PrincipalRootScanMode::Plan;
+    #[cfg(unix)]
+    if locked_for_an_update(data_dir)? {
+        mode = PrincipalRootScanMode::LockedReadiness;
+    }
+    let preflight = super::preflight_declared_principal_root_upgrade(data_dir, declarations, mode)?;
+    #[cfg(unix)]
+    if mode == PrincipalRootScanMode::LockedReadiness {
+        if let Some(unencrypted) = preflight.unencrypted {
+            return Err(explain_locked_home(unencrypted.into()));
+        }
+    }
+    let notices = preflight.notices.iter().map(ToString::to_string).collect();
+    Ok((notices, preflight.plans))
+}
+
 fn readiness_from_snapshot(
     data_dir: &Path,
     declarations: &[PrincipalRootUpgradeDeclarationV1],
@@ -1112,12 +1145,14 @@ fn locked_startup_requires_passphrase_support() -> anyhow::Result<()> {
 }
 
 #[cfg(all(test, unix, feature = "passphrase-unlock"))]
-mod locked_startup {
+pub(crate) mod locked_startup {
     use super::*;
     use crate::gateway_cmd::verify_ready_after_prepare;
     use crate::home_key_custody::HomeKeyVault;
 
-    fn locked_root(dir: &Path) -> anyhow::Result<(PrincipalRootUpgradeDeclarationV1, PathBuf)> {
+    pub(crate) fn locked_root(
+        dir: &Path,
+    ) -> anyhow::Result<(PrincipalRootUpgradeDeclarationV1, PathBuf)> {
         let id = "person:local:locked-startup";
         let root = store_test_principal_root_protection(dir, id).localhost_root;
         let uri = format!("{root}/Documents/secret.md");
@@ -1133,6 +1168,28 @@ mod locked_startup {
             localhost_root: root,
         };
         Ok((declaration, path))
+    }
+
+    #[test]
+    fn a_locked_home_updates_only_when_every_file_is_protected() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().canonicalize()?;
+        let (declaration, path) = locked_root(&dir)?;
+        std::fs::create_dir_all(dir.join("backups"))?;
+        let update = |name: &str| {
+            super::super::migrate_declared_principal_roots_offline(
+                &dir,
+                &dir.join("backups").join(name),
+                || Ok(vec![declaration.clone()]),
+            )
+        };
+        assert_eq!(update("first")?.status, "already_ready");
+        std::fs::write(path.with_file_name("plain.md"), b"not protected")?;
+        let error = update("second").unwrap_err();
+        assert!(error.to_string().contains("not protected yet"), "{error:#}");
+        assert!(!HomeKeyVault::is_unlocked(&dir));
+        assert_eq!(std::fs::read_dir(dir.join("backups"))?.count(), 0);
+        Ok(())
     }
 
     #[test]

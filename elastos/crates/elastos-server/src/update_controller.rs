@@ -57,8 +57,8 @@ const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
 const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
 const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-// Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
-// bounded by a candidate start plus one rollback start.
+// All starts need the same slow-device allowance. An observed child exit
+// starts rollback immediately, without waiting for the startup deadline.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
 // This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
@@ -280,6 +280,28 @@ pub fn resume_restart_recovery() -> Result<()> {
     ))
 }
 
+/// A request that a controller took and did not finish. An unreadable folder
+/// counts: only the controller may then say what happened to it.
+pub(crate) fn has_active_request(data: &Path) -> bool {
+    path_present(&data.join(DIRECTORY).join(ACTIVE_REQUEST)).unwrap_or(true)
+}
+
+/// What to do once the restored Home used up its starts for this update.
+pub(crate) fn previous_start_limit(data: &Path, request_id: &str) -> Option<String> {
+    let directory = data.join(DIRECTORY);
+    let attempts: RecoveryAttempts = read_private_json(&directory.join(RECOVERY_ATTEMPTS)).ok()?;
+    (attempts.request_id == request_id && attempts.count >= PREVIOUS_START_ATTEMPTS)
+        .then(|| previous_start_limit_message(&directory))
+}
+
+fn previous_start_limit_message(directory: &Path) -> String {
+    format!(
+        "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
+        directory.join(RUNTIME_LOG).display(),
+        directory.join(RECOVERY_ATTEMPTS).display()
+    )
+}
+
 struct RecoveryHandoff {
     controller: PathBuf,
     receipt: PathBuf,
@@ -289,7 +311,7 @@ struct RecoveryHandoff {
 fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<RecoveryHandoff>> {
     let directory = data.join(DIRECTORY);
     if !crate::install_transaction::pending_restart_recovery(data, binary, || {
-        path_present(&directory.join(ACTIVE_REQUEST))
+        Ok(has_active_request(data))
     })? {
         return Ok(None);
     }
@@ -1691,9 +1713,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         controller.serve().await
     }
     .await;
-    let closed = controller.close_carrier().await;
-    let stopped = controller.stop_child().await;
-    result.and(closed).and(stopped)
+    controller.end(result).await
 }
 
 pub fn status(data_dir: &Path) -> Result<Option<UpdateStatus>> {
@@ -1782,7 +1802,8 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
     anyhow::ensure!(
         !path_present(&data_dir.join(DIRECTORY).join(ACTIVE_REQUEST))?
             && !InstallTransaction::has_pending_recovery(Path::new(&source.install_path)),
-        "An earlier update requires recovery. Run `elastos home --browser` to finish it."
+        "An earlier update requires recovery. {}",
+        next_step(Path::new(&source.install_path))
     );
     let path = data_dir.join(DIRECTORY).join(REQUEST);
     let bytes = serde_json::to_vec(&request)?;
@@ -1790,6 +1811,13 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         .context("Another update is queued. Wait for it to finish.")?;
     File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
+}
+
+/// How to go on after an update that did not settle. Without a journal only its
+/// request is left, and a new start retires that.
+fn next_step(binary: &Path) -> String {
+    crate::install_transaction::recovery_instruction(binary)
+        .unwrap_or_else(|| "Run `elastos home --browser` to recover.".into())
 }
 
 fn initial_ready_result(
@@ -1931,11 +1959,12 @@ impl Controller {
                 &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
-            let ready = self.wait_ready(
+            let ready = self.supervise_new_generation_until_ready(
                 &generation,
                 &source.installed_version,
                 &expected,
                 READY_TIMEOUT,
+                self.readiness_now(),
             );
             note_while_starting(ready, |seconds| {
                 println!("Still starting Home ({seconds} s)...")
@@ -1989,13 +2018,16 @@ impl Controller {
         Ok(())
     }
 
-    async fn wait_ready(
+    async fn supervise_new_generation_until_ready(
         &mut self,
         generation: &str,
         version: &str,
         binary_sha256: &str,
         budget: Duration,
+        spawned: tokio::time::Instant,
     ) -> Result<()> {
+        // Each 2 s HTTP request also shares the remaining 120 s from spawn.
+        let deadline = spawned + budget;
         let home_sha256 = home_digest(&self.receipt.data_dir)?;
         let child = self.child.as_ref().context("controller host missing")?;
         let pid = child.pid();
@@ -2005,7 +2037,6 @@ impl Controller {
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()?;
-        let deadline = self.readiness_now() + budget;
         #[cfg(all(test, unix))]
         let real_started = std::time::Instant::now();
         loop {
@@ -2040,7 +2071,7 @@ impl Controller {
                 .and_then(|port| port.trim().parse().ok())
                 .unwrap_or(home_port);
             let remaining = deadline.saturating_duration_since(self.readiness_now());
-            if tokio::time::timeout(
+            let proved = tokio::time::timeout(
                 remaining,
                 prove_ready(
                     &client,
@@ -2054,9 +2085,17 @@ impl Controller {
                 ),
             )
             .await
-            .is_ok_and(|proof| proof.is_ok())
+            .is_ok_and(|proof| proof.is_ok());
+            #[cfg(all(test, unix))]
+            if let Some(clock) = self.test_readiness.as_ref().filter(|_| proved) {
+                clock.proof_ended();
+            }
+            // The checks after a proof take time too. A Home that is late by
+            // then is late, and its rollback copy must not be retired.
+            if proved
                 && child.observed_exit()?.is_none()
                 && process_start(pid).as_deref() == Some(start.as_str())
+                && self.readiness_now() < deadline
             {
                 self.host_ready = true;
                 return Ok(());
@@ -2069,6 +2108,15 @@ impl Controller {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    fn started_home_runs(&self) -> Result<()> {
+        let child = self.child.as_ref().context("Home host missing")?;
+        anyhow::ensure!(
+            child.observed_exit()?.is_none(),
+            "Home ended before it was recorded as ready."
+        );
+        Ok(())
     }
 
     async fn stop_child(&mut self) -> Result<()> {
@@ -2177,10 +2225,8 @@ impl Controller {
         {
             self.publish("restored", "The update could not start. Your previous release is ready. Check the update again.")
         } else {
-            self.publish(
-                "failed",
-                "Home could not restart. Run `elastos home --browser` to recover.",
-            )
+            let next = next_step(&self.receipt.binary);
+            self.publish("failed", &format!("Home could not restart. {next}"))
         }
     }
 
@@ -2209,7 +2255,8 @@ impl Controller {
             let request: UpdateRequest = read_private_json(&path)?;
             anyhow::ensure!(
                 !path_present(&self.directory.join(ACTIVE_REQUEST))?,
-                "An earlier update requires recovery."
+                "An earlier update requires recovery. {}",
+                next_step(&self.receipt.binary)
             );
             // The walk holds this lock across a file replace and the marker write.
             let Some(move_guard) = try_claim_file_move(&self.receipt.data_dir)? else {
@@ -2221,16 +2268,45 @@ impl Controller {
             self.request = Some(request);
             self.publish("staging", "Checking the signed update.")?;
             let result = self.apply().await;
-            self.publish_apply_result(&result)?;
-            if !self.host_ready {
-                return result.map(|()| false);
-            }
-            // A pre-activation refusal keeps the current Home and recovery owner
-            // alive. Only a settled transaction can retire its consumed request.
-            if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
-                self.finish_request()?;
-            }
+            return self.settle_apply(result).await;
         }
+        Ok(true)
+    }
+
+    /// The controller's last act. Home is gone then and no page can say how to go
+    /// on, so the terminal that ran Home says it, also after a clean Ctrl+C.
+    async fn end(&mut self, result: Result<()>) -> Result<()> {
+        let closed = self.close_carrier().await;
+        let stopped = self.stop_child().await;
+        let ended = result.and(closed).and(stopped).map_err(|error| {
+            crate::install_transaction::explain_recovery(&self.receipt.binary, error)
+        });
+        if let (Ok(()), Some(sentence)) = (
+            &ended,
+            crate::install_transaction::recovery_instruction(&self.receipt.binary),
+        ) {
+            eprintln!("{sentence}");
+        }
+        ended
+    }
+
+    /// What follows one update attempt; false ends the controller's serving loop.
+    /// A refusal that settled keeps Home and this controller alive. While a
+    /// recovery is pending, also when only the last clean-up of a good Home
+    /// failed, the next start finishes it. That start needs this controller's
+    /// lease, so stop Home and end first, and only then tell the owner to run it.
+    async fn settle_apply(&mut self, result: Result<()>) -> Result<bool> {
+        let stopped = if InstallTransaction::has_pending_recovery(&self.receipt.binary) {
+            self.stop_child().await
+        } else {
+            Ok(())
+        };
+        self.publish_apply_result(&result)?;
+        stopped?;
+        if !self.host_ready {
+            return result.map(|()| false);
+        }
+        self.finish_request()?;
         Ok(true)
     }
 
@@ -2405,13 +2481,12 @@ impl Controller {
             // release is started again.
             transaction.repair_restart_support(true)?;
             transaction.retire_previous_start()?;
+            crate::update::verify_restart_support(&transaction)?;
         } else {
-            transaction.restore_for_restart()?;
+            transaction.auto_rollback_failed_generation()?;
         }
-        crate::update::verify_restart_support(&transaction)?;
         drop(offline);
         self.start_restored_previous(&transaction).await?;
-        crate::update::finish_ready_restart(&transaction)?;
         transaction.finish_restart()?;
         self.finish_request()?;
         Ok(())
@@ -2435,7 +2510,7 @@ impl Controller {
         anyhow::ensure!(
             count < PREVIOUS_START_ATTEMPTS,
             "{}",
-            self.previous_start_limit_message()
+            previous_start_limit_message(&self.directory)
         );
         // Persist before spawn so an interrupted controller still spends its
         // attempt. Older releases only read the install journal.
@@ -2448,14 +2523,6 @@ impl Controller {
         )
     }
 
-    fn previous_start_limit_message(&self) -> String {
-        format!(
-            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
-            self.directory.join(RUNTIME_LOG).display(),
-            self.directory.join(RECOVERY_ATTEMPTS).display()
-        )
-    }
-
     /// Each retry follows a stop that proved the failed generation gone.
     /// The failed new release is never started again.
     async fn start_restored_previous(&mut self, transaction: &InstallTransaction) -> Result<()> {
@@ -2465,21 +2532,22 @@ impl Controller {
             anyhow::ensure!(
                 count < PREVIOUS_START_ATTEMPTS,
                 "{}",
-                self.previous_start_limit_message()
+                previous_start_limit_message(&self.directory)
             );
             let record = transaction.claim_start(true)?;
-            let Err(error) = crate::update::RestartOwner::start(self, transaction, record).await
+            let Err(error) = crate::update::start_and_record(self, transaction, record).await
             else {
                 return Ok(());
             };
             self.stop_child().await?;
+            transaction.withdraw_ready()?;
             crate::update::retire_stopped_previous_start(transaction)?;
             let updated = self.previous_start_count(&request_id)?;
             if updated == count {
                 return Err(error);
             }
             if updated >= PREVIOUS_START_ATTEMPTS {
-                return Err(error.context(self.previous_start_limit_message()));
+                return Err(error.context(previous_start_limit_message(&self.directory)));
             }
             eprintln!("The previous Home did not start ({error:#}). Trying again.");
         }
@@ -2528,6 +2596,10 @@ impl crate::update::RestartOwner for Controller {
 
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.publish(phase, message)
+    }
+
+    fn started_home_runs(&self) -> Result<()> {
+        Controller::started_home_runs(self)
     }
 
     fn plan(
@@ -2596,23 +2668,28 @@ impl crate::update::RestartOwner for Controller {
                 ),
             )?;
             let pid = self.child.as_ref().unwrap().pid();
+            let spawned = self.readiness_now();
             transaction.record_started(
                 &record.generation,
                 pid,
                 process_start(pid).context("Home exited during start")?,
             )?;
-            // Tests shorten only the candidate start; the previous Home keeps its budget.
+            let budget = READY_TIMEOUT;
             #[cfg(all(test, unix))]
             let budget = self
                 .test_readiness
                 .as_ref()
                 .and_then(|clock| clock.candidate_budget)
                 .filter(|_| !previous)
-                .unwrap_or(READY_TIMEOUT);
-            #[cfg(not(all(test, unix)))]
-            let budget = READY_TIMEOUT;
-            self.wait_ready(&record.generation, version, &expected, budget)
-                .await?;
+                .unwrap_or(budget);
+            self.supervise_new_generation_until_ready(
+                &record.generation,
+                version,
+                &expected,
+                budget,
+                spawned,
+            )
+            .await?;
             Ok(())
         })
     }
@@ -3123,6 +3200,20 @@ pub(crate) fn installed_host_binary(data_dir: &Path) -> Result<Option<PathBuf>> 
         );
     }
     Ok(Some(receipt.binary))
+}
+
+// A separate, replaceable receipt keeps legacy status readers compatible.
+pub(crate) fn record_automatic_rollback(data: &Path, record: &RestartRecord) -> Result<()> {
+    write_private(
+        &controller_directory(data)?.join("last-rollback.json"),
+        &serde_json::json!({
+            "event": "update.rollback.automatic",
+            "request_id": record.plan.request_id,
+            "generation": record.generation,
+            "from": record.plan.candidate_version,
+            "to": record.plan.previous_version,
+        }),
+    )
 }
 
 #[cfg(unix)]

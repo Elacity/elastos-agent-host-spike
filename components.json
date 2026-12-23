@@ -159,6 +159,15 @@
     }
   },
   "external": {
+    "elastos-component-worker": {
+      "install_path": "bin/elastos-component-worker",
+      "description": "Confined component worker",
+      "platforms": {
+        "linux-amd64": {"cid": "", "checksum": "", "size": 0, "release_path": "elastos-component-worker-linux-amd64", "install_path": "bin/elastos-component-worker"},
+        "linux-arm64": {"cid": "", "checksum": "", "size": 0, "release_path": "elastos-component-worker-linux-arm64", "install_path": "bin/elastos-component-worker"},
+        "darwin-arm64": {"cid": "", "checksum": "", "size": 0, "release_path": "elastos-component-worker-darwin-arm64", "install_path": "bin/elastos-component-worker"}
+      }
+    },
     "shell": {
       "install_path": "bin/shell",
       "description": "Host shell binary required for managed chat runtime and service startup",

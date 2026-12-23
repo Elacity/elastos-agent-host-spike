@@ -1587,6 +1587,8 @@ mod tests {
             let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
             (status, body.unwrap())
         };
+        // On a coarse clock the save must not share its moment with this folder.
+        crate::setup::wait_until_browser_stamps_are_stable(&auth);
         let state = auth.join("auth-state.json");
         let saved = state.clone();
         crate::setup::during_next_browser_check(&home.data, move || {

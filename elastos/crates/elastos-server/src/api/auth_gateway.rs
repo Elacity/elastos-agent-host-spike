@@ -2213,6 +2213,19 @@ pub fn migrate_configured_principal_roots_offline(
     })
 }
 
+/// Before a terminal update or Undo activates anything. It has no passphrase, so
+/// a locked Home must pass Home's own start check, which needs no key then. An
+/// unlocked Home protects its remaining files later, once no other process can
+/// write them.
+#[cfg(unix)]
+pub(crate) fn verify_locked_home_ready(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    if crate::auth::reads::locked_for_an_update(data_dir)? {
+        verify_configured_principal_roots_ready(data_dir)
+            .map_err(crate::auth::reads::explain_locked_home)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn migrate_configured_principal_roots_for_update(
     data_dir: &std::path::Path,
     backup_dir: &std::path::Path,

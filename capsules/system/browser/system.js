@@ -4624,7 +4624,7 @@ async function pollRuntimeUpdate() {
     }
     if (++runtimeUpdateReconnects >= runtimeUpdatePollLimit()) {
       runtimeUpdateButton.disabled = true;
-      showRuntimeUpdateStatus("Home has not reconnected. Open Home again to check the update.");
+      showRuntimeUpdateStatus("Home has not reconnected. The window where you started Home says how to go on.");
       return;
     }
     showRuntimeUpdateStatus(runtimeUpdateInProgressSeen || runtimeUpdateProgressPhase() === "restarting"

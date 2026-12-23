@@ -905,7 +905,7 @@ pub fn preview_coords(data: &Path) -> Option<RuntimeCoords> {
     let path = data.join("preview-coords.json");
     let judged = read_private_runtime_coord_bytes(&path)?;
     let coords: RuntimeCoords = serde_json::from_slice(&judged).ok()?;
-    // A dead pid is the same stale file validate_runtime_coords removes. Drop
+    // A dead pid is the same stale file read_runtime_coords removes. Drop
     // it only while the bytes just read are still the file on disk.
     if !pid_is_alive(coords.pid) {
         if read_private_runtime_coord_bytes(&path).as_deref() == Some(judged.as_slice()) {
@@ -1112,30 +1112,28 @@ fn arm_coords_before_remove(path: &Path) -> CoordsRemovePause {
 pub async fn read_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     let data = std::fs::read(path).ok()?;
     let coords: RuntimeCoords = serde_json::from_slice(&data).ok()?;
-    validate_runtime_coords(path, &data, coords).await
-}
-
-/// Removes the file only when it still holds the bytes this call judged.
-async fn validate_runtime_coords(
-    path: &Path,
-    judged: &[u8],
-    coords: RuntimeCoords,
-) -> Option<RuntimeCoords> {
-    if !pid_is_alive(coords.pid) {
+    if names_no_runtime(&coords) {
         #[cfg(test)]
         pause_before_coords_remove(path).await;
-        if std::fs::read(path).ok().as_deref() == Some(judged) {
+        // Only while the file still holds the bytes this call judged, and never
+        // Home's own file, however the caller came by its path.
+        if !coords.is_gateway_runtime() && std::fs::read(path).ok() == Some(data) {
             let _ = std::fs::remove_file(path);
         }
         return None;
     }
-    // A blank attach secret never proves a runtime (upstream 2.0.2). Unlike a
-    // failed health or attach read it is not transient, so the file goes, and
-    // still only while it holds the bytes this call judged.
-    if coords.attach_secret.is_empty() {
-        if std::fs::read(path).ok().as_deref() == Some(judged) {
-            let _ = std::fs::remove_file(path);
-        }
+    validate_runtime_coords(coords).await
+}
+
+/// A dead process, or a blank attach secret, which never proves a runtime
+/// (upstream 2.0.2). Unlike a failed health or attach read neither is transient.
+fn names_no_runtime(coords: &RuntimeCoords) -> bool {
+    !pid_is_alive(coords.pid) || coords.attach_secret.is_empty()
+}
+
+/// Leaves the file alone, whatever it says.
+async fn validate_runtime_coords(coords: RuntimeCoords) -> Option<RuntimeCoords> {
+    if names_no_runtime(&coords) {
         return None;
     }
     let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
@@ -1268,8 +1266,9 @@ pub async fn read_attachable_runtime_coords(
         AttachableRuntimeKind::Operator => read_runtime_coords(&path).await?,
         AttachableRuntimeKind::Gateway => {
             let data = read_private_runtime_coord_bytes(&path)?;
-            let coords = serde_json::from_slice(&data).ok()?;
-            validate_runtime_coords(&path, &data, coords).await?
+            // Home's file stays also when its process is gone: another Home may
+            // write its own at any moment. The next one replaces it.
+            validate_runtime_coords(serde_json::from_slice(&data).ok()?).await?
         }
     };
     runtime_kind.matches(&coords).then_some(coords)
@@ -4125,8 +4124,8 @@ mod tests {
     }
 
     /// A validating read must not delete a live owner's file when health,
-    /// attach, or the URL fails. A dead pid is still removed, and that removal
-    /// plus a leftover live file both allow a later start.
+    /// attach, or the URL fails, nor a dead owner's: another Home may have
+    /// written its own by then. Both leftover files allow a later start.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_health_read_keeps_a_live_owner_and_a_stale_file_does_not_block_start() {
@@ -4134,19 +4133,25 @@ mod tests {
         let dead_path = gateway_runtime_coord_path(dead.path());
         let mut dead_coords = live_gateway_coords("http://127.0.0.1:9", "secret");
         dead_coords.pid = u32::MAX;
-        write_runtime_coords(&dead_path, &dead_coords).unwrap();
-        assert!(
-            read_attachable_runtime_coords(dead.path(), AttachableRuntimeKind::Gateway)
-                .await
-                .is_none()
-        );
-        assert!(!dead_path.exists(), "a dead pid left its coordinates file");
+        for secret in ["", "secret"] {
+            dead_coords.attach_secret = secret.into();
+            write_runtime_coords(&dead_path, &dead_coords).unwrap();
+            let left = std::fs::read(&dead_path).unwrap();
+            assert!(
+                read_attachable_runtime_coords(dead.path(), AttachableRuntimeKind::Gateway)
+                    .await
+                    .is_none()
+            );
+            // As when ELASTOS_RUNTIME_COORDS_FILE names Home's file.
+            assert!(read_runtime_coords(&dead_path).await.is_none());
+            assert_eq!(std::fs::read(&dead_path).unwrap(), left);
+        }
         let restarted = crate::api::gateway_local_control::start_gateway_local_control(
             dead.path(),
             std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
         )
         .await
-        .expect("a later start after a dead pid was cleaned");
+        .expect("a later start over a dead owner's file");
         let restarted_coords =
             read_attachable_runtime_coords(dead.path(), AttachableRuntimeKind::Gateway).await;
         assert_eq!(

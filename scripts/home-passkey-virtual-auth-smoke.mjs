@@ -4437,9 +4437,41 @@ async function checkUpdateDocument(page, root, create) {
   return sha;
 }
 
+// Use the installed Home's terminal approval flow in the isolated hop. Only
+// the virtual owner can approve this request. Keep all key material in memory.
+async function wrapUpdateRecoveryKey(page, passphrase) {
+  const post = async (path, body, headers = {}) => {
+    const response = await fetch("http://localhost:8090/api/" + path, {
+      method: "POST", headers: { "content-type": "application/json", ...headers },
+      redirect: "error", signal: AbortSignal.timeout(30_000), body: JSON.stringify(body),
+    });
+    assert(response.ok, "Home refused " + path);
+    return response.json();
+  };
+  const requester_secret = randomUUID() + randomUUID();
+  const { request_id, status } = await post("home/cli-mint/request", {
+    schema: "elastos.home.cli-mint.request/v1", requester_secret,
+  });
+  assert(status === "pending" && /^[0-9a-f]{32}$/.test(request_id), "Home did not register the terminal request");
+  // The request lives for 120 s. Allow 60 s for approval and 30 s to claim it.
+  const [approval] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === "/api/home/cli-mint/approve", { timeout: 60_000 }),
+    page.locator(`#home-cli-mint-prompt[data-request-id="${request_id}"] #home-cli-mint-approve`).click({ timeout: 30_000 }),
+  ]);
+  assert(approval.ok(), "Home refused the terminal approval");
+  const claim = await post("home/cli-mint/claim", {
+    schema: "elastos.home.cli-mint.claim/v1", requester_secret, request_id,
+  });
+  assert(claim.request_id === request_id && claim.status === "delivered" && claim.grant,
+    "Home did not deliver the approved terminal grant");
+  const wrapped = await post("auth/home/wrap-keys", { passphrase }, { "x-elastos-home-token": claim.grant });
+  assert(wrapped.locked === true && wrapped.kek_backend === "passphrase-argon2id", "Home did not wrap its recovery key");
+}
+
 async function checkSystemUpdate(page, passkey) {
   assert(SYSTEM_UPDATE_CURRENT && SYSTEM_UPDATE_NEW && SYSTEM_UPDATE_NEXT && SYSTEM_UPDATE_INSTALL_COMMAND,
     "System update check needs the published, new and next version and the publisher's install command");
+  const signedPage = page.url();
   let shownFrame = null;
   // Home may remount System after a restart; always read the live System window.
   const read = async () => {
@@ -4463,15 +4495,20 @@ async function checkSystemUpdate(page, passkey) {
   };
   // System polls every 5 s, Runtime caches a Carrier check for 30 s, and an
   // approved update restarts Home.
-  const reach = async (name, predicate, message, seconds = 150) => {
-    const deadline = Date.now() + seconds * 1_000;
-    let state = await read();
-    while (!predicate(state) && Date.now() < deadline) {
+  const observe = async (name, predicate, message, seconds = 150, sample = read) => {
+    const deadline = performance.now() + seconds * 1_000;
+    let state = await sample();
+    while (!predicate(state) && performance.now() < deadline) {
       await delay(1_000);
-      state = await read();
+      if (performance.now() < deadline) state = await sample();
     }
+    const reached = predicate(state) && performance.now() < deadline;
     await page.screenshot({ path: join(SYSTEM_UPDATE_DIR, `${name}.png`) }).catch(() => {});
-    assert(predicate(state), `${message}: ${JSON.stringify(state)}`, state);
+    assert(reached, `${message} within ${seconds}s, observed ${JSON.stringify(state)}`, state);
+    return state;
+  };
+  const reach = async (name, predicate, message, seconds) => {
+    const state = await observe(name, predicate, message, seconds);
     // The fixture runner takes its next step when it sees this file.
     record(name, state);
     return state;
@@ -4499,9 +4536,48 @@ async function checkSystemUpdate(page, passkey) {
     const current = await currentPasskey(page, refreshed.homeToken);
     same_passkey = Boolean(passkey.proof_binding_id) && current?.proof_binding_id === passkey.proof_binding_id;
     same_principal = Boolean(passkey.principal_id) && current?.principal_id === passkey.principal_id;
-    assert(same_passkey && same_principal, "Home changed account: " + message);
+    assert(same_passkey && same_principal, `Home changed account: ${message}. Expected both to match, observed `
+      + `binding match ${same_passkey}, principal match ${same_principal}`);
     await openHomeKeys(page, refreshed.homeToken);
     return refreshed.homeToken;
+  };
+  // The controller publishes "updated" after Home starts. System can disappear
+  // with the old shell. Check the signed page before opening System once through
+  // the desktop. Never reload Home, sign in again or send another approval.
+  // The runner allows 480 s / 420 s. System has 300 s / 150 s to match,
+  // including any pre-open check. Signed Home then has a separate 60 s wait.
+  const reconnected = async (name, version, seconds, accountMessage) => {
+    const ready = join(SYSTEM_UPDATE_DIR, `controller-${name}.json`);
+    let opened = false;
+    const verifyHome = async () => {
+      await waitForSignedHome(page, 60_000);
+      const currentToken = await sameAccount(accountMessage);
+      const observedPage = page.url();
+      // The URL can contain a Home token. Compare it exactly and log only digests.
+      assert(observedPage === signedPage, "Home moved away during the update", {
+        expected_url_sha256: createHash("sha256").update(signedPage).digest("hex"),
+        observed_url_sha256: createHash("sha256").update(observedPage).digest("hex"),
+      });
+      return currentToken;
+    };
+    // The shell can restore System before the first sample. A fresh window
+    // shows the controller message. A reload asks the person to reload Home.
+    const matches = state => state.current_version === version && (updatedTo(version)(state)
+      || (state.same_window === false && upToDate(version)(state)));
+    const sample = async () => {
+      if (!existsSync(ready)) return { controller: "pending" };
+      if (!opened && !capsuleFrameForTarget(page, "system")) {
+        // openDesktopAppWindow would navigate back to Home from another page.
+        await verifyHome();
+        opened = true;
+        await openDesktopAppWindow(page, "system");
+      }
+      return read();
+    };
+    const state = await observe(name, matches, `System did not reconnect, expected ${version}`, seconds, sample);
+    const token = await verifyHome();
+    record(name, state);
+    return { state, token };
   };
   // The runner stopped Home, changed the installed release and started Home again:
   // open Home again, as a person does, and find the same account.
@@ -4517,8 +4593,16 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
+  const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? randomUUID() : null;
+  const unlock = async (name, token) => {
+    const result = await browserApi(page, token, "/api/auth/home/unlock",
+      { method: "POST", body: { passphrase }, timeoutMs: 30_000 });
+    assert(result.ok && result.body?.locked === false && result.body.kek_backend === "passphrase-argon2id",
+      "Home did not unlock at " + name);
+  };
   const checkData = async (name, token) => {
     const initial = name === "before";
+    if (passphrase && ["next", "undo", "crash"].includes(name)) await unlock(name, token);
     let root_encrypted, recovery_binding_matches;
     if (initial) {
       const saved = await browserApi(page, token, "/api/apps/home/appearance/preferences",
@@ -4555,6 +4639,14 @@ async function checkSystemUpdate(page, passkey) {
     assert(binding && kit.download_deleted && kit.virtual_step_up_checked, "Recovery Kit check incomplete");
     const sha = await checkUpdateDocument(page, root, initial);
     if (initial) await protectedRoot();
+    if (passphrase && name === "cutover") {
+      // The original page proved automatic reconnect. Load the updated shell
+      // for terminal approval before the next signed update.
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await waitForSignedHome(page, 60_000);
+      await wrapUpdateRecoveryKey(page, passphrase);
+      await unlock(name, await sameAccount("Home lost the account while wrapping the recovery key"));
+    }
     await openDesktopAppWindow(page, "system");
     shownFrame = null;
     record("data-" + name, { ...preference, localhost_file_sha256: sha, same_passkey,
@@ -4563,6 +4655,11 @@ async function checkSystemUpdate(page, passkey) {
   };
   await checkData("before", await sameAccount("Home lost the new passkey"));
   const upToDateCurrent = await reach("up-to-date", upToDate(SYSTEM_UPDATE_CURRENT), "System did not report Home up to date");
+  const crash = process.env.HOME_VIRTUAL_AUTH_CRASH;
+  if (crash === "cli") {
+    await checkData("cli", await reopen("cli", "Home did not reopen after offline recovery"));
+    return { up_to_date: upToDateCurrent, same_account: true };
+  }
   // The published release's System installs this release although its support changed: it
   // prepares the update while Home runs, restarts Home once and reconnects the same account.
   await reach("new-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
@@ -4572,16 +4669,23 @@ async function checkSystemUpdate(page, passkey) {
     await checkData("rollback", await reopen("rollback", "Home did not reopen after recovery"));
     await reach("retry-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
       "The recovered Home did not offer the upgrade");
-    const ready = join(SYSTEM_UPDATE_DIR, "retry-ready.json");
-    const deadline = Date.now() + 60_000;
-    while (!existsSync(ready) && Date.now() < deadline) await delay(100);
-    assert(existsSync(ready), "The runner did not capture the recovered Home log");
+    const waitForRunner = (name) => waitForJourneyEvidence(
+      () => existsSync(join(SYSTEM_UPDATE_DIR, name + "-ready.json")), Boolean, "prepare " + name, 120_000);
+    if (crash === "system") {
+      for (const name of ["staging", "automatic", "cold"]) {
+        await waitForRunner(name);
+        await approve();
+        await checkData(name, await reopen(name, "Home did not reopen after " + name));
+        await reach(name + "-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
+          "Home did not offer the same upgrade after " + name);
+      }
+    }
+    await waitForRunner("retry");
     await approve();
   }
-  const updated = await reach("updated", updatedTo(SYSTEM_UPDATE_NEW),
-    "System did not reconnect on the new release", 300);
-  await waitForSignedHome(page, 60_000);
-  await checkData("cutover", await sameAccount("Home lost the account after cutover"));
+  const { state: updated, token: cutover } = await reconnected("updated", SYSTEM_UPDATE_NEW, 300,
+    "Home lost the account after cutover");
+  await checkData("cutover", cutover);
   const tampered = await reach("tampered-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
     "System did not offer the tampered fixture");
   await approve();
@@ -4605,10 +4709,8 @@ async function checkSystemUpdate(page, passkey) {
   const nextOffer = await reach("next-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
     "System did not offer the next signed version");
   await approve();
-  const nextUpdated = await reach("next-updated", updatedTo(SYSTEM_UPDATE_NEXT), "System did not reconnect on the next version");
-  // Home reconnected by itself: no navigation, and the same account is signed in.
-  await waitForSignedHome(page, 60_000);
-  const token = await sameAccount("Home session did not survive the System update");
+  const { state: nextUpdated, token } = await reconnected("next-updated", SYSTEM_UPDATE_NEXT, 150,
+    "Home session did not survive the System update");
   await checkData("next", token);
   const stored = await browserApi(page, token, "/api/apps/home/appearance/preferences",
     { method: "POST", body: { theme: "light" } });
@@ -4622,6 +4724,12 @@ async function checkSystemUpdate(page, passkey) {
   assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
+  if (process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1") {
+    await reach("crash-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
+      "System did not offer the next release after Undo", 420);
+    await approve();
+    await checkData("crash", await reopen("crash", "Home did not recover after the update stopped"));
+  }
   return { up_to_date: upToDateCurrent, updated, tampered, refused, installer_required: installerRequired,
     next_offer: nextOffer, next_updated: nextUpdated, undone, same_account: true };
 }
