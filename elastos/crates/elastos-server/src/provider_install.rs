@@ -2146,9 +2146,13 @@ pub async fn begin_stored_bundle(
 ) -> anyhow::Result<StoredBundleStart> {
     if !stored_bundle_is_provider(data_dir, cid) {
         crate::runtime_control::refuse_start_while_home_is_locked(data_dir).await?;
-        let (handle, accepted) = runtime
-            .run_by_bundle(data_dir, cid, Vec::new(), None)
-            .await?;
+        let app = async {
+            Ok(runtime
+                .run_by_bundle(data_dir, cid, Vec::new(), None)
+                .await?)
+        };
+        let (handle, accepted) =
+            crate::runtime_control::while_home_stays_open(data_dir, runtime, app).await?;
         return Ok(StoredBundleStart::Finished {
             name: handle.manifest.name,
             signer_did: accepted.signer_did,

@@ -80,12 +80,24 @@ pub async fn run_capsule(
         .map(crate::requested_bundle_cid)
         .transpose()?;
     let capsule_dir = resolve_capsule_dir(path, cid).await?;
-    // After the fetch, which can take long, and before anything starts.
-    crate::runtime_control::refuse_start_while_home_is_locked(&crate::default_data_dir()).await?;
     // A pinned Component manifest has keys the legacy manifest reader does
     // not know. Select this path by its type and ABI; staged admission reads
     // and verifies the complete manifest before anything runs.
-    if is_component_bundle(&capsule_dir).await? {
+    let component = is_component_bundle(&capsule_dir).await?;
+    let manifest = match component {
+        true => None,
+        false => load_valid_manifest_if_present(&capsule_dir).await?,
+    };
+    let data_dir = crate::default_data_dir();
+    let kind = manifest.as_ref().map(|manifest| manifest.execution_type());
+    if kind == Some(elastos_common::CapsuleType::Data) {
+        // It takes the place of the running Home, so it cannot ask that Home.
+        let why = crate::runtime_control::NO_DATA_FOLDER;
+        crate::runtime_control::refuse_with_a_passphrase(&data_dir, why).await?;
+    }
+    // After the fetch, which can take long, and before anything starts.
+    crate::runtime_control::refuse_start_while_home_is_locked(&data_dir).await?;
+    if component {
         return if dev_unsigned_component {
             run_unsigned_development_component(&capsule_dir, capsule_args).await
         } else {
@@ -95,8 +107,6 @@ pub async fn run_capsule(
     if dev_unsigned_component {
         anyhow::bail!("--dev-unsigned-component requires a Component manifest");
     }
-    let manifest = load_valid_manifest_if_present(&capsule_dir).await?;
-
     if let Some(ref manifest) = manifest {
         match manifest.execution_type() {
             elastos_common::CapsuleType::WebProjection => {
@@ -137,7 +147,6 @@ pub async fn run_capsule(
                     .await;
             }
             elastos_common::CapsuleType::Data => {
-                let data_dir = crate::default_data_dir();
                 let host_lock = elastos_server::host_lock::acquire_host_process_lock(
                     &data_dir,
                     "run",
@@ -159,27 +168,29 @@ pub async fn run_capsule(
         }
     }
 
-    let runtime = crate::create_folder_runtime(crate::default_data_dir().join("storage")).await?;
-    let handle = runtime
-        .run_signed_folder(&capsule_dir, capsule_args, expected_cid.as_ref())
-        .await?;
+    let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
+    let app = async {
+        let handle = runtime
+            .run_signed_folder(&capsule_dir, capsule_args, expected_cid.as_ref())
+            .await?;
 
-    match handle.manifest.capsule_type {
-        elastos_common::CapsuleType::Wasm => {}
-        _ => {
-            println!(
-                "Capsule '{}' running (ID: {})",
-                handle.manifest.name, handle.id
-            );
-            println!("Press Ctrl+C to stop...");
-            tokio::signal::ctrl_c().await?;
-            println!("\nStopping capsule...");
-            runtime.stop(&handle).await?;
-            println!("Capsule stopped.");
+        match handle.manifest.capsule_type {
+            elastos_common::CapsuleType::Wasm => {}
+            _ => {
+                println!(
+                    "Capsule '{}' running (ID: {})",
+                    handle.manifest.name, handle.id
+                );
+                println!("Press Ctrl+C to stop...");
+                tokio::signal::ctrl_c().await?;
+                println!("\nStopping capsule...");
+                runtime.stop(&handle).await?;
+                println!("Capsule stopped.");
+            }
         }
-    }
-
-    Ok(())
+        Ok(())
+    };
+    crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app).await
 }
 
 /// `elastos run --bundle <cid>`: start a bundle from this Home's store of
@@ -331,20 +342,24 @@ async fn run_staged_component(
     configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
-    let (handle, _) = elastos_server::stage_cmd::run_staged_folder_expected(
-        &runtime,
-        &data_dir,
-        capsule_dir,
-        capsule_args,
-        expected_cid,
-    )
-    .await
-    .map_err(|error| match error {
-        elastos_server::bundle_admission::BundleRefusal::Missing(_) => anyhow::anyhow!(
-            "{error}; stage the signed folder with `elastos stage-bundle <folder> --signature <file>`"
-        ),
-        other => other.into(),
-    })?;
+    let app = async {
+        elastos_server::stage_cmd::run_staged_folder_expected(
+            &runtime,
+            &data_dir,
+            capsule_dir,
+            capsule_args,
+            expected_cid,
+        )
+        .await
+        .map_err(|error| match error {
+            elastos_server::bundle_admission::BundleRefusal::Missing(_) => anyhow::anyhow!(
+                "{error}; stage the signed folder with `elastos stage-bundle <folder> --signature <file>`"
+            ),
+            other => other.into(),
+        })
+    };
+    let (handle, _) =
+        crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app).await?;
     eprintln!("[run] Component capsule '{}' exited", handle.manifest.name);
     Ok(())
 }
@@ -361,10 +376,13 @@ async fn run_unsigned_development_component(
     configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
-    let handle = runtime
-        .run_unsigned_development_component(capsule_dir, capsule_args)
-        .await
-        .map_err(|error| anyhow::anyhow!("Component capsule failed: {error}"))?;
+    let app = async {
+        runtime
+            .run_unsigned_development_component(capsule_dir, capsule_args)
+            .await
+            .map_err(|error| anyhow::anyhow!("Component capsule failed: {error}"))
+    };
+    let handle = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app).await?;
     eprintln!(
         "[run] Development Component capsule '{}' exited",
         handle.manifest.name
@@ -426,7 +444,11 @@ async fn run_microvm_via_operator_runtime(
     let handle = body["handle"].as_str().unwrap_or("?").to_string();
     eprintln!("[run] MicroVM '{}' launched: {}", manifest.name, handle);
     let saved = crate::runtime_control::enable_host_raw_mode_pub();
-    tokio::signal::ctrl_c().await?;
+    let data_dir = crate::default_data_dir();
+    let ended = tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+        ended = crate::runtime_control::home_locks_or_ends(&data_dir) => Err(ended),
+    };
     drop(saved);
     let _ = client
         .post(format!("{}/api/supervisor/stop-capsule", coords.api_url))
@@ -434,7 +456,7 @@ async fn run_microvm_via_operator_runtime(
         .json(&serde_json::json!({"handle": handle}))
         .send()
         .await;
-    Ok(())
+    ended
 }
 
 #[cfg(windows)]

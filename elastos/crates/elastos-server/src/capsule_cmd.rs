@@ -185,10 +185,11 @@ async fn run_component_capsule(
     let _term_env = ScopedTerminalEnv::capture();
     let _saved_termios = interactive.then(crate::runtime_control::enable_host_raw_mode_pub);
 
-    runtime
-        .run_local(&capsule_dir, Vec::new())
-        .await
-        .map_err(|e| anyhow!("Component capsule failed: {}", e))?;
+    let app = async {
+        let ran = runtime.run_local(&capsule_dir, Vec::new()).await;
+        ran.map_err(|e| anyhow!("Component capsule failed: {}", e))
+    };
+    crate::runtime_control::while_home_stays_open(&default_data_dir(), &runtime, app).await?;
 
     Ok(())
 }

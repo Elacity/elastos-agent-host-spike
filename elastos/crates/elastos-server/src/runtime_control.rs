@@ -1310,32 +1310,117 @@ pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<S
 
 const UNLOCK_FIRST: &str = "Home is locked, so it starts no app. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
 const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home` and unlock it. Then run this command again.";
+const HOME_LOCKED_NOW: &str = "Home is locked, so this app has ended. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
+const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start it with `elastos home` and unlock it. Then run this command again.";
+/// Why a command that needs this Home for itself starts nothing there.
+pub const NO_DATA_FOLDER: &str = "`elastos run` opens no data folder on a Home with a passphrase.";
+pub const SERVE_NO_APP: &str = "`elastos serve` starts no app on a Home with a passphrase. Unlock the running Home and use `elastos run`.";
+const ASK_HOME_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `elastos run` starts an app in its own process, where Home's keys are never
 /// open. So it asks the running Home before the start. A Home without a
 /// passphrase has no lock to ask about.
 pub async fn refuse_start_while_home_is_locked(data_dir: &Path) -> anyhow::Result<()> {
     let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
-    let keys = home.clone();
-    let locked = tokio::task::spawn_blocking(move || crate::shared_files::home_is_locked(&keys));
-    if !locked.await.unwrap_or(true) {
+    if !only_home_knows_whether_it_is_open(&home).await {
         return Ok(());
     }
-    let coords = match read_attachable_runtime_coords(&home, AttachableRuntimeKind::Gateway).await {
-        Some(coords) => Some(coords),
-        // A Home that runs without its pages.
-        None => read_attachable_runtime_coords(&home, AttachableRuntimeKind::Operator).await,
-    };
+    let coords = running_home(&home).await;
     let coords = coords.ok_or_else(|| anyhow::anyhow!(START_HOME_FIRST))?;
-    let open = home_says_it_is_open(&coords)
+    let open = home_says_it_is_open(&coords, &mut None)
         .await
         .inspect_err(|error| tracing::warn!(%error, "Home did not say whether it is open"));
     anyhow::ensure!(open.unwrap_or(false), UNLOCK_FIRST);
     Ok(())
 }
 
-async fn home_says_it_is_open(coords: &RuntimeCoords) -> anyhow::Result<bool> {
-    let token = attach_shell_to_runtime(coords).await?;
+/// For a command that cannot run beside Home and never opens its keys, so on a
+/// Home with a passphrase nobody could unlock it in time.
+pub async fn refuse_with_a_passphrase(data_dir: &Path, why: &'static str) -> anyhow::Result<()> {
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    anyhow::ensure!(!only_home_knows_whether_it_is_open(&home).await, why);
+    Ok(())
+}
+
+/// Runs an app of the command line only for as long as Home stays open. A
+/// Home lock does not reach this process, so this asks Home every few seconds
+/// and ends the app when Home is locked or gone.
+pub async fn while_home_stays_open<T>(
+    data_dir: &Path,
+    runtime: &crate::runtime::Runtime,
+    app: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::pin!(app);
+    let ended = tokio::select! {
+        done = &mut app => return done,
+        ended = home_locks_or_ends(data_dir) => ended,
+    };
+    // The app's own start goes on meanwhile: its entry on that list ends with it.
+    let limit = std::time::Duration::from_secs(5);
+    let stopped = tokio::select! {
+        stopped = tokio::time::timeout(limit, runtime.stop_unlisted_apps()) => stopped,
+        _ = &mut app => Ok(true),
+    };
+    if !stopped.unwrap_or(false) {
+        tracing::warn!("the app did not end in time; it ends with this command");
+    }
+    Err(ended)
+}
+
+/// Waits until Home is locked or gone, and says which. A Home that gives no
+/// answer is asked once more, as a new one may just have started.
+pub async fn home_locks_or_ends(data_dir: &Path) -> anyhow::Error {
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    // One session for all questions: Home keeps every session it opens.
+    let (mut token, mut unanswered) = (None, false);
+    loop {
+        tokio::time::sleep(ASK_HOME_EVERY).await;
+        if !only_home_knows_whether_it_is_open(&home).await {
+            continue;
+        }
+        let open = match running_home(&home).await {
+            Some(coords) => home_says_it_is_open(&coords, &mut token).await,
+            None => Err(anyhow::anyhow!("no Home runs")),
+        };
+        match open {
+            Ok(true) => unanswered = false,
+            Ok(false) => return anyhow::anyhow!(HOME_LOCKED_NOW),
+            Err(_) if unanswered => return anyhow::anyhow!(HOME_ENDED_NOW),
+            Err(error) => {
+                tracing::debug!(%error, "Home did not say whether it is open");
+                (token, unanswered) = (None, true);
+            }
+        }
+    }
+}
+
+/// Whether this Home has a passphrase. This process never opens its keys, so
+/// they look locked here for as long as the passphrase exists.
+async fn only_home_knows_whether_it_is_open(home: &Path) -> bool {
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::shared_files::home_is_locked(&home))
+        .await
+        .unwrap_or(true)
+}
+
+async fn running_home(home: &Path) -> Option<RuntimeCoords> {
+    match read_attachable_runtime_coords(home, AttachableRuntimeKind::Gateway).await {
+        Some(coords) => Some(coords),
+        // A Home that runs without its pages.
+        None => read_attachable_runtime_coords(home, AttachableRuntimeKind::Operator).await,
+    }
+}
+
+async fn home_says_it_is_open(
+    coords: &RuntimeCoords,
+    session: &mut Option<String>,
+) -> anyhow::Result<bool> {
+    let token = match session {
+        Some(token) => token.clone(),
+        None => session
+            .insert(attach_shell_to_runtime(coords).await?)
+            .clone(),
+    };
     let state = attach_http_client()?
         .post(require_attach_target(coords)?.join("/api/security/status")?)
         .bearer_auth(token)

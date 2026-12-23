@@ -11,6 +11,22 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = r#"{"schema":"elastos.capsule/v1","name":"cli-component","version":"0.1.0","role":"app","type":"wasm","runtime_abi":"elastos.component/v1","bus_contract":"elastos:bus@v1","wit_world_sha256":"7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2","execution":"component","projections":["cli"],"entrypoint":"my-app.component.wasm"}"#;
 
+const COMPONENT: &str = r#"(component
+  (import "elastos:bus/types@1.0.0" (instance $types
+    (type $error (variant
+      (case "denied" string) (case "not-found" string) (case "invalid" string)
+      (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+    (export "bus-error" (type (eq $error)))))
+  (alias export $types "bus-error" (type $bus-error))
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "run") (result i32) (i32.const 0)))
+  (core instance $i (instantiate $m))
+  (func $run (result (result (error $bus-error)))
+    (canon lift (core func $i "run") (memory $i "memory")))
+  (instance $lifecycle (export "run" (func $run)))
+  (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#;
+
 fn command(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_elastos"))
         .args(args)
@@ -44,24 +60,7 @@ fn folder(home: &Path, manifest: &str) -> std::path::PathBuf {
     fs::write(folder.join("capsule.json"), manifest).unwrap();
     fs::write(
         folder.join("my-app.component.wasm"),
-        wat::parse_str(
-            r#"(component
-              (import "elastos:bus/types@1.0.0" (instance $types
-                (type $error (variant
-                  (case "denied" string) (case "not-found" string) (case "invalid" string)
-                  (case "unavailable" string) (case "timeout" string) (case "internal" string)))
-                (export "bus-error" (type (eq $error)))))
-              (alias export $types "bus-error" (type $bus-error))
-              (core module $m
-                (memory (export "memory") 1)
-                (func (export "run") (result i32) (i32.const 0)))
-              (core instance $i (instantiate $m))
-              (func $run (result (result (error $bus-error)))
-                (canon lift (core func $i "run") (memory $i "memory")))
-              (instance $lifecycle (export "run" (func $run)))
-              (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
-        )
-        .unwrap(),
+        wat::parse_str(COMPONENT).unwrap(),
     )
     .unwrap();
     folder
@@ -449,13 +448,14 @@ fn live_operator_coords(data_dir: &Path) {
     fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
 }
 
-/// A running Home that answers whether it is open.
+/// A running Home that answers whether it is open. The switch locks it later.
 #[cfg(unix)]
-fn home_that_answers(data_dir: &Path, open: bool) {
+fn home_that_answers(data_dir: &Path, open: bool) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     use std::io::{BufRead, BufReader, Read};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
-    let answer = serde_json::json!({"token": "shell", "open": open}).to_string();
+    let home_is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(open));
+    let switch = home_is_open.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut request = BufReader::new(stream);
@@ -467,6 +467,8 @@ fn home_that_answers(data_dir: &Path, open: bool) {
                 line.clear();
             }
             let _ = request.read_exact(&mut vec![0; length]);
+            let open = home_is_open.load(std::sync::atomic::Ordering::SeqCst);
+            let answer = serde_json::json!({"token": "shell", "open": open}).to_string();
             let _ = write!(
                 request.get_mut(),
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
@@ -477,6 +479,15 @@ fn home_that_answers(data_dir: &Path, open: bool) {
     let coords = serde_json::json!({"api_url": api_url, "attach_secret": "component-run-row",
         "pid": std::process::id(), "runtime_kind": "operator"});
     fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
+    switch
+}
+
+/// A wrapped key that this process cannot open: this Home has a passphrase.
+#[cfg(unix)]
+fn give_it_a_passphrase(data_dir: &Path) {
+    let auth = data_dir.join("ElastOS/System/Auth");
+    fs::create_dir_all(&auth).unwrap();
+    fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
 }
 
 /// Only the running Home knows whether it is open. A Home with a passphrase
@@ -501,15 +512,121 @@ fn a_locked_home_starts_no_app_from_the_command_line() {
     // Without a passphrase nothing is asked, and no Home has to run.
     both(true, "locked");
 
-    // A wrapped key that this process cannot open: this Home has a passphrase.
-    let auth = data_dir.join("ElastOS/System/Auth");
-    fs::create_dir_all(&auth).unwrap();
-    fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
+    give_it_a_passphrase(&data_dir);
     both(false, "Start it with `elastos home` and unlock it.");
     home_that_answers(&data_dir, false);
     both(false, "or run `elastos security unlock`.");
     home_that_answers(&data_dir, true);
     both(true, "locked");
+}
+
+/// Some commands take the place of the running Home, so nobody can unlock it for
+/// them. They say so, and name no way that would end at the same refusal.
+#[cfg(unix)]
+#[test]
+fn a_command_that_replaces_home_says_that_a_passphrase_keeps_it_out() {
+    let home = tempfile::tempdir().unwrap();
+    assert_isolated_home(home.path());
+    let configured = command(home.path(), &["config", "set", "dev_mode", "true"]);
+    assert!(configured.status.success(), "{}", text(&configured));
+    let shown = String::from_utf8(configured.stdout).unwrap();
+    let config = shown.trim().strip_prefix("Set dev_mode in ").unwrap();
+    let data_dir = Path::new(config).parent().unwrap();
+    give_it_a_passphrase(data_dir);
+    let folder = |name: &str, manifest: serde_json::Value| {
+        let folder = home.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+        fs::write(folder.join("index.html"), "<p>page</p>").unwrap();
+        folder
+    };
+    let data = folder(
+        "pages",
+        serde_json::json!({"schema": "elastos.capsule/v1", "version": "0.1.0", "name": "pages",
+            "role": "content", "type": "data", "entrypoint": "index.html"}),
+    );
+    let mut machine: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../capsules/localhost-provider/capsule.json"
+    ))
+    .unwrap();
+    machine["entrypoint"] = serde_json::json!("index.html");
+    let machine = folder("machine", machine);
+    let app = bundle_named(home.path(), "app", MANIFEST);
+    let run = "`elastos run` opens no data folder on a Home with a passphrase.";
+    let serve = "`elastos serve` starts no app on a Home with a passphrase.";
+    for (args, says) in [
+        (vec!["run", data.to_str().unwrap()], run),
+        (vec!["serve", "--capsule", machine.to_str().unwrap()], serve),
+        (vec!["serve", "--capsule", app.to_str().unwrap()], serve),
+    ] {
+        let refused = command(home.path(), &args);
+        assert!(!refused.status.success(), "{args:?} {}", text(&refused));
+        assert!(text(&refused).contains(says), "{args:?} {}", text(&refused));
+    }
+}
+
+/// An app that runs already ends too, soon after Home locks or goes away, and
+/// the command says why. While Home stays open it runs on.
+#[cfg(unix)]
+#[test]
+fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
+    use std::time::{Duration, Instant};
+    let key = SigningKey::from_bytes(&[95; 32]);
+    let (home, data_dir) = trusted_home(&key);
+    let bundle = bundle_named(home.path(), "busy", &manifest_named("busy", None));
+    let busy = COMPONENT.replace(
+        "(result i32) (i32.const 0)",
+        "(result i32) (loop $again (br $again)) (i32.const 0)",
+    );
+    assert_ne!(busy, COMPONENT);
+    let program = wat::parse_str(busy).unwrap();
+    fs::write(bundle.join("my-app.component.wasm"), program).unwrap();
+    let staged = stage_signed(home.path(), &bundle, &key);
+    let cid = staged["cid"].as_str().unwrap();
+    give_it_a_passphrase(&data_dir);
+
+    let forms: [&[&str]; 2] = [
+        &["run", "--bundle", cid],
+        &["run", bundle.to_str().unwrap()],
+    ];
+    for form in forms {
+        for (locks, says) in [
+            (true, "Home is locked, so this app has ended."),
+            (false, "Home does not run any more, so this app has ended."),
+        ] {
+            let open = home_that_answers(&data_dir, true);
+            let mut app = Command::new(env!("CARGO_BIN_EXE_elastos"))
+                .args(form)
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Longer than Home is left alone between two questions.
+            std::thread::sleep(Duration::from_secs(5));
+            assert!(app.try_wait().unwrap().is_none(), "{form:?} ended early");
+            match locks {
+                true => open.store(false, std::sync::atomic::Ordering::SeqCst),
+                false => fs::remove_file(data_dir.join("runtime-coords.json")).unwrap(),
+            }
+            let at = Instant::now();
+            while app.try_wait().unwrap().is_none() && at.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let took = at.elapsed();
+            let _ = app.kill();
+            let run = app.wait_with_output().unwrap();
+            assert!(!run.status.success(), "{form:?} {}", text(&run));
+            assert!(
+                text(&run).contains(says),
+                "{form:?} {took:?} {}",
+                text(&run)
+            );
+            assert!(took < Duration::from_secs(10), "{form:?} {took:?}");
+        }
+    }
 }
 
 #[test]

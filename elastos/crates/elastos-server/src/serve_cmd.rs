@@ -138,6 +138,11 @@ pub async fn run_serve(
                 ) {
                     anyhow::bail!("Web projections and native helpers use their existing Runtime-owned host paths");
                 }
+                if manifest.execution_type() != elastos_common::CapsuleType::Data {
+                    // Home's keys are closed in this new process, so its Home is locked.
+                    let why = crate::runtime_control::SERVE_NO_APP;
+                    crate::runtime_control::refuse_with_a_passphrase(&data_dir, why).await?;
+                }
 
                 #[cfg(windows)]
                 if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
