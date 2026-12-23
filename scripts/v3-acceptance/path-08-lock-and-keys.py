@@ -530,6 +530,9 @@ with Case("SEC-NSU") as case:
                 old = home.post(route, press)
                 stopped = old.status == 409 and any(words in old.text for words in ("is not running", "has stopped"))
                 expect(f"a running app stopped by the lock ({route})", stopped, f"it answered {old}")
+            _, _, err = home.command("run", "--bundle", cid)
+            expect("elastos run is let through after the unlock", not any(
+                words in err for words in ("Home is locked", "has a passphrase")), said(err))
             again = home.launch(cid)
             expect("the app starts again after the unlock", again.status == 200, f"it answered {again.status}")
             home.stop()
