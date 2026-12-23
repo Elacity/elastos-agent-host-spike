@@ -266,9 +266,10 @@ pub(super) async fn append_inbox_requests(
         super::super::home_door::keep_cards(&state.data_dir, &open);
     }
     let viewer = context.principal_did();
+    let folder = folder_of(&state.data_dir, context);
     let (theirs, others): (Vec<_>, Vec<_>) = home_asks
         .into_iter()
-        .partition(|ask| may_answer(ask, viewer, admin));
+        .partition(|ask| may_answer(ask, viewer, folder.as_deref(), admin));
     append_runtime_capability_notifications(
         notifications,
         &state.data_dir,
@@ -276,7 +277,9 @@ pub(super) async fn append_inbox_requests(
         theirs,
     );
     for ask in others {
-        if viewer.is_some() && ask.principal_did.as_deref() == viewer {
+        let homes = crate::principal_did::belongs(&ask.resource)
+            == crate::principal_did::Belongs::ToTheHome;
+        if homes && viewer.is_some() && ask.principal_did.as_deref() == viewer {
             append_waiting_for_the_owner(notifications, &ask);
         }
     }
@@ -810,14 +813,28 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
 }
 
 /// Who sees and answers an app's request. What is only about the person is
-/// answered by that person alone, guest or administrator. What touches the
-/// Home is answered by an administrator.
-fn may_answer(ask: &RuntimeCapabilityPendingRequest, viewer: Option<&str>, admin: bool) -> bool {
-    if crate::principal_did::only_about_the_person(&ask.resource).is_some() {
-        viewer.is_some() && ask.principal_did.as_deref() == viewer
-    } else {
-        admin
+/// answered by that person alone, guest or administrator, and so is a request
+/// for their own files. What touches the Home is answered by an administrator.
+fn may_answer(
+    ask: &RuntimeCapabilityPendingRequest,
+    viewer: Option<&str>,
+    folder: Option<&str>,
+    admin: bool,
+) -> bool {
+    use crate::principal_did::{belongs, Belongs};
+    match belongs(&ask.resource) {
+        Belongs::ToTheAsker => viewer.is_some() && ask.principal_did.as_deref() == viewer,
+        Belongs::ToFolder(name) => folder == Some(name),
+        Belongs::ToNobody => false,
+        Belongs::ToTheHome => admin,
     }
+}
+
+/// The name of this person's own folder below `localhost://Users/`.
+fn folder_of(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> Option<String> {
+    let root = crate::auth::principal_stored_localhost_root(Some(data_dir), context.principal_id());
+    let root = root.ok()?;
+    root.strip_prefix("localhost://Users/").map(str::to_owned)
 }
 
 /// Refuses this answer to a request that is not this person's to answer.
@@ -832,9 +849,18 @@ async fn ensure_may_answer(
         None => Vec::new(),
     };
     match open.iter().find(|ask| ask.request_id == request_id) {
-        Some(ask) if may_answer(ask, context.principal_did(), admin.is_ok()) => Ok(()),
+        Some(ask)
+            if may_answer(
+                ask,
+                context.principal_did(),
+                folder_of(data_dir, context).as_deref(),
+                admin.is_ok(),
+            ) =>
+        {
+            Ok(())
+        }
         Some(_) if admin.is_ok() => {
-            anyhow::bail!("only the person who opened this app can answer its request")
+            anyhow::bail!("only the person whose files or identity this is can answer the request")
         }
         _ => admin,
     }
@@ -2597,12 +2623,12 @@ mod tests {
             let mut wants = ask(name, "read");
             wants.principal_did = Some("did:key:alice".into());
             for admin in [false, true] {
-                assert!(may_answer(&wants, Some("did:key:alice"), admin));
-                assert!(!may_answer(&wants, Some("did:key:bob"), admin));
-                assert!(!may_answer(&wants, None, admin));
+                assert!(may_answer(&wants, Some("did:key:alice"), None, admin));
+                assert!(!may_answer(&wants, Some("did:key:bob"), None, admin));
+                assert!(!may_answer(&wants, None, None, admin));
             }
             wants.principal_did = None;
-            assert!(!may_answer(&wants, None, true));
+            assert!(!may_answer(&wants, None, None, true));
             // Two apps that ask at once do not read alike.
             assert!(capability_request_body(&wants).starts_with("An app wants to know your public"));
             let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
@@ -2619,14 +2645,52 @@ mod tests {
         for odd in crate::principal_did::odd_spellings() {
             let mut wide = ask(&odd, "read");
             wide.principal_did = Some("did:key:alice".into());
-            assert!(!may_answer(&wide, Some("did:key:bob"), true), "{odd}");
+            assert!(!may_answer(&wide, Some("did:key:bob"), None, true), "{odd}");
         }
         // Any other request is an administrator's, also one from Alice's app.
         let mut other = ask("elastos://content", "read");
         other.principal_did = Some("did:key:alice".into());
-        assert!(!may_answer(&other, Some("did:key:alice"), false));
-        assert!(may_answer(&other, Some("did:key:bob"), true));
-        assert!(may_answer(&other, None, true));
+        assert!(!may_answer(&other, Some("did:key:alice"), None, false));
+        assert!(may_answer(&other, Some("did:key:bob"), None, true));
+        assert!(may_answer(&other, None, None, true));
+    }
+
+    /// The files of a person are theirs: no administrator sees or answers the
+    /// request, whoever opened the app, and no spelling makes it the Home's.
+    #[test]
+    fn a_request_for_a_persons_files_is_that_persons_alone() {
+        let (alice, bob) = (Some("did:key:alice"), Some("did:key:bob"));
+        for name in [
+            "localhost://Users/a11ce/Documents/*",
+            "localhost://Users/a11ce/*",
+            "localhost://Users/a11ce",
+            "localhost://Users//./a11ce/Documents/a.md",
+        ] {
+            let mut wants = ask(name, "read");
+            for asker in [alice, bob, None] {
+                wants.principal_did = asker.map(str::to_owned);
+                for admin in [false, true] {
+                    assert!(may_answer(&wants, alice, Some("a11ce"), admin), "{name}");
+                    assert!(!may_answer(&wants, bob, Some("b0b"), admin), "{name}");
+                    assert!(!may_answer(&wants, bob, None, admin), "{name}");
+                }
+            }
+        }
+        for name in [
+            "localhost://Users",
+            "localhost://Users/*",
+            "localhost://Users/a11ce/../b0b/*",
+        ] {
+            let wants = ask(name, "read");
+            for admin in [false, true] {
+                assert!(!may_answer(&wants, alice, Some("a11ce"), admin), "{name}");
+            }
+        }
+        let mut own = ask("localhost://Users/self/a.md", "read");
+        assert!(!may_answer(&own, alice, Some("a11ce"), true), "of nobody");
+        own.principal_did = alice.map(str::to_owned);
+        assert!(may_answer(&own, alice, Some("a11ce"), false));
+        assert!(!may_answer(&own, bob, Some("b0b"), true));
     }
 
     #[test]

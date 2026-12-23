@@ -524,10 +524,11 @@ pub(in crate::api) fn keep_cards(data_dir: &Path, open: &[&str]) {
     });
 }
 
-/// A person's messages are theirs alone. Anything else that an app asks for is
-/// the owner's to answer; Inbox decides that before it asks here.
+/// A person's messages and files are theirs alone. Anything else that an app
+/// asks for is the owner's to answer; Inbox decides that before it asks here.
 fn may_see(record: &Launch, principal_id: &str, resource: &str) -> bool {
-    !resource.starts_with(MESSAGING) || record.context.principal_id() == principal_id
+    let homes = crate::principal_did::belongs(resource) == crate::principal_did::Belongs::ToTheHome;
+    homes && !resource.starts_with(MESSAGING) || record.context.principal_id() == principal_id
 }
 
 /// Keeps the request as this person now sees it. Inbox asks this when it

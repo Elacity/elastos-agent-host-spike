@@ -313,6 +313,9 @@ impl CapabilityRuntime {
                                     row["principal_did"] = json!(did);
                                     row["resource"] = json!("localhost://people/self/identity");
                                     row["action"] = json!("read");
+                                } else if let Some(root) = request_id.strip_prefix("files:") {
+                                    row["resource"] = json!(format!("{root}/Documents/*"));
+                                    row["action"] = json!("read");
                                 }
                                 row
                             })
@@ -618,6 +621,46 @@ async fn test_inbox_asks_each_person_alone_who_they_are() {
         inbox_capability_action(&app, &admin_inbox, &approve).await,
         StatusCode::OK
     );
+}
+
+/// An app that asks for a person's own files asks that person. An admin of the
+/// Home neither sees nor answers it.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_asks_each_person_alone_for_their_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let admin = passkey_authority_with_name(dir, Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let admin_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &admin);
+    let guest_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &guest);
+    let runtime = CapabilityRuntime::start(dir).await;
+    for (person, theirs, other) in [
+        (&guest, &guest_inbox, &admin_inbox),
+        (&admin, &admin_inbox, &guest_inbox),
+    ] {
+        let root = crate::auth::principal_stored_localhost_root(Some(dir), &person.principal_id);
+        let request = format!("files:{}", root.unwrap());
+        runtime.file_request(dir, &request).await;
+        for (inbox, seen) in [(theirs, 1), (other, 0)] {
+            let summary = get_json(&app, "null", "/api/apps/inbox/summary", inbox).await;
+            assert_eq!(capability_entry_count(&summary), seen, "{request}");
+        }
+        let approve = format!("capability-approve-request:{request}");
+        for action in [&approve, &format!("capability-deny-request:{request}")] {
+            let refused = inbox_capability_action(&app, other, action).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN);
+        }
+        assert!(runtime.pending.lock().await.contains(&request));
+        let answered = inbox_capability_action(&app, theirs, &approve).await;
+        assert_eq!(answered, StatusCode::OK);
+        assert_eq!(runtime.granted.lock().await.last(), Some(&request));
+    }
 }
 
 #[cfg(unix)]

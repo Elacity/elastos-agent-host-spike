@@ -132,6 +132,44 @@ pub(crate) fn only_about_the_person(asked: &str) -> Option<(&'static str, Action
         .find(|(name, _)| covers(asked, name))
 }
 
+/// Whose an app's request is to see and to answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Belongs<'a> {
+    /// To the person whose app asks.
+    ToTheAsker,
+    /// To the person whose folder this is, by the folder's name.
+    ToFolder(&'a str),
+    /// To nobody: it reaches into the folders of more than one person.
+    ToNobody,
+    /// To the administrators of this Home.
+    ToTheHome,
+}
+
+/// Decides that for `asked`. The files of a person are theirs alone, also when
+/// the app that asks for them was opened by somebody else.
+pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
+    if only_about_the_person(asked).is_some() {
+        return Belongs::ToTheAsker;
+    }
+    let mut parts = ["localhost://", "elastos://"]
+        .into_iter()
+        .find_map(|scheme| asked.strip_prefix(scheme))
+        .unwrap_or(asked)
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."));
+    if parts.next() != Some("Users") {
+        return Belongs::ToTheHome;
+    }
+    match parts.next() {
+        // A session that runs for nobody has no such folder.
+        Some("self") if parts.all(|part| part != "..") => Belongs::ToTheAsker,
+        Some(folder) if !matches!(folder, "*" | "..") && parts.all(|part| part != "..") => {
+            Belongs::ToFolder(folder)
+        }
+        _ => Belongs::ToNobody,
+    }
+}
+
 /// Why an app cannot ask for this. A right on that list has one name and one
 /// action, so that the person always reads it as what it is. The question is
 /// put to them, so there has to be somebody with an identity.
