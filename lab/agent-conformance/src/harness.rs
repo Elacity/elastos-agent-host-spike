@@ -354,6 +354,42 @@ impl ThrowawayHome {
         }
     }
 
+    /// Each live process with its parent.
+    fn processes(&self) -> Result<Vec<(u32, u32)>> {
+        let args = ["-axo", "pid=,ppid="];
+        let output = self.launch(Path::new("/bin/ps"), &args, Duration::from_secs(1))?;
+        let text =
+            std::str::from_utf8(&output.stdout).map_err(|_| "process listing is not UTF-8")?;
+        let rows: Option<Vec<_>> = text
+            .lines()
+            .map(|line| {
+                let mut ids = line.split_whitespace().map(|id| id.parse::<u32>().ok());
+                Some((ids.next()??, ids.next()??))
+            })
+            .collect();
+        rows.filter(|rows| output.status.success() && !rows.is_empty())
+            .ok_or("could not list processes")
+    }
+
+    /// Everything `parent` started, and what those processes started. An app
+    /// runs there, in a process group of its own.
+    fn descendants(&self, parent: u32) -> Result<Vec<u32>> {
+        let rows = self.processes()?;
+        let mut found = vec![parent];
+        let mut next = 0;
+        while next < found.len() {
+            let of = found[next];
+            found.extend(
+                rows.iter()
+                    .filter(|row| row.1 == of && row.0 != of)
+                    .map(|row| row.0),
+            );
+            next += 1;
+        }
+        found.remove(0);
+        Ok(found)
+    }
+
     /// A capture that failed the credential check stays in the private Home.
     pub fn withhold_serve_stdout(&self) {
         self.serve_stdout.take();
@@ -582,6 +618,8 @@ impl<'a> RunningInstances<'a> {
 
     /// Kill and reap exactly the owned worker, preserving its status for the
     /// collector. This leaves the operator and every sibling handle alone.
+    /// The worker's app runs in a process of its own. It gets no signal from
+    /// here: it must be there before the kill and must end with its worker.
     pub fn kill_worker(&mut self, index: usize) -> Result<()> {
         let child = self
             .children
@@ -589,6 +627,10 @@ impl<'a> RunningInstances<'a> {
             .ok_or("kill: worker is missing")?;
         if !child.is_alive()? || self.kills[index].is_some() {
             return Err("kill: worker must be alive and killed exactly once");
+        }
+        let app = child.home.descendants(child.pgid())?;
+        if app.is_empty() {
+            return Err("kill: the worker's app must run in a process of its own");
         }
         child
             .spawned
@@ -601,6 +643,18 @@ impl<'a> RunningInstances<'a> {
             .child
             .wait()
             .map_err(|_| "kill: worker reap failed")?;
+        let killed = Instant::now();
+        while child
+            .home
+            .processes()?
+            .iter()
+            .any(|row| app.contains(&row.0))
+        {
+            if killed.elapsed() >= Duration::from_secs(2) {
+                return Err("kill: the app's process outlived its killed worker");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
 

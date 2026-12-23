@@ -1,66 +1,169 @@
-use super::{wire_error, PipeReader};
-use elastos_common::worker_load::{Event, Loaded};
+use super::{wire_error, Custody, PipeReader, FRAME_TIME};
+use elastos_common::worker_load::{
+    app::{is_app_frame, next_frame, Assembly},
+    read_frame, Event, Loaded, MadeFor,
+};
+use elastos_compute::providers::{
+    run_v1_app, run_v2_app, run_v2_guest, AppCode, AppPort, WorkerStop,
+};
 use std::io::{self, BufRead, Read, Write};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // The watcher must answer before GuestReady. A blocked read never does, and
 // `recv` with no deadline then waits until the process is killed.
 const START_WAIT: Duration = Duration::from_secs(5);
 
-pub(super) fn run(
-    bytes: Vec<u8>,
-    loaded: Loaded,
-    bus: u64,
-    mut output: impl Write,
-) -> io::Result<()> {
-    // Take over stdin (including any buffered bytes) before compiling. Until
-    // Stop is supported, either a byte or loss of Home terminates the worker.
-    let (tx, rx) = std::sync::mpsc::sync_channel(0);
-    std::thread::Builder::new().spawn(move || {
-        let mut input = std::io::stdin().lock();
-        let probed = await_idle(&mut input);
-        let idle = probed.is_ok();
-        // A dropped receiver means the start already failed closed. Do not
-        // block on the pipe after that, or this thread keeps the process up.
-        if tx.send(probed).is_ok() && idle {
-            let _ = PipeReader {
-                input,
-                deadline: None,
+struct Control {
+    loaded: Arc<Loaded>,
+    chunks: u64,
+    stop: Arc<WorkerStop>,
+    /// Set when Home answers this app's calls.
+    port: Option<Arc<AppPort>>,
+}
+
+impl Control {
+    fn read(&self, start: &mpsc::SyncSender<io::Result<()>>) -> io::Result<()> {
+        let mut pipe = PipeReader {
+            input: std::io::stdin().lock(),
+            deadline: None,
+        };
+        // Process an already buffered Stop before releasing compilation. Silence
+        // between frames is unbounded, including after the one permitted Stop.
+        let mut held = match await_idle(&mut pipe.input) {
+            Ok(()) => false,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => true,
+            Err(e) => return Err(e),
+        };
+        let mut message = Assembly::default();
+        loop {
+            if !held {
+                let _ = start.try_send(Ok(()));
             }
-            .read(&mut [0]);
+            let mut first = [0];
+            pipe.deadline = None;
+            pipe.read_exact(&mut first)?;
+            if first[0] != 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            pipe.deadline = Some(Instant::now() + FRAME_TIME);
+            let body = read_frame(&mut first.as_slice().chain(&mut pipe))
+                .map_err(wire_error)?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            let Some(port) = self.port.as_ref().filter(|_| is_app_frame(&body)) else {
+                // Any other record than the one Stop is fatal.
+                self.loaded
+                    .check_stop(&body, self.chunks)
+                    .map_err(wire_error)?;
+                self.stop.request_stop()?;
+                let _ = start.try_send(Ok(()));
+                pipe.deadline = None;
+                pipe.read_exact(&mut first)?;
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            if let Some(message) = message.push(&body).map_err(wire_error)? {
+                port.receive(message)?;
+            }
+            held = false;
+        }
+    }
+}
+
+/// Lifecycle records and app messages share stdout, one whole frame at a time.
+fn write_or_exit(output: &Mutex<impl Write>, bytes: &[u8]) {
+    let mut output = output.lock().unwrap_or_else(|err| err.into_inner());
+    if output
+        .write_all(bytes)
+        .and_then(|()| output.flush())
+        .is_err()
+    {
+        // Home is gone. Do not run process cleanup against a closed pipe.
+        std::process::exit(1);
+    }
+}
+
+fn send_message(output: &Mutex<impl Write>, message: &[u8]) {
+    let mut sent = 0;
+    while sent < message.len() {
+        write_or_exit(output, &next_frame(message, &mut sent));
+    }
+}
+
+pub(super) fn run(
+    custody: Custody,
+    bus: u64,
+    start: Option<(MadeFor, Vec<u8>)>,
+    output: impl Write + Send + 'static,
+) -> io::Result<()> {
+    let bytes = custody.bytes;
+    let loaded = Arc::new(custody.loaded);
+    let stop = Arc::new(WorkerStop::default());
+    let output = Arc::new(Mutex::new(output));
+    let app = start
+        .map(|(app, start)| {
+            let output = output.clone();
+            AppPort::new(start, move |message| send_message(&output, &message))
+                .map(|port| (app, port))
+        })
+        .transpose()?;
+    let port = app.as_ref().map(|(_, port)| port.clone());
+    let control = Control {
+        loaded: loaded.clone(),
+        chunks: custody.next_index,
+        stop: stop.clone(),
+        port: port.clone(),
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        // EOF, a trailing byte or a bad control is fatal even during shutdown.
+        // A start that already ended has dropped the receiver. Never block on
+        // the pipe after that, or this thread keeps the process up.
+        if let Err(error) = control.read(&tx) {
+            let _ = tx.try_send(Err(error));
         }
         std::process::exit(1);
     })?;
     match rx.recv_timeout(START_WAIT) {
         Ok(Ok(())) => {}
         Ok(Err(error)) => return Err(error),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
     }
+    drop(rx);
 
-    let mut send = |seq, event| {
+    let send = |seq, event| {
+        let mut output = output.lock().unwrap_or_else(|err| err.into_inner());
         loaded
-            .write_event(&mut output, seq, event)
+            .write_event(&mut *output, seq, event)
             .map_err(wire_error)?;
         output.flush()
     };
     let mut end_seq = 2;
-    let mut ready = || {
+    let ready = || {
         send(2, Event::GuestReady)?;
         end_seq = 3;
         Ok::<_, io::Error>(())
     };
-    let outcome = match bus {
-        1 => crate::run_v1(bytes, || {
-            if ready().is_err() {
-                std::process::exit(1);
-            }
-        })?,
-        2 => elastos_compute::providers::run_v2_guest(bytes, ready)?,
+    let ready_or_exit = |ready: &mut dyn FnMut() -> io::Result<()>| {
+        if ready().is_err() {
+            std::process::exit(1);
+        }
+    };
+    let outcome = match (bus, app) {
+        (1, None) => {
+            let mut ready = ready;
+            crate::run_v1(bytes, &stop, || ready_or_exit(&mut ready))?
+        }
+        (1, Some((app, port))) => {
+            let mut ready = ready;
+            run_v1_app(AppCode::Compiled(bytes, app), &stop, &port, || {
+                ready_or_exit(&mut ready)
+            })?
+        }
+        (2, None) => run_v2_guest(bytes, &stop, ready)?,
+        (2, Some((app, port))) => run_v2_app(AppCode::Compiled(bytes, app), &stop, &port, ready)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
     send(end_seq, Event::Ended(outcome))

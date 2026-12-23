@@ -54,6 +54,10 @@ pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TE
 const MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS: &[&str] = &["localhost-provider", "did-provider"];
 #[cfg(any(unix, test))]
 const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &[];
+/// Runs each app in its own process. The child Runtime starts it, so the child
+/// needs its own copy. Without one the rest of Home still starts.
+#[cfg(any(unix, test))]
+const APP_WORKER: &str = "elastos-component-worker";
 
 #[cfg(any(unix, test))]
 enum ManagedRuntimeStart {
@@ -685,6 +689,29 @@ pub(crate) fn managed_child_data_dirs(parent: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Managed runtimes copy the signed release and the executables they require.
+/// The owning Home keeps every capsule folder and the archive cache. A child
+/// with no local folder admits any signed capsule member from that Home.
+#[cfg(unix)]
+pub(crate) fn managed_native_capsule_owner<'a>(data: &'a Path, name: &str) -> Option<&'a Path> {
+    // An empty name is not a capsule member. The path check below is the
+    // whole gate: the signed release still has to name this component.
+    if name.is_empty() {
+        return None;
+    }
+    let owner = data.ancestors().nth(6)?;
+    [
+        RUNTIME_KIND_MANAGED_HOME,
+        RUNTIME_KIND_MANAGED_CHAT,
+        RUNTIME_KIND_MANAGED_IDENTITY,
+    ]
+    .into_iter()
+    .any(|kind| {
+        data == managed_runtime_child_data_dir(&managed_runtime_child_home_dir(owner, kind))
+    })
+    .then_some(owner)
+}
+
 #[cfg(unix)]
 pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
     managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
@@ -764,6 +791,27 @@ fn sync_managed_runtime_child_components_manifest(
     }
     for (name, parent_binary) in verified_binaries {
         std::fs::copy(parent_binary, child_bin_dir.join(name))?;
+    }
+    let parent_worker = parent_data_dir.join("bin").join(APP_WORKER);
+    let child_worker = child_bin_dir.join(APP_WORKER);
+    match crate::binaries::verify_component_binary_with_data_dir(
+        parent_data_dir,
+        APP_WORKER,
+        &parent_worker,
+    ) {
+        Ok(()) => {
+            std::fs::copy(parent_worker, child_worker)?;
+        }
+        Err(error) => {
+            // No earlier copy outlives the parent's. Each app launch is refused.
+            match std::fs::remove_file(child_worker) {
+                Err(remove) if remove.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(remove.into())
+                }
+                _ => {}
+            }
+            eprintln!("Apps cannot start: {error:#}");
+        }
     }
     match crate::setup::installed_release_source(parent_data_dir)? {
         Some(source) => {
@@ -1170,6 +1218,24 @@ async fn terminate_managed_chat_runtime(
     Ok(())
 }
 
+/// Ends the apps' Runtime of an earlier gateway. It has no door to this one,
+/// so its apps could not use messages. Called once, before Home is ready:
+/// later on, ending it would end the apps a person is using.
+#[cfg(unix)]
+pub(crate) async fn stop_earlier_home_runtime(data_dir: &Path) -> anyhow::Result<()> {
+    let path = home_runtime_coord_path(data_dir);
+    match read_runtime_coords(&path).await {
+        Some(coords) if coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME => {
+            tracing::info!(
+                pid = coords.pid,
+                "ending the apps' Runtime of an earlier Home"
+            );
+            terminate_managed_chat_runtime(&coords, &path).await
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn read_operator_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     let coords = read_runtime_coords(path).await?;
     if coords.is_operator_runtime() {
@@ -1457,6 +1523,21 @@ fn runtime_notices_enabled() -> bool {
         != Some("1")
 }
 
+/// A managed child has its own Home and shares the gateway's provider binaries.
+#[cfg(unix)]
+pub fn configure_subordinate_runtime(
+    child: &mut std::process::Command,
+    data_dir: &Path,
+    child_home: &Path,
+) {
+    child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
+    child.env("HOME", child_home).env(
+        "XDG_DATA_HOME",
+        managed_runtime_child_xdg_data_home(child_home),
+    );
+}
+
 #[cfg(unix)]
 fn managed_runtime_command(
     executable: &Path,
@@ -1554,6 +1635,10 @@ async fn ensure_managed_runtime(
                                 && coords.policy_sha256 == policy_sha256
                                 && coords.dependency_sha256 == dependency_sha256
                             {
+                                let child = managed_runtime_child_home_dir(data_dir, runtime_kind);
+                                if let Err(error) = repair_child_app_worker(data_dir, &child) {
+                                    eprintln!("Apps may not start: {error:#}");
+                                }
                                 terminate_sibling_managed_runtime_children(
                                     runtime_kind,
                                     coords.pid,
@@ -1687,14 +1772,23 @@ async fn ensure_managed_runtime(
         &policy_sha256,
         &dependency_sha256,
     );
+    // Only the process that owns this Home opens the door, and only for the
+    // Runtime that runs its apps.
+    let mut door = match runtime_kind {
+        RUNTIME_KIND_MANAGED_HOME => crate::api::home_door::open(data_dir)?,
+        _ => None,
+    };
     child
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
-        .stdin(std::process::Stdio::null());
-    if subordinate_gateway_host {
-        child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+        .stdin(match door.as_mut() {
+            Some(door) => door.childs_end(),
+            None => std::process::Stdio::null(),
+        });
+    if let Some(child_home_dir) = child_home_dir.as_ref() {
+        sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
+        configure_subordinate_runtime(&mut child, data_dir, child_home_dir);
         child.env("ELASTOS_RUNTIME_COORDS_FILE", &coords_path);
-        child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
         child.env(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV,
             &home_launch_signer_did,
@@ -1703,13 +1797,6 @@ async fn ensure_managed_runtime(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
             data_dir,
         );
-        if let Some(child_home_dir) = child_home_dir.as_ref() {
-            sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
-            child.env("HOME", child_home_dir).env(
-                "XDG_DATA_HOME",
-                managed_runtime_child_xdg_data_home(child_home_dir),
-            );
-        }
     }
     if let Some(owner) = gateway_owner.as_ref() {
         owner.configure(&mut child)?;
@@ -1732,6 +1819,9 @@ async fn ensure_managed_runtime(
     let mut child =
         gateway_children::StartingChild::new(child, gateway_owner.as_ref(), &coords_path)?;
     drop(ownership_lock);
+    if let Some(door) = door {
+        door.serve(child.child.id())?;
+    }
 
     if runtime_notices_enabled() {
         eprintln!(
@@ -2052,6 +2142,28 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(sha256_bytes(&bytes))
+}
+
+/// After `elastos setup` repaired the app worker, give the running child
+/// Runtime its copy again. The child checks its own manifest at every launch, so
+/// no restart is needed, and the apps that run in it keep running.
+#[cfg(unix)]
+fn repair_child_app_worker(data_dir: &Path, child_home: &Path) -> anyhow::Result<()> {
+    let child = managed_runtime_child_data_dir(child_home);
+    let named_by_child =
+        |path: &Path| crate::setup::verify_replacement_binary(&child, APP_WORKER, path).is_ok();
+    let (from, to) = (
+        data_dir.join("bin").join(APP_WORKER),
+        child.join("bin").join(APP_WORKER),
+    );
+    if !child.join("components.json").is_file() || named_by_child(&to) || !named_by_child(&from) {
+        return Ok(());
+    }
+    // A launch sees the old file or the whole new one.
+    let whole = to.with_extension("new");
+    std::fs::copy(from, &whole)?;
+    std::fs::rename(whole, to)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2722,6 +2834,76 @@ mod tests {
         );
         assert!(!child_data_dir.join("model-catalog.json").exists());
     }
+
+    /// Home opens apps in the child Runtime, so that one needs the app worker.
+    /// A changed parent copy is not passed on, and an earlier copy goes.
+    #[cfg(unix)]
+    #[test]
+    fn subordinate_managed_runtime_gets_only_a_verified_app_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
+        let bytes = write_managed_runtime_parent_support_artifacts(tmp.path());
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut row = manifest["external"]["shell"].clone();
+        row["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        for info in row["platforms"].as_object_mut().unwrap().values_mut() {
+            info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(b"worker")));
+            info["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        }
+        manifest["external"][APP_WORKER] = row;
+        std::fs::write(tmp.path().join("components.json"), manifest.to_string()).unwrap();
+        let parent = tmp.path().join("bin").join(APP_WORKER);
+        let child = managed_runtime_child_data_dir(&home)
+            .join("bin")
+            .join(APP_WORKER);
+
+        std::fs::write(&parent, b"worker").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&parent, b"changed").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+        std::fs::remove_file(&parent).unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+
+        // The child runs on. Only a copy that its own manifest names repairs it.
+        let repair = || repair_child_app_worker(tmp.path(), &home).unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"changed").unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"worker").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&child, b"spoiled").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // Setup installed another worker. The child would refuse it at every
+        // launch, so its own copy stays as it is until the child starts anew.
+        let update = |bytes: &[u8]| {
+            std::fs::write(&parent, bytes).unwrap();
+            let mut updated = manifest.clone();
+            let rows = &mut updated["external"][APP_WORKER]["platforms"];
+            for info in rows.as_object_mut().unwrap().values_mut() {
+                info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(bytes)));
+            }
+            std::fs::write(tmp.path().join("components.json"), updated.to_string()).unwrap();
+        };
+        update(b"next worker");
+        std::fs::remove_file(&child).unwrap();
+        repair();
+        assert!(!child.exists());
+        update(b"worker");
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // A good copy stays, whatever becomes of the parent's.
+        std::fs::remove_file(&parent).unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+    }
+
     #[cfg(unix)]
     #[test]
     fn subordinate_managed_runtime_copies_signed_model_catalog_into_child_data_dir() {
@@ -2779,6 +2961,13 @@ mod tests {
 
     #[cfg(unix)]
     fn sign_managed_provider_home() -> crate::installed_release::tests::Fixture {
+        sign_managed_provider_home_with(&[])
+    }
+
+    #[cfg(unix)]
+    fn sign_managed_provider_home_with(
+        extra: &[(&str, &str)],
+    ) -> crate::installed_release::tests::Fixture {
         use std::os::unix::fs::PermissionsExt;
         let mut fixture = crate::installed_release::tests::Fixture::new();
         let script = b"#!/bin/sh\nprintf started > \"$1\"\n";
@@ -2789,16 +2978,51 @@ mod tests {
         for (name, provides) in [
             ("localhost-provider", "localhost://*"),
             ("did-provider", "elastos://did/*"),
-        ] {
+            ("object-provider", "elastos://object/*"),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
             let path = bin_dir.join(name);
             std::fs::write(&path, script).unwrap();
             // Same mode as installed_release::tests::start_fixture. Linux
             // fexecve refuses a script with no execute bit.
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let folder = fixture.data.join("capsules").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(match name {
+                "localhost-provider" => {
+                    include_str!("../../../capsules/localhost-provider/capsule.json")
+                }
+                "did-provider" => include_str!("../../../../capsules/did-provider/capsule.json"),
+                "object-provider" => {
+                    include_str!("../../../../capsules/object-provider/capsule.json")
+                }
+                "model-provider" => {
+                    include_str!("../../../../capsules/model-provider/capsule.json")
+                }
+                "wallet-provider" => {
+                    include_str!("../../../../capsules/wallet-provider/capsule.json")
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let archive = crate::setup::tests::pack_manifest(&manifest, &[]);
+            let metadata = crate::installed_release::tests::cache_native_capsule(
+                &fixture.data,
+                &folder,
+                &archive,
+            );
             external.insert(
                 name.to_string(),
                 serde_json::json!({
                     "install_path": format!("bin/{name}"),
+                    "capsule_metadata": {"install_path": format!("capsules/{name}"), "platforms": {"*": metadata}},
                     "provider_runtime": {
                         "role": "provider",
                         "substrate": "native",
@@ -2809,6 +3033,8 @@ mod tests {
                     "platforms": {
                         platform.as_str(): {
                             "checksum": format!("sha256:{}", sha256_bytes(script)),
+                            "release_path": name, "size": script.len(),
+                            "cid": crate::installed_release::tests::raw_cid(script),
                             "install_path": format!("bin/{name}")
                         }
                     }
@@ -2825,6 +3051,8 @@ mod tests {
                 "platforms": {
                     platform.as_str(): {
                         "checksum": format!("sha256:{}", sha256_bytes(script)),
+                        "release_path": "shell", "size": script.len(),
+                        "cid": crate::installed_release::tests::raw_cid(script),
                         "install_path": "bin/shell"
                     }
                 }
@@ -2841,7 +3069,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        fixture.bind_components();
+        fixture.bind_native_records();
         // A signed Home can also carry the parent opt-in. The child must not
         // inherit it: admission stays on the publisher signature.
         std::fs::write(fixture.data.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -2856,6 +3084,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn run_signed_home_command(command: &mut std::process::Command) -> ExitStatus {
+        let mut child = command.spawn().unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("signed Home command timed out: {command:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
     fn start_signed_provider(data: &Path, name: &str) -> String {
         let path = data.join("bin").join(name);
         let prepared = crate::setup::verify_installed_component_start(data, name, &path)
@@ -2865,7 +3110,10 @@ mod tests {
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);
         prepared.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert!(
+            run_signed_home_command(&mut command).success(),
+            "{name} did not start"
+        );
         assert_eq!(std::fs::read(&marker).unwrap(), b"started");
         crate::binaries::checked_native_provider_with_data_dir(data, &path)
             .verify_at_spawn()
@@ -2951,6 +3199,103 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn signed_home_child_leaves_model_repair_to_the_gateway() {
+        use crate::binaries::{resolve_verified_native_provider_binary, AdmittedProvider};
+
+        const NAME: &str = "model-provider";
+        const PROBE: &str = "ELASTOS_TEST_MODEL_REPAIR_CHILD";
+        if let Some(child) = std::env::var_os(PROBE) {
+            let data = crate::sources::default_data_dir();
+            assert_eq!(data, PathBuf::from(child));
+            // The signed capsule is visible through the shared bin directory.
+            // Starting it here would give the repair journey a second provider.
+            assert!(AdmittedProvider::admit(&data, NAME).unwrap().is_some());
+            assert!(
+                resolve_verified_native_provider_binary(NAME)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
+            assert!(
+                resolve_verified_native_provider_binary("localhost-provider")
+                    .unwrap()
+                    .is_some()
+            );
+            start_signed_provider(&data, "localhost-provider");
+            return;
+        }
+
+        let parent = sign_managed_provider_home_with(&[(NAME, "elastos://model/*")]);
+        let child = sync_managed_child(&parent.data);
+        let home = managed_runtime_child_home_dir(&parent.data, RUNTIME_KIND_MANAGED_HOME);
+        start_signed_provider(&parent.data, NAME);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        configure_subordinate_runtime(&mut command, &parent.data, &home);
+        let status = run_signed_home_command(
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROBE, &child),
+        );
+        assert!(
+            status.success() && child.join(".localhost-provider.started").is_file(),
+            "managed child failed: {status}"
+        );
+    }
+
+    /// `object-provider` is a native provider the primary Runtime starts. The
+    /// managed child does not copy its binary or its capsule folder. Admission
+    /// uses the owning Home's folder and still refuses a changed manifest.
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_starts_object_provider_that_main_starts() {
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let name = "object-provider";
+        let binary = parent.data.join("bin").join(name);
+        assert!(
+            !child.join("bin").join(name).exists(),
+            "the child does not copy a non-core provider binary"
+        );
+        assert!(
+            !child.join("capsules").join(name).exists(),
+            "the child does not copy the capsule folder"
+        );
+        let parent_sum = start_signed_provider(&parent.data, name);
+        let prepared = crate::setup::verify_installed_component_start(&child, name, &binary)
+            .expect("child admits the owning Home capsule");
+        assert_eq!(prepared.signed_checksum().unwrap().to_string(), parent_sum);
+        let marker = child.join(format!(".{name}.started"));
+        let mut command = std::process::Command::new(prepared.exec_path());
+        command.arg(&marker);
+        prepared.attach_std(&mut command, false).unwrap();
+        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"started");
+        let admitted = crate::binaries::AdmittedProvider::admit_path(&child, name, &binary)
+            .expect("object-provider admission")
+            .expect("object-provider has authority");
+        assert_eq!(admitted.key(), name);
+        assert_eq!(admitted.path(), binary.as_path());
+        admitted
+            .checked_executable(&child)
+            .expect("allow-listed start admits the same folder");
+
+        let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+        let mut changed = std::fs::read(&manifest).unwrap();
+        changed.push(b' ');
+        std::fs::write(&manifest, changed).unwrap();
+        let error =
+            crate::setup::verify_installed_component_start(&child, name, &binary).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+                Some(error) if error.code() == "bundle_cid_mismatch"
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn signed_home_child_follows_the_consumed_release_not_a_stale_publisher_copy() {
         let parent = sign_managed_provider_home();
         parent.publish_consumed();
@@ -2986,6 +3331,62 @@ mod tests {
             0o600
         );
         assert_eq!(projected_mode(&child.join("sources.json")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_refuses_a_changed_provider_capsule_at_the_owner() {
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let name = "localhost-provider";
+        let exe = child.join("bin").join(name);
+        let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+        let mut changed = std::fs::read(&manifest).unwrap();
+        changed.push(b' ');
+        std::fs::write(manifest, changed).unwrap();
+        let error = crate::setup::verify_installed_component_start(&child, name, &exe).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+                Some(error) if error.code() == "bundle_cid_mismatch"
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// Home projects the release into the child and copies no wallet program
+    /// and no capsule folder. The child admits both from the owning Home.
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_admits_did_and_wallet_from_the_owner() {
+        let wallet = ("wallet-provider", "elastos://wallet/meta/status");
+        let parent = sign_managed_provider_home_with(&[wallet]);
+        let child = sync_managed_child(&parent.data);
+        assert!(!child.join("bin/wallet-provider").exists());
+        for name in ["did-provider", "wallet-provider"] {
+            assert!(!child.join("capsules").join(name).exists());
+            let program = parent.data.join("bin").join(name);
+            let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+            let admit = || {
+                crate::setup::verify_installed_component_start(&child, name, &program)
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}"))
+            };
+            admit().unwrap();
+            for (path, reason) in [
+                (&manifest, "bundle_cid_mismatch"),
+                (&program, "Installed component binary verification failed"),
+            ] {
+                let kept = std::fs::read(path).unwrap();
+                let mut changed = kept.clone();
+                changed.push(b' ');
+                std::fs::write(path, changed).unwrap();
+                let error = admit().unwrap_err();
+                assert!(error.contains(reason), "{name}: {error}");
+                std::fs::write(path, kept).unwrap();
+            }
+            admit().unwrap();
+        }
     }
 
     #[cfg(unix)]

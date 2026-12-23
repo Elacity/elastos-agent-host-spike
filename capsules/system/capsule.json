@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://home/shells",
+          "resource": "localhost://home/shells",
           "operation": "list"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://home/shell",
+          "resource": "localhost://home/shell",
           "operation": "switch"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://system/settings",
+          "resource": "localhost://system/settings",
           "operation": "update"
         },
         {
@@ -52,7 +52,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "use"
         },
         {
@@ -61,7 +61,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "status"
         },
         {
@@ -70,7 +70,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "cancel"
         },
         {
@@ -79,7 +79,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "retention"
         },
         {
@@ -88,7 +88,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "reclaim"
         }
       ]

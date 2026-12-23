@@ -13145,3 +13145,154 @@ async fn browser_home_renewal_keeps_launch_page_and_close_binding() {
     assert_eq!(browser_engine_cleanup_obligation_count(dir.path()).await, 0);
     assert_eq!(browser_stream_cleanup_obligation_count(dir.path()).await, 0);
 }
+
+/// After readiness the Engine is asked nothing until launch. A program changed
+/// in that gap, or one that lost its right to run with the same bytes, is
+/// refused, and the Engine never receives the launch message.
+async fn local_launch_refuses_after_readiness(tamper: fn(&std::path::Path)) {
+    struct TamperOnStream {
+        data: std::path::PathBuf,
+        stream_id: String,
+        tamper: fn(&std::path::Path),
+    }
+    #[async_trait::async_trait]
+    impl Provider for TamperOnStream {
+        fn name(&self) -> &'static str {
+            "mock-attached-exit"
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["exit"]
+        }
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("raw only".into()))
+        }
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            if request["op"] == "open_stream" {
+                (self.tamper)(&self.data);
+            }
+            MockAttachedExitProvider {
+                relay_ipc_path: None,
+                stream_id: self.stream_id.clone(),
+            }
+            .send_raw(request)
+            .await
+        }
+    }
+    struct RecordingEngine {
+        calls: Arc<TokioMutex<Vec<Value>>>,
+    }
+    #[async_trait::async_trait]
+    impl Provider for RecordingEngine {
+        fn name(&self) -> &'static str {
+            "mock-browser-engine"
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["browser-engine"]
+        }
+        async fn handle(
+            &self,
+            request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            MockBrowserEngineProvider.handle(request).await
+        }
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            self.calls.lock().await.push(request.clone());
+            MockBrowserEngineProvider.send_raw(request).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &owner);
+    let authority = runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &token);
+    let state = browser_engine_attached_test_state(dir.path()).await;
+    let registry = state.provider_registry.as_ref().unwrap().clone();
+    registry.unregister_sub_provider("exit").await.unwrap();
+    registry
+        .register_sub_provider(
+            "exit",
+            Arc::new(TamperOnStream {
+                data: dir.path().to_path_buf(),
+                stream_id: mock_attached_stream_id(dir.path()),
+                tamper,
+            }),
+        )
+        .await
+        .unwrap();
+    let calls = Arc::new(TokioMutex::new(Vec::new()));
+    registry
+        .unregister_sub_provider("browser-engine")
+        .await
+        .unwrap();
+    registry
+        .register_sub_provider(
+            "browser-engine",
+            Arc::new(RecordingEngine {
+                calls: calls.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+    let input = serde_json::from_value(json!({
+        "url": "https://example.com/",
+        "adapter_id": "mock-browser-engine",
+        "display_mode": "webrtc_remote_display",
+        "guarantee_level": "mechanism_microvm"
+    }))
+    .unwrap();
+    let failure = super::super::gateway_browser::execute_browser_open(
+        &state,
+        authority.home_launch_context(),
+        authority,
+        input,
+        Some(token),
+        Some("null".into()),
+        &crate::setup::detect_platform(),
+    )
+    .await
+    .unwrap_err();
+    let body = failure.status_value();
+    assert_eq!(body["code"], "provider_error", "{body}");
+    assert_eq!(
+        body["message"], "Browser Engine failed to start cleanly.",
+        "{body}"
+    );
+    let calls = calls.lock().await;
+    assert!(
+        calls.iter().any(|call| call["op"] == "readiness"),
+        "the Engine was not asked whether it is ready: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|call| call["op"] != "launch"),
+        "the Engine received the launch message: {calls:?}"
+    );
+}
+
+/// After readiness the Engine is asked nothing until launch. A program changed
+/// in that gap is refused, and the Engine never receives the launch message.
+#[tokio::test]
+async fn local_launch_refuses_a_program_changed_after_readiness() {
+    local_launch_refuses_after_readiness(|data| {
+        std::fs::write(data.join("bin/turnserver"), b"changed").unwrap();
+    })
+    .await;
+}
+
+/// After readiness the Engine is asked nothing until launch. A program that
+/// keeps its bytes and loses its right to run is refused, and the Engine never
+/// receives the launch message.
+#[tokio::test]
+async fn local_launch_refuses_a_program_that_cannot_run_after_readiness() {
+    local_launch_refuses_after_readiness(|data| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = data.join("bin/turnserver");
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    })
+    .await;
+}

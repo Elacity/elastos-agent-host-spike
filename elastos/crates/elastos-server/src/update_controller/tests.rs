@@ -644,6 +644,126 @@ fn restart_archives_cover_controllers_through_2_0_2() {
     }
 }
 
+/// A v2.0.2 System update cuts over onto 3.0.0 and leaves capsule folders
+/// without `capsules/.archives`. The receipt already names 3.0.0, so the
+/// legacy version gate alone would skip RestartArchives and browser admission
+/// would refuse System until deferred repair restarts Home. The hop then sees
+/// `#runtime-update` stay hidden. Keep anonymous archives when any installed
+/// capsule folder still lacks its signed archive file.
+///
+/// Launch pin reads need the controller's claimed generation. Set those env
+/// vars only in an isolated child so parallel suite threads never share
+/// process-global `setenv`/`getenv`.
+#[tokio::test]
+async fn a_cutover_onto_3_0_0_still_needs_restart_archives_when_capsule_archives_are_missing() {
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_RESTART_ARCHIVES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (home, _, served) = crate::setup::release_closure_tests::installed_without_archives().await;
+    assert!(
+        crate::setup::admit_browser_capsule_folder(&home.data, "root")
+            .await
+            .is_err(),
+        "missing archives must refuse browser admission before restart copies"
+    );
+
+    let mut source = installed_source(&home.data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let directory = controller_directory(&home.data).unwrap();
+    fs::create_dir_all(&directory).unwrap();
+    let expected = digest(&fs::read(&binary).unwrap());
+    copy_controller(&binary, &directory.join("runtime"), &expected).unwrap();
+    let launch = LaunchPlan {
+        args: vec![BASE64.encode(b"home"), BASE64.encode(b"--browser")],
+        environment: Vec::new(),
+        cwd: BASE64.encode(home.data.as_os_str().as_bytes()),
+    };
+    // Receipt admission uses this source's publisher DIDs against
+    // signed_controller_release; keep them on the controller test key.
+    source.publisher_dids = vec![crate::crypto::encode_signing_key_did(&test_key())];
+    source.installed_version = "3.0.0".into();
+    let receipt = Receipt {
+        schema: "elastos.update-controller/v1".into(),
+        data_dir: home.data.clone(),
+        binary: binary.clone(),
+        controller: directory.join("runtime"),
+        controller_sha256: expected.clone(),
+        signed_controller_release: BASE64.encode(signed_release_for_version(&expected, "3.0.0")),
+        trusted_source: source,
+        launch_sha256: launch.sha256().unwrap(),
+        launch,
+    };
+    write_private(&directory.join(RECEIPT), &receipt).unwrap();
+    use crate::install_transaction::ReleaseFile;
+    // Keep the signed 3.0.0 closure bytes. The hop only needs a pending
+    // recovery journal; swapping in unsigned candidate bytes would drop the
+    // pins that cutover_misses_a_signed_capsule_archive and RestartArchives use.
+    let runtime = fs::read(&binary).unwrap();
+    let components = fs::read(home.data.join("components.json")).unwrap();
+    let sources = fs::read(home.data.join("sources.json")).unwrap();
+    let head = fs::read(installation_release_head_path(&home.data)).unwrap();
+    let manifest = fs::read(installation_release_manifest_path(&home.data)).unwrap();
+    let writer = InstallTransaction::acquire(&home.data, &binary).unwrap();
+    writer
+        .prepare(&[
+            (ReleaseFile::RuntimeBinary, runtime.as_slice()),
+            (ReleaseFile::Components, components.as_slice()),
+            (ReleaseFile::Sources, sources.as_slice()),
+            (ReleaseFile::ReleaseHead, head.as_slice()),
+            (ReleaseFile::ReleaseManifest, manifest.as_slice()),
+        ])
+        .unwrap();
+    writer
+        .prepare_restart(RestartPlan {
+            request_id: "c".repeat(32),
+            controller_sha256: expected.clone(),
+            launch_plan_sha256: digest(b"fixture launch"),
+            support_sha256: digest(b"fixture support"),
+            support_paths: Default::default(),
+            previous_version: "2.0.2".into(),
+            candidate_version: "3.0.0".into(),
+            previous_binary_sha256: expected,
+        })
+        .unwrap();
+    writer.commit_checked(|| Ok(())).unwrap();
+    let generation = writer.claim_start(false).unwrap().generation;
+    drop(writer);
+
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
+    std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
+
+    assert!(
+        needs_restart_archives(&home.data).unwrap(),
+        "a 3.0.0 cutover with missing capsule archives must still prepare restart archives"
+    );
+
+    let archives = crate::setup::release_closure_tests::transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&home.data),
+        )
+        .await
+        .unwrap();
+    let admission = crate::setup::admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .expect("System reconnect needs browser admission while archives stay private");
+    let payload = admission.data_dir().join("capsules/root/payload.bin");
+    assert_eq!(admission.read_asset(payload).await.unwrap(), b"root");
+    drop(archives);
+}
+
 #[test]
 fn restart_archives_require_the_published_controller_and_a_pending_update() {
     let fixture = PrivateFixture::new();
@@ -10100,4 +10220,1212 @@ async fn managed_home_admission() {
             "{error:#}"
         );
     }
+}
+
+fn repair_source() -> crate::sources::TrustedSource {
+    serde_json::from_value(json!({"name": "fixture"})).unwrap()
+}
+
+// Linux keeps the parent-death signal on the thread that crossed exec.
+// The test harness runs the test on a new thread whose setting starts at zero.
+#[cfg(target_os = "linux")]
+fn parent_death_signal_at_startup() -> libc::c_int {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static SIGNAL: AtomicI32 = AtomicI32::new(-1);
+
+    // SAFETY: This test-only ELF initializer has the C startup ABI. It only
+    // reads the kernel setting and stores it without using the Rust runtime.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static CAPTURE: extern "C" fn() = capture;
+
+    extern "C" fn capture() {
+        let mut signal: libc::c_int = 0;
+        if unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut signal) } == 0 {
+            SIGNAL.store(signal, Ordering::Relaxed);
+        }
+    }
+
+    SIGNAL.load(Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn signed_archive_repair_restart_keeps_the_controller_watch() {
+    use elastos_common::process_lifetime::ParentLifetime;
+    use tokio::signal::unix::{signal, SignalKind};
+
+    const READY: &str = "ELASTOS_TEST_RESTART_WATCH_READY";
+    let executable = std::env::current_exe().unwrap();
+    if let Some(ready) = std::env::var_os(READY) {
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        if std::env::var_os(HOME_ARCHIVE_REPAIR_RESTARTED).is_none() {
+            watch_parent().unwrap();
+            let digest = crate::running_executable::RunningExecutable::current()
+                .unwrap()
+                .sha256;
+            restart_home_host_after_archive_repair(&executable, &format!("sha256:{digest}"))
+                .unwrap();
+            panic!("restart returned without replacing the image");
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(parent_death_signal_at_startup(), libc::SIGTERM);
+        watch_parent().unwrap();
+        fs::write(ready, b"watching").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), terminate.recv())
+            .await
+            .expect("restarted Home missed controller exit")
+            .unwrap();
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let ready = root.path().join("watch-ready");
+    let lifetime = ParentLifetime::new().unwrap();
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args([
+            "--exact",
+            "update_controller::tests::signed_archive_repair_restart_keeps_the_controller_watch",
+            "--nocapture",
+        ])
+        .env(READY, &ready)
+        .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+        .kill_on_drop(true);
+    lifetime.configure(command.as_std_mut()).unwrap();
+    let mut child = command.spawn().unwrap();
+    wait_for_fixture("Home did not restart", || {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "Home exited before restart"
+        );
+        ready.exists()
+    })
+    .await;
+    drop(lifetime);
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn signed_archive_repair_queued_before_arming_signals_home() {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    // Isolate the process-wide restart slot and SIGTERM from the test runner.
+    const CHILD: &str = "ELASTOS_TEST_EARLY_REPAIR";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update_controller::tests::signed_archive_repair_queued_before_arming_signals_home",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let fixture = crate::installed_release::tests::Fixture::new();
+    let sources = load_trusted_sources(&fixture.data).unwrap();
+    let source = sources.default_source().unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
+    request_home_restart_after_archive_repair(
+        &fixture.data,
+        Path::new(&source.install_path),
+        source,
+    )
+    .unwrap();
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .expect("arming missed the queued repair restart");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), terminate.recv())
+            .await
+            .is_err(),
+        "queued repair drain sent SIGTERM to this process"
+    );
+}
+
+#[tokio::test]
+async fn a_cutover_with_every_archive_already_in_place_does_not_restart() {
+    check_cutover_restart(Cutover::Intact).await;
+}
+
+#[tokio::test]
+async fn a_cutover_that_repairs_one_archive_restarts_once_through_the_armed_sigterm_drain() {
+    check_cutover_restart(Cutover::Repair).await;
+}
+
+#[tokio::test]
+async fn a_cutover_remembers_a_boot_refusal_through_a_symlinked_ancestor() {
+    check_cutover_restart(Cutover::RestoredByUpdater).await;
+}
+
+#[tokio::test]
+async fn a_cutover_stops_on_sigterm_during_repair() {
+    check_cutover_restart(Cutover::Stop(libc::SIGTERM)).await;
+}
+
+#[tokio::test]
+async fn a_cutover_stops_on_sigint_during_repair() {
+    check_cutover_restart(Cutover::Stop(libc::SIGINT)).await;
+}
+
+#[derive(Clone, Copy)]
+enum Cutover {
+    Intact,
+    Repair,
+    RestoredByUpdater,
+    Stop(i32),
+}
+
+async fn check_cutover_restart(case: Cutover) {
+    use crate::installed_release::tests::{install_signed_localhost_provider, Fixture};
+    use crate::setup::release_closure_tests::transport::FILES;
+    use tokio::time::timeout;
+
+    // Isolate the installation lock, SIGTERM and exec from the test runner.
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_RESTART";
+    let expect_restart = matches!(case, Cutover::Repair | Cutover::RestoredByUpdater);
+    let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+        let mut fixture = Fixture::bound_to(&runtime);
+        install_signed_localhost_provider(&mut fixture);
+        let mut child = std::process::Command::new(&runtime)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &fixture.data)
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let boots = fs::read_to_string(fixture.data.join("boots")).unwrap();
+        assert_eq!(
+            boots,
+            format!("{}\n", child.id()).repeat(if expect_restart { 2 } else { 1 })
+        );
+        return;
+    };
+
+    let mut boots = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join("boots"))
+        .unwrap();
+    writeln!(boots, "{}", std::process::id()).unwrap();
+    let provider = data.join("bin/localhost-provider");
+    if std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() == Ok("1") {
+        assert!(
+            expect_restart,
+            "Home replaced its image after an external stop"
+        );
+        assert!(crate::binaries::AdmittedProvider::admit_path(
+            &data,
+            "localhost-provider",
+            &provider
+        )
+        .unwrap()
+        .is_some());
+        return;
+    }
+
+    let sources = load_trusted_sources(&data).unwrap();
+    let source = sources.default_source().unwrap();
+    let binary = Path::new(&source.install_path);
+    let cached = fs::read_dir(data.join("capsules/.archives"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archive = fs::read(&cached).unwrap();
+    let bytes = fs::read(provider).unwrap();
+    if !matches!(case, Cutover::Intact) {
+        fs::remove_file(&cached).unwrap();
+    }
+    if matches!(case, Cutover::RestoredByUpdater) {
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("home");
+        symlink(data.parent().unwrap(), &link).unwrap();
+        let alias = link.join(data.file_name().unwrap());
+        assert_eq!(fs::canonicalize(&alias).unwrap(), data);
+        home_restart().boot = Some(CutoverBoot {
+            data: data.clone(),
+            binary: None,
+            cutover: Arc::default(),
+            native_refused: false,
+        });
+        let Err(error) = crate::binaries::AdmittedProvider::admit_path(
+            &alias,
+            "localhost-provider",
+            &alias.join("bin/localhost-provider"),
+        ) else {
+            panic!("admitted the provider without its archive");
+        };
+        assert!(format!("{error:#}").contains("repair"), "{error:#}");
+    }
+    let files = std::collections::HashMap::from([
+        (raw_cid(&archive), archive.clone()),
+        (raw_cid(&bytes), bytes),
+    ]);
+    let journal = binary
+        .parent()
+        .unwrap()
+        .join(".elastos.update-journal.json");
+    fs::write(&journal, b"{}").unwrap();
+    let repair = || repair_signed_archives_when_journal_clears(&data, binary, source);
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::pin!(shutdown);
+    let first = FILES.scope(files, repair());
+    tokio::pin!(first);
+    assert!(timeout(SIGNED_ARCHIVE_REPAIR_POLL, &mut first)
+        .await
+        .is_err());
+    if matches!(case, Cutover::RestoredByUpdater) {
+        fs::write(&cached, &archive).unwrap();
+    }
+    fs::remove_file(journal).unwrap();
+    if let Cutover::Stop(signal) = case {
+        // Hold the writer until the gateway enters drain. The pending repair
+        // then finishes before the gateway returns to the Home entry point.
+        let writer =
+            crate::install_transaction::InstallationGuard::acquire(binary.parent().unwrap())
+                .unwrap();
+        assert!(timeout(SIGNED_ARCHIVE_REPAIR_POLL * 2, &mut first)
+            .await
+            .is_err());
+        assert_eq!(unsafe { libc::kill(libc::getpid(), signal) }, 0);
+        timeout(Duration::from_secs(2), &mut shutdown)
+            .await
+            .expect("gateway missed the external stop");
+        drop(writer);
+    }
+    timeout(Duration::from_secs(60), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(cached).unwrap(), archive);
+    let take_plan = || home_restart().restart.take();
+    if matches!(case, Cutover::Stop(_)) {
+        restart_home_after_signed_archive_repair().unwrap();
+        return;
+    }
+    if expect_restart {
+        timeout(Duration::from_secs(2), &mut shutdown)
+            .await
+            .expect("repair did not signal the armed gateway");
+        let plan = take_plan().unwrap();
+        assert_eq!(plan.binary, binary);
+        // A repeat check before exec must not queue a second restart.
+        repair().await.unwrap();
+        assert!(
+            take_plan().is_none(),
+            "an intact installation queued another Home restart"
+        );
+        restart_home_host_after_archive_repair(&plan.binary, &plan.checksum).unwrap();
+        panic!("restart returned without replacing the image");
+    }
+    assert!(
+        take_plan().is_none(),
+        "an intact installation queued another Home restart"
+    );
+    assert!(timeout(Duration::from_millis(100), shutdown).await.is_err());
+}
+
+#[test]
+fn signed_archive_repair_budget_covers_home_ready_and_the_lock_wait() {
+    assert_eq!(READY_TIMEOUT, std::time::Duration::from_secs(120));
+    assert_eq!(
+        signed_archive_repair_budget(),
+        std::time::Duration::from_secs(130)
+    );
+}
+
+#[test]
+fn signed_archive_repair_waits_only_for_typed_causes() {
+    use crate::install_transaction::InstallationLockBusy;
+    use crate::installed_release::PendingRecoveryOwner;
+
+    assert!(signed_archive_repair_should_wait(&anyhow::Error::from(
+        InstallationLockBusy
+    )));
+    assert!(signed_archive_repair_should_wait(&anyhow::Error::from(
+        SignedArchiveJournalPending
+    )));
+    assert!(signed_archive_repair_should_wait(
+        &anyhow::Error::from(PendingRecoveryOwner).context("wrapped")
+    ));
+    assert!(!signed_archive_repair_should_wait(&anyhow::anyhow!(
+        "another writer owns the installation lock"
+    )));
+    assert!(!signed_archive_repair_should_wait(&anyhow::anyhow!(
+        "signed archive repair waits until the update journal is clear"
+    )));
+    assert!(!signed_archive_repair_should_wait(&anyhow::Error::from(
+        std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy")
+    )));
+}
+
+#[test]
+fn installation_lock_busy_is_not_an_io_error() {
+    use crate::install_transaction::{InstallationGuard, InstallationLockBusy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(dir.path()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let held = InstallationGuard::acquire(&path).unwrap();
+    let error = match InstallationGuard::acquire(&path) {
+        Ok(_second) => panic!("second installation writer acquired the lock"),
+        Err(error) => error,
+    };
+    assert!(error.is::<InstallationLockBusy>(), "{error:#}");
+    assert!(error.downcast_ref::<std::io::Error>().is_none());
+    assert!(error
+        .to_string()
+        .contains("another writer owns the installation lock"));
+    drop(held);
+}
+
+struct RestoreMode(PathBuf);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[tokio::test]
+async fn signed_archive_repair_stops_while_the_journal_file_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = root.join("elastos");
+    fs::write(root.join(".elastos.update-journal.json"), b"{}\n").unwrap();
+    let started = std::time::Instant::now();
+    let error = repair_signed_archives_until(
+        &root,
+        &binary,
+        &repair_source(),
+        tokio::time::Instant::now() + std::time::Duration::from_millis(150),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("signed archive repair stopped waiting for the update journal"),
+        "{error:#}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn signed_archive_repair_stops_when_journal_metadata_stays_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join(".elastos.update-journal.json"), b"{}\n").unwrap();
+    let restore = RestoreMode(root.clone());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let started = std::time::Instant::now();
+    let error = repair_signed_archives_until(
+        &root,
+        &root.join("elastos"),
+        &repair_source(),
+        tokio::time::Instant::now() + std::time::Duration::from_millis(150),
+    )
+    .await
+    .unwrap_err();
+    drop(restore);
+    assert!(
+        error
+            .to_string()
+            .contains("signed archive repair stopped waiting for the update journal"),
+        "{error:#}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(
+        crate::install_transaction::InstallTransaction::has_pending_recovery(&root.join("elastos"))
+    );
+}
+
+fn isolated_elastos_data(root: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        root.join("Library/Application Support/elastos")
+    } else {
+        root.join("elastos")
+    }
+}
+
+fn copy_tree_modes(from: &Path, to: &Path) {
+    let from_meta = fs::symlink_metadata(from).unwrap();
+    fs::create_dir_all(to).unwrap();
+    let mut permissions = fs::metadata(to).unwrap().permissions();
+    permissions.set_mode(from_meta.mode() & 0o777);
+    fs::set_permissions(to, permissions).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        let meta = fs::symlink_metadata(entry.path()).unwrap();
+        if meta.is_dir() {
+            copy_tree_modes(&entry.path(), &dest);
+        } else if meta.file_type().is_symlink() {
+            symlink(fs::read_link(entry.path()).unwrap(), &dest).unwrap();
+        } else {
+            fs::copy(entry.path(), &dest).unwrap();
+            let mut permissions = fs::metadata(&dest).unwrap().permissions();
+            permissions.set_mode(meta.mode() & 0o777);
+            fs::set_permissions(&dest, permissions).unwrap();
+        }
+    }
+}
+
+fn stream_sha256(path: &Path) -> (String, u64, [u8; 32]) {
+    let mut file = File::open(path).unwrap();
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    let mut size = 0u64;
+    loop {
+        let count = std::io::Read::read(&mut file, &mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        size += count as u64;
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&digest);
+    (hex::encode(digest), size, bytes)
+}
+
+fn raw_cid_from_sha256(digest: &[u8; 32]) -> String {
+    let multihash = cid::multihash::Multihash::<64>::wrap(0x12, digest).unwrap();
+    cid::Cid::new_v1(0x55, multihash).to_string()
+}
+
+fn sign_fixture_envelope(
+    key: &ed25519_dalek::SigningKey,
+    domain: &str,
+    payload: &Value,
+) -> Vec<u8> {
+    let (signature, signer_did) =
+        crate::crypto::domain_separated_sign(key, domain, &serde_json::to_vec(payload).unwrap());
+    serde_json::to_vec(&json!({
+        "payload": payload,
+        "signature": signature,
+        "signer_did": signer_did,
+    }))
+    .unwrap()
+}
+
+fn replace_keeping_mode(path: &Path, bytes: &[u8]) {
+    let mode = fs::symlink_metadata(path).unwrap().mode() & 0o777;
+    fs::write(path, bytes).unwrap();
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(mode);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+/// Point the closure fixture's signed runtime at `runtime` without changing its publisher key.
+fn resign_installed_runtime(data: &Path, runtime: &Path) {
+    use elastos_common::localhost::{
+        installation_release_head_path, installation_release_manifest_path,
+        publisher_release_head_path, publisher_release_manifest_path,
+    };
+    let key_bytes = fs::read(data.join("fixture-key.bin")).unwrap();
+    let seed = <[u8; 32]>::try_from(key_bytes.as_slice()).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let (sha256, size, digest) = stream_sha256(runtime);
+    let mut release: Value =
+        serde_json::from_slice(&fs::read(installation_release_manifest_path(data)).unwrap())
+            .unwrap();
+    let platform = crate::update::detect_release_platform();
+    let descriptor = release["payload"]["platforms"][platform]["binary"]
+        .as_object_mut()
+        .unwrap_or_else(|| panic!("release platform {platform} has no binary object"));
+    descriptor.insert("sha256".into(), json!(sha256));
+    descriptor.insert("cid".into(), json!(raw_cid_from_sha256(&digest)));
+    descriptor.insert("size".into(), json!(size));
+    let payload = release["payload"].clone();
+    let release_bytes = sign_fixture_envelope(&key, "elastos.release.v1", &payload);
+    let mut head: Value =
+        serde_json::from_slice(&fs::read(installation_release_head_path(data)).unwrap()).unwrap();
+    head["payload"]["latest_release_cid"] = json!(raw_cid(&release_bytes));
+    head["payload"]["release_sha256"] = json!(hex::encode(Sha256::digest(&release_bytes)));
+    let head_bytes = sign_fixture_envelope(&key, "elastos.release.head.v1", &head["payload"]);
+    for path in [
+        installation_release_manifest_path(data),
+        publisher_release_manifest_path(data),
+    ] {
+        replace_keeping_mode(&path, &release_bytes);
+    }
+    for path in [
+        installation_release_head_path(data),
+        publisher_release_head_path(data),
+    ] {
+        replace_keeping_mode(&path, &head_bytes);
+    }
+    let mut sources: crate::sources::TrustedSourcesConfig =
+        serde_json::from_slice(&fs::read(data.join("sources.json")).unwrap()).unwrap();
+    let default_name = sources.default_source.clone();
+    let source = sources
+        .sources
+        .iter_mut()
+        .find(|source| source.name == default_name)
+        .expect("default trusted source");
+    source.install_path = runtime.to_str().expect("runtime path").to_owned();
+    source.head_cid = raw_cid(&head_bytes);
+    replace_keeping_mode(
+        &data.join("sources.json"),
+        &serde_json::to_vec(&sources).unwrap(),
+    );
+}
+
+fn take_home_archive(data: &Path) -> (String, Vec<u8>) {
+    let components: Value =
+        serde_json::from_slice(&fs::read(data.join("components.json")).unwrap()).unwrap();
+    let platforms = components["external"]["home"]["platforms"]
+        .as_object()
+        .expect("home platforms");
+    let cid = platforms
+        .values()
+        .find_map(|info| info["cid"].as_str())
+        .expect("home archive cid")
+        .to_owned();
+    let archives = data.join("capsules/.archives");
+    let files: Vec<_> = fs::read_dir(&archives)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(files.len(), 1, "home fixture keeps one signed archive");
+    let bytes = fs::read(&files[0]).unwrap();
+    fs::remove_dir_all(&archives).unwrap();
+    (cid, bytes)
+}
+
+fn home_capsule_archive() -> Vec<u8> {
+    crate::setup::tests::pack_manifest(
+        &json!({
+            "schema": "elastos.capsule/v1",
+            "name": "home",
+            "version": "0.1.0",
+            "description": "Home admission fixture",
+            "author": "elastos",
+            "role": "app",
+            "type": "data",
+            "entrypoint": "index.html",
+        }),
+        &[("index.html", b"<!doctype html><p>Home</p>")],
+    )
+}
+
+/// Restart archives already serialize the write. Admission must finish while
+/// the simulated repair boot is still set, or a gate-only check is missing.
+#[tokio::test]
+async fn browser_admission_does_not_wait_on_repair_when_the_cutover_gate_is_held() {
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_GATE_ADMISSION";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let data = fs::canonicalize(&home.data).unwrap();
+    let (cid, bytes) = take_home_archive(&data);
+    begin_signed_archive_repair_for_test(&data);
+    let served = std::collections::HashMap::from([(cid, bytes)]);
+    let archives = crate::setup::release_closure_tests::transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&data),
+        )
+        .await
+        .expect("restart archives cover the missing home archive");
+    assert!(
+        crate::release_closure::RestartArchives::cutover_gate(&data).is_some(),
+        "prepare holds the cutover gate"
+    );
+    assert!(signed_archive_repair_pending(&data));
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::setup::admit_browser_capsule_folder(&data, "home"),
+    )
+    .await
+    .expect("cutover gate lets admission finish while repair is still marked");
+    admitted.expect("restart archives admit the home document");
+    assert!(
+        signed_archive_repair_pending(&data),
+        "the repair boot stays set until repair ends"
+    );
+    end_signed_archive_repair_for_test(&data);
+    drop(archives);
+}
+
+#[tokio::test]
+async fn published_archives_keep_the_browser_gate_until_repair_finishes() {
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    use crate::setup::release_closure_tests::{install_browser_admission_fixture, transport};
+
+    let (home, row) = install_browser_admission_fixture("home", home_capsule_archive());
+    let data = fs::canonicalize(&home.data).unwrap();
+    let path = archive_path(&data, &row).unwrap();
+    let (cid, bytes) = take_home_archive(&data);
+    begin_signed_archive_repair_for_test(&data);
+    let _archives = transport::FILES
+        .scope(
+            std::collections::HashMap::from([(cid, bytes)]),
+            RestartArchives::prepare(&data),
+        )
+        .await
+        .unwrap();
+    let gate = RestartArchives::cutover_gate(&data).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    assert!(signed_archive_cutover_gate(&other.path().canonicalize().unwrap()).is_none());
+    assert!(restart_copy(&path).is_some());
+    RestartArchives::publish_for_runtime(&data).await.unwrap();
+    assert!(restart_copy(&path).is_none());
+    assert!(path.is_file());
+
+    // A fresh request can also reach admission when the 45 s repair wait
+    // expires. Advance virtual time and check its guard through the read.
+    tokio::time::pause();
+    let asset = crate::setup::admit_browser_capsule_folder(&data, "home")
+        .await
+        .unwrap();
+    tokio::time::resume();
+    assert!(
+        gate.try_write().is_err(),
+        "admission dropped the boot gate after publication"
+    );
+    assert_eq!(
+        asset
+            .read_asset(data.join("capsules/home/index.html"))
+            .await
+            .unwrap(),
+        b"<!doctype html><p>Home</p>"
+    );
+
+    // A reader that looked up the gate before publication can wake after
+    // the last private copy disappears. Repair must queue on that same gate.
+    let reader = gate.read().await;
+    let source = installed_source(&data).unwrap();
+    let repair =
+        repair_signed_archives_after_cutover(&data, Path::new(&source.install_path), &source);
+    tokio::pin!(repair);
+    assert!(
+        futures_lite::future::poll_once(&mut repair).await.is_none(),
+        "repair bypassed the browser reader after publication"
+    );
+    assert!(
+        gate.try_read().is_err(),
+        "repair did not queue on the original gate"
+    );
+    assert!(signed_archive_repair_pending(&data));
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(5), repair)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!signed_archive_repair_pending(&data));
+    assert!(signed_archive_cutover_gate(&data).is_none());
+    assert!(RestartArchives::cutover_gate(&data).is_none());
+    let admitted = crate::setup::admit_browser_capsule_folder(&data, "home")
+        .await
+        .unwrap();
+    assert_eq!(
+        admitted
+            .read_asset(data.join("capsules/home/index.html"))
+            .await
+            .unwrap(),
+        b"<!doctype html><p>Home</p>"
+    );
+}
+
+/// Repair writes `capsules/` while RestartArchives still owns the cutover gate.
+/// A reader on that gate must stall the rewrite, or admission can observe a
+/// half-written folder and return 404.
+#[tokio::test]
+async fn cutover_repair_holds_the_gate_before_rewriting_capsules() {
+    const CHILD: &str = "ELASTOS_TEST_CUTOVER_REPAIR_GATE";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let data = fs::canonicalize(&home.data).unwrap();
+    let (cid, bytes) = take_home_archive(&data);
+    let served = std::collections::HashMap::from([(cid, bytes)]);
+    crate::setup::release_closure_tests::transport::set_process_fixture_files(served.clone());
+    let archives = crate::setup::release_closure_tests::transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&data),
+        )
+        .await
+        .expect("restart archives cover the missing home archive");
+    let gate = crate::release_closure::RestartArchives::cutover_gate(&data)
+        .expect("prepare holds the cutover gate");
+    let reader = gate.clone().read_owned().await;
+    let sources = load_trusted_sources(&data).unwrap();
+    let source = sources.default_source().unwrap().clone();
+    let binary = PathBuf::from(&source.install_path);
+    let repair_data = data.clone();
+    let repair = tokio::spawn(async move {
+        repair_signed_archives_after_cutover(&repair_data, &binary, &source).await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !repair.is_finished(),
+        "repair rewrote capsules while a reader held the cutover gate"
+    );
+    let admit = tokio::spawn({
+        let data = data.clone();
+        async move { crate::setup::admit_browser_capsule_folder(&data, "home").await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !admit.is_finished(),
+        "browser admission read capsules while repair waited on the cutover gate"
+    );
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(30), repair)
+        .await
+        .expect("repair finished after the reader released the gate")
+        .unwrap()
+        .expect("repair restored the signed home archive");
+    tokio::time::timeout(Duration::from_secs(5), admit)
+        .await
+        .expect("admission finished after repair released the gate")
+        .unwrap()
+        .expect("home document is readable after gated repair");
+    crate::setup::release_closure_tests::transport::clear_process_fixture_files();
+    drop(archives);
+}
+
+/// Archive repair asks the gateway to drain without signalling this process.
+/// A self-SIGTERM trips the process-group fuse in the real Home binary.
+#[tokio::test]
+async fn repair_drain_notifies_the_gateway_without_sigterm() {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    const CHILD: &str = "ELASTOS_TEST_REPAIR_DRAIN_NO_TERM";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let fixture = crate::installed_release::tests::Fixture::new();
+    let sources = load_trusted_sources(&fixture.data).unwrap();
+    let source = sources.default_source().unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::pin!(shutdown);
+    request_home_restart_after_archive_repair(
+        &fixture.data,
+        Path::new(&source.install_path),
+        source,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), &mut shutdown)
+        .await
+        .expect("repair drain did not reach the gateway");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), terminate.recv())
+            .await
+            .is_err(),
+        "repair drain sent SIGTERM to this process"
+    );
+    assert!(
+        home_restart().restart.is_some(),
+        "repair drain dropped the restart plan"
+    );
+}
+
+/// After repair starts the drain, an external stop still owns Home. The
+/// restart plan must clear so the process does not exec a fresh Home.
+#[tokio::test]
+async fn external_sigterm_during_repair_drain_clears_restart() {
+    const CHILD: &str = "ELASTOS_TEST_REPAIR_DRAIN_STOP";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let fixture = crate::installed_release::tests::Fixture::new();
+    let sources = load_trusted_sources(&fixture.data).unwrap();
+    let source = sources.default_source().unwrap();
+    let shutdown = crate::api::gateway::shutdown_signal().unwrap();
+    tokio::pin!(shutdown);
+    request_home_restart_after_archive_repair(
+        &fixture.data,
+        Path::new(&source.install_path),
+        source,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), &mut shutdown)
+        .await
+        .expect("repair drain did not reach the gateway");
+    assert!(home_restart().restart.is_some());
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while home_restart().restart.is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        home_restart().restart.is_none(),
+        "an external stop during repair drain kept the restart plan"
+    );
+    restart_home_after_signed_archive_repair().unwrap();
+}
+
+async fn controller_home_serves_while_the_journal_is_pending() {
+    let data = fs::canonicalize(crate::sources::default_data_dir()).unwrap();
+    let source = installed_source(&data).expect("isolated home source");
+    let binary = fs::canonicalize(&source.install_path).unwrap();
+    let runtime = fs::read(&binary).expect("signed runtime bytes");
+    let expected = digest(&runtime);
+    let components = fs::read(data.join("components.json")).unwrap();
+    let sources = fs::read(data.join("sources.json")).unwrap();
+    let head = fs::read(installation_release_head_path(&data)).unwrap();
+    let manifest = fs::read(installation_release_manifest_path(&data)).unwrap();
+    use crate::install_transaction::ReleaseFile;
+    let writer = InstallTransaction::acquire(&data, &binary).expect("installation writer");
+    writer
+        .prepare(&[
+            (ReleaseFile::RuntimeBinary, runtime.as_slice()),
+            (ReleaseFile::Components, components.as_slice()),
+            (ReleaseFile::Sources, sources.as_slice()),
+            (ReleaseFile::ReleaseHead, head.as_slice()),
+            (ReleaseFile::ReleaseManifest, manifest.as_slice()),
+        ])
+        .expect("stage the claimed runtime");
+    drop(runtime);
+    writer
+        .prepare_restart(RestartPlan {
+            request_id: "c".repeat(32),
+            controller_sha256: expected.clone(),
+            launch_plan_sha256: digest(b"fixture launch"),
+            support_sha256: digest(b"fixture support"),
+            support_paths: Default::default(),
+            previous_version: "0.7.0".into(),
+            candidate_version: "0.7.0".into(),
+            previous_binary_sha256: expected.clone(),
+        })
+        .expect("restart plan");
+    writer
+        .commit_checked(|| Ok(()))
+        .expect("commit claimed runtime");
+    let generation = writer.claim_start(false).expect("claim start").generation;
+    drop(writer);
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
+    std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
+    let journal = InstallTransaction::pending_recovery_path(&binary).unwrap();
+    assert!(
+        journal.is_file(),
+        "the controller still holds the update journal"
+    );
+
+    enter_browser_home(true)
+        .await
+        .expect("schedule archive repair and return for readiness");
+    assert!(
+        signed_archive_repair_pending(&data),
+        "enter_browser_home arms repair while the journal remains"
+    );
+    assert!(crate::release_closure::RestartArchives::cutover_gate(&data).is_none());
+    if signed_archive_repair_blocks_browser_admission(&data) {
+        let detail = {
+            let state = home_restart();
+            match state.boot.as_ref() {
+                Some(boot) => format!(
+                    "data={} binary={:?} journal_visible={}",
+                    boot.data.display(),
+                    boot.binary,
+                    boot.binary
+                        .as_ref()
+                        .is_some_and(|binary| { InstallTransaction::has_pending_recovery(binary) })
+                ),
+                None => "boot missing".to_owned(),
+            }
+        };
+        panic!("a pending update journal must leave browser admission unblocked: {detail}");
+    }
+    // The signed runtime is this test executable. Catalogue admission hashes it.
+    // Thirty seconds stays under the 45 second repair wait, so a regression that
+    // waits out that budget still fails this bound.
+    let refused = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::setup::admit_browser_capsule_folder(&data, "home"),
+    )
+    .await
+    .expect("journal-pending admission must not wait out archive repair");
+    assert!(
+        refused.is_err(),
+        "missing archives refuse home before restart copies exist"
+    );
+
+    let archive_path = PathBuf::from(std::env::var("ELASTOS_TEST_HOME_ARCHIVE").unwrap());
+    let cid = std::env::var("ELASTOS_TEST_HOME_ARCHIVE_CID").unwrap();
+    let bytes = fs::read(&archive_path).unwrap();
+    let served = std::collections::HashMap::from([(cid, bytes)]);
+    let archives = crate::setup::release_closure_tests::transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&data),
+        )
+        .await
+        .expect("restart archives while the journal is still pending");
+    assert!(crate::release_closure::RestartArchives::cutover_gate(&data).is_some());
+    assert!(signed_archive_repair_pending(&data));
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::setup::admit_browser_capsule_folder(&data, "home"),
+    )
+    .await
+    .expect("held cutover gate lets admission finish during the journal");
+    admitted.expect("home document is readable through restart archives");
+    assert!(
+        journal.is_file(),
+        "repair has not cleared the controller journal"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = crate::api::gateway::GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+        cache_dir: data.clone(),
+        data_dir: data.clone(),
+    };
+    let app = axum::Router::new()
+        .route(
+            "/api/health",
+            axum::routing::get(|| async {
+                axum::Json(json!({"status": "ok", "version": "0.7.0"}))
+            }),
+        )
+        .route(
+            "/api/auth/attach",
+            axum::routing::post(|| async { axum::Json(json!({"token": "fixture-token"})) }),
+        )
+        .route(
+            "/home/",
+            axum::routing::get(crate::api::browser_capsules::serve_home_index),
+        )
+        .with_state(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let coords = json!({
+        "api_url": format!("http://127.0.0.1:{port}"),
+        "home_url": format!("http://127.0.0.1:{port}/home/"),
+        "attach_secret": "fixture-attach-secret",
+        "runtime_kind": "gateway",
+        "pid": std::process::id(),
+        "generation": generation,
+        "binary_sha256": expected,
+    });
+    write_private(
+        &crate::runtime_control::gateway_runtime_coord_path(&data),
+        &coords,
+    )
+    .unwrap();
+    write_private(
+        &data.join("host-process.lock"),
+        &json!({
+            "pid": std::process::id(),
+            "generation": generation,
+            "role": "gateway",
+            "addr": format!("127.0.0.1:{port}"),
+        }),
+    )
+    .unwrap();
+    write_private(&data.join("readiness-port"), &port).unwrap();
+    tokio::task::yield_now().await;
+    let ready = PathBuf::from(std::env::var("HOME").unwrap()).join("home-ready");
+    fs::write(&ready, format!("{generation}\n{expected}\n")).unwrap();
+    let _archives = archives;
+    std::future::pending::<()>().await;
+}
+
+/// The controller keeps the update journal until GET /home/ succeeds. Admission
+/// that waits for archive repair during that window never becomes ready.
+/// The journal-pending check and the cutover-gate check are both required:
+/// this test has no gate on the first admission, and the gate test has no journal.
+#[tokio::test]
+async fn controller_wait_ready_reads_home_while_signed_archive_repair_waits_on_the_journal() {
+    const CHILD: &str = "ELASTOS_TEST_CONTROLLER_HOME_READY";
+    if std::env::var_os(CHILD).is_some() {
+        controller_home_serves_while_the_journal_is_pending().await;
+        return;
+    }
+
+    let root_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(root_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = fs::canonicalize(root_dir.path()).unwrap();
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let runtime = root.join("runtime-under-test");
+    fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = fs::canonicalize(&runtime).unwrap();
+    resign_installed_runtime(&home.data, &runtime);
+    let (cid, bytes) = take_home_archive(&home.data);
+    let archive_path = root.join("home-archive.bin");
+    fs::write(&archive_path, &bytes).unwrap();
+    let data = isolated_elastos_data(&root);
+    copy_tree_modes(&home.data, &data);
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut command = tokio::process::Command::new(&runtime);
+    command
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env("HOME", &root)
+        .env("XDG_DATA_HOME", &root)
+        .env(HOST_ENV, "1")
+        .env(CHILD, "1")
+        .env("ELASTOS_TEST_HOME_ARCHIVE", &archive_path)
+        .env("ELASTOS_TEST_HOME_ARCHIVE_CID", &cid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let owned = child::OwnedChild::spawn(&mut command).expect("spawn the signed home runtime");
+    let ready_path = root.join("home-ready");
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        if ready_path.is_file() {
+            break;
+        }
+        if owned.observed_exit().unwrap().is_some() {
+            panic!("home child exited before it became ready");
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("home child did not report readiness");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ready_text = fs::read_to_string(&ready_path).unwrap();
+    let mut lines = ready_text.lines();
+    let generation = lines.next().expect("generation").to_owned();
+    let binary_sha256 = lines.next().expect("binary sha256").to_owned();
+    let source = installed_source(&data).unwrap();
+    let launch = LaunchPlan {
+        args: Vec::new(),
+        environment: Vec::new(),
+        cwd: BASE64.encode(data.as_os_str().as_bytes()),
+    };
+    let receipt = Receipt {
+        schema: "elastos.update-controller/v1".into(),
+        data_dir: data.clone(),
+        binary: runtime.clone(),
+        controller: data.join("controller"),
+        controller_sha256: binary_sha256.clone(),
+        signed_controller_release: String::new(),
+        trusted_source: source,
+        launch_sha256: launch.sha256().unwrap(),
+        launch,
+    };
+    let mut controller = Controller {
+        receipt,
+        directory: data.clone(),
+        child: Some(owned),
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: generation.clone(),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        download_meter: std::sync::Arc::new(std::sync::Mutex::new(DownloadMeter {
+            progress: None,
+            last_write: None,
+            paused: false,
+        })),
+        test_readiness: None,
+    };
+    let ready = controller
+        .wait_ready(
+            &generation,
+            "0.7.0",
+            &binary_sha256,
+            Duration::from_secs(30),
+        )
+        .await;
+    let journal = InstallTransaction::pending_recovery_path(&runtime).unwrap();
+    assert!(
+        journal.is_file(),
+        "the update journal remains until the controller sees Home ready"
+    );
+    let stopped = controller.stop_child().await;
+    ready.expect("GET /home/ succeeds while signed-archive repair waits on the journal");
+    stopped.expect("stop the home child");
+    // Keep the signed fixture and the copied runtime until the child has exited.
+    drop(home);
+    drop(root_dir);
 }

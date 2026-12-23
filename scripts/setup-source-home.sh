@@ -169,7 +169,9 @@ source_home_provider_bin() {
         printf '%s\n' "${SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN}"
         return
     fi
-    cargo_built_binary_path "$(source_home_binary_manifest_path "${provider}")" release "${provider}"
+    local manifest
+    manifest="$(source_home_binary_manifest_path "$provider")" || return
+    cargo_built_binary_path "$manifest" release "$provider"
 }
 
 find_cargo() {
@@ -539,8 +541,7 @@ PY
 }
 
 source_home_helper_binary_names() {
-    printf '%s\n' "browser-local-exit"
-
+    printf '%s\n' "browser-local-exit" "elastos-component-worker"
 }
 
 source_home_binary_names() {
@@ -841,6 +842,14 @@ sign_browser_vz_supervisor() {
 install_browser_runtime_helpers() {
     echo "[setup-source-home] install Browser runtime helper scripts"
     mkdir -p "${DATA_DIR}/bin" "${DATA_DIR}/scripts"
+    # Preflight runs this Home's Node. Source-home names that Node with NODE_BIN.
+    if [[ ! -x "${DATA_DIR}/bin/node" ]]; then
+        if [[ -e "${DATA_DIR}/bin/node" || -L "${DATA_DIR}/bin/node" ]]; then
+            echo "Browser needs its managed Node component. Use Runtime Repair to restore it." >&2
+            exit 1
+        fi
+        ln -s "${NODE_BIN}" "${DATA_DIR}/bin/node"
+    fi
     install -m 644 "${ROOT}/scripts/browser-selkies-control-service.mjs" \
         "${DATA_DIR}/scripts/browser-selkies-control-service.mjs"
     install -m 755 "${ROOT}/scripts/browser-source-home-config.mjs" \
@@ -1571,6 +1580,38 @@ install_content_publish_backend() {
     SOURCE_HOME_KUBO_INSTALLED="1"
 }
 
+source_home_binary_manifest_path() {
+    local name="$1"
+    local candidate
+    local candidates=(
+        "${ROOT}/capsules/${name}/Cargo.toml"
+        "${ROOT}/elastos/capsules/${name}/Cargo.toml"
+        "${ROOT}/elastos/tools/${name}/Cargo.toml"
+    )
+    if [[ "$name" == elastos-component-worker ]]; then
+        candidates=("${ROOT}/elastos/crates/${name}/Cargo.toml")
+    fi
+    for candidate in "${candidates[@]}"; do
+        if [[ -f "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    echo "source-home binary manifest not found for ${name}" >&2
+    exit 1
+}
+
+install_source_home_binary() {
+    local name="$1" binary
+    binary="$(source_home_provider_bin "$name")" || return
+    install -m 755 "$binary" "${DATA_DIR}/bin/${name}"
+}
+
+# Sourcing exposes the native installer without starting a Home build.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
 echo "[setup-source-home] repo: ${ROOT}"
 echo "[setup-source-home] data dir: ${DATA_DIR}"
 echo "[setup-source-home] platform: ${PLATFORM}"
@@ -1617,23 +1658,6 @@ if [[ "$PLATFORM" == "darwin-arm64" || "$PLATFORM" == "linux-arm64" ]]; then
     "$CARGO_BIN" build --locked --manifest-path "${ROOT}/elastos/Cargo.toml" --release -p elastos-vz --bin browser-vz-engine-supervisor
 fi
 
-source_home_binary_manifest_path() {
-    local name="$1"
-    local candidate
-    for candidate in \
-        "${ROOT}/capsules/${name}/Cargo.toml" \
-        "${ROOT}/elastos/capsules/${name}/Cargo.toml" \
-        "${ROOT}/elastos/tools/${name}/Cargo.toml"
-    do
-        if [[ -f "$candidate" ]]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    echo "source-home binary manifest not found for ${name}" >&2
-    exit 1
-}
-
 echo "[setup-source-home] build native provider binaries"
 "$CARGO_BIN" build --locked --manifest-path "${ROOT}/elastos/capsules/shell/Cargo.toml" --release
 source_home_binary_names | while IFS= read -r provider; do
@@ -1642,7 +1666,8 @@ source_home_binary_names | while IFS= read -r provider; do
         require_reviewed_owner_only_path "${SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN}" "SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN" file
         continue
     fi
-    "$CARGO_BIN" build --locked --manifest-path "$(source_home_binary_manifest_path "${provider}")" --release
+    manifest="$(source_home_binary_manifest_path "$provider")"
+    "$CARGO_BIN" build --locked --manifest-path "$manifest" --release
 done
 
 echo "[setup-source-home] build Home CLI native renderer"
@@ -1676,7 +1701,7 @@ echo "[setup-source-home] install native providers and stamp manifest"
 mkdir -p "${DATA_DIR}/bin"
 install -m 755 "$(cargo_built_binary_path "${ROOT}/elastos/Cargo.toml" release shell)" "${DATA_DIR}/bin/shell"
 source_home_binary_names | while IFS= read -r provider; do
-    install -m 755 "$(source_home_provider_bin "${provider}")" "${DATA_DIR}/bin/${provider}"
+    install_source_home_binary "$provider"
 done
 stamp_source_home_components_manifest
 

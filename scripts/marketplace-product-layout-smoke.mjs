@@ -1405,6 +1405,11 @@ function startServer() {
         json(response, { needs: [], can_allow: true });
         return;
       }
+      // Marketplace also asks for the apps that other people published.
+      if (url.pathname === "/api/apps/marketplace/capsules") {
+        json(response, { capsules: [] });
+        return;
+      }
       if (url.pathname === "/api/apps/marketplace/pay-tokens") {
         requestLog.push({ path: url.pathname });
         json(response, {

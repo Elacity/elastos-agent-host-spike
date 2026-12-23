@@ -1,0 +1,93 @@
+// Apps that other people published and this Home found. Home checks and signs
+// nothing here: Runtime verified each announcement, and checks the app again
+// when it is installed.
+const LIST = "/api/apps/marketplace/capsules";
+
+export function foundApps(body) {
+  const rows = Array.isArray(body?.capsules) ? body.capsules : [];
+  return rows
+    .filter((row) => row && typeof row.bundle_cid === "string" && typeof row.name === "string" && row.announcement)
+    .map((row) => ({
+      // Two publishers can offer the very same files, so the offer is named by both.
+      id: `found:${row.publisher_did}:${row.bundle_cid}`,
+      cid: row.bundle_cid,
+      name: row.name,
+      version: String(row.version || ""),
+      description: String(row.description || "The publisher gave no description."),
+      publisher: String(row.publisher_did || ""),
+      fingerprint: String(row.publisher_fingerprint || ""),
+      trusted: row.trust_state === "trusted",
+      asked: row.trust_state === "asked",
+      installState: String(row.install_state || "available"),
+      asks: sentences(row.human_asks, "It asks for nothing."),
+      announcement: row.announcement,
+    }));
+}
+
+function sentences(text, none) {
+  const lines = String(text || "").split("\n").map((line) => line.replace(/^[\s•-]+/, "").trim()).filter(Boolean);
+  return lines.length ? lines : [none];
+}
+
+// "Open" belongs to the installed app itself, so a found app has no button then.
+export function foundAction(app) {
+  if (app.installState === "installed") return "";
+  return app.installState === "update" ? "Update" : "Install";
+}
+
+export async function readFoundApps({ fetch, token }) {
+  const response = await fetch(LIST, { headers: { "x-elastos-home-token": token } });
+  if (!response.ok) throw new Error("Published apps are not available right now.");
+  return foundApps(await response.json());
+}
+
+const REFUSALS = {
+  offer_ended: "This offer has ended. The publisher has to publish the app again.",
+  invalid_announcement: "This offer is not what its publisher announced. The app was not installed.",
+  announcement_manifest_mismatch: "This app is not what its publisher announced. It was not installed.",
+  publisher_mismatch: "Someone else signed this app. It was not installed.",
+  resident_name_reserved: "This app uses the name of an app that belongs to Home. It was not installed.",
+  installed_from_another_publisher: "This app is installed from another publisher. Remove that one first. Its saved data stays.",
+  install_store_full: "This Home has no room for another app. Remove one first.",
+  publisher_not_reached: "The app was not installed. Its publisher may be offline. Try again later.",
+  publisher_busy: "The publisher's Home is busy. The app was not installed. Try again later.",
+  transfer_failed: "The app did not arrive completely. It was not installed. Try again later.",
+  app_requires_bus_v2: "This app was made for an older version of Home. It was not installed.",
+  app_cannot_open: "This app cannot open on this Home. It was not installed.",
+};
+
+// What happened, and whether the page should keep asking for the owner's answer.
+export async function installFoundApp({ fetch, token, app }) {
+  const response = await fetch(`${LIST}/install`, {
+    method: "POST",
+    headers: { "x-elastos-home-token": token, "content-type": "application/json" },
+    body: JSON.stringify(app.announcement),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (response.ok) {
+    return { done: true, message: `${app.name} is installed.` };
+  }
+  if (body.code === "publisher_trust_required") {
+    return { waiting: true, message: "Home asks if you trust this publisher. The app installs when you agree." };
+  }
+  if (body.code === "app_update_pending") {
+    return { done: true, message: "This version asks for more. Review it in Inbox. The version you have stays." };
+  }
+  if (response.status === 403) return { failed: true, message: "Only the owner of this Home can install apps." };
+  return { failed: true, message: REFUSALS[body.code] || body.message
+    || "The app was not installed. Something went wrong on this Home. Try again later." };
+}
+
+export async function removeInstalledApp({ fetch, token, app }) {
+  const response = await fetch(`${LIST}/remove`, {
+    method: "POST",
+    headers: { "x-elastos-home-token": token, "content-type": "application/json" },
+    body: JSON.stringify({ publisher_did: app.publisher_did, app_name: app.app_name, install_number: app.install_number }),
+  });
+  const body = await response.json().catch(() => ({}));
+  return response.ok
+    ? { done: true, message: String(body.message || "The app is removed.") }
+    : { failed: true, message: response.status === 403
+      ? "Only the owner of this Home can remove apps."
+      : String(body.message || "The app was not removed. Close it and try again.") };
+}

@@ -147,6 +147,19 @@ test("only a Runtime-verified signer gives a publisher line; authors and signatu
   assert.equal(context.packageLabel(signed), "Release signature verified");
 });
 
+test("nobody verified the publisher of an app the owner installed, so no label says so", () => {
+  const context = publisherFixture();
+  const app = (extra) => context.capsuleToApp({ name: "notes", role: "app", source: "installed-app",
+    publisher_did: "did:key:zOther", publisher_key: "ab12-cd34", publisher_approved: true, launchable: false,
+    signature_state: "verified-at-install", ...extra }, new Map(), []);
+  assert.equal(context.rowSubtitle(app()), "Publisher you approved · ab12-cd34");
+  assert.equal(context.rowSubtitle(app({ publisher_approved: false })), "Publisher no longer approved · ab12-cd34");
+  assert.equal(context.packageLabel(app()), "Signed by its publisher");
+  // Two apps with one name are two rows, and one that cannot open can still be removed.
+  assert.notEqual(app().id, app({ publisher_did: "did:key:zThird" }).id);
+  assert.equal(context.listedInMarketplace({ source: "installed-app", launchable: false }), true);
+});
+
 test("Marketplace lists only what a person can open or get", async () => {
   const context = publisherFixture();
   const capsules = [

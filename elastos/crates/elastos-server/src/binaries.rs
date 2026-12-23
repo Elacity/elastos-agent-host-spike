@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use elastos_common::{CapsuleManifest, ProviderAuthority};
+use elastos_common::{localhost::canonicalize_resource_uri, CapsuleManifest, ProviderAuthority};
 use elastos_runtime::provider::CheckedExecutable;
 
 use crate::{setup, sources::default_data_dir};
@@ -108,7 +108,7 @@ pub fn checked_native_provider_with_data_dir(data_dir: &Path, path: &Path) -> Ch
         .and_then(|verified| {
             let checksum = verified.signed_checksum()?;
             CheckedExecutable::pinned(path, checksum)
-                .map(|checked| checked.with_home_data_dir(data_dir))
+                .map(|checked| bind_provider_home(checked, data_dir))
                 .map_err(anyhow::Error::msg)
         });
     admitted.unwrap_or_else(|error| {
@@ -117,6 +117,45 @@ pub fn checked_native_provider_with_data_dir(data_dir: &Path, path: &Path) -> Ch
             format!("provider signed release admission refused: {error}"),
         )
     })
+}
+
+/// Release programs a provider program starts itself, by the external
+/// requirement its capsule declares. Runtime starts neither, so the provider's
+/// own start pins them: `provider_programs_name_every_external_requirement`
+/// holds this table to the shipped manifests.
+pub(crate) const PROVIDER_HOST_TOOLS: [(&str, &str); 2] = [
+    ("ipfs-provider", "kubo"),
+    ("tunnel-provider", "cloudflared"),
+];
+
+#[cfg(unix)]
+fn with_host_tools(mut checked: CheckedExecutable, data: &Path) -> CheckedExecutable {
+    for (provider, tool) in PROVIDER_HOST_TOOLS {
+        if checked.path().file_name() == Some(std::ffi::OsStr::new(provider)) {
+            let path = checked.path().with_file_name(tool);
+            let program = setup::checked_host_tool(data, tool, &path);
+            checked = checked.with_companion(tool, program);
+        }
+    }
+    if checked.path().file_name() == Some(std::ffi::OsStr::new("media-provider")) {
+        for tool in ["ffmpeg", "ffprobe"] {
+            let program = crate::protected_content_runtime::imported_media_tool(data, tool);
+            checked = checked.with_companion(tool, program);
+        }
+    }
+    checked
+}
+
+fn bind_provider_home(checked: CheckedExecutable, data: &Path) -> CheckedExecutable {
+    let checked = checked.with_home_data_dir(data);
+    #[cfg(unix)]
+    let checked = with_host_tools(checked, data);
+    // Both makers have checked the file name against the signed component key.
+    #[cfg(unix)]
+    if checked.path().file_name() == Some(std::ffi::OsStr::new("chain-provider")) {
+        return checked.with_chain_restart_check(setup::check_chain_restart);
+    }
+    checked
 }
 
 /// Find a provider binary from an operator override or installed runtime paths.
@@ -325,6 +364,11 @@ fn resolve_verified_native_row_with_bin_dir(
 pub fn resolve_verified_native_provider_binary(
     name: &str,
 ) -> anyhow::Result<Option<CheckedExecutable>> {
+    // The gateway owns the model journal and the warm engine across Stop and
+    // Get. Its managed children share bin/ but must leave that provider to it.
+    if name == "model-provider" && crate::host_lock::is_subordinate_managed_runtime() {
+        return Ok(None);
+    }
     let data_dir = default_data_dir();
     Ok(
         resolve_verified_native_provider_binary_with_data_dir(&data_dir, name)?
@@ -343,10 +387,8 @@ pub struct AdmittedProvider {
 }
 
 /// Manifest bytes compiled into this Runtime. The fence binding is the
-/// template match in `rights`, not a second signature on these bytes. These
-/// four helpers have no separate signed manifest: the binary is the
-/// authority. Every other provider still reads `capsules/<key>/capsule.json`
-/// from the data directory.
+/// template match in `rights`, not a second signature on these bytes. A signed
+/// capsule member instead uses the manifest admitted from its release.
 fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
     match key {
         "localhost-provider" => Some(include_str!(
@@ -386,9 +428,9 @@ fn note_on_disk_helper_manifest(key: &str, path: &Path, embedded: &str) {
 
 impl AdmittedProvider {
     /// `Ok(None)` when no row resolves for `key` here; `Err` when a resolved
-    /// row or its manifest does not verify. Localhost, object, chain, and
-    /// model-provider read the manifest compiled into this binary. Every
-    /// other provider still reads `capsules/<key>/capsule.json`.
+    /// row or its manifest does not verify. Signed capsule members use the
+    /// manifest admitted from their release. Source and host-only helpers can
+    /// use the manifest compiled into this binary.
     pub fn admit(data_dir: &Path, key: &str) -> anyhow::Result<Option<Self>> {
         let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
         let signers = setup::installed_release_signers(data_dir)?;
@@ -425,7 +467,11 @@ impl AdmittedProvider {
         };
         let manifest_path = data_dir.join("capsules").join(key).join("capsule.json");
         let invalid = |err: String| anyhow::anyhow!("cannot admit '{}': {}", key, err);
-        let bytes = if let Some(embedded) = embedded_helper_manifest(key) {
+        let bytes = if let Some(admitted) =
+            setup::admit_installed_native_component(data_dir, key, &row.path, None)?
+        {
+            admitted
+        } else if let Some(embedded) = embedded_helper_manifest(key) {
             note_on_disk_helper_manifest(key, &manifest_path, embedded);
             embedded.as_bytes().to_vec()
         } else {
@@ -441,7 +487,9 @@ impl AdmittedProvider {
         let runtime = row.component.provider_runtime.as_ref().ok_or_else(|| {
             anyhow::anyhow!("component '{}' is missing provider runtime metadata", key)
         })?;
-        if manifest.provides.as_deref() != Some(runtime.provides.as_str()) {
+        if manifest.provides.as_deref().map(canonicalize_resource_uri)
+            != Some(canonicalize_resource_uri(&runtime.provides))
+        {
             anyhow::bail!(
                 "cannot admit '{}': manifest provides {:?}, the row provides '{}'",
                 key,
@@ -486,7 +534,7 @@ impl AdmittedProvider {
             );
         }
         CheckedExecutable::pinned(&self.path, signed)
-            .map(|checked| checked.with_home_data_dir(data_dir))
+            .map(|checked| bind_provider_home(checked, data_dir))
     }
 
     #[allow(dead_code)]
@@ -1150,6 +1198,22 @@ ns['main']()
         let value = body();
         let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
         (value, text)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ns1_native_admission_accepts_only_the_same_service_across_upgrade() {
+        let (_temp, data) = helper_home("object-provider", "elastos://object/*");
+        let admitted =
+            AdmittedProvider::admit_with_bin_dir(&data, "object-provider", None, &BTreeMap::new());
+        assert!(admitted.unwrap().is_some());
+        let key = "did-provider";
+        let (_temp, data) = helper_home(key, "localhost://did/*");
+        write_manifest(&data, key, key, "elastos://did/*");
+        assert!(admit(&data, &BTreeMap::new()).unwrap().is_some());
+        write_manifest(&data, key, key, "elastos://did/other");
+        let error = admit(&data, &BTreeMap::new()).err().expect("refused");
+        assert_eq!(error.to_string(), "cannot admit 'did-provider': manifest provides Some(\"elastos://did/other\"), the row provides 'localhost://did/*'");
     }
 
     #[cfg(unix)]
@@ -2107,5 +2171,96 @@ ns['main']()
                 libc::waitpid(self.0, std::ptr::null_mut(), 0);
             }
         }
+    }
+
+    /// Upstream `node` carries passive content metadata (`role` content, `type`
+    /// data, destination `capsules/node`) on the same component whose executable
+    /// is installed under `libexec/`. Browser setup does not install that content
+    /// folder. Start still binds the signed host row. A non-content role keeps
+    /// the folder refusal, and a replaced executable keeps the digest refusal.
+    #[cfg(unix)]
+    #[test]
+    fn installed_node_with_passive_content_metadata_uses_its_host_row() {
+        use std::fs;
+        let (fixture, binary, alias) = node_with_content_metadata(true);
+        assert!(
+            !fixture.data.join("capsules/node").exists(),
+            "the content folder is not installed"
+        );
+        assert_eq!(
+            crate::setup::admit_installed_native_component(&fixture.data, "node", &alias, None)
+                .unwrap(),
+            None
+        );
+        crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap();
+        fs::write(&binary, b"replaced node executable").unwrap();
+        let error = crate::setup::verify_installed_component_start(&fixture.data, "node", &alias)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("signed release digest"),
+            "{error:#}"
+        );
+
+        let (fixture, _binary, alias) = node_with_content_metadata(false);
+        let error =
+            crate::setup::admit_installed_native_component(&fixture.data, "node", &alias, None)
+                .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("capsule.json") || text.contains("bundle"),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn node_with_content_metadata(
+        passive: bool,
+    ) -> (
+        crate::installed_release::tests::Fixture,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        use crate::installed_release::tests::{raw_cid, Fixture};
+        use serde_json::json;
+        use sha2::Sha256;
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mut fixture = Fixture::new();
+        let binary = fixture.data.join("libexec/browser/node/fixture/bin/node");
+        let alias = fixture.data.join("bin/node");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::write(&binary, b"signed node executable").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&binary, &alias).unwrap();
+        let platform = crate::setup::detect_platform();
+        let role = if passive { "content" } else { "app" };
+        let executable = format!("sha256:{:x}", Sha256::digest(b"signed node executable"));
+        let mut components = json!({
+            "schema":"elastos.components/v1", "capsules":{}, "profiles":{},
+            "external":{"node":{"platforms":{(platform.clone()):{
+                "install_path":"libexec/browser/node/fixture", "binary_path":"bin/node",
+                "extract_path":"node-fixture", "checksum":format!("sha256:{}", "a".repeat(64)),
+                "release_path":"node-fixture.tar.gz", "cid":raw_cid(b"node archive"), "size":12,
+                "executable_checksum": executable
+            }}}}
+        });
+        components["external"]["node"]["capsule_metadata"] = json!({
+            "role": role,
+            "type": "data",
+            "install_path": "capsules/node",
+            "platforms": {(platform):{
+                "install_path":"capsules/node", "extract_path":"node-fixture",
+                "checksum":format!("sha256:{}", "b".repeat(64)),
+                "release_path":"node-content.tar.gz", "cid":raw_cid(b"node content"), "size":12
+            }}
+        });
+        fs::write(
+            fixture.data.join("components.json"),
+            serde_json::to_vec(&components).unwrap(),
+        )
+        .unwrap();
+        fixture.bind_native_records();
+        (fixture, binary, alias)
     }
 }

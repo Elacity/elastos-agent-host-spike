@@ -72,7 +72,9 @@ assert.ok(exists("templates/capsules/viewer-content/browser/index.html"));
 assert.ok(exists("templates/capsules/viewer-content/sample.example"));
 
 assert.equal(manifests.provider.role, "provider");
-assert.match(manifests.provider.provides, /^elastos:\/\//);
+assert.match(manifests.provider.provides, /^localhost:\/\//);
+assert.equal(manifests.provider.authority.capabilities[0].resource, manifests.provider.provides);
+assert.equal(manifests.provider.interfaces[0].methods[0].resource, manifests.provider.provides);
 assert.ok(manifests.provider.authority?.reason);
 assert.ok(manifests.provider.authority?.capabilities?.length > 0);
 assert.ok(manifests.provider.authority?.audit_events?.length > 0);

@@ -232,6 +232,12 @@ impl TunnelProvider {
     }
 
     fn resolve_cloudflared_path(&self) -> Result<PathBuf, String> {
+        // Runtime starts this provider from a private directory and places the
+        // cloudflared it checked there. That copy comes before every other.
+        if let Some(checked) = cloudflared_beside(std::env::current_exe().ok()) {
+            return Ok(checked);
+        }
+
         if let Some(p) = &self.cloudflared_path {
             if p.is_file() {
                 return Ok(p.clone());
@@ -247,12 +253,6 @@ impl TunnelProvider {
 
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                // Release package layout: tunnel-provider and cloudflared side by side
-                let bundled = dir.join("cloudflared");
-                if bundled.is_file() {
-                    return Ok(bundled);
-                }
-
                 // Dev layout:
                 //   capsules/tunnel-provider/target/release/tunnel-provider
                 //   capsules/tunnel-provider/bin/<platform>/cloudflared
@@ -290,6 +290,11 @@ impl TunnelProvider {
 
         Err("cloudflared not found. Run: elastos setup --with cloudflared".to_string())
     }
+}
+
+fn cloudflared_beside(exe: Option<PathBuf>) -> Option<PathBuf> {
+    exe.map(|exe| exe.with_file_name("cloudflared"))
+        .filter(|cloudflared| cloudflared.is_file())
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {

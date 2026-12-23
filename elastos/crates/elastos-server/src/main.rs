@@ -160,7 +160,7 @@ enum Commands {
     /// Power-user path: run an arbitrary capsule from a local directory or IPFS
     /// CID, or host a native provider (e.g. `custody-provider`) standalone
     Run {
-        /// Capsule directory, or a native provider name or binary path
+        /// Capsule directory, or a signed native provider's name or installed bin path
         #[arg(required_unless_present_any = ["cid", "bundle"])]
         path: Option<PathBuf>,
 
@@ -181,7 +181,7 @@ enum Commands {
         )]
         bundle: Option<String>,
 
-        /// Additional native provider to host, by name or binary path (repeatable)
+        /// Additional signed native provider, by name or installed bin path (repeatable)
         #[arg(long = "with", value_name = "NAME_OR_PATH")]
         with: Vec<String>,
 
@@ -266,6 +266,10 @@ enum Commands {
     Publish {
         /// Path to capsule directory
         path: PathBuf,
+        #[arg(long, requires = "key")]
+        bundle: bool,
+        #[arg(long, requires = "bundle", help = "This Home's publisher/signing.key")]
+        key: Option<PathBuf>,
     },
 
     /// Publish or refresh signed app catalogs
@@ -1641,21 +1645,28 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
             let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
             let sources = sources::load_trusted_sources(&dir)?;
-            let source = sources
+            let named = sources
                 .sources
-                .iter()
-                .find(|s| s.publisher_dids.contains(&publisher))
-                .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?;
+                .into_iter()
+                .find(|s| s.publisher_dids.contains(&publisher));
+            let source = match named {
+                Some(source) => source,
+                None => elastos_server::app_install::publisher_source(&dir, &publisher)?
+                    .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?,
+            };
             let runtime = create_runtime(dir.join("storage")).await?;
             let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
-                &runtime, &dir, &publisher, source,
+                &runtime, &dir, &publisher, &source,
             )
             .await?;
             println!("{}", serde_json::json!({"sequence": sequence}));
             return Ok(());
         }
 
-        Commands::Publish { path } => {
+        Commands::Publish { path, key, bundle } => {
+            if let (true, Some(key)) = (bundle, key) {
+                return capsule_publish_cmd::signed(path, key);
+            }
             return capsule_publish_cmd::run_publish(path).await;
         }
 
@@ -1787,6 +1798,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             // The Runtime is made as `run` makes it, so the keys asked here
             // are the keys a start of this Home would ask.
             let data_dir = default_data_dir();
+            elastos_server::app_install::check_folder(&data_dir, &folder)?;
             let runtime = create_runtime(data_dir.join("storage")).await?;
             let staged =
                 elastos_server::stage_cmd::stage_bundle(&runtime, &data_dir, &folder, &signature)
@@ -2152,8 +2164,8 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
         )
     })?;
     verify_component_binary("tunnel-provider", &binary)?;
-    // tunnel-provider finds the installed cloudflared beside its own path.
-    let checked = checked_native_provider(&binary).with_sibling("cloudflared");
+    // The checked start pins cloudflared and places it beside the provider.
+    let checked = checked_native_provider(&binary);
     let bridge = provider::ProviderBridge::spawn(&checked, Default::default())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;
@@ -2872,6 +2884,20 @@ pub(crate) async fn create_folder_runtime(
     create_runtime_with_vm(storage_path.as_ref(), false).await
 }
 
+/// Every app runs in its own worker process, never in this one.
+fn app_component_provider(data_dir: &std::path::Path) -> ComponentProvider {
+    #[cfg(unix)]
+    return elastos_server::worker_load_home::app_provider(data_dir);
+    // No confined worker exists on this system, so an app is refused here.
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        ComponentProvider::in_workers(Arc::new(|_, _| {
+            Box::pin(async { Err("it is not available on this system".into()) })
+        }))
+    }
+}
+
 async fn create_runtime_with_vm(
     path: &std::path::Path,
     _enable_vm: bool,
@@ -2910,7 +2936,7 @@ async fn create_runtime_with_vm(
     let runtime = Runtime::with_providers_and_component(
         storage,
         compute_providers,
-        Some(Arc::new(ComponentProvider::new())),
+        Some(Arc::new(app_component_provider(&data_dir))),
     );
     runtime
         .configure_home_capsule_admission(

@@ -6,7 +6,11 @@ mod resident;
 use std::io::{self, Read, StdinLock, Write};
 use std::time::{Duration, Instant};
 
-use elastos_common::worker_load::{self, Load, Loaded, WireError};
+use elastos_common::worker_load::{
+    self,
+    app::{next_frame, Assembly},
+    Event, Load, Loaded, Order, Outcome, WireError,
+};
 use sha2::{Digest, Sha256};
 
 const FRAME_TIME: Duration = Duration::from_secs(5);
@@ -46,7 +50,7 @@ fn set_stdin_nonblocking_fd() -> i64 {
     }
 }
 
-pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
+pub fn serve(input: StdinLock<'_>, mut output: impl Write + Send + 'static) -> io::Result<()> {
     let mut input = PipeReader {
         input,
         deadline: Some(Instant::now() + FRAME_TIME),
@@ -77,14 +81,53 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
     if first[0] != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let body = worker_load::read_frame(&mut first.as_slice().chain(input))
+    let body = worker_load::read_frame(&mut first.as_slice().chain(&mut input))
         .map_err(wire_error)?
         .ok_or(io::ErrorKind::UnexpectedEof)?;
-    let bus = custody
-        .loaded
-        .run_bus(&body, custody.next_index)
-        .map_err(wire_error)?;
-    resident::run(custody.bytes, custody.loaded, bus, output)
+    let order = custody.loaded.order(&body, custody.next_index);
+    let (bus, app) = match order.map_err(wire_error)? {
+        Order::Compile { bus } => return compile(custody, bus == 2, output),
+        Order::Run { bus, app } => (bus, app),
+    };
+    let start = match app {
+        Some(app) => Some((app, read_start(&mut input)?)),
+        None => None,
+    };
+    // The control reader takes stdin next.
+    drop(input);
+    resident::run(custody, bus, start, output)
+}
+
+/// Compiles the one app this process holds, hands the program to Home and
+/// ends. The app itself never runs here.
+fn compile(mut custody: Custody, v2: bool, mut output: impl Write) -> io::Result<()> {
+    match elastos_compute::providers::compile_app(std::mem::take(&mut custody.bytes), v2)? {
+        Some(program) => {
+            let mut sent = 0;
+            while sent < program.len() {
+                output.write_all(&next_frame(&program, &mut sent))?;
+            }
+        }
+        None => custody
+            .loaded
+            .write_event(&mut output, 2, Event::Ended(Outcome::Trapped))
+            .map_err(wire_error)?,
+    }
+    output.flush()
+}
+
+/// Home's first app message follows Run at once. It says who the app runs for.
+fn read_start(input: &mut PipeReader<'_>) -> io::Result<Vec<u8>> {
+    let mut message = Assembly::default();
+    loop {
+        input.deadline = Some(Instant::now() + FRAME_TIME);
+        let body = worker_load::read_frame(input)
+            .map_err(wire_error)?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        if let Some(message) = message.push(&body).map_err(wire_error)? {
+            return Ok(message);
+        }
+    }
 }
 
 fn read_load(input: &mut impl Read) -> io::Result<Option<Load>> {

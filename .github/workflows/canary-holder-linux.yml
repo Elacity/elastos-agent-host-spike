@@ -228,7 +228,7 @@ jobs:
               coord_path = data / 'ipfs-coords.json'
               coord = json.loads(coord_path.read_bytes())
               before = child_identity(coord['kubo_pid'])
-              assert before['exe'] == str(data / 'bin/kubo')
+              assert holder_fixture.runs_installed(before['exe'], data / 'bin/kubo')
               initial_stops = len(re.findall(r'Kubo idle for [0-9]+s \(threshold 600s\), stopping', processes.text(log_label, 'stderr')))
               aged = {**coord, 'last_used': int(time.time()) - 601}
               # The fixture changes only its clock input. The production watcher
@@ -259,7 +259,7 @@ jobs:
           def restarted(data, before, label):
               after = json.loads((data / 'ipfs-coords.json').read_bytes())
               assert after['kubo_pid'] != before['kubo_pid']
-              assert child_identity(after['kubo_pid'])['exe'] == str(data / 'bin/kubo')
+              assert holder_fixture.runs_installed(child_identity(after['kubo_pid'])['exe'], data / 'bin/kubo')
               result.setdefault('restarts', []).append({'label': label, 'before_pid': before['kubo_pid'],
                   'after_pid': after['kubo_pid'], 'api_port': after['api_port']})
               # ensure_kubo reaps the stopped owned child before a successful read.

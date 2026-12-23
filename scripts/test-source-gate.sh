@@ -136,6 +136,7 @@ release() {
   bash scripts/musl-helper-fence.sh --self-test
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py
+  python3 scripts/app-worker-facts-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
   python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py

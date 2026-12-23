@@ -83,6 +83,7 @@ pub(crate) async fn start_gateway_server_with_ready(
     data_dir: PathBuf,
     on_ready: Option<fn(&str)>,
 ) -> anyhow::Result<()> {
+    let shutdown = shutdown_signal()?;
     start_gateway_server_with_shutdown(
         addr,
         provider_registry,
@@ -90,7 +91,7 @@ pub(crate) async fn start_gateway_server_with_ready(
         cache_dir,
         data_dir,
         on_ready,
-        shutdown_signal()?,
+        shutdown,
     )
     .await
 }
@@ -278,6 +279,10 @@ pub(crate) async fn serve_gateway(
         #[cfg(unix)]
         key_tasks.clone(),
     );
+    #[cfg(unix)]
+    if !another_live_gateway_owner(&data_dir) {
+        crate::runtime_control::stop_earlier_home_runtime(&data_dir).await?;
+    }
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {
@@ -531,11 +536,51 @@ pub(crate) fn shutdown_signal(
         // Register synchronously so TERM during startup remains queued for drain.
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
+        let mut repair = crate::update_controller::subscribe_home_repair_drain();
+        crate::update_controller::arm_home_restart_signal()?;
         Ok(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {},
-                _ = terminate.recv() => {},
+            enum DrainCause {
+                Interrupt,
+                Terminate,
+                Repair,
             }
+            let cause = tokio::select! {
+                // A user interrupt takes priority over a queued repair drain.
+                biased;
+                _ = interrupt.recv() => DrainCause::Interrupt,
+                _ = terminate.recv() => DrainCause::Terminate,
+                changed = repair.changed() => {
+                    if changed.is_ok() && *repair.borrow() {
+                        DrainCause::Repair
+                    } else {
+                        DrainCause::Terminate
+                    }
+                }
+            };
+            match cause {
+                DrainCause::Interrupt => {
+                    crate::update_controller::home_shutdown_started(SignalKind::interrupt());
+                }
+                DrainCause::Terminate => {
+                    crate::update_controller::home_shutdown_started(SignalKind::terminate());
+                }
+                DrainCause::Repair => {
+                    crate::update_controller::home_repair_drain_started();
+                }
+            }
+            // Keep OS stops live through drain and exec. Repair no longer
+            // sends SIGTERM, so a later TERM or INT is an external stop.
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = interrupt.recv() => {
+                        crate::update_controller::home_shutdown_started(SignalKind::interrupt());
+                    }
+                    _ = terminate.recv() => {
+                        crate::update_controller::home_shutdown_started(SignalKind::terminate());
+                    }
+                }
+            });
         })
     }
     #[cfg(not(unix))]

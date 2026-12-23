@@ -735,6 +735,37 @@ jobs:
           bash scripts/check-bus-v2-fixture-drift.sh
           # The effects rows build the elastos binary offline; fetch its workspace first.
           cargo fetch --locked --manifest-path elastos/Cargo.toml
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          swapon --show
+          free -m
+          df -h /
       # P2-12: the elastos.module.v1 verifier stays buildable inside a wasm32
       # guest, so a capsule's own loader can check every piece it loads.
       - name: module-record guest load gate runs in Wasm
@@ -747,6 +778,7 @@ jobs:
       - name: generated Bus v2 scaffold journey
         working-directory: elastos
         run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           set -euo pipefail
           cargo fetch --locked --manifest-path tests/fixtures/components/bus-v2/Cargo.toml
           log="${RUNNER_TEMP}/bus2-generated-guest.log"
@@ -784,6 +816,20 @@ jobs:
       - name: model-provider process tests build
         working-directory: capsules/model-provider
         run: cargo test --locked --test process --no-run
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
 
   lab-operator-effects-macos:
     name: lab-operator-effects-macos
@@ -1315,6 +1361,12 @@ jobs:
       - name: allow confined engine tests
         if: runner.environment == 'github-hosted'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The live two-Home message test starts these programs, and --lib builds none.
+      - name: build the programs of the two-Home test
+        working-directory: elastos
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker
       # The workspace run in test-elastos uses default features, so no test behind
       # `prototype-agents` runs there. Run the same provider-backed lib suite
       # with the feature on. The provider binaries built above let every test
@@ -2148,6 +2200,12 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: scripts/ci-installed-journeys.sh documents
+      - name: installed app worker
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: scripts/ci-installed-journeys.sh app-worker
       - name: local-carrier setup smoke
         if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
@@ -2580,6 +2638,11 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh documents
+      - name: installed app worker
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh app-worker
       - name: prepare signed SmolLM2 fixture
         timeout-minutes: 20
         env:

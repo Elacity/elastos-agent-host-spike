@@ -66,10 +66,10 @@ impl CheckedExecutable {
         self
     }
 
-    /// Names a companion file the provider finds beside its own executable.
-    /// Windows does not start the provider, so the companion is not linked.
-    pub fn with_sibling(self, name: &'static str) -> Self {
-        let _ = name;
+    /// Names a program the provider starts itself. Windows does not start the
+    /// provider, so the program is not copied.
+    pub fn with_companion(self, name: &'static str, program: CheckedExecutable) -> Self {
+        let _ = (name, program);
         self
     }
 
@@ -110,7 +110,10 @@ mod tests {
         let checked = CheckedExecutable::pinned(&path, &pin)
             .expect("pin")
             .with_home_data_dir(home.path())
-            .with_sibling("cloudflared");
+            .with_companion(
+                "cloudflared",
+                CheckedExecutable::refused(&path, "unused".into()),
+            );
         let error = checked.verify_at_spawn().expect_err("verify must refuse");
         assert_eq!(error, WINDOWS_CHECKED_PROVIDER);
 

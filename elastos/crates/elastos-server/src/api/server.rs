@@ -152,7 +152,9 @@ pub(crate) fn shell_capability_routes(
         .route("/api/capability/requests", get(handlers::session_requests))
         .route("/api/capability/grant", post(handlers::grant_request))
         .route("/api/capability/deny", post(handlers::deny_request))
-        // Revoke endpoints
+        // Revoke endpoints. Home keeps its own record of what a person allowed
+        // an app it opened (`home_door`): a Home route that calls these for
+        // such an app must end that record too.
         .route("/api/capability/:id", delete(handlers::revoke_capability))
         .route(
             "/api/capability/revoke-all",
@@ -549,7 +551,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // without them does not mount it, so that build has no agent selector.
     let mut capsule_mgmt_routes = Router::new()
         .route("/api/capsules", get(routes::list_capsules))
-        .route("/api/capsules", post(routes::launch_capsule));
+        .route("/api/capsules", post(routes::launch_capsule))
+        .route("/api/capsules/prepare", post(routes::prepare_capsules));
     if crate::agents::build_allows() {
         capsule_mgmt_routes =
             capsule_mgmt_routes.route("/api/capsules/stop-agent", post(routes::stop_agent_session));

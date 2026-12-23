@@ -2447,91 +2447,22 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn sign_provider_fixture(data: &Path, provider: &Path) {
-        use sha2::{Digest, Sha256};
-        use std::os::unix::fs::PermissionsExt;
-        let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
-        let signed = |payload: serde_json::Value, domain: &str| {
-            let (signature, signer_did) = elastos_server::crypto::domain_separated_sign(
-                &key,
-                domain,
-                &serde_json::to_vec(&payload).unwrap(),
-            );
-            serde_json::to_vec(&serde_json::json!({
-                "payload": payload, "signature": signature, "signer_did": signer_did
-            }))
-            .unwrap()
-        };
-        let descriptor = |bytes: &[u8]| {
-            serde_json::json!({
-                "cid": import_fixture_raw_cid(bytes),
-                "sha256": hex::encode(Sha256::digest(bytes)),
-                "size": bytes.len()
-            })
-        };
-        let runtime = data.join("runtime");
-        let runtime_bytes = b"installed signed runtime";
-        std::fs::write(&runtime, runtime_bytes).unwrap();
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let provider_bytes = std::fs::read(provider).unwrap();
-        let components = serde_json::to_vec(&serde_json::json!({
-            "schema": "elastos.components/v1",
-            "external": {"ipfs-provider": {
-                "install_path": "bin/ipfs-provider",
-                "platforms": {elastos_server::setup::detect_platform(): {
-                    "install_path": "bin/ipfs-provider",
-                    "checksum": format!("sha256:{}", hex::encode(Sha256::digest(&provider_bytes)))
-                }}
-            }},
-            "capsules": {}, "profiles": {}
-        }))
-        .unwrap();
-        std::fs::write(data.join("components.json"), &components).unwrap();
-        let release = signed(
-            serde_json::json!({
-                "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable",
-                "platforms": {elastos_server::update::detect_release_platform(): {
-                    "binary": descriptor(runtime_bytes), "components": descriptor(&components)
-                }}
-            }),
-            "elastos.release.v1",
-        );
-        let head = signed(
-            serde_json::json!({
-                "schema": "elastos.release.head/v1", "version": "0.7.0", "channel": "stable",
-                "latest_release_cid": import_fixture_raw_cid(&release),
-                "release_sha256": hex::encode(Sha256::digest(&release))
-            }),
-            "elastos.release.head.v1",
-        );
-        let publisher = elastos_common::localhost::publisher_root_path(data);
-        std::fs::create_dir_all(&publisher).unwrap();
-        std::fs::write(publisher.join("release.json"), release).unwrap();
-        std::fs::write(publisher.join("release-head.json"), &head).unwrap();
-        std::fs::write(
-            data.join("sources.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema": "elastos.trusted-sources/v1", "default_source": "fixture",
-                "sources": [{
-                    "name": "fixture",
-                    "publisher_dids": [elastos_server::crypto::encode_signing_key_did(&key)],
-                    "channel": "stable", "installed_version": "0.7.0",
-                    "install_path": runtime, "head_cid": import_fixture_raw_cid(&head)
-                }]
-            }))
-            .unwrap(),
+    fn install_publication_provider(root: &Path, program: impl AsRef<[u8]>) -> (PathBuf, PathBuf) {
+        let data = root.join("data");
+        let source = root.join("fixture-provider");
+        std::fs::write(&source, program).unwrap();
+        let provider = crate::server_infra::tests::install_signed_providers(
+            &data,
+            &[("ipfs-provider", &source)],
         )
-        .unwrap();
+        .remove(0);
+        (provider, data)
     }
 
     #[cfg(unix)]
     fn provider_session_fixture(root: &Path, mode: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let data = root.join("data");
         let artifacts = root.join("artifacts");
-        std::fs::create_dir_all(data.join("ipfs-repo")).unwrap();
         std::fs::create_dir(&artifacts).unwrap();
-        let provider = data.join("bin/ipfs-provider");
-        std::fs::create_dir(data.join("bin")).unwrap();
         let provider_program = r#"#!/usr/bin/env python3
 import base64, hashlib, http.server, json, os, pathlib, sys, threading
 cid = 'b' + base64.b32encode(b'\x01\x55\x12\x20' + hashlib.sha256(b'public model provider fixture').digest()).decode().lower().rstrip('=')
@@ -2571,23 +2502,17 @@ finally:
     worker.join()
     server.server_close()
 "#.replace("__MODE__", &serde_json::to_string(mode).unwrap());
-        crate::test_support::write_from_child(&provider, provider_program, 0o700);
-        sign_provider_fixture(&data, &provider);
+        let (provider, data) = install_publication_provider(root, provider_program);
+        std::fs::create_dir(data.join("ipfs-repo")).unwrap();
         (provider, data, artifacts)
     }
 
     #[cfg(unix)]
     fn provider_guard_fixture(root: &Path) -> (PathBuf, PathBuf) {
-        let data = root.join("data");
-        let provider = data.join("bin/ipfs-provider");
-        std::fs::create_dir_all(provider.parent().unwrap()).unwrap();
-        crate::test_support::write_from_child(
-            &provider,
+        install_publication_provider(
+            root,
             b"#!/bin/sh\nprintf started > \"$ELASTOS_DATA_DIR/bin/ipfs-provider.starts\"\nread -r _\nprintf '{\"status\":\"ok\"}\\n'\n",
-            0o700,
-        );
-        sign_provider_fixture(&data, &provider);
-        (provider, data)
+        )
     }
 
     #[cfg(unix)]
@@ -2601,6 +2526,25 @@ finally:
             .unwrap();
         assert!(provider.with_extension("starts").exists());
         drop(session);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_provider_refuses_missing_signed_record_before_spawn() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (provider, data) = provider_guard_fixture(&root);
+        // Keep the signed executable digest and omit only the provider record.
+        crate::server_infra::tests::sign_test_home_except(&data, &["ipfs-provider"]);
+        let error = super::PublicationProvider::start(&provider, &data)
+            .await
+            .err()
+            .expect("a signed digest alone must not admit the provider");
+        assert!(
+            format!("{error:#}").contains("no signed capsule record for ipfs-provider"),
+            "{error:#}"
+        );
+        assert!(!provider.with_extension("starts").exists());
     }
 
     #[cfg(unix)]

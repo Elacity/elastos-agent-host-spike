@@ -17,8 +17,6 @@ const ALLOWED_BUS_V2_INTERFACES: &[&str] = &[
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
     "elastos:bus/modules@2.0.0",
-    "elastos:messaging/types@0.1.0",
-    "elastos:messaging/inbox@0.1.0",
 ];
 
 // The encoder checks the interface name. Runtime checks the access policy
@@ -53,8 +51,66 @@ fn validate_for_contract(contract: Option<&str>, component: &[u8]) -> anyhow::Re
     match contract {
         None => Ok(()),
         Some(BUS_V2_CONTRACT) => validate_bus_v2(component),
+        Some(pins) if pins.split('+').any(|pin| pin == "elastos:core@0.1") => {
+            validate_modular(component, pins)
+        }
         Some(other) => anyhow::bail!("unsupported component bus contract {other:?}"),
     }
+}
+
+/// The interfaces each manifest pin allows. Mirrors
+/// `elastos_common::PINNED_WIT_PACKAGES`, which the standalone builder does
+/// not link; `encoder_pins_match_the_registry` in `build_cmd.rs` keeps the
+/// two equal. Runtime admission stays the authority.
+pub(crate) const PINNED_INTERFACES: &[(&str, &[&str])] = &[
+    (
+        "elastos:core@0.1",
+        &[
+            "elastos:core/types@0.1.0",
+            "elastos:core/runtime@0.1.0",
+            "elastos:core/identity@0.1.0",
+            "elastos:core/capabilities@0.1.0",
+            "elastos:core/providers@0.1.0",
+            "elastos:core/clock@0.1.0",
+            "elastos:core/random@0.1.0",
+        ],
+    ),
+    ("elastos:ui@0.2", &["elastos:ui/ui@0.2.0"]),
+    (
+        "elastos:messaging@0.1",
+        &[
+            "elastos:messaging/types@0.1.0",
+            "elastos:messaging/inbox@0.1.0",
+        ],
+    ),
+];
+
+/// `pins` is the manifest's pins joined by `+`. A component may import what
+/// they allow and nothing else, and must export the lifecycle.
+fn validate_modular(bytes: &[u8], pins: &str) -> anyhow::Result<()> {
+    let mut allowed = Vec::new();
+    for pin in pins.split('+') {
+        let Some((_, names)) = PINNED_INTERFACES.iter().find(|(id, _)| *id == pin) else {
+            anyhow::bail!("unsupported component bus contract {pins:?}");
+        };
+        allowed.extend(*names);
+    }
+    let DecodedWasm::Component(resolve, id) = wit_component::decode(bytes)? else {
+        anyhow::bail!("expected a component");
+    };
+    let world = &resolve.worlds[id];
+    for key in world.imports.keys() {
+        let name = resolve.name_world_key(key);
+        if !allowed.contains(&name.as_str()) {
+            anyhow::bail!("component import {name} is not pinned");
+        }
+    }
+    let lifecycle = "elastos:core/lifecycle@0.1.0";
+    let mut exports = world.exports.keys().map(|key| resolve.name_world_key(key));
+    if !exports.any(|name| name == lifecycle) {
+        anyhow::bail!("component must export {lifecycle}");
+    }
+    Ok(())
 }
 
 /// Decodes the emitted component and checks it against the Bus v2 host
@@ -135,13 +191,17 @@ mod tests {
     // This test runs in both the server and the standalone componentizer.
     // Admission checks instance names. The committed fixture exercises run.
     fn component_importing(name: &str) -> Vec<u8> {
+        component_with_export(name, REQUIRED_V2_EXPORT)
+    }
+
+    fn component_with_export(name: &str, lifecycle_export: &str) -> Vec<u8> {
         use wasm_encoder::{ComponentBuilder, ComponentExportKind, ComponentTypeRef, InstanceType};
 
         let mut component = ComponentBuilder::default();
         let ty = component.type_instance(None, &InstanceType::new());
         let instance = component.import(name, ComponentTypeRef::Instance(ty));
         component.export(
-            REQUIRED_V2_EXPORT,
+            lifecycle_export,
             ComponentExportKind::Instance,
             instance,
             None,
@@ -150,24 +210,55 @@ mod tests {
     }
 
     #[test]
-    fn validate_bus_v2_accepts_messaging_inbox_import() {
-        for name in [
-            "elastos:messaging/types@0.1.0",
-            "elastos:messaging/inbox@0.1.0",
-        ] {
-            validate_bus_v2(&component_importing(name))
-                .unwrap_or_else(|err| panic!("encoder must admit {name}, got: {err}"));
+    fn modular_encoder_requires_the_ui_pin() {
+        let ui = component_with_export("elastos:ui/ui@0.2.0", "elastos:core/lifecycle@0.1.0");
+        let err = validate_for_contract(Some("elastos:core@0.1"), &ui).unwrap_err();
+        let expected = "component import elastos:ui/ui@0.2.0 is not pinned";
+        assert_eq!(err.to_string(), expected);
+        validate_for_contract(Some("elastos:core@0.1+elastos:ui@0.2"), &ui).unwrap();
+    }
+
+    #[test]
+    fn modular_encoder_allows_only_what_the_pins_name() {
+        let lifecycle = "elastos:core/lifecycle@0.1.0";
+        let check = |pins: &str, bytes: &[u8]| {
+            validate_for_contract(Some(pins), bytes).map_err(|err| err.to_string())
+        };
+        let core = "elastos:core@0.1";
+        for (pin, names) in PINNED_INTERFACES {
+            for name in *names {
+                let bytes = component_with_export(name, lifecycle);
+                assert_eq!(check(&format!("{core}+{pin}"), &bytes), Ok(()), "{name}");
+                if *pin != core {
+                    let expected = format!("component import {name} is not pinned");
+                    assert_eq!(check(core, &bytes), Err(expected));
+                }
+            }
+        }
+        let runtime = "elastos:core/runtime@0.1.0";
+        let other_export = component_with_export(runtime, REQUIRED_V2_EXPORT);
+        let expected = format!("component must export {lifecycle}");
+        assert_eq!(check(core, &other_export), Err(expected));
+        let good = component_with_export(runtime, lifecycle);
+        for pins in ["elastos:core@0.1+elastos:unknown@0.1", "elastos:ui@0.2"] {
+            let expected = format!("unsupported component bus contract {pins:?}");
+            assert_eq!(check(pins, &good), Err(expected));
         }
     }
 
     #[test]
-    fn validate_bus_v2_refuses_internal_call_import() {
-        let name = "elastos:carrier/call@0.1.0";
-        let err = validate_bus_v2(&component_importing(name)).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
-        );
+    fn validate_bus_v2_refuses_what_it_does_not_pin() {
+        for name in [
+            "elastos:messaging/types@0.1.0",
+            "elastos:messaging/inbox@0.1.0",
+            "elastos:carrier/call@0.1.0",
+        ] {
+            let err = validate_bus_v2(&component_importing(name)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
+            );
+        }
     }
 
     #[test]

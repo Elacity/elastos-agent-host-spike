@@ -1648,6 +1648,16 @@ JSON
                 .expect("initrd alias")
                 .0,
         );
+        let node = data.join("bin/node");
+        if !node.exists() {
+            fs::create_dir_all(node.parent().unwrap()).unwrap();
+            fs::write(&node, b"#!/bin/sh\nexec node \"$@\"\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         let output = std::process::Command::new(
             repo_root().join("scripts/browser-vm-artifact-preflight.sh"),
         )
@@ -2959,6 +2969,16 @@ JSON
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let archive = temp.path().join("image.tar.gz");
         let metadata = temp.path().join("components.json");
+        // Packaging runs the image-set preflight with DATA_DIR at the image
+        // parent. A real packaging path plants this Home's Node there.
+        let node = temp.path().join("bin/node");
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        fs::write(&node, b"#!/bin/sh\nexec node \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let run = || {
             std::process::Command::new("python3")
                 .arg(repo.join("scripts/package-browser-vm-image.py"))

@@ -83,6 +83,7 @@ pub(crate) struct AdmissionContext {
     pub(crate) members: crate::bundle_admission::SignedMembers,
     actor: String,
     actor_did: String,
+    signer: Option<crate::runtime::Signer>,
     bundle_cid: String,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
@@ -138,6 +139,10 @@ impl AdmissionContext {
             self.members,
         )
     }
+
+    pub(crate) fn signer(&self) -> Option<crate::runtime::Signer> {
+        self.signer.clone()
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -158,6 +163,7 @@ impl AdmissionContext {
         Self {
             actor: actor.to_string(),
             actor_did: crate::crypto::encode_signing_key_did(&test_key),
+            signer: None,
             bundle_cid: "test-cid".to_string(),
             members: Vec::new(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
@@ -206,7 +212,14 @@ pub(crate) struct WalkedLaunch {
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     directory: std::path::PathBuf,
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-    left: elastos_bundle_identity::Budget,
+    proof: LaunchProof,
+}
+
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+#[derive(Debug)]
+enum LaunchProof {
+    Walked(Box<crate::bundle_admission::WalkedBundle>),
+    Closed(anyhow::Result<crate::runtime::Signer>),
 }
 
 impl WalkedLaunch {
@@ -245,8 +258,6 @@ pub(crate) fn walk_launch(capsule_dir: &Path) -> anyhow::Result<WalkedLaunch> {
             )
         })?
         .to_vec();
-    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-    let left = crate::bundle_admission::budget_after(BUNDLE_WALK_BUDGET, &report);
     #[cfg(any(not(unix), elastos_unsupported_os_check))]
     let _ = report;
     Ok(WalkedLaunch {
@@ -258,7 +269,10 @@ pub(crate) fn walk_launch(capsule_dir: &Path) -> anyhow::Result<WalkedLaunch> {
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         directory: capsule_dir.to_owned(),
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-        left,
+        proof: LaunchProof::Walked(Box::new(crate::bundle_admission::WalkedBundle {
+            bundle,
+            report,
+        })),
     })
 }
 
@@ -343,6 +357,13 @@ pub(crate) fn admit_launch(
         members: Vec::new(),
         actor: agent_id.to_string(),
         actor_did,
+        #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+        signer: match walked.proof {
+            LaunchProof::Closed(result) => Some(result?),
+            LaunchProof::Walked(_) => None,
+        },
+        #[cfg(any(not(unix), elastos_unsupported_os_check))]
+        signer: None,
         bundle_cid,
         manifest,
         entrypoint,
@@ -414,7 +435,7 @@ pub(crate) fn manifest_signed_by_release(
     verifier: &SignatureVerifier,
     bytes: &[u8],
     content_hash: &[u8],
-    release_keys: &[VerifyingKey],
+    release_keys: Option<&[VerifyingKey]>,
 ) -> Option<VerifyingKey> {
     let pinned = PinnedManifest::parse(bytes).ok()?;
     if pinned.pins().is_empty() {
@@ -434,47 +455,79 @@ pub(crate) fn manifest_signed_by_release(
     let mut message = Vec::with_capacity(manifest_hash.len() + content_hash.len());
     message.extend_from_slice(&manifest_hash);
     message.extend_from_slice(content_hash);
+    let Some(release_keys) = release_keys else {
+        return verifier.verify_signed_message(&message, &signature);
+    };
     release_keys
         .iter()
         .copied()
         .find(|key| key.verify_strict(&message, &signature).is_ok())
 }
 
-/// The install closure, over the bytes [`walk_launch`] already read.
-/// An unpinned requirement is refused here. A launch grant is minted only
-/// after [`verify_agent_host`], which refuses that requirement, so a Home
-/// with no capsule records does not skip the name on this walk.
+/// Close the original walk before the grant. A source signature error follows
+/// the grant and stored-host checks, as it did when the loader verified it.
 ///
-/// When the signed release lists this manifest name, the walked folder has to
-/// be that record's installed path. A release that lists only other capsules
-/// is not this host. [`admit_launch`] still requires the stored name and bundle.
+/// In a Home with a signed release the walked folder has to be that release's
+/// installed copy of this manifest name. A name the release does not list is
+/// not a member, whatever else the release holds.
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-pub(crate) fn close_walked_launch(
-    data_dir: &Path,
-    walked: &WalkedLaunch,
-) -> anyhow::Result<crate::bundle_admission::SignedMembers> {
-    let trust = crate::setup::release_trust(data_dir)?;
-    let release = crate::setup::installed_release_pins(data_dir)?;
-    let recorded = if let Some(pins) = release.as_deref() {
-        let name = walked.manifest.name.as_str();
-        let member = pins.resolve_installed_path(data_dir, &walked.directory);
-        if pins.component(name).is_some() && member.as_ref().map(|row| row.name()) != Some(name) {
-            return Err(Refused(NOT_THE_STORED_HOST.to_string()).into());
-        }
-        member.map(|_| pins)
-    } else {
-        None
+pub(crate) async fn close_walked_launch(
+    data: &Path,
+    mut walked: WalkedLaunch,
+    runtime_trust: &SignatureVerifier,
+) -> anyhow::Result<(WalkedLaunch, crate::bundle_admission::SignedMembers)> {
+    use crate::bundle_admission::{admit_capsule, AdmissionPolicy, BundleRefusal, CapsuleSource};
+    let LaunchProof::Walked(held) = walked.proof else {
+        anyhow::bail!("agent walk already closed");
     };
-    crate::bundle_admission::judge_release_closure(
-        &walked.bundle_cid,
-        &walked.manifest.name,
-        &walked.manifest_bytes,
-        &trust,
-        walked.left,
-        data_dir,
-        crate::bundle_admission::RequirementRelease::from_pins(recorded, false),
-    )
-    .map_err(|refusal| anyhow::anyhow!("{refusal}"))
+    elastos_runtime::capsule::check_entrypoint_file(&walked.directory, &walked.manifest.entrypoint)
+        .await?;
+    let pins = crate::setup::installed_launch_release_pins(data)?;
+    let row;
+    let policy = if let Some(pins) = &pins {
+        let name = walked.manifest.name.as_str();
+        if pins.component(name).is_none() {
+            anyhow::bail!("bundle_not_release_row: {name}");
+        }
+        row = pins
+            .resolve_installed_path(data, &walked.directory)
+            .filter(|row| row.name() == name)
+            .ok_or_else(|| Refused(NOT_THE_STORED_HOST.to_string()))?;
+        AdmissionPolicy::Release { pins, row: &row }
+    } else {
+        AdmissionPolicy::Agent(runtime_trust)
+    };
+    let source = CapsuleSource::HeldWalk(&walked.directory, held);
+    let result = admit_capsule(data, source, policy, BUNDLE_WALK_BUDGET, data).await;
+    let mut members = Vec::new();
+    let signer = match result {
+        Err(BundleRefusal::SignatureNotAccepted) if pins.is_none() => {
+            Err(BundleRefusal::SignatureNotAccepted.into())
+        }
+        Err(error) => return Err(error.into()),
+        Ok(folder) => {
+            members = folder.members;
+            let did = folder
+                .publisher
+                .ok_or(BundleRefusal::SignatureNotAccepted)?;
+            if let Some(pins) = pins {
+                let key = manifest_signed_by_release(
+                    &pins.trust()?,
+                    &walked.manifest_bytes,
+                    &hash_content(&walked.entrypoint),
+                    None,
+                )
+                .ok_or(BundleRefusal::SignatureNotAccepted)?;
+                anyhow::ensure!(
+                    crate::crypto::encode_did_key(&key)? == did,
+                    BundleRefusal::SignatureNotAccepted
+                );
+            }
+            Ok(crate::runtime::Signer::Key { did })
+        }
+    };
+    walked.proof = LaunchProof::Closed(signer);
+    Ok((walked, members))
 }
 
 /// Checks the Agent Host named by a create request. See the module rules.
@@ -561,7 +614,7 @@ pub(crate) fn verify_agent_host(
         &verifier,
         manifest_bytes,
         &hash_content(content),
-        &[release_key],
+        Some(&[release_key]),
     )
     .is_none()
     {
@@ -670,8 +723,7 @@ pub(crate) mod tests {
     /// Freeze each fixture folder as a v2 release member. A manifest mutation
     /// in a signature test gets a new release record, so that test reaches the
     /// signature boundary instead of failing the installed-folder check first.
-    /// Every record is the release publisher's. A dependency pin is the store
-    /// signature the caller already wrote.
+    /// The dependency's record and detached signature name its installed folder.
     pub(crate) fn publish_agent_folders(home: &mut Fixture) {
         let publisher = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
         let mut external = serde_json::Map::new();
@@ -694,10 +746,8 @@ pub(crate) mod tests {
                     std::fs::remove_file(path).unwrap();
                 }
             }
-            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            let mut archive = tar::Builder::new(encoder);
-            archive.append_dir_all("pkg", &source).unwrap();
-            let archive = archive.into_inner().unwrap().finish().unwrap();
+            // Re-signing the host must leave the dependency's archive receipts stable.
+            let archive = crate::setup::tests::pack_tree(&source, "pkg");
             let sha = hex::encode(sha2::Sha256::digest(&archive));
             let cid = crate::setup::catalog_head_cid(&archive).unwrap();
             let info: crate::setup::PlatformInfo = serde_json::from_value(serde_json::json!({
@@ -917,8 +967,7 @@ pub(crate) mod tests {
     /// key. `dep_signer` signs the dependency bundle.
     fn host_pinning(dep_signer: u8) -> (Fixture, String) {
         let mut home = installed_agent_host(Signed::ByPublisher);
-        let scratch = tempfile::tempdir().unwrap();
-        let folder = scratch.path().join("pinned-dep");
+        let folder = home.data.join("capsules/pinned-dep");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("payload.bin"), b"pinned").unwrap();
         std::fs::write(
@@ -935,6 +984,9 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
+        // Write the release receipts before signing the dependency and pinning
+        // its installed CID in the host manifest.
+        publish_agent_folders(&mut home);
         let trust = SignatureVerifier::new();
         let walked = crate::bundle_admission::verify_bundle_closure(
             &folder,
@@ -989,30 +1041,36 @@ pub(crate) mod tests {
             hex::encode(stranger.verifying_key().to_bytes())
         );
         std::fs::write(home.data.join("config.toml"), &config).unwrap();
-        crate::setup::copy_dir_recursive(&folder, &home.data.join("capsules/pinned-dep")).unwrap();
         publish_agent_folders(&mut home);
+        assert_eq!(crate::stage_cmd::bundle_cid(&folder).unwrap(), cid);
         (home, config)
     }
 
     #[cfg(not(elastos_unsupported_os_check))]
-    #[test]
-    fn a_copied_agent_host_is_outside_the_signed_release() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn a_copied_agent_host_is_outside_the_signed_release() -> anyhow::Result<()> {
+        let trust = SignatureVerifier::new();
         let home = installed_agent_host(Signed::ByPublisher);
         let installed = home.data.join("capsules").join(AGENT_HOST);
         let copy = home.data.join("copy");
         crate::setup::copy_dir_recursive(&installed, &copy)?;
-        let original = walk_launch(&installed)?;
-        close_walked_launch(&home.data, &original)?;
+        let (original, _) =
+            close_walked_launch(&home.data, walk_launch(&installed)?, &trust).await?;
         let walked = walk_launch(&copy)?;
         assert_eq!(walked.bundle_cid, original.bundle_cid);
-        let error = close_walked_launch(&home.data, &walked).unwrap_err();
+        let error = close_walked_launch(&home.data, walked, &trust)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains(NOT_THE_STORED_HOST), "{error}");
         Ok(())
     }
 
+    /// The release lists only another capsule, so this host is not its member.
+    /// Before CORE-1 the walk passed here and only the stored host's name and
+    /// bytes were compared later.
     #[cfg(not(elastos_unsupported_os_check))]
-    #[test]
-    fn a_release_that_lists_another_capsule_keeps_the_walked_host() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn a_release_that_lists_another_capsule_refuses_the_walked_host() -> anyhow::Result<()> {
         let home = installed_agent_host(Signed::ByPublisher);
         let installed = home.data.join("capsules").join(AGENT_HOST);
         let other = home.data.join("other-host");
@@ -1024,12 +1082,15 @@ pub(crate) mod tests {
         std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
         let walked = walk_launch(&other)?;
         assert_eq!(walked.manifest.name, "route-capsule");
-        close_walked_launch(&home.data, &walked)?;
+        let error = close_walked_launch(&home.data, walked, &SignatureVerifier::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "bundle_not_release_row: route-capsule");
         Ok(())
     }
 
-    #[test]
-    fn an_agent_host_with_a_pinned_dependency_uses_the_release_trust() {
+    #[tokio::test]
+    async fn an_agent_host_with_a_pinned_dependency_uses_the_release_trust() {
         let (home, config) = host_pinning(71);
         let before = directory_snapshot(&home.data);
         let host = verify_agent_host(&home.data, AGENT_HOST).unwrap();
@@ -1037,7 +1098,9 @@ pub(crate) mod tests {
         let walked = walk_launch(host.directory()).unwrap();
         assert!(!walked.manifest.requires.is_empty());
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-        close_walked_launch(&home.data, &walked).unwrap();
+        close_walked_launch(&home.data, walked, &SignatureVerifier::new())
+            .await
+            .unwrap();
         assert_eq!(directory_snapshot(&home.data), before);
         assert_eq!(
             std::fs::read(home.data.join("config.toml")).unwrap(),
@@ -1099,6 +1162,7 @@ pub(crate) mod tests {
                 members: Vec::new(),
                 actor: "agent".to_string(),
                 actor_did: crate::crypto::encode_signing_key_did(&test_key),
+                signer: None,
                 bundle_cid,
                 manifest_bytes,
                 manifest,
@@ -1148,7 +1212,9 @@ pub(crate) mod tests {
         publish_agent_folders(&mut home);
         let walked = walk_launch(&dir).unwrap();
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-        close_walked_launch(&home.data, &walked).unwrap();
+        let (walked, _) = close_walked_launch(&home.data, walked, &SignatureVerifier::new())
+            .await
+            .unwrap();
         assert!(
             crate::runtime::component_folder_requires_refusal(true, &walked.manifest).is_none()
         );

@@ -858,7 +858,7 @@ fn browser_host_setup_failure(
     if adapter_id.is_some_and(|id| id != "browser-vm-product") {
         return None;
     }
-    crate::setup::linux_host_setup_message(data, platform).map(|message| {
+    crate::setup::host_setup_message(data, platform).map(|message| {
         BrowserOpenFailure::new(
             StatusCode::CONFLICT,
             BrowserOpenFailureBody::HostSetupRequired { message },
@@ -1301,6 +1301,20 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             return Err(BrowserOpenFailure::runtime(status, message).with_outcome(outcome));
         }
     };
+    if remote_choice.is_none() {
+        // The image and the streams were prepared since the last check.
+        if let Err(error) = crate::setup::admit_browser_host_use(&state.data_dir).await {
+            mark_browser_launch_failed(&launch_reservation, error.to_string()).await;
+            let outcome = release_browser_open_resources(
+                state,
+                &launch_reservation,
+                stream_cleanup.clone(),
+                false,
+            )
+            .await;
+            return Err(BrowserOpenFailure::provider("browser-engine", error).with_outcome(outcome));
+        }
+    }
     if vz_transport_launch.is_some() {
         if let Err(message) = mark_browser_vz_transport_dispatched(
             &state.data_dir,

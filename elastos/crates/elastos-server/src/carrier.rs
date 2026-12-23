@@ -73,6 +73,9 @@ use crate::sources::{
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 /// Runtime target for one opaque message addressed by peer DID.
 const DID_MESSAGE_TARGET: &str = "did-message";
+#[path = "carrier_bundle_transfer.rs"]
+mod bundle_transfer;
+pub(crate) use bundle_transfer::FETCHED_OTHER_FILES;
 #[path = "carrier_content_stream.rs"]
 mod content_stream;
 pub use content_stream::{receive_content_stream, request_content_stream};
@@ -892,7 +895,23 @@ impl CarrierGossipSender {
     }
 }
 
+use crate::marketplace_capsule_discovery::*;
+pub(crate) struct Market(pub Mutex<MarketplaceCapsuleDiscovery>, CarrierGossipSender);
+type MarketPeers = HashMap<iroh::EndpointId, Weak<Market>>;
+static MARKETS: std::sync::LazyLock<Mutex<MarketPeers>> =
+    std::sync::LazyLock::new(Default::default);
+pub(crate) async fn market(endpoint: &Endpoint) -> Result<Arc<Market>> {
+    let peers = MARKETS.lock().await;
+    let market = peers.get(&endpoint.id()).and_then(Weak::upgrade);
+    market.context("discovery_unavailable")
+}
+fn notice_frame(n: &CapsuleAnnouncementV1) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &serde_json::json!({"sender_id": "","sender_nick": "","content": serde_json::to_string(n)?,"ts": now_secs(),"nonce": random_gossip_nonce() }),
+    )?)
+}
 pub struct GossipState {
+    publication_root: PathBuf,
     endpoint: Endpoint,
     gossip: Gossip,
     gossip_handler: CarrierGossipHandler,
@@ -938,6 +957,7 @@ impl GossipState {
             browser_exit_reservations: browser_exit::BrowserExitReservations::default(),
             browser_engine_probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             endpoint,
+            publication_root: PathBuf::new(),
             gossip_handler: CarrierGossipHandler::new(gossip.clone()),
             gossip,
             topic_joins: HashMap::new(),
@@ -1535,7 +1555,9 @@ async fn register_topic_state(
     sender: CarrierGossipSender,
     receiver_task: tokio::task::JoinHandle<()>,
 ) {
-    state.joined_topics.insert(topic_name.to_string());
+    if topic_name != TOPIC {
+        state.joined_topics.insert(topic_name.to_string());
+    }
     state.topic_joins.insert(topic_name.to_string(), join);
     state.senders.insert(topic_name.to_string(), sender);
     if let Some(existing) = state
@@ -1627,7 +1649,7 @@ async fn rebuild_carrier_gossip(state: &mut GossipState) -> Result<usize> {
     let mut rejoined = 0;
     for (topic, join) in topics {
         match rejoin_topic(state, &topic, join).await {
-            Ok(()) => rejoined += 1,
+            Ok(()) => rejoined += usize::from(topic != TOPIC),
             Err(err) => warn!("carrier: gossip rebuild could not rejoin '{topic}': {err:#}"),
         }
     }
@@ -1640,7 +1662,7 @@ async fn join_gossip_topic_direct(
     bootstrap_peers: Vec<iroh::EndpointId>,
 ) -> Result<()> {
     #[cfg(test)]
-    {
+    if topic_name != TOPIC {
         state.last_direct_join_peers = Some(bootstrap_peers.clone());
     }
     let topic = topic_hash(topic_name);
@@ -1679,7 +1701,55 @@ async fn join_gossip_topic_direct(
     let topic_key = topic_name.to_string();
     let sender_for_recv = sender.clone();
     let local_did = state.did.clone();
+    let market = if topic_name == TOPIC {
+        let service = Arc::new(Market(Default::default(), sender.clone()));
+        let mut peers = MARKETS.lock().await;
+        peers.retain(|_, p| p.strong_count() > 0);
+        peers.insert(state.endpoint.id(), Arc::downgrade(&service));
+        Some((service, state.publication_root.clone()))
+    } else {
+        None
+    };
     let receiver_task = tokio::spawn(async move {
+        if let Some((service, home)) = market {
+            let mut rx = iroh_receiver;
+            // An app published from the command line is announced soon after.
+            // The others are announced again now and then: a notice ends after
+            // a day, and somebody may have missed it.
+            let mut again = tokio::time::interval(Duration::from_secs(10));
+            again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut announced = (Vec::new(), tokio::time::Instant::now());
+            loop {
+                let event = tokio::select! {
+                    event = rx.next() => match event {
+                        Some(event) => Some(event),
+                        None => break,
+                    },
+                    _ = again.tick() => None,
+                };
+                if let Some(Ok(iroh_gossip::api::Event::Received(msg))) = &event {
+                    if let Ok(frame) = serde_json::from_slice::<GossipMessage>(&msg.content) {
+                        let _ = service.0.lock().await.receive(&frame.content);
+                    }
+                } else if matches!(
+                    event,
+                    None | Some(Ok(iroh_gossip::api::Event::NeighborUp(_)))
+                ) {
+                    let offered = bundle_transfer::offered(&home);
+                    let recent = announced.1.elapsed() < Duration::from_secs(900);
+                    if event.is_none() && recent && offered == announced.0 {
+                        continue;
+                    }
+                    announced = (offered, tokio::time::Instant::now());
+                    for n in bundle_transfer::restore(&home) {
+                        if let Ok(data) = notice_frame(&n) {
+                            let _ = service.1.broadcast(data).await;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         recv_loop(
             iroh_receiver,
             buffers,
@@ -2553,6 +2623,19 @@ async fn start_carrier_node_with_network(
         state.direct_only = network == CarrierNodeNetwork::Isolated;
         state.community_hub = community_hub;
         state.relay_lookups = Some(policy);
+        state.publication_root = data_dir.clone();
+        // Homes that never added each other meet through the Community peers.
+        let mut peers = state.bootstrap_peers.clone();
+        for id in community_bootstrap_node_ids {
+            if let Ok(id) = id.parse::<iroh::EndpointId>() {
+                if id != endpoint.id() && !peers.contains(&id) {
+                    peers.push(id);
+                }
+            }
+        }
+        if let Err(error) = join_gossip_topic_direct(&mut state, TOPIC, peers).await {
+            warn!("carrier: published apps cannot be announced or found: {error:#}");
+        }
         state.gossip_handler.clone()
     };
 
@@ -3165,6 +3248,16 @@ where
                     .await?;
                 }
             }
+        }
+        "capsule_bundle_fetch" => {
+            let _slot = bundle_transfer::serve_published_bundle(
+                send,
+                data_dir,
+                &transport.sending_runtime_did,
+                &msg.data,
+            )
+            .await?;
+            context.hooks.finish(send, true).await?;
         }
         "provider_invoke" => {
             let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
@@ -4925,7 +5018,7 @@ fn carrier_provider_failure_answer(target: &str, err: &ProviderError) -> serde_j
     }
     serde_json::json!({
         "ok": false,
-        "code": "provider_error",
+        "code": CARRIER_PROVIDER_ERROR,
         "error": err.to_string(),
     })
 }
@@ -8519,6 +8612,26 @@ fn carrier_connect_ticket(endpoint: &Endpoint) -> Result<String> {
     export_connect_ticket(&local_carrier_connect_ticket(endpoint))
 }
 
+/// A ticket for a peer this Home is connected to, with the direct addresses in
+/// use. None when it knows no address, so an older ticket is not replaced.
+pub(crate) async fn known_peer_ticket(
+    endpoint: &Endpoint,
+    peer: iroh::EndpointId,
+) -> Option<String> {
+    let info = endpoint.remote_info(peer).await?;
+    let addrs = info.addrs().map(|known| known.addr().clone());
+    let addr = shared_endpoint_addr(iroh::EndpointAddr {
+        id: peer,
+        addrs: addrs.collect(),
+    });
+    if addr.addrs.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&serde_json::json!({"topic":null,"endpoints":[addr]})).ok()?;
+    let encoded = data_encoding::BASE32_NOPAD.encode(&bytes);
+    Some(encoded.to_ascii_lowercase())
+}
+
 // Local shell and named isolated fixtures retain local reachability.
 pub(crate) fn local_carrier_connect_ticket(endpoint: &Endpoint) -> String {
     let mut watcher = endpoint.watch_addr();
@@ -9813,6 +9926,11 @@ impl Provider for CarrierGossipProvider {
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
         let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        let join = matches!(op, "gossip_join" | "gossip_join_exact");
+        let leave = matches!(op, "gossip_leave" | "gossip_rejoin");
+        if request["topic"] == TOPIC && (join || leave) {
+            return Ok(serde_json::json!({"status":"error","code":"reserved_topic"}));
+        }
         if matches!(op, "gossip_rejoin" | "gossip_rebuild") {
             let topic = request["topic"].as_str().unwrap_or_default().to_string();
             return Ok(self.recover_gossip(op == "gossip_rebuild", topic).await);
@@ -10521,7 +10639,10 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
         *client.conn.remote_id().as_bytes()
     }
     async fn open(client: &CarrierClient) -> Result<(Self::Send, Self::Recv)> {
-        Ok(client.conn.open_bi().await?)
+        client.conn.open_bi().await.context(CarrierNothingSent)
+    }
+    fn is_closed(client: &CarrierClient) -> bool {
+        client.conn.close_reason().is_some()
     }
     async fn finish(send: &mut Self::Send) -> Result<()> {
         Ok(send.finish()?)
@@ -10949,11 +11070,15 @@ pub(crate) const CARRIER_CONTENT_BUSY: &str = "busy";
 /// A peer-DID call whose stream broke in transit, after the connect.
 pub(crate) const PEER_ROUTE_IN_TRANSIT: &str = "in_transit";
 
-const CARRIER_PROVIDER_DECISION_CODES: [&str; 15] = [
+/// The peer's provider failed or does not know the call.
+const CARRIER_PROVIDER_ERROR: &str = "provider_error";
+
+const CARRIER_PROVIDER_DECISION_CODES: [&str; 16] = [
     "denied",
     "rate_limited",
     "offer_unavailable",
     "provider_failure",
+    CARRIER_PROVIDER_ERROR,
     "invalid_provider_invocation",
     "unauthorized_provider_target",
     CARRIER_PEER_REFUSED,
@@ -10980,6 +11105,23 @@ impl CarrierProviderDecision {
 impl std::fmt::Display for CarrierProviderDecision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.code)
+    }
+}
+
+/// Whether a route's failure ends with an answer that the peer gave. Any other
+/// failure after the connect says nothing about what the peer did.
+pub(crate) fn peer_answered_no(route_failure: &str) -> bool {
+    let last = route_failure.rsplit(' ').next();
+    last.is_some_and(|code| CARRIER_PROVIDER_DECISION_CODES.contains(&code))
+}
+
+/// Marks a call whose stream never opened, so no byte of it left this Home.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CarrierNothingSent;
+
+impl std::fmt::Display for CarrierNothingSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Carrier stream did not open")
     }
 }
 
@@ -11054,7 +11196,17 @@ fn carrier_provider_invoke_result(response: serde_json::Value) -> Result<serde_j
     }
 }
 
+pub fn record_published_bundle(data_dir: &Path, cid: &str) -> Result<()> {
+    let cid = elastos_bundle_identity::LabCid::from_str(cid)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    bundle_transfer::PublishedCapsuleStore::record(data_dir, &cid)
+}
+
 impl CarrierClient {
+    pub async fn fetch_published_bundle_to_tempdir(&self, cid: &str) -> Result<tempfile::TempDir> {
+        bundle_transfer::fetch_from_peer(&self.conn, cid).await
+    }
+
     /// Connects to a peer through an existing long-lived endpoint.
     ///
     /// The caller's endpoint owns discovery, its address book, and its relay
@@ -28648,6 +28800,170 @@ pub(crate) mod tests {
             let network = community(true, &[(1, 2), (3, 4), (6, 7)]);
             assert_every_home_keeps_the_hub(&network);
         }
+    }
+
+    struct BundleFetchHooks(fn(bool));
+
+    #[async_trait::async_trait]
+    impl
+        peer_receive::CarrierPeerRequestHooks<
+            u8,
+            tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        > for BundleFetchHooks
+    {
+        async fn finish(
+            &self,
+            send: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            file_ack: bool,
+        ) -> Result<()> {
+            (self.0)(file_ack);
+            Ok(send.shutdown().await?)
+        }
+        async fn invoke(
+            &self,
+            _: Arc<ProviderRegistry>,
+            _: &Path,
+            _: u8,
+            _: &serde_json::Value,
+            _: &CarrierTransportObservation,
+        ) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        async fn serve(
+            &self,
+            _: &peer_receive::CarrierPeerRequestContext<'_, Self>,
+            _: u8,
+            _: CarrierMessage,
+            _: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            _: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            _: Vec<u8>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(super) async fn bundle_fetch_reply(
+        data_dir: &Path,
+        cid: &str,
+        peer: &str,
+        check: fn(bool),
+    ) -> Vec<u8> {
+        let hooks = BundleFetchHooks(check);
+        let transport = CarrierTransportObservation {
+            sending_runtime_did: peer.into(),
+            did_messages: None,
+        };
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let request = format!("{{\"op\":\"capsule_bundle_fetch\",\"cid\":\"{cid}\"}}\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let (recv, mut send) = tokio::io::split(server);
+        let serve = handle_file_stream(
+            &mut send,
+            recv,
+            7u8,
+            peer_receive::CarrierPeerRequestContext {
+                data_dir,
+                provider_registry: None,
+                transport: &transport,
+                hooks: &hooks,
+            },
+        );
+        let read = async {
+            let mut body = Vec::new();
+            client.read_to_end(&mut body).await.unwrap();
+            body
+        };
+        let (served, body) = tokio::join!(serve, read);
+        served.unwrap();
+        body
+    }
+
+    pub(super) fn write_published_fixture(root: &Path, name: &str, payload: &[u8]) -> String {
+        let staging = root.join(format!("staging-{name}"));
+        std::fs::create_dir_all(&staging).unwrap();
+        let manifest = format!(
+            r#"{{"schema":"elastos.capsule/v1","version":"0.1.0","name":"{name}","role":"content","type":"data","entrypoint":"index.html"}}"#
+        );
+        std::fs::write(staging.join("capsule.json"), manifest).unwrap();
+        std::fs::write(staging.join("index.html"), payload).unwrap();
+        crate::stage_cmd::bundle_cid(&staging).unwrap()
+    }
+
+    #[tokio::test]
+    async fn capsule_bundle_fetch_serves_published_bundle_and_refuses_unpublished() {
+        let home = tempfile::tempdir().unwrap();
+        let published_root = home.path().join("marketplace-published");
+        std::fs::create_dir_all(&published_root).unwrap();
+        let cid = write_published_fixture(home.path(), "notes", b"PUBLISHED-BUNDLE-U4");
+        std::fs::rename(home.path().join("staging-notes"), published_root.join(&cid)).unwrap();
+        std::fs::write(
+            published_root.join(format!("{cid}.sig.json")),
+            b"PUBLISHED-SIG-U4",
+        )
+        .unwrap();
+        let index = home.path().join("marketplace-published-capsules.json");
+        let listed = |id: &str| {
+            serde_json::json!({
+                "schema":"elastos.marketplace.published-capsules/v1", "bundles":[{"cid":id}]
+            })
+            .to_string()
+        };
+        std::fs::write(&index, listed(&cid)).unwrap();
+
+        let published = bundle_fetch_reply(home.path(), &cid, "fixture", |_| {}).await;
+        let published_text = String::from_utf8_lossy(&published);
+        assert!(
+            !published_text.contains("unknown op"),
+            "published fetch must stream the bundle instead of unknown op, got {published_text}"
+        );
+        assert!(
+            published
+                .windows(b"PUBLISHED-BUNDLE-U4".len())
+                .any(|window| window == b"PUBLISHED-BUNDLE-U4")
+                && published
+                    .windows(b"PUBLISHED-SIG-U4".len())
+                    .any(|window| window == b"PUBLISHED-SIG-U4"),
+            "published fetch must stream the bundle files and the detached signature"
+        );
+
+        let unpublished = write_published_fixture(home.path(), "other", b"UNPUBLISHED-BUNDLE-U4");
+        std::fs::rename(
+            home.path().join("staging-other"),
+            published_root.join(&unpublished),
+        )
+        .unwrap();
+        std::fs::write(
+            published_root.join(format!("{unpublished}.sig.json")),
+            b"other",
+        )
+        .unwrap();
+        let refused = bundle_fetch_reply(home.path(), &unpublished, "fixture", |_| {}).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &bundle_fetch_reply(home.path(), "invalid", "fixture", |_| {}).await
+            )
+            .unwrap(),
+            serde_json::json!({"ok":false, "error":"invalid_cid"})
+        );
+        let denial = serde_json::json!({"ok":false,"error":"not_published"});
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused).unwrap(),
+            denial
+        );
+
+        // Even a stale listing cannot make an installed-only bundle public.
+        std::fs::create_dir_all(home.path().join("capsules")).unwrap();
+        std::fs::rename(published_root, home.path().join("capsules/by-cid")).unwrap();
+        std::fs::write(&index, listed(&unpublished)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &bundle_fetch_reply(home.path(), &unpublished, "fixture", |_| {}).await
+            )
+            .unwrap(),
+            denial
+        );
     }
 
     #[cfg(unix)]

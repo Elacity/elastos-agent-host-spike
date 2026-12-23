@@ -123,8 +123,9 @@ pub struct ProviderBridge {
     fork: Mutex<Option<ForkChild>>,
     /// The private verified copy the provider was started from. The bridge's
     /// exit watcher takes it as soon as the child is reaped, even if a Runtime
-    /// registry still holds the bridge.
-    #[cfg(target_os = "macos")]
+    /// registry still holds the bridge. Linux holds one only when the provider
+    /// starts companion programs from the copy's directory.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     executable_copy: Arc<Mutex<Option<PreparedExecutable>>>,
     #[cfg(unix)]
     helper_owner: Mutex<Option<elastos_common::process_lifetime::ParentLifetime>>,
@@ -612,6 +613,13 @@ impl Confined {
                 reader: Box::new(tokio::io::empty()),
             },
         );
+        #[cfg(feature = "test-hooks")]
+        if let Some(child) = bridge.fork.get_mut() {
+            WORKER_TRANSFERS
+                .lock()
+                .unwrap()
+                .push(child.pid().get() as u32);
+        }
         Ok(WorkerChannel {
             io,
             input_closed: false,
@@ -643,6 +651,24 @@ pub struct WorkerChannel {
     io: ProviderIo,
     input_closed: bool,
     _owner: ProviderBridge,
+}
+
+// Transfer runs on the blocking pool. The isolated test reads from its executor.
+#[cfg(feature = "test-hooks")]
+static WORKER_TRANSFERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "test-hooks")]
+pub fn take_worker_transfers() -> Vec<u32> {
+    std::mem::take(&mut *WORKER_TRANSFERS.lock().unwrap())
+}
+
+impl WorkerChannel {
+    /// Keep both pipes open until the reaper confirms the signal on the exit watch.
+    pub fn signal_kill(&mut self) {
+        if let Some(child) = self._owner.fork.get_mut() {
+            child.signal_kill();
+        }
+    }
 }
 
 impl tokio::io::AsyncRead for WorkerChannel {
@@ -1446,6 +1472,8 @@ impl ProviderBridge {
             fork: Mutex::new(Some(fork)),
             #[cfg(target_os = "macos")]
             executable_copy: Arc::new(Mutex::new(executable_copy)),
+            #[cfg(target_os = "linux")]
+            executable_copy: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
             helper_owner: Mutex::new(None),
             tail: BridgeTail::new(SHUTDOWN_TIMEOUT, launched.omitted_libraries),
@@ -1787,7 +1815,7 @@ impl ProviderBridge {
                 detail.push_str(&format!("; stderr read failed: {error}"));
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.executable_copy.lock().await.take();
         Err(BridgeError::InitFailed(format!(
             "worker Ready failed: {detail}"
@@ -2499,8 +2527,11 @@ impl ProviderBridge {
                 .map_err(BridgeError::Spawn)?,
         );
         // Linux has exec'd the held descriptor; the child keeps its own copy
-        // when a script needs one. macOS keeps the private copy in the bridge.
-        #[cfg(not(target_os = "macos"))]
+        // when a script needs one. The bridge keeps a private copy's directory:
+        // always on macOS, and on Linux while companions can still be started.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let prepared = prepared.has_private_dir().then_some(prepared);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         drop(prepared);
 
         let stdin = match child.take_stdin() {
@@ -2531,20 +2562,20 @@ impl ProviderBridge {
             })),
             child: Arc::new(Mutex::new(Some(child))),
             fork: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            executable_copy: Arc::new(Mutex::new(Some(prepared))),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            executable_copy: Arc::new(Mutex::new(prepared)),
             #[cfg(unix)]
             helper_owner: Mutex::new(helper_owner),
             tail: BridgeTail::new(shutdown_timeout, Vec::new()),
         };
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         bridge.watch_executable_copy();
         bridge.init_provider(config, init_timeout).await?;
         Ok(bridge)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn watch_executable_copy(&self) {
         let child = self.child.clone();
         let copy = self.executable_copy.clone();
@@ -2692,7 +2723,7 @@ impl ProviderBridge {
             })),
             child: Arc::new(Mutex::new(None)),
             fork: Mutex::new(None),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             executable_copy: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
             helper_owner: Mutex::new(None),
@@ -3226,7 +3257,7 @@ impl ProviderBridge {
             self.stop_model_engine().await?;
             // The fork is reaped. The verified copy the confined start held
             // goes here, including when the child was already found exited.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             self.executable_copy.lock().await.take();
             self.shutdown_completed
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -3239,7 +3270,7 @@ impl ProviderBridge {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.stop_model_engine().await?;
         if self.fork_reaped.load(std::sync::atomic::Ordering::Acquire) {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             self.executable_copy.lock().await.take();
             self.shutdown_completed
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -3327,7 +3358,7 @@ impl ProviderBridge {
         if child_guard.is_none() {
             self.stop_local_brokers().await;
             // The provider has exited and been reaped: its path may go.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             self.executable_copy.lock().await.take();
         }
         result
@@ -5946,23 +5977,99 @@ mod tests {
         checked_provider_survives_after_verify_swap(true).await;
     }
 
+    /// A provider script that reports each start, and runs `tool` from its own
+    /// directory when it is asked for a path.
+    fn companion_starter(root: &Path, tool: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let binary = root.join("companion-starter");
+        let report = root.join("report");
+        let script = format!(
+            "#!/bin/sh\nout='{}'\necho started >> \"$out\"\nIFS= read -r _init || exit 1\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nIFS= read -r _run || exit 0\n\"$(dirname \"$(readlink -f \"$0\")\")/{tool}\" >> \"$out\" 2>&1\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nIFS= read -r _shutdown || exit 0\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\n",
+            report.display()
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (binary, report)
+    }
+
+    /// The provider starts the companion bytes Runtime checked, even when the
+    /// installed program changes after the provider started.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_provider_starts_only_the_companion_bytes_runtime_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let (binary, report) = companion_starter(temp.path(), "tool");
+        let tool = temp.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\necho signed\n").unwrap();
+        let checked = CheckedExecutable::for_test(&binary)
+            .with_companion("tool", CheckedExecutable::for_test(&tool));
+        let bridge = spawn_checked_test_bridge(&checked).await.unwrap();
+        std::fs::write(&tool, "#!/bin/sh\necho changed\n").unwrap();
+        let answer = bridge
+            .request(ProviderRequest::Exists {
+                path: "tool".into(),
+                token: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(answer, ProviderResponse::Ok { .. }));
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "started\nsigned\n"
+        );
+        bridge.shutdown().await.unwrap();
+    }
+
+    /// A changed, missing or refused companion refuses the provider before any
+    /// process exists.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_refused_companion_refuses_the_provider_before_it_starts() {
+        let temp = tempfile::tempdir().unwrap();
+        let (binary, report) = companion_starter(temp.path(), "tool");
+        let tool = temp.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\necho signed\n").unwrap();
+        let pinned = || CheckedExecutable::for_test(&tool);
+        let changed = pinned();
+        std::fs::write(&tool, "#!/bin/sh\necho changed\n").unwrap();
+        let missing = CheckedExecutable::for_test(&temp.path().join("absent"));
+        let refused = CheckedExecutable::refused(&tool, "unknown publisher".into());
+        for (program, reason) in [
+            (changed, "differs from verified release checksum"),
+            (missing, "cannot be inspected"),
+            (refused, "unknown publisher"),
+        ] {
+            let checked = CheckedExecutable::for_test(&binary).with_companion("tool", program);
+            let error = match spawn_checked_test_bridge(&checked).await {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("the provider started with a refused companion: {reason}"),
+            };
+            assert!(
+                error.contains("tool was refused") && error.contains(reason),
+                "{error}"
+            );
+        }
+        assert!(!report.exists(), "a refused provider ran");
+    }
+
     /// A provider that resolves its own path after Init (model-provider's
     /// guard re-exec, tunnel-provider's cloudflared lookup) still finds the
-    /// verified copy and its named sibling; both go only after the exit.
+    /// verified copy and its named companion; both go only after the exit.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_verified_copy_and_sibling_outlive_init_until_exit() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("self-resolving-provider");
         let report = temp.path().join("self-report");
-        std::fs::write(temp.path().join("cloudflared"), b"installed companion").unwrap();
+        let companion = temp.path().join("cloudflared");
+        std::fs::write(&companion, b"installed companion").unwrap();
         let script = format!(
             "#!/bin/sh\nIFS= read -r _init || exit 1\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nIFS= read -r _probe || exit 1\nself=missing\n[ -f \"$0\" ] && self=present\nsibling=missing\n[ -f \"$(dirname \"$0\")/cloudflared\" ] && sibling=present\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"$self\" \"$sibling\" > '{}'\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nIFS= read -r _shutdown || exit 0\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\nexit 0\n",
             report.display()
         );
         std::fs::write(&binary, script).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let checked = CheckedExecutable::for_test(&binary).with_sibling("cloudflared");
+        let checked = CheckedExecutable::for_test(&binary)
+            .with_companion("cloudflared", CheckedExecutable::for_test(&companion));
         let bridge = spawn_checked_test_bridge(&checked).await.unwrap();
         let response = bridge
             .request(ProviderRequest::Exists {
@@ -5977,14 +6084,11 @@ mod tests {
         let own_path = Path::new(lines[0]);
         assert_ne!(own_path, binary, "the provider ran from the private copy");
         assert_eq!(lines[1], "present", "own path exists after Init");
-        assert_eq!(lines[2], "present", "named sibling resolves beside it");
+        assert_eq!(lines[2], "present", "named companion resolves beside it");
         bridge.shutdown().await.unwrap();
         assert!(!own_path.exists(), "the copy goes after the provider exits");
         assert!(!own_path.parent().unwrap().exists());
-        assert!(
-            temp.path().join("cloudflared").exists(),
-            "only the link went"
-        );
+        assert!(companion.exists(), "only the copy went");
     }
 
     #[cfg(target_os = "macos")]

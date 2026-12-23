@@ -1170,6 +1170,12 @@ test("an immediate launch refusal explains the cause and cancels the opening not
     ["access_sign_in", "Sign in to open this app."],
     ["access_unchecked", "Home could not check your pass right now. Try again."],
     ["access_not_supported", "This Home cannot check the pass for this app."],
+    ["runtime launch failed (400 Bad Request): the app did not start: Compute error: app_too_large: this app is too large to open; its program is over 24 MiB",
+      "This app is too large to open."],
+    ["runtime launch failed (400 Bad Request): Compute error: component is larger than the 8388608 byte limit",
+      "This app is too large to open."],
+    ["runtime launch failed (400 Bad Request): the app did not start: Compute error: app_not_prepared: the program that compiles this app stopped: early eof",
+      "This app could not be prepared. Open it again."],
     ["runtime launch failed (400 Bad Request): Invalid manifest", "Runtime refused to open this app."],
     ["runtime launch failed (403 Forbidden): access_not_held", "Runtime refused to open this app."],
   ]) {

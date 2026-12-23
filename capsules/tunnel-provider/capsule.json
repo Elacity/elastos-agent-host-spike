@@ -2,7 +2,7 @@
   "schema": "elastos.capsule/v1",
   "name": "tunnel-provider",
   "version": "0.2.0",
-  "description": "Carrier network provider for elastos://tunnel/ (public cloudflared quick tunnels)",
+  "description": "Opens public cloudflared quick tunnels through localhost://tunnel/.",
   "author": "elastos",
   "role": "provider",
   "type": "microvm",
@@ -10,12 +10,12 @@
   "requires": [
     { "name": "cloudflared", "kind": "external" }
   ],
-  "provides": "elastos://tunnel/*",
+  "provides": "localhost://tunnel/*",
   "authority": {
     "reason": "Explicit operator-controlled public tunnel provider for exposing selected local services without giving app capsules raw network authority.",
     "capabilities": [
       {
-        "resource": "elastos://tunnel/*",
+        "resource": "localhost://tunnel/*",
         "actions": ["admin"],
         "operations": ["start", "stop", "status", "ping"]
       }
@@ -30,38 +30,38 @@
       "methods": [
         {
           "id": "start",
-          "description": "Request start through the tunnel-provider Runtime provider boundary for elastos://tunnel/*.",
+          "description": "Request start through the tunnel-provider Runtime provider boundary for localhost://tunnel/*.",
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://tunnel/*",
+          "resource": "localhost://tunnel/*",
           "operation": "start"
         },
         {
           "id": "stop",
-          "description": "Request stop through the tunnel-provider Runtime provider boundary for elastos://tunnel/*.",
+          "description": "Request stop through the tunnel-provider Runtime provider boundary for localhost://tunnel/*.",
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://tunnel/*",
+          "resource": "localhost://tunnel/*",
           "operation": "stop"
         },
         {
           "id": "status",
-          "description": "Request status through the tunnel-provider Runtime provider boundary for elastos://tunnel/*.",
+          "description": "Request status through the tunnel-provider Runtime provider boundary for localhost://tunnel/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://tunnel/*",
+          "resource": "localhost://tunnel/*",
           "operation": "status"
         },
         {
           "id": "ping",
-          "description": "Request ping through the tunnel-provider Runtime provider boundary for elastos://tunnel/*.",
+          "description": "Request ping through the tunnel-provider Runtime provider boundary for localhost://tunnel/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://tunnel/*",
+          "resource": "localhost://tunnel/*",
           "operation": "ping"
         }
       ]

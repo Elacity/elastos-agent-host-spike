@@ -98,7 +98,7 @@ async fn resident_route_child() {
     axum::serve(listener, app).await.unwrap();
 }
 
-fn approve(root: &Path, approved: bool) {
+pub(in crate::api) fn approve(root: &Path, approved: bool) {
     let publisher = key(139);
     let config = if approved {
         format!("dev_mode = true\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1700000000\n",
@@ -111,7 +111,30 @@ fn approve(root: &Path, approved: bool) {
     std::fs::write(root.join("config.toml"), config).unwrap();
 }
 
-async fn stage(stager: &Runtime, root: &Path, name: &str, v2: bool) -> String {
+/// The Home's first person, signed in with a passkey.
+pub(in crate::api) fn signed_in_owner(root: &Path) -> HomeLaunchTokenContext {
+    let owner = passkey_authority(root);
+    HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    )
+}
+
+pub(in crate::api) async fn stager(root: &Path) -> Runtime {
+    let storage = LocalFSProvider::new(root.join("stage-storage")).await;
+    let stager = Runtime::with_providers_and_component(Arc::new(storage.unwrap()), vec![], None);
+    let publisher = hex::encode(key(139).verifying_key().to_bytes());
+    stager
+        .configure_capsule_admission(root, &[publisher], false)
+        .await
+        .unwrap();
+    stager
+}
+
+pub(in crate::api) async fn stage(stager: &Runtime, root: &Path, name: &str, v2: bool) -> String {
     let source = tempfile::tempdir().unwrap();
     let manifest = if v2 {
         v2_manifest(name, json!([]))
@@ -235,6 +258,8 @@ async fn post_gateway(
 
 #[tokio::test]
 async fn resident_owner_cid_route_two_process_journey_and_refusals() {
+    // It reads a frame from another Runtime, which empties the shared shells.
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let owner = passkey_authority(root.path());
     approve(root.path(), false);
@@ -265,23 +290,7 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     .expect("child ready before publisher approval and staging");
     assert!(!root.path().join("capsules/by-cid").exists());
     approve(root.path(), true);
-    let stager = Runtime::with_providers_and_component(
-        Arc::new(
-            LocalFSProvider::new(root.path().join("stage-storage"))
-                .await
-                .unwrap(),
-        ),
-        vec![],
-        None,
-    );
-    stager
-        .configure_capsule_admission(
-            root.path(),
-            &[hex::encode(key(139).verifying_key().to_bytes())],
-            false,
-        )
-        .await
-        .unwrap();
+    let stager = stager(root.path()).await;
     let cid = stage(&stager, root.path(), "owner-resident", true).await;
     let app = gateway_router(test_state(root.path()));
     // The front door rejects frame provenance before the JSON extractor.

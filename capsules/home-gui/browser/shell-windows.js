@@ -1931,6 +1931,10 @@ function launchFailureError(launched) {
     error.userMessage = "Home could not check your pass right now. Try again.";
   } else if (detail === "access_not_supported") {
     error.userMessage = "This Home cannot check the pass for this app.";
+  } else if (detail.includes("app_too_large:") || /component (file )?is larger than the \d+ byte limit/.test(detail)) {
+    error.userMessage = "This app is too large to open.";
+  } else if (detail.includes("app_not_prepared:")) {
+    error.userMessage = "This app could not be prepared. Open it again.";
   } else if (detail.startsWith("runtime launch failed (")) {
     error.userMessage = "Runtime refused to open this app.";
   }

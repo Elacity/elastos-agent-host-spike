@@ -26,6 +26,8 @@ pub(crate) struct GatewayLocalControl {
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     _coords: crate::runtime_control::GatewayRuntimeCoordsGuard,
     _browser_operators: Arc<super::gateway::BrowserOperatorService>,
+    #[cfg(unix)]
+    _home_door: super::home_door::HostedHome,
 }
 
 #[cfg(test)]
@@ -55,6 +57,8 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
     #[cfg(unix)]
     let rights = crate::home_access_router(registry.clone(), data_dir.into(), &attach_secret);
+    #[cfg(unix)]
+    let home_door = super::home_door::host(data_dir, registry.clone());
     let app =
         gateway_local_control_router(data_dir, registry, session_registry, attach_secret.clone());
     #[cfg(unix)]
@@ -108,6 +112,8 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
         task: Some(task),
         _coords: coords_guard,
         _browser_operators: browser_operators,
+        #[cfg(unix)]
+        _home_door: home_door,
     })
 }
 

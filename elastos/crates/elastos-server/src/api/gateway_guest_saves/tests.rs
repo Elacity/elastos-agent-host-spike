@@ -78,6 +78,8 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/home/wallet-connector/evm/link/challenge",
     "POST /api/apps/home/wallet-connector/evm/link/verify",
     "POST /api/apps/inbox/actions",
+    "POST /api/apps/marketplace/capsules/install",
+    "POST /api/apps/marketplace/capsules/remove",
     "POST /api/apps/marketplace/channel-access",
     "POST /api/apps/marketplace/listing",
     "POST /api/apps/people/contacts/remove",

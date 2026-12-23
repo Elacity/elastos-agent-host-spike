@@ -170,6 +170,8 @@ class PlatformArtifactExportTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             records = json.loads(result.stdout)["external"]
+            # The v2.0.2 updater can install shell only as a host executable.
+            self.assertNotIn("shell", records)
             self.assertEqual(set(records), set(sources))
             for name, source in sources.items():
                 with self.subTest(provider=name):

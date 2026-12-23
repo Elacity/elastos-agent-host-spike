@@ -7,12 +7,15 @@
 //! capsule's own `host-test/tests/component.rs` keeps its fixtures and tests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use elastos_common::localhost::canonicalize_resource_uri as one_name;
 use elastos_common::CapsuleManifest;
-use elastos_compute::providers::ComponentProvider;
 use elastos_compute::ComputeProvider;
+use elastos_server::worker_load_home::app_provider;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -111,18 +114,29 @@ impl Bridge {
         let action = request["action"].as_str().unwrap_or_default().to_string();
         // The Runtime answers a launch name itself, at once. Unless the bridge
         // plays a content launch, the answer is the one it gives with none.
-        if resource.starts_with("elastos://launch/") && !self.launch {
+        if one_name(&resource).starts_with("localhost://launch/") && !self.launch {
             return error(
                 "not_found",
                 "no content launch binds this name for this capsule",
             );
         }
-        if !self.allowed.contains(&(resource.clone(), action.clone())) {
+        // As the Runtime does: either spelling of a name is the same name.
+        let named = |(name, act): &(String, String)| {
+            one_name(name) == one_name(&resource) && *act == action
+        };
+        if !self.allowed.iter().any(named) {
             return error("denied", &format!("no {action} grant for {resource}"));
         }
         let token = format!("token-{}", self.issued.len() + 1);
         self.issued.insert(token.clone(), (resource, action));
         json!({ "type": "capability_token", "token": token })
+    }
+
+    fn object(&self, uri: &str) -> Option<&Vec<u8>> {
+        let mut objects = self.objects.iter();
+        objects
+            .find(|(name, _)| one_name(name) == one_name(uri))
+            .map(|(_, bytes)| bytes)
     }
 
     pub fn invoke(&mut self, request: &Value) -> Value {
@@ -156,7 +170,7 @@ impl Bridge {
             if !only_path {
                 json!({ "status": "error", "code": "invalid_request", "message": "digest takes only path" })
             } else {
-                match self.objects.get(&uri) {
+                match self.object(&uri) {
                     None => {
                         json!({ "status": "error", "code": "read_failed", "message": "not found" })
                     }
@@ -176,7 +190,7 @@ impl Bridge {
         } else if let Some(message) = self.provider_errors.get(&uri) {
             json!({ "status": "error", "code": "read_failed", "message": message })
         } else if action == "read" {
-            match self.objects.get(&uri) {
+            match self.object(&uri) {
                 None => json!({ "status": "error", "code": "read_failed", "message": "not found" }),
                 Some(bytes) => {
                     // resource_bridge.rs:594-604
@@ -206,8 +220,9 @@ impl Bridge {
 /// A grant covers its own name and, on a content launch, a launch pattern
 /// ending in `*` covers the names under it.
 fn covers(granted: &str, uri: &str) -> bool {
+    let (granted, uri) = (one_name(granted), one_name(uri));
     granted == uri
-        || granted.starts_with("elastos://launch/")
+        || granted.starts_with("localhost://launch/")
             && granted
                 .strip_suffix('*')
                 .is_some_and(|prefix| uri.starts_with(prefix))
@@ -238,7 +253,56 @@ pub fn error(code: &str, message: &str) -> Value {
     json!({ "type": "error", "code": code, "message": message })
 }
 
-/// Loads and starts the capsule in `capsule_dir` once in `ComponentProvider`.
+/// A Home folder with the app worker of this checkout. The owner's `dev_mode`
+/// lets a Home without a signed release start it, as a developer's Home does.
+fn home_with_worker() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let elastos = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../elastos");
+        let built = Command::new(env!("CARGO"))
+            .current_dir(elastos)
+            .args(["build", "--locked", "-p", "elastos-component-worker"])
+            .arg("--message-format=json")
+            .output()
+            .expect("cargo builds the app worker");
+        let said = String::from_utf8_lossy(&built.stderr);
+        assert!(
+            built.status.success(),
+            "the app worker does not build: {said}"
+        );
+        let worker = String::from_utf8(built.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|row| row["executable"].as_str().map(PathBuf::from))
+            .expect("cargo names the app worker");
+        let home = worker.with_file_name("capsule-v1-host-test-home");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        // Test processes can share this folder. Each file appears whole, and one
+        // that is right already stays, because another test may be starting it.
+        let place = |bytes: Vec<u8>, mode: u32, to: PathBuf| {
+            if std::fs::read(&to).is_ok_and(|found| found == bytes) {
+                return;
+            }
+            let mine = to.with_extension(std::process::id().to_string());
+            std::fs::write(&mine, bytes).unwrap();
+            std::fs::set_permissions(&mine, PermissionsExt::from_mode(mode)).unwrap();
+            std::fs::rename(mine, to).unwrap();
+        };
+        let bytes = std::fs::read(&worker).unwrap();
+        let installed = home.join("bin").join(worker.file_name().unwrap());
+        place(bytes, 0o755, installed);
+        place(
+            b"dev_mode = true\n".to_vec(),
+            0o600,
+            home.join("config.toml"),
+        );
+        home
+    })
+}
+
+/// Loads and starts the capsule in `capsule_dir` once in `ComponentProvider`,
+/// the way Home does it: the app runs in a worker process of its own.
 /// Returns the Runtime's result and the bridge after the run.
 pub async fn run(
     capsule_dir: &Path,
@@ -246,7 +310,7 @@ pub async fn run(
     bridge: Bridge,
 ) -> (Result<(), String>, Bridge) {
     let bridge = Arc::new(Mutex::new(bridge));
-    let provider = ComponentProvider::new();
+    let provider = app_provider(home_with_worker());
     let host = bridge.clone();
     provider.set_bus_hostcall(Arc::new(move |line, capsule, principal| {
         let response = dispatch_principal(&mut host.lock().unwrap(), line, capsule, principal);

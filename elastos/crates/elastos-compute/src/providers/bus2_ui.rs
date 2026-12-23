@@ -20,6 +20,7 @@
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use elastos_common::worker_load::app::serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use PresentError::Invalid;
 
@@ -29,7 +30,8 @@ pub use elastos_frame_rules::{
 };
 use elastos_frame_rules::{MAX_COLUMNS, MAX_OPTIONS, MAX_ROWS};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Span {
     Plain(String),
     Strong(String),
@@ -37,13 +39,15 @@ pub enum Span {
     Code(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Item {
     Spans(Vec<Span>),
     Blocks(Vec<Block>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Choice {
     Toggle(bool),
     Select {
@@ -73,14 +77,16 @@ pub enum InputKind {
     Change,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub struct FrameControl {
     pub action: String,
     pub grant: Option<String>,
     pub disabled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub struct Tab {
     pub spans: Vec<Span>,
     pub content: Vec<Span>,
@@ -96,7 +102,8 @@ pub enum ControlKind<'a> {
     Change(&'a Choice),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "elastos_common::worker_load::app::serde", deny_unknown_fields)]
 pub enum Block {
     Heading {
         level: u8,
@@ -212,6 +219,14 @@ pub fn wall_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Picks a held grant only. The Runtime checks the grant it backs again.
+fn grant_covers(pattern: &str, resource: &str) -> bool {
+    use elastos_common::localhost::canonicalize_resource_uri as one_name;
+    let (pattern, resource) = (one_name(pattern), one_name(resource));
+    pattern == resource
+        || (pattern.ends_with("/*") && resource.starts_with(&pattern[..pattern.len() - 1]))
 }
 
 impl GrantBook {
@@ -337,6 +352,21 @@ impl GrantBook {
         self.revoked.clear();
         self.dropped.clear();
         self.closed = true;
+    }
+
+    /// The newest held grant that can still back `action` on `resource`: not
+    /// spent, expired or revoked. A closed book has none.
+    pub fn live_grant_for(&self, resource: &str, action: &str) -> Option<String> {
+        self.grants
+            .iter()
+            .rev()
+            .find(|held| {
+                !self.closed
+                    && self.refusal(&held.id).is_none()
+                    && held.actions.iter().any(|kept| kept == action)
+                    && grant_covers(&held.resource, resource)
+            })
+            .map(|held| held.id.clone())
     }
 
     /// A revoked, forgotten, or closed grant cannot back a read. An id that
@@ -1639,6 +1669,30 @@ mod tests {
         );
         book.revoke("g");
         assert!(present_blocks(vec![control("save", Some("g"))], &book, 9).is_err());
+    }
+
+    #[test]
+    fn a_live_grant_backs_only_its_own_resource_and_action() {
+        const SEND: &str = "elastos://messaging/inbox/send";
+        let mut book = GrantBook::default();
+        book.hold("read", SEND, "read");
+        book.hold("next", "elastos://messaging/inbox/next_event", "message");
+        book.hold("near", "elastos://messaging/inboxes/*", "message");
+        book.hold_limited("old", SEND, "message", None, Some(1));
+        book.hold_limited("once", SEND, "message", Some(1), None);
+        assert_eq!(
+            book.live_grant_for(SEND, "message").as_deref(),
+            Some("once")
+        );
+        book.spend("once");
+        assert_eq!(book.live_grant_for(SEND, "message"), None);
+        book.hold("all", "elastos://messaging/inbox/*", "message");
+        assert_eq!(book.live_grant_for(SEND, "message").as_deref(), Some("all"));
+        book.revoke("all");
+        assert_eq!(book.live_grant_for(SEND, "message"), None);
+        book.hold("last", SEND, "message");
+        book.clear();
+        assert_eq!(book.live_grant_for(SEND, "message"), None);
     }
 
     #[test]

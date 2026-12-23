@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://did/*",
+  "provides": "localhost://did/*",
   "authority": {
     "reason": "Mediates device-backed DID identity and local persona metadata from runtime-managed identity storage.",
     "capabilities": [
       {
-        "resource": "elastos://did/*",
+        "resource": "localhost://did/*",
         "actions": ["execute"],
         "operations": ["get_did", "resolve", "sign_chat_message", "verify", "verify_did_recovery", "get_nickname", "set_nickname", "get_persona_did"]
       }
@@ -47,74 +47,74 @@
       "methods": [
         {
           "id": "get_did",
-          "description": "Request get did through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request get did through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "get_did"
         },
         {
           "id": "resolve",
-          "description": "Request resolve through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request resolve through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "resolve"
         },
         {
           "id": "sign_chat_message",
-          "description": "Request sign chat message through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request sign chat message through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "sign_chat_message"
         },
         {
           "id": "verify",
-          "description": "Request verify through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request verify through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "verify"
         },
         {
           "id": "verify_did_recovery",
-          "description": "Request verify did recovery through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request verify did recovery through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "verify_did_recovery"
         },
         {
           "id": "get_nickname",
-          "description": "Request get nickname through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request get nickname through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "get_nickname"
         },
         {
           "id": "set_nickname",
-          "description": "Request set nickname through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request set nickname through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "set_nickname"
         },
         {
           "id": "get_persona_did",
-          "description": "Request get persona did through the did-provider Runtime provider boundary for elastos://did/*.",
+          "description": "Request get persona did through the did-provider Runtime provider boundary for localhost://did/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://did/*",
+          "resource": "localhost://did/*",
           "operation": "get_persona_did"
         }
       ]

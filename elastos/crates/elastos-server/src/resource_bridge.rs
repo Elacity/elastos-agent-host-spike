@@ -19,8 +19,8 @@ use crate::access_gate::PaidLaunch;
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
-    build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
-    provider_operation_action, WALLET_STATUS_RESOURCE,
+    build_capability_resource, ensure_generic_wallet_capability, provider_operation_action,
+    request_target, RequestTarget, BROWSER_INTERNET_DENIAL, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 #[cfg(unix)]
@@ -29,8 +29,9 @@ use elastos_common::bounded_line::{
     FramePolicy, IdlePolicy, OversizePolicy,
 };
 use elastos_common::localhost::{
-    is_supported_resource_scheme, is_system_only_backend_resource, rooted_localhost_fs_path,
-    rooted_localhost_uri,
+    canonical_resource_name, canonicalize_resource_uri, is_supported_resource_scheme,
+    is_system_only_backend_resource, parse_local_service_uri, rooted_localhost_fs_path,
+    rooted_localhost_uri, spelled_as,
 };
 use elastos_common::AuthorityBound;
 use elastos_model_contract::{
@@ -52,39 +53,28 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// The name a content launch binds for its program, and the pattern that
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
-pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
+pub const LAUNCH_CONTENT: &str = "localhost://launch/content/";
 /// Every name of a launch starts so. The bridge answers each itself, at
 /// once: none is put to the shell and none reaches a provider.
-pub const LAUNCH_NAMES: &str = "elastos://launch/";
+pub const LAUNCH_NAMES: &str = "localhost://launch/";
 
-/// A launch name under either scheme is reserved before approval. Match the
-/// authority as ResourceId does for empty and dot segments. Only exact names
-/// can receive a grant.
+/// A launch name under either scheme is reserved before approval. Only exact
+/// names can receive a grant.
 pub(crate) fn is_launch_resource(resource: &str) -> bool {
-    let Some((scheme, rest)) = resource.split_once("://") else {
-        return false;
-    };
-    (scheme.eq_ignore_ascii_case("localhost") || scheme.eq_ignore_ascii_case("elastos"))
-        && rest
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .split('/')
-            .find(|segment| !segment.is_empty() && *segment != ".")
-            .is_some_and(|name| name.eq_ignore_ascii_case("launch"))
+    request_target(resource) == RequestTarget::Launch
 }
 
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
-pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
+pub const LAUNCH_CONTENT_PATTERN: &str = "localhost://launch/content/*";
 /// The listing of a launch's content may be this long as text, no longer.
 pub const LAUNCH_LISTING_MAX_BYTES: usize = 256 * 1024;
 /// Where the program of a content launch writes what it makes for the
 /// launch (the photo core, its playlist): names directly under this, kept
 /// in the launch's memory and gone with it. The program asks for the
 /// pattern, to write and to read.
-pub const LAUNCH_OUTPUT: &str = "elastos://launch/output/";
-pub const LAUNCH_OUTPUT_PATTERN: &str = "elastos://launch/output/*";
+pub const LAUNCH_OUTPUT: &str = "localhost://launch/output/";
+pub const LAUNCH_OUTPUT_PATTERN: &str = "localhost://launch/output/*";
 /// All of one launch's output together may be this large, no larger: each
 /// name's bytes and the bytes of its contents count.
 pub const LAUNCH_OUTPUT_MAX_BYTES: usize = 64 * 1024;
@@ -173,6 +163,7 @@ impl LaunchContent {
     /// name under it the file with exactly that path. The path is looked up
     /// as text among the files the walk read; it is joined onto no folder.
     pub(crate) fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let name = canonicalize_resource_uri(name);
         if let Some(name) = name.strip_prefix(LAUNCH_OUTPUT) {
             let output = self.output.lock().unwrap_or_else(|it| it.into_inner());
             return output.get(name).cloned();
@@ -214,6 +205,7 @@ impl LaunchContent {
     }
 
     fn write(&self, name: &str, bytes: Vec<u8>) -> std::result::Result<usize, OutputRefusal> {
+        let name = canonicalize_resource_uri(name);
         let name = name
             .strip_prefix(LAUNCH_OUTPUT)
             .ok_or(OutputRefusal::Name)?;
@@ -299,7 +291,8 @@ fn launch_response(
     // A digest names one file of the content, whole: `offset` and `length`
     // are no part of it, and neither the listing nor the output has one.
     if operation == "digest" {
-        let held = name
+        let canonical = canonicalize_resource_uri(name);
+        let held = canonical
             .strip_prefix(LAUNCH_CONTENT)
             .filter(|path| !path.is_empty());
         return match held.and_then(|path| launch.digest(path)) {
@@ -956,6 +949,93 @@ fn instance_has_ended(ctx: &BridgeContext) -> bool {
     ctx.stop
         .as_ref()
         .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
+}
+
+/// The call in `dispatch`. The bridge adds its own `op` to a request. Any
+/// other field that is not part of a message refuses it, a sender among them.
+fn app_message_call(
+    dispatch: &ResourceInvokeDispatch,
+) -> Option<crate::collaboration_direct_messages::app_inbox::AppCall> {
+    use crate::collaboration_direct_messages::app_inbox::AppCall;
+    let mut request = dispatch.request.clone();
+    request.as_object_mut()?.remove("op");
+    match dispatch.operation.as_str() {
+        "send" => serde_json::from_value(request).ok().map(AppCall::Send),
+        "next_event" => serde_json::from_value(request).ok().map(AppCall::NextEvent),
+        _ => None,
+    }
+}
+
+/// An app's `send` or `next_event`. In an installed Home the process that
+/// runs apps has no contacts, so the call goes on to the one that does.
+async fn answer_message_call(
+    ctx: &BridgeContext,
+    dispatch: &ResourceInvokeDispatch,
+) -> serde_json::Value {
+    let call = app_message_call(dispatch);
+    let Some(call) = call else {
+        return serde_json::json!({
+            "status": "error", "code": "rejected", "message": "the message is not complete",
+        });
+    };
+    let stopped = || instance_has_ended(ctx);
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_home, home_is_elsewhere, HomeCall};
+        if home_is_elsewhere() {
+            return ask_home(&ctx.session_id, HomeCall::Message(call), stopped).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (call, stopped);
+        return serde_json::json!({
+            "status": "error", "code": "unavailable",
+            "message": "messages are not available on this system",
+        });
+    }
+    #[cfg(unix)]
+    use crate::collaboration_direct_messages::app_inbox;
+    #[cfg(unix)]
+    app_inbox::invoke_for_app(
+        &ctx.provider_registry,
+        &app_inbox::Asker {
+            person: ctx.principal_id.as_deref(),
+            app: &ctx.session_id,
+            launch: &ctx.session_id,
+            since: std::time::Instant::now(),
+        },
+        &call,
+        stopped,
+    )
+    .await
+}
+
+/// `localhost://did` in a process that Home started: the identity Home gave
+/// it. Such a process has a key of its own, and nothing may answer or sign
+/// with that one. `None` in a Runtime that holds the identity itself.
+fn answer_identity_call(homes: Option<String>, operation: &str) -> Option<serde_json::Value> {
+    let did = homes?;
+    Some(if operation == "get_did" {
+        serde_json::json!({"status": "ok", "data": {"did": did}})
+    } else {
+        serde_json::json!({
+            "status": "error", "code": "unavailable",
+            "message": "an app can only read this Home's identity",
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_home_started_answers_with_homes_identity_only() {
+    let answer = |operation| answer_identity_call(Some("did:key:home".into()), operation);
+    let read = serde_json::json!({"status": "ok", "data": {"did": "did:key:home"}});
+    assert_eq!(answer("get_did"), Some(read));
+    for other in ["sign", "GET_DID", "get_did/more", ""] {
+        assert_eq!(answer(other).unwrap()["code"], "unavailable", "{other}");
+    }
+    assert_eq!(answer_identity_call(None, "get_did"), None);
 }
 
 fn stopped_before_send() -> serde_json::Value {
@@ -3774,7 +3854,8 @@ fn resource_invoke_dispatch(
         reject_localhost_parent_segments(&scoped)?;
         Ok(scoped)
     };
-    let uri = scope_path(uri)?;
+    let asked = scope_path(uri)?;
+    let uri = canonical_resource_name(&asked)?.into_owned();
 
     // A reserved launch name never reaches a provider.
     if is_launch_resource(&uri) && !uri.starts_with(LAUNCH_NAMES) {
@@ -3788,7 +3869,7 @@ fn resource_invoke_dispatch(
     if scheme == "wallet" {
         if uri != WALLET_STATUS_RESOURCE || operation != "status" {
             return Err(
-                "generic Wallet dispatch is limited to read-only elastos://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
+                "generic Wallet dispatch is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
                     .into(),
             );
         }
@@ -3820,7 +3901,8 @@ fn resource_invoke_dispatch(
         }
     }
     if scheme == "launch" {
-        body["path"] = serde_json::Value::String(uri.to_string());
+        // The answer names the file as the app did.
+        body["path"] = serde_json::Value::String(asked);
     }
     if scheme == "localhost" {
         if let Some(object) = body.as_object_mut() {
@@ -4034,7 +4116,7 @@ async fn checks_before_plan_admit(
             "denied",
             manifest_denied_response(
                 &bridge_ctx.manifest_capabilities,
-                &dispatch.resource,
+                &spelled_as(request["uri"].as_str().unwrap_or(""), &dispatch.resource),
                 &dispatch.required_action.to_string(),
             ),
         ));
@@ -4271,6 +4353,22 @@ async fn dispatch_admitted_effect(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
+    // App messages go out as the person this app runs for. The body cannot
+    // name a sender.
+    let from_home = match dispatch.scheme.as_str() {
+        "messaging" => Some(answer_message_call(bridge_ctx, &dispatch).await),
+        "did" => answer_identity_call(
+            crate::api::gateway::identity_home_gave(),
+            &dispatch.operation,
+        ),
+        _ => None,
+    };
+    if let Some(result) = from_home {
+        let outcome = invoke_outcome(&result);
+        let response = serde_json::json!({"type": "resource_result", "result": result});
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
@@ -5519,10 +5617,13 @@ fn is_unscoped_current_user_alias(uri_or_resource: &str) -> bool {
 
 fn provider_scheme_for_resource_uri(uri: &str) -> Result<String, String> {
     if uri.starts_with("localhost://") {
-        if rooted_localhost_uri(uri).is_none() {
-            return Err(format!("Invalid rooted localhost URI: {}", uri));
+        if rooted_localhost_uri(uri).is_some() {
+            return Ok("localhost".to_string());
         }
-        return Ok("localhost".to_string());
+        if let Some((service, _)) = parse_local_service_uri(uri) {
+            return Ok(service.to_string());
+        }
+        return Err(format!("Invalid rooted localhost URI: {}", uri));
     }
 
     let rest = uri
@@ -5585,7 +5686,7 @@ fn fits_workspace_put(line: &str) -> bool {
     };
     let bytes = request.body.get().len();
     request.r#type == "resource_invoke"
-        && request.uri == crate::provider_resource::ASSISTANT_WORKSPACE
+        && canonicalize_resource_uri(request.uri) == crate::provider_resource::ASSISTANT_WORKSPACE
         && request.operation == "put"
         && bytes <= LIMIT
         && line.len() - bytes <= MAX_RESOURCE_FRAME_BYTES
@@ -5684,6 +5785,10 @@ async fn handle_request_with_launch(
                         }));
                     }
                 };
+                let target = request_target(resource);
+                if target == RequestTarget::BrowserInternet {
+                    return Ok(bridge_error_envelope(id, "denied", BROWSER_INTERNET_DENIAL));
+                }
                 if let Err(message) = ensure_generic_wallet_capability(resource, action) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -5694,6 +5799,15 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
+                let asked = resource;
+                let resource = match canonical_resource_name(asked) {
+                    Ok(resource) => resource,
+                    Err(_) if target == RequestTarget::Launch => {
+                        return Ok(bridge_error_envelope(id, "not_found", NO_LAUNCH));
+                    }
+                    Err(why) => return Ok(bridge_error_envelope(id, "unsupported_resource", why)),
+                };
+                let resource = resource.as_ref();
                 if !manifest_allows_resource(
                     &ctx.manifest_capabilities,
                     resource,
@@ -5705,7 +5819,7 @@ async fn handle_request_with_launch(
                         "id": id,
                         "response": manifest_denied_response(
                             &ctx.manifest_capabilities,
-                            resource,
+                            asked,
                             &action.to_string(),
                         ),
                     }));
@@ -5724,7 +5838,7 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if is_launch_resource(resource) {
+                if target == RequestTarget::Launch {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.as_ref().is_some_and(|launch| match resource {
                         LAUNCH_CONTENT_PATTERN => action == Read && launch.paid.is_none(),
@@ -6151,7 +6265,7 @@ pub async fn handle_remote_request_with_audit_dir(
             ) {
                 Some(manifest_denied_response(
                     manifest_capabilities,
-                    &dispatch.resource,
+                    &spelled_as(request["uri"].as_str().unwrap_or(""), &dispatch.resource),
                     &dispatch.required_action.to_string(),
                 ))
             } else if let Err(message) = reject_localhost_user_area_root(&dispatch.resource)
@@ -6271,7 +6385,11 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if is_launch_resource(resource) {
+            let target = request_target(resource);
+            if target == RequestTarget::BrowserInternet {
+                return Ok(bridge_error_envelope(id, "denied", BROWSER_INTERNET_DENIAL));
+            }
+            if target == RequestTarget::Launch {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -6297,7 +6415,7 @@ pub async fn handle_remote_request_with_audit_dir(
                     "response": refusal,
                 }));
             }
-            if is_wallet_resource(resource) {
+            if target == RequestTarget::Wallet {
                 let action = match parse_action(action_str) {
                     Some(action) => action,
                     None => {
@@ -6553,6 +6671,135 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(unoffered_v2_read_root("https://example/a"), None);
+    }
+
+    // The grant guest requests execute, passes its grant to get_did, and checks
+    // the status, audit id, nonempty reply and trailer before it returns.
+    fn did_guest_wasm() -> Vec<u8> {
+        let uri = "localhost://did/get_did";
+        let source = include_str!("../../../tests/fixtures/components/v2-grant.wat")
+            .replace(
+                "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt",
+                uri,
+            )
+            .replace(
+                "i32.const 57 i32.store",
+                &format!("i32.const {} i32.store", uri.len()),
+            )
+            .replace(
+                r#"(data (i32.const 192) "read")"#,
+                r#"(data (i32.const 192) "get_did") (data (i32.const 240) "execute")"#,
+            )
+            .replace("i32.const 76 i32.const 4", "i32.const 76 i32.const 7")
+            .replace(r"\c0\00\00\00\04", r"\f0\00\00\00\07")
+            .replace("to read", "get DID")
+            .replace(r#"{\"max_bytes\":64}"#, "{}")
+            .replace("i32.const 96 i32.const 16", "i32.const 96 i32.const 2")
+            .replace(
+                "i32.add i32.const 64 i32.gt_u",
+                "i32.add i32.const 4096 i32.gt_u",
+            );
+        wat::parse_str(source).unwrap()
+    }
+
+    // The test owner grants its one pending request. Only the DID endpoint is a fixture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ns1_bus_v2_guest_invokes_localhost_did() {
+        use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
+        use elastos_runtime::capability::GrantDuration;
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        manifest.capabilities = vec!["localhost://did/*".into()];
+        let mut ctx = bridge_context();
+        ctx.manifest_capabilities = manifest.resource_authority_bounds();
+        let did = Arc::new(CapturingProvider::default());
+        ctx.provider_registry
+            .register_sub_provider("did", did.clone())
+            .await
+            .unwrap();
+        let component = ComponentProvider::new();
+        component.set_bus_hostcall_async(Arc::new(move |line, capsule, _| {
+            let mut ctx = ctx.clone();
+            ctx.capsule_id = capsule.into();
+            ctx.session_id = capsule.into();
+            Box::pin(async move {
+                let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+                let request = &envelope["request"];
+                let bridge = handle_component_resource_request(line, ctx.clone());
+                let response = if request["type"] == "request_capability" {
+                    // Poll the bridge first. It files the request before its first approval sleep.
+                    let approve = async {
+                        let pending = ctx.pending_store.list_pending().await;
+                        assert_eq!(pending.len(), 1);
+                        let ask = &pending[0];
+                        assert_eq!(ask.resource.as_str(), "localhost://did/get_did");
+                        assert_eq!(ask.action, Action::Execute);
+                        let token = ctx.capability_manager.grant(
+                            &ctx.capsule_id,
+                            ask.resource.clone(),
+                            ask.action,
+                            TokenConstraints::default(),
+                            None,
+                        );
+                        ctx.pending_store
+                            .grant_request(ask.id.as_str(), token, GrantDuration::Session)
+                            .await
+                            .unwrap();
+                    };
+                    tokio::join!(biased; bridge, approve).0
+                } else {
+                    assert_eq!(request["type"], "resource_invoke");
+                    assert_eq!(request["uri"], "localhost://did/get_did");
+                    assert_eq!(request["operation"], "get_did");
+                    bridge.await
+                };
+                response.map(|v| v.to_string()).map_err(|e| e.to_string())
+            })
+        }));
+        let handle = component
+            .load_admitted(did_guest_wasm(), manifest)
+            .await
+            .unwrap();
+        let mut resident = component.start_resident(&handle).await.unwrap();
+        // The guest gets 40 s total for the 30 s approval and 2 s provider deadlines.
+        let outcome = tokio::time::timeout(Duration::from_secs(40), resident.ended()).await;
+        if outcome.is_err() {
+            component.stop(&handle).await.unwrap();
+        }
+        assert_eq!(outcome.unwrap(), ActivationOutcome::Returned);
+        let calls = did.requests().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["op"], "get_did");
+    }
+
+    #[test]
+    fn ns1_bridge_resolves_localhost_local_services_and_refuses_invalid_names() {
+        for (uri, scheme) in [
+            ("localhost://did/get_did", "did"),
+            ("localhost://model/offers", "model"),
+            ("localhost://object/list", "object"),
+            ("localhost://wallet/meta/status", "wallet"),
+            ("localhost://Users/self/doc.md", "localhost"),
+        ] {
+            assert_eq!(
+                provider_scheme_for_resource_uri(uri).unwrap(),
+                scheme,
+                "{uri}"
+            );
+        }
+        for bad in [
+            "localhost://chain/esc/balance",
+            "localhost://Did/get_did",
+            "localhost://object?x",
+            "localhost://UnknownRoot/x",
+        ] {
+            assert!(provider_scheme_for_resource_uri(bad).is_err(), "{bad}");
+        }
     }
 
     /// UsersAI is refused by name on a v2 read before the protected path,
@@ -7846,7 +8093,7 @@ pub(crate) mod tests {
         assert_eq!(answer["response"]["code"], "manifest_capability_denied");
         assert_eq!(
             answer["response"]["message"],
-            "capsule manifest does not declare authority for elastos://launch/content/*"
+            "capsule manifest does not declare authority for localhost://launch/content/*"
         );
         let line = launch_read(LAUNCH_CONTENT, "", serde_json::json!({}));
         assert_eq!(
@@ -9918,6 +10165,47 @@ pub(crate) mod tests {
         assert!(!is_runtime_control_request("request_capability"));
     }
 
+    /// The bridge adds `op` to the body, and a message still arrives whole.
+    /// Any other field refuses it, a sender that the app names among them.
+    #[test]
+    fn an_apps_message_survives_the_bridges_own_fields() {
+        let request = |body: serde_json::Value| {
+            serde_json::json!({
+                "uri": "elastos://messaging/inbox/send", "operation": "send", "body": body,
+            })
+        };
+        let call = |body| {
+            let dispatch = resource_invoke_dispatch(&request(body), Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        let message = serde_json::json!({
+            "message_id": "m-1", "to": "p", "body": "hi", "attachments": [],
+        });
+        for extra in ["from", "principal_id", "anything"] {
+            let mut named = message.clone();
+            named[extra] = "person:b".into();
+            assert_eq!(call(named), None, "{extra}");
+        }
+        let expected = Some(serde_json::json!({"send": message}));
+        assert_eq!(call(message), expected);
+        assert_eq!(call(serde_json::json!({"to": "p", "body": "hi"})), None);
+        let request = |body| {
+            let request = serde_json::json!({
+                "uri": "elastos://messaging/inbox/next_event", "operation": "next_event",
+                "body": body,
+            });
+            let dispatch = resource_invoke_dispatch(&request, Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        for body in [serde_json::json!({}), serde_json::json!({"finished": 7})] {
+            let expected = Some(serde_json::json!({ "next_event": body }));
+            assert_eq!(request(body), expected);
+        }
+        assert_eq!(request(serde_json::json!({"principal_id": "b"})), None);
+    }
+
     #[test]
     fn resource_invoke_dispatch_uses_uri_resource_contract() {
         let dispatch = resource_invoke_dispatch(
@@ -10830,6 +11118,69 @@ pub(crate) mod tests {
         assert_eq!(response["id"], 16);
         assert_eq!(response["response"]["type"], "error");
         assert_eq!(response["response"]["code"], "invalid_resource_invoke");
+    }
+
+    /// Whoever asks for a blockchain name or a name of other people under
+    /// `localhost://` is told what to write, for a request and for a call.
+    #[tokio::test]
+    async fn ns1_a_blockchain_name_under_localhost_is_told_to_use_elastos() {
+        let mut ctx = launched(&bridge_context(), "guest", &[]);
+        for name in [
+            "localhost://chain/esc/balance",
+            "localhost://peer/list",
+            "localhost://content/fetch",
+            "localhost://messaging/inbox/send",
+        ] {
+            ctx.manifest_capabilities = any_action(vec![name.to_string()]);
+            for line in [
+                launch_request(name, "read"),
+                launch_read(name, "none", serde_json::json!({})),
+            ] {
+                let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+                assert_eq!(
+                    local["response"]["message"],
+                    "a name for a blockchain, published content or other people uses \
+                     elastos://, not localhost://",
+                    "{line}: {local}"
+                );
+                assert!(ctx.pending_store.list_requests().await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_bridges_refuse_reserved_aliases_before_pending_or_http() {
+        let mut ctx = launched(&bridge_context(), "guest", &[]);
+        // A regression that starts an approval wait returns cancelled immediately.
+        let stop = Arc::new(ActivationStopFlag::default());
+        stop.requested.store(true, Ordering::Release);
+        ctx.stop = Some(stop.clone());
+        for (name, code) in [
+            ("localhost://./launch/content/*", "not_found"),
+            ("elastos:///launch/content/*", "not_found"),
+            ("localhost:///wallet/account/list", "generic_wallet_denied"),
+            ("elastos://./Wallet#status", "generic_wallet_denied"),
+            ("localhost:///browser/internet", "denied"),
+            ("elastos://browser/./internet", "denied"),
+        ] {
+            ctx.manifest_capabilities = any_action(vec![name.to_string()]);
+            let line = launch_request(name, "read");
+            let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+            assert_eq!(local["response"]["code"], code, "{name}: {local}");
+            assert!(ctx.pending_store.list_requests().await.is_empty());
+            assert!(!stop.cancelled.load(Ordering::Acquire));
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "client",
+                "guest",
+                &ctx.manifest_capabilities,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(remote["response"], local["response"], "{name}");
+        }
     }
 
     #[tokio::test]
@@ -16057,8 +16408,9 @@ fn after() {
                 // Frame read, Documents press, and the shared frame input
                 // helper call require_frame_launch, and that gate calls
                 // require_home_token_context in gateway_home_token.rs.
-                // Resident frame routes still admit one attach shell.
-                ("elastos-server/src/api/gateway_home_system.rs", 2),
+                // Resident frame routes still admit one attach shell. Home
+                // prepares apps only for the person its page is open for.
+                ("elastos-server/src/api/gateway_home_system.rs", 3),
                 ("elastos-server/src/api/gateway_home_token.rs", 4),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),

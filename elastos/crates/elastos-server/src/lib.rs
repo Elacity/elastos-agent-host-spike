@@ -23,6 +23,7 @@ pub mod bundle_admission;
 pub(crate) mod bundle_revocation;
 #[cfg(test)]
 mod bundle_start_tests;
+pub mod capability_summary;
 pub(crate) mod capsule_record;
 pub mod carrier;
 #[cfg(test)]
@@ -73,6 +74,8 @@ mod loader_census_tests;
 pub mod managed;
 #[cfg(test)]
 mod managed_tests;
+pub mod marketplace_capsule_discovery;
+pub mod marketplace_capsule_publish;
 pub mod provider_install;
 mod release_closure;
 #[cfg(test)]
@@ -126,6 +129,8 @@ use elacity_access_gate::provider_access_gate;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;
+#[cfg(all(debug_assertions, unix))]
+pub use install_transaction::HeldInstallationLock;
 pub(crate) mod installed_release;
 pub mod ipfs;
 #[cfg(test)]
@@ -183,23 +188,29 @@ mod supervisor_protocol;
 mod test_clock;
 #[cfg(all(test, unix))]
 mod test_support;
+pub mod third_party_install;
 pub mod tls_provider;
 pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
+#[cfg(unix)]
+pub mod worker_load_home;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod worker_load_installed_tests;
+#[cfg(unix)]
+mod worker_resident;
 
 pub mod provider_claims;
 
 #[cfg(test)]
 pub mod provider_claims_tests;
+#[cfg(test)]
+mod wire_u15_messaging_tests;
 
 pub mod config_file;
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn watch_reexec_fixture() {
-    if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
-        assert!(elastos_runtime::provider::child::watch_reexec().unwrap());
-    }
-}

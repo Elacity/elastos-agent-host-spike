@@ -2,7 +2,9 @@
 
 use agent_conformance::build::repository;
 use agent_conformance::harness::ThrowawayHome;
-use agent_conformance::runtime::{localhost_provider_under_test, runtime_under_test};
+use agent_conformance::runtime::{
+    app_worker_under_test, localhost_provider_under_test, runtime_under_test, APP_WORKER,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -77,6 +79,24 @@ pub fn write_operator_home(home: &ThrowawayHome) -> Result<(PathBuf, PathBuf), B
         .into());
     }
     Ok((runtime, installed))
+}
+
+/// The source Home of a client that runs an unsigned probe, with the program
+/// that runs its app. Only a source Home takes `--dev-unsigned-component`: a
+/// Home with a signed release refuses it, so no release can sign this worker.
+/// It is installed and named, with its checksum, as source setup does it.
+pub fn write_client_home(home: &ThrowawayHome) -> Result<PathBuf, Box<dyn Error>> {
+    let worker = app_worker_under_test()?;
+    let installed = home.data().join("bin").join(APP_WORKER);
+    let bytes = fs::read(&worker.binary)?;
+    let checksum = format!("{:x}", Sha256::digest(&bytes));
+    if checksum != worker.sha256 {
+        return Err("the app worker differs from the checkout build".into());
+    }
+    write_component_home(home, APP_WORKER, &installed, &bytes, &checksum)?;
+    File::create_new(home.data().join("config.toml"))?
+        .write_all(include_bytes!("../../fixtures/operator-config.toml"))?;
+    Ok(installed)
 }
 
 /// Copy one repository entry and stamp the installed bytes and claimed hash.

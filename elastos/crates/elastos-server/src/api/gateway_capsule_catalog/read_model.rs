@@ -32,7 +32,7 @@ pub(in crate::api::gateway) fn capsule_catalog_summary_for(
     capsule_catalog_summary_for_with_host_check(
         data_dir,
         platform,
-        crate::setup::linux_host_setup_message,
+        crate::setup::host_setup_message,
     )
 }
 
@@ -164,6 +164,11 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
                 {
                     row.launchable = false;
                     row.launch_target = None;
+                    if row.revoked != Some(true) {
+                        row.description =
+                            "Another app on this Home has the same name, so this one cannot open."
+                                .into();
+                    }
                 }
             }
             capsules.extend(apps);
@@ -255,6 +260,7 @@ pub(in crate::api::gateway) fn capsule_interface_registry_summary_from_catalog(
                 capsule_type: capsule.capsule_type.clone(),
                 runtime_abi: capsule.runtime_abi.clone(),
                 bus_contract: capsule.bus_contract.clone(),
+                wit_interfaces: capsule.wit_interfaces.clone(),
                 wit_world_sha256: capsule.wit_world_sha256.clone(),
                 execution: capsule.execution.clone(),
                 projections: capsule.projections.clone(),
@@ -305,6 +311,7 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
     let revocations = crate::bundle_revocation::load_revocations(&dir)?;
+    let approved = crate::runtime::read_trusted_publishers_bounded(&dir);
     let mut rows = Vec::with_capacity(apps.len());
     for app in apps {
         let mut row = catalog_capsule_summary(
@@ -330,8 +337,12 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
         }
         row.revoked = Some(revoked);
         row.update_pending = Some(app.pending_update.is_some());
+        row.install_number = Some(app.install_number);
         row.active_cid = Some(app.active_cid.clone());
         row.cid = Some(app.active_cid);
+        let key = crate::crypto::decode_did_key(&app.publisher_did)?;
+        row.publisher_key = Some(crate::publisher_key::fingerprint(&key));
+        row.publisher_approved = Some(approved.iter().any(|one| one.did == app.publisher_did));
         row.publisher_did = Some(app.publisher_did);
         row.source = "installed-app".into();
         row.cid_state = "staged".into();
@@ -435,6 +446,9 @@ fn catalog_capsule_summary(
         publisher_did: None,
         content_size_bytes: None,
         active_cid: None,
+        publisher_key: None,
+        publisher_approved: None,
+        install_number: None,
         revoked: None,
         update_pending: None,
         version: manifest.version,
@@ -450,6 +464,7 @@ fn catalog_capsule_summary(
         capsule_type,
         runtime_abi,
         bus_contract,
+        wit_interfaces: manifest.wit_interfaces,
         wit_world_sha256,
         execution,
         projections: declared_projections,
@@ -862,6 +877,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_projects_modular_pins() {
+        let json = crate::bundle_start_tests::modular_manifest();
+        let pins = json["wit_interfaces"].clone();
+        let m = serde_json::from_value(json).unwrap();
+        let row = catalog_capsule_summary(m, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(serde_json::json!(row)["wit_interfaces"], pins);
+    }
+
+    #[test]
     fn catalog_reports_actual_execution_for_legacy_wire_manifests() {
         for (source, expected_type, expected_execution) in [
             (
@@ -1146,6 +1170,14 @@ pub(in crate::api::gateway) struct CapsuleSummary {
         Option<elastos_common::host_memory::ModelMemoryFit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) publisher_did: Option<String>,
+    /// The short form of the key that signed an app from another publisher.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher_approved: Option<bool>,
+    /// Which installation of an app this is. A removal names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) content_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1168,6 +1200,8 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     pub(in crate::api::gateway) bus_contract: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) wit_world_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::api::gateway) wit_interfaces: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) execution: Option<CapsuleExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1284,6 +1318,8 @@ pub(in crate::api::gateway) struct CapsuleInterfaceSummary {
     pub(in crate::api::gateway) bus_contract: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) wit_world_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::api::gateway) wit_interfaces: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) execution: Option<CapsuleExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

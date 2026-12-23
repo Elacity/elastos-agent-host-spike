@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use wasmparser::{types::EntityType, ValType::*, Validator};
-use wasmtime::{Linker, Module, Store, StoreLimitsBuilder, UpdateDeadline};
+use wasmtime::{Engine, Linker, Module, Store, StoreLimitsBuilder, UpdateDeadline};
 
 const MAX_CHILD_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -39,6 +39,9 @@ pub struct ModuleBundle {
     pins: BTreeMap<String, [u8; 32]>,
     /// Each part compiles once per app start, so calls do not hold the compiler.
     compiled: Mutex<BTreeMap<String, Module>>,
+    /// Parts that no compiler took, with the reason. Only a worker, which gets
+    /// its programs ready made, knows of one before it is called.
+    refused: BTreeMap<String, String>,
     #[cfg(test)]
     compilations: std::sync::atomic::AtomicUsize,
 }
@@ -74,6 +77,7 @@ impl ModuleBundle {
             dependencies,
             pins,
             compiled: Mutex::default(),
+            refused: BTreeMap::new(),
             #[cfg(test)]
             compilations: Default::default(),
         })
@@ -81,6 +85,17 @@ impl ModuleBundle {
 
     pub fn is_empty(&self) -> bool {
         self.pins.is_empty()
+    }
+
+    /// These parts with the programs another worker made of them.
+    pub(super) fn ready_made(
+        mut self,
+        compiled: BTreeMap<String, Module>,
+        refused: BTreeMap<String, String>,
+    ) -> Self {
+        self.compiled = Mutex::new(compiled);
+        self.refused = refused;
+        self
     }
 
     pub fn parts(&self) -> impl Iterator<Item = (&str, &[u8])> {
@@ -151,6 +166,9 @@ pub(super) async fn verify_and_run(
     }
     // The name selects verified bytes, so it also selects their compiled form.
     let ready = bundle.compiled.lock().expect("parts").get(&name).cloned();
+    if let Some(why) = bundle.refused.get(&name) {
+        return Err(deny(why));
+    }
     let permit = match ready {
         Some(_) => None,
         None => {
@@ -205,6 +223,11 @@ fn compiled_part(
 }
 
 fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
+    let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
+    compile_part(&engine, bytes)
+}
+
+pub(super) fn compile_part(engine: &Engine, bytes: &[u8]) -> Result<Module, &'static str> {
     let types = Validator::new()
         .validate_all(bytes)
         .map_err(|_| "invalid WebAssembly")?;
@@ -229,8 +252,7 @@ fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
     if !(memory && alloc && run) {
         return Err("invalid memory, alloc or run export");
     }
-    let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
-    Module::from_binary(&engine, bytes).map_err(|_| "child compilation failed")
+    Module::from_binary(engine, bytes).map_err(|_| "child compilation failed")
 }
 
 fn input_len(len: usize) -> Result<u32, &'static str> {

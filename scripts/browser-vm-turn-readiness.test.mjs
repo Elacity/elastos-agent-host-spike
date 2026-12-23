@@ -98,7 +98,15 @@ function controller(t, { platform = "darwin-arm64", delayed = false } = {}) {
       assert.equal(args.join(), "--host-readiness");
       assert.equal(options.env.ELASTOS_BROWSER_VM_VZ_SUPERVISOR, f.launcher);
       const turn = options.env[turnKey];
-      const result = linux ? (turn && fs.existsSync(turn) ? ready : unavailable()) : probe(f, null, "ready", options.env);
+      let result;
+      try {
+        result = linux ? (turn && fs.existsSync(turn) ? ready : unavailable()) : probe(f, null, "ready", options.env);
+      } catch (error) {
+        const finish = () => done(error);
+        probes.push({ finish, options });
+        if (!delayed) finish();
+        return;
+      }
       const finish = () => done(null, JSON.stringify(result));
       probes.push({ finish, options });
       if (!delayed) finish();
@@ -195,8 +203,15 @@ for (const platform of ["darwin-arm64", "linux-arm64"]) {
           fs.renameSync(`${file}.new`, file);
         }
         const result = await c.read();
-        assert.equal(c.probes.length, 2, "a changed preflight input requires a new probe");
-        assert.deepEqual(result, input === "module" && change === "remove" ? unavailable() : ready);
+        if (input === "PATH-node") {
+          assert.equal(c.probes.length, 1, "PATH Node is not a readiness cache input");
+          assert.deepEqual(result, ready);
+        } else {
+          assert.equal(c.probes.length, 2, "a changed preflight input requires a new probe");
+          const refused = (input === "module" && change === "remove")
+            || (platform === "darwin-arm64" && input === "bundled-node" && change === "remove");
+          assert.deepEqual(result, refused ? unavailable() : ready);
+        }
       });
     }
   }
@@ -217,11 +232,10 @@ test("mechanics (mock probe): bundled Node takes priority over PATH Node", async
   assert.deepEqual(await c.read(), ready);
   assert.equal(c.probes.length, 1, "the shell selects the executable bundled Node");
   fs.chmodSync(bundled, 0o644);
-  assert.deepEqual(await c.read(), ready);
-  assert.equal(c.probes.length, 2, "the shell now selects Node from PATH");
+  assert.deepEqual(await c.read(), unavailable());
+  assert.equal(c.probes.length, 2, "losing the right to run busts the readiness stamp");
   fs.writeFileSync(fallback, wrapper);
-  assert.deepEqual(await c.read(), ready);
-  assert.equal(c.probes.length, 3, "the selected PATH Node is now a cache input");
+  assert.deepEqual(await c.read(), unavailable());
 });
 
 test("mechanics (mock probe): an empty PATH entry resolves debugfs in the current directory", async t => {

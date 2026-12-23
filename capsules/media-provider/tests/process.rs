@@ -71,7 +71,11 @@ struct ProviderProcess {
 
 impl ProviderProcess {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_media-provider"))
+        Self::start_at(Path::new(env!("CARGO_BIN_EXE_media-provider")))
+    }
+
+    fn start_at(program: &Path) -> Self {
+        let mut child = Command::new(program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -841,6 +845,47 @@ fn process_init_status_prepare_shutdown_emits_video_and_audio_renditions() {
     assert_rendition_validates(&operation_root, "video", 2);
     assert_rendition_validates(&operation_root, "audio", 2);
 
+    provider.shutdown_and_assert_clean();
+}
+
+/// Runtime starts the provider from a private folder that holds the tools it
+/// checked. A whole preparation runs those, and never the configured paths.
+#[test]
+fn process_prepare_runs_the_tools_beside_it() {
+    let fixture = ToolFixture::new();
+    fixture.prepare_operation();
+    let private = tempfile::tempdir().unwrap();
+    let program = private.path().join("provider");
+    fs::copy(env!("CARGO_BIN_EXE_media-provider"), &program).unwrap();
+    let configured = tempfile::tempdir().unwrap();
+    let ran = configured.path().join("ran");
+    let mut init = fixture.init_request(InitRequestConfig::default());
+    for (name, checked) in [
+        ("ffmpeg", &fixture.ffmpeg_path),
+        ("ffprobe", &fixture.ffprobe_path),
+    ] {
+        fs::copy(checked, private.path().join(name)).unwrap();
+        let other = configured.path().join(name);
+        fs::write(
+            &other,
+            format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        init["config"]["extra"][format!("{name}_path")] = json!(other);
+    }
+
+    let mut provider = ProviderProcess::start_at(&program);
+    assert_eq!(provider.request_json(init)["status"], "ok");
+    let prepare = provider.request_json(runtime_prepare_request());
+    assert_eq!(
+        prepare["data"],
+        prepared_v2(&[video_rendition(2), audio_rendition(2)]),
+        "{prepare}"
+    );
+    assert!(!read_lines(&fixture.ffprobe_args_log).is_empty());
+    assert!(!read_lines(&fixture.ffmpeg_args_log).is_empty());
+    assert!(!ran.exists(), "a configured tool ran");
     provider.shutdown_and_assert_clean();
 }
 

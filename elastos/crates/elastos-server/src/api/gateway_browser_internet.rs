@@ -7,7 +7,7 @@ use elastos_runtime::provider::dispatch::DispatchFence;
 use std::io::Read;
 use tokio::sync::{watch, Mutex};
 
-pub(super) const RESOURCE: &str = "elastos://browser/internet";
+pub(super) const RESOURCE: &str = "localhost://browser/internet";
 pub(super) const GRANT_OPERATION: &str = "browser.internet.grant";
 pub(super) const REVOKE_OPERATION: &str = "browser.internet.revoke";
 pub(super) const CONSENT_TEXT: &str =
@@ -1005,4 +1005,45 @@ fn browser_exit_revoked_token_round_trips_and_reads_older_records() {
             assert_eq!(token_id.as_deref(), expected);
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn ns1_saved_browser_grant_survives_upgrade_and_dispatch() {
+    use super::gateway_tests::cs_child_saves::{parent_person, ParentPerson};
+    let person = parent_person(BROWSER_CAPSULE_ID);
+    let data = person.parent.path();
+    let ctx = &person.on_parent.context;
+    let mut state = ParentPerson::state_on(data);
+    state.browser_internet =
+        granted_fixture(data, ctx.principal_id(), ctx.proof_binding_id().unwrap());
+    let manager = state.browser_internet.capability_manager().unwrap();
+    let token = manager.grant(
+        ctx.principal_id(),
+        ResourceId::new("elastos://browser/internet"),
+        Action::Execute,
+        TokenConstraints::default(),
+        None,
+    );
+    let encoded = serde_json::to_vec(&token.to_base64().unwrap()).unwrap();
+    crate::auth::atomic_write(&data.join(TOKEN), &encoded).unwrap();
+    let mut record = load(data).unwrap().unwrap();
+    let Consent::Granted { token_id, .. } = &mut record else {
+        panic!("expected a grant")
+    };
+    *token_id = token.id().to_string();
+    save(data, &record).unwrap();
+    let before = std::fs::read(data.join(RECORD)).unwrap();
+    assert_eq!(RESOURCE, "localhost://browser/internet");
+    let access = effect(&state, ctx, BROWSER_CAPSULE_ID, "upgrade", false)
+        .await
+        .unwrap();
+    drop(access.fence.enter().await.unwrap());
+    assert_eq!(std::fs::read(data.join(RECORD)).unwrap(), before);
+    assert_eq!(std::fs::read(data.join(TOKEN)).unwrap(), encoded);
+    end_instance(&state, "upgrade").await.unwrap();
+    assert_eq!(
+        access.fence.enter().await.unwrap_err(),
+        "This Browser instance has ended"
+    );
 }

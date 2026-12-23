@@ -26,6 +26,12 @@ publisher, so third-party executable capsules need key-free, confined
 worker processes before they are admitted
 ([World Computer plan](https://github.com/elastos/elastos-runtime/issues/285)).
 
+In an installed Home, apps run in a second Runtime process, and Home trusts
+that process to say which running app is calling when it sends or reads
+messages: if it were taken over, it could use the apps that a person has open
+and has already allowed to use messages, within their rate limit, but no other
+app or person, and it gets no file through that connection.
+
 Providers run as native operating-system processes with the Runtime user's
 rights. The did provider and the wallet provider start through
 `ProviderBridge::spawn_confined` in
@@ -61,6 +67,18 @@ lists each limit and how it is checked. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
+
+Home checks every program it starts on an installed release: apps, providers,
+and the programs that providers start. The fingerprint and the publisher come
+from the signed release, or from an app publisher the owner approved. The ffmpeg
+and ffprobe that setup imported are held to a private record setup made of them,
+because the release signs only their archive.
+Two things about Browser are not compared. Its programs are checked at their
+installed path before the adapter starts, before each readiness question and
+before each launch, and then start from that path, so a process that already
+runs as the owner's own user could replace one in between. For node, python3,
+turnserver, debugfs and crosvm the program itself is compared, and the library
+files unpacked beside it are not.
 
 Stored data has a separate boundary. [Stored keys and recovery](#stored-keys-and-recovery)
 explains host access while Home is locked and what the Recovery Kit contains.

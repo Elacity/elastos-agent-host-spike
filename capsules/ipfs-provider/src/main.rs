@@ -3069,7 +3069,19 @@ fn validate_source_path(data_dir: &Path, src: &Path) -> Result<(), String> {
 
 // ── Kubo binary discovery ───────────────────────────────────────────
 
+/// The kubo in this provider's own directory. Runtime starts the provider from
+/// a private directory and places the kubo it checked there, so that copy is
+/// used before anything an environment variable or `PATH` could name.
+fn kubo_beside(exe: Option<PathBuf>) -> Option<PathBuf> {
+    exe.map(|exe| exe.with_file_name("kubo"))
+        .filter(|kubo| kubo.is_file())
+}
+
 fn find_kubo_binary(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(checked) = kubo_beside(std::env::current_exe().ok()) {
+        return Some(checked);
+    }
+
     // 1. Explicit override
     if let Ok(path) = std::env::var("ELASTOS_IPFS_KUBO_PATH") {
         let p = PathBuf::from(&path);
@@ -5917,6 +5929,22 @@ mod tests {
         }));
         assert!(matches!(response, Response::Ok { .. }), "{response:?}");
         assert!(provider.initialized);
+    }
+
+    #[test]
+    fn kubo_beside_the_provider_is_the_one_runtime_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = dir.path().join("provider");
+        assert_eq!(kubo_beside(Some(provider.clone())), None);
+        let kubo = dir.path().join("kubo");
+        fs::write(&kubo, b"checked").unwrap();
+        assert_eq!(kubo_beside(Some(provider)), Some(kubo));
+        // The override and PATH come after it.
+        let source = include_str!("main.rs");
+        let body = &source[source.find("\nfn find_kubo_binary(").unwrap()..];
+        let at = |needle: &str| body.find(needle).unwrap();
+        assert!(at("kubo_beside(") < at("ELASTOS_IPFS_KUBO_PATH"));
+        assert!(at("ELASTOS_IPFS_KUBO_PATH") < at("\"which\""));
     }
 
     #[test]

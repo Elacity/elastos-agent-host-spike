@@ -135,6 +135,8 @@ echo "[home-frontdoor] build elastos binary"
 cargo build --manifest-path "$ROOT/elastos/Cargo.toml" -p elastos-server >/dev/null
 
 echo "[home-frontdoor] build first-party setup artifacts"
+cargo build --locked --manifest-path "$ROOT/elastos/Cargo.toml" --release -p elastos-component-worker >/dev/null
+export COMPONENT_WORKER_BIN="${CARGO_TARGET_DIR:-$ROOT/elastos/target}/release/elastos-component-worker"
 cargo build --manifest-path "$ROOT/elastos/capsules/shell/Cargo.toml" --release >/dev/null
 cargo build --manifest-path "$ROOT/elastos/capsules/localhost-provider/Cargo.toml" --release >/dev/null
 cargo build --manifest-path "$ROOT/capsules/did-provider/Cargo.toml" --release >/dev/null
@@ -232,6 +234,7 @@ def platform_info(name):
     return info
 
 mapping = {
+    "elastos-component-worker": pathlib.Path(os.environ["COMPONENT_WORKER_BIN"]),
     "shell": pathlib.Path(os.environ["SHELL_BIN"]),
     "localhost-provider": pathlib.Path(os.environ["LOCALHOST_PROVIDER_BIN"]),
     "did-provider": pathlib.Path(os.environ["DID_PROVIDER_BIN"]),
@@ -461,6 +464,8 @@ if [[ ! -d "$INSTALLED_HOME_CLI_DIR" ]]; then
 fi
 test -x "$INSTALLED_HOME_CLI_DIR/bin/home-cli"
 cmp "$HOME_CLI_RENDERER" "$INSTALLED_HOME_CLI_DIR/bin/home-cli"
+test -x "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
+cmp "$COMPONENT_WORKER_BIN" "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
 for installed in \
     "$HOME_DIR/xdg-data/elastos/capsules/home/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/home-cli/browser/index.html" \

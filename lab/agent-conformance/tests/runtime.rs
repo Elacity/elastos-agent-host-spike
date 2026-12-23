@@ -2,7 +2,9 @@ mod common;
 
 use agent_conformance::build::lane;
 use agent_conformance::harness::ThrowawayHome;
-use agent_conformance::runtime::{localhost_provider_under_test, runtime_under_test};
+use agent_conformance::runtime::{
+    app_worker_under_test, localhost_provider_under_test, runtime_under_test, APP_WORKER,
+};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -331,6 +333,32 @@ fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
     assert!(
         storage.is_dir(),
         "serve must create the in-root storage directory"
+    );
+    home.finish().unwrap();
+}
+
+#[test]
+fn client_home_names_the_app_worker_it_installs() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    common::admit_operator_platform();
+    let home = ThrowawayHome::new().unwrap();
+    let installed = common::write_client_home(&home).expect("install the client's app worker");
+    let bytes = fs::read(&installed).unwrap();
+    let metadata = fs::symlink_metadata(&installed).unwrap();
+    assert!(metadata.is_file() && metadata.nlink() == 1);
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
+    let checksum = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(app_worker_under_test().unwrap().sha256, checksum);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.data().join("components.json")).unwrap()).unwrap();
+    assert_eq!(manifest["external"].as_object().unwrap().len(), 1);
+    let info = &manifest["external"][APP_WORKER]["platforms"][common::admit_operator_platform()];
+    assert_eq!(info["checksum"], format!("sha256:{checksum}"));
+    assert_eq!(info["size"], bytes.len());
+    assert_eq!(info["install_path"], format!("bin/{APP_WORKER}"));
+    assert!(
+        common::write_client_home(&home).is_err(),
+        "an installed worker is never replaced"
     );
     home.finish().unwrap();
 }

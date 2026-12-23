@@ -441,12 +441,10 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
         auth::PrincipalKind::Human,
     )
     .await;
-    assert!(
-        cards
-            .iter()
-            .any(|(id, _, body)| id == &format!("app-update-request:{wide}")
-                && body.contains("write"))
-    );
+    assert!(cards
+        .iter()
+        .any(|(id, _, body)| id == &format!("app-update-request:{wide}")
+            && body.contains("Write personal files in self's Documents folder")));
     // A declined update stays declined. The next refresh does not ask again,
     // and the owner can still ask for it.
     clear_pending_app_update(data, &wide)?;
@@ -701,6 +699,47 @@ async fn a_look_alike_name_is_not_installed_beside_the_first() -> Result<()> {
     let refused = install_admitted(data, &old.bundle_cid, admitted, owner).await;
     assert_eq!(refused.unwrap_err().to_string(), SAME_NAME);
     assert_eq!(list_installed_apps(data)?.len(), 1);
+    Ok(())
+}
+
+/// The owner asks in a terminal for another publisher's app of a name that is
+/// taken. Home says why, in the owner's words, and installs nothing.
+#[tokio::test]
+async fn the_terminal_hears_why_a_taken_name_is_not_installed() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, _key, other, _) = homes(publisher.path(), data).await?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let taken = crate::app_install::NAME_TAKEN;
+    for (name, told, place) in [
+        ("notes-app", taken, "same"),
+        ("Notes-App", SAME_NAME, "other-letters"),
+    ] {
+        let folder = data.join("offer").join(place);
+        fs::create_dir_all(&folder)?;
+        for file in ["capsule.json", "app.component.wasm"] {
+            fs::copy(publisher.path().join("0.1.0").join(file), folder.join(file))?;
+        }
+        let manifest = folder.join("capsule.json");
+        let mut app: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        app["name"] = json!(name);
+        app["description"] = json!("Made by somebody else");
+        fs::write(&manifest, app.to_string())?;
+        let entries = publish_catalog_app(data, &folder)?.entries;
+        let offer = entries.iter().find(|entry| entry.name == name).unwrap();
+        let signature = data.join("offer.sig.json");
+        fs::write(&signature, &offer.bundle_signature_json)?;
+        let staged = stage_bundle(&rt, data, &folder, &signature).await?;
+        assert_eq!(staged.signer_did, other.did());
+        let (status, answer) = home_apps(data, "install", json!({"cid": staged.cid})).await?;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(answer["code"], "app_name_taken", "{answer}");
+        assert_eq!(answer["error"], told, "{answer}");
+        let apps = list_installed_apps(data)?;
+        assert_eq!((apps.len(), &apps[0].active_cid), (1, &old.bundle_cid));
+    }
     Ok(())
 }
 

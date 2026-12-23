@@ -7907,7 +7907,7 @@ fn home_browser_state_uri(context: &HomeLaunchTokenContext) -> String {
     )
 }
 
-fn home_browser_state(
+pub(super) fn home_browser_state(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<HomeBrowserStateSummary> {
@@ -8667,7 +8667,12 @@ pub(super) async fn home_runtime_ensure(
         return home_error_response(err);
     }
 
-    Json(ensure_home_runtime(&state.data_dir).await).into_response()
+    let runtime = ensure_home_runtime(&state.data_dir).await;
+    let context = gateway_home_token::require_home_token_context(&state.data_dir, &headers);
+    if let (true, Ok(context)) = (runtime.running, context) {
+        super::gateway_home_runtime::prepare_home_apps(&state.data_dir, &context);
+    }
+    Json(runtime).into_response()
 }
 
 pub(super) async fn system_summary(

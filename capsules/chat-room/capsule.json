@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://chat/room",
+          "resource": "localhost://chat/room",
           "operation": "view"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://chat/message",
+          "resource": "localhost://chat/message",
           "operation": "send"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://chat/guest",
+          "resource": "localhost://chat/guest",
           "operation": "approve"
         }
       ]

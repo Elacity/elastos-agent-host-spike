@@ -13,7 +13,12 @@
     "elastos/crates/elastos-server/src/stage_cmd.rs",
     "elastos/crates/elastos-server/src/app_catalog.rs",
     "elastos/crates/elastos-server/src/app_catalog_sync.rs",
-    "elastos/crates/elastos-server/src/app_install.rs"
+    "elastos/crates/elastos-server/src/app_install.rs",
+    "elastos/crates/elastos-server/src/api/gateway_marketplace_capsules.rs",
+    "elastos/crates/elastos-server/src/carrier_bundle_transfer.rs",
+    "elastos/crates/elastos-server/src/marketplace_capsule_discovery.rs",
+    "elastos/crates/elastos-server/src/marketplace_capsule_publish.rs",
+    "elastos/crates/elastos-server/src/third_party_install.rs"
   ],
   "confinement": [
     "elastos/crates/elastos-common/src/worker_load.rs",
@@ -31,7 +36,12 @@
     "elastos/crates/elastos-runtime/src/provider/rights.rs", "elastos/crates/elastos-runtime/src/provider/rights_table.rs", "elastos/crates/elastos-runtime/src/provider/root_pin.rs",
     "elastos/crates/elastos-runtime/src/provider/seccomp_list.rs", "elastos/crates/elastos-runtime/src/provider/seccomp_program.rs",
     "elastos/crates/elastos-server/src/confine_helper_tests.rs", "elastos/crates/elastos-server/src/server_infra.rs", "elastos/crates/elastos-server/src/server_infra/home_startup.rs",
-    "elastos/crates/elastos-server/src/server_infra/managed.rs", "elastos/crates/elastos-server/src/server_infra/managed/localhost.rs"
+    "elastos/crates/elastos-server/src/server_infra/managed.rs", "elastos/crates/elastos-server/src/server_infra/managed/localhost.rs",
+    "elastos/crates/elastos-common/src/worker_load/app.rs",
+    "elastos/crates/elastos-component-worker/src/large_blocks.rs",
+    "elastos/crates/elastos-compute/src/providers/component/app_bus.rs",
+    "elastos/crates/elastos-server/src/worker_load_home.rs",
+    "elastos/crates/elastos-server/src/worker_resident.rs"
   ],
   "embedded-loader": [
     "elastos/crates/elastos-module-record/src/lib.rs",
@@ -132,7 +142,8 @@
       "elastos/crates/elastos-server/src/api/gateway_home_external_link.rs", "elastos/crates/elastos-server/src/api/gateway_home_terminal.rs",
       "elastos/crates/elastos-server/src/api/gateway_inbox.rs", "elastos/crates/elastos-server/src/api/gateway_inspect_actions.rs",
       "elastos/crates/elastos-server/src/api/gateway_inspect_actions/agent_plan.rs", "elastos/crates/elastos-server/src/api/gateway_inspect_actions/store.rs",
-      "elastos/crates/elastos-server/src/config_file.rs"
+      "elastos/crates/elastos-server/src/config_file.rs",
+      "elastos/crates/elastos-server/src/capability_summary.rs"
     ],
     "Wallet requests and payments": [
       "elastos/crates/elastos-server/src/api/gateway_home_wallet_connector.rs", "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs",
@@ -162,7 +173,9 @@
       "elastos/crates/elastos-server/src/api/gateway_collaboration_presence.rs", "elastos/crates/elastos-server/src/collaboration_network.rs",
       "elastos/crates/elastos-server/src/collaboration_presence_grant.rs", "elastos/crates/elastos-server/src/collaboration_profile_authority.rs",
       "elastos/crates/elastos-server/src/did_route_resolver.rs", "elastos/crates/elastos-server/src/room_service.rs",
-      "elastos/crates/elastos-server/src/share_cmd.rs"
+      "elastos/crates/elastos-server/src/share_cmd.rs",
+      "elastos/crates/elastos-server/src/api/home_door.rs",
+      "elastos/crates/elastos-server/src/collaboration_direct_messages/app_inbox.rs"
     ],
     "the Browser app": [
       "elastos/crates/elastos-server/src/api/gateway_browser_internet.rs", "elastos/crates/elastos-server/src/api/gateway_browser_operator.rs",

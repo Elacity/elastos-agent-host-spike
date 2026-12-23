@@ -24,6 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+
 fn isolated(mut cmd: Command, home: &Path) -> Command {
     cmd.env("HOME", home)
         .env("XDG_DATA_HOME", home)
@@ -169,6 +172,8 @@ fn stamp_providers(dir: &Path) -> Result<()> {
     fs::write(&path, &shell)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
     external.insert("shell".into(), provider_row("shell", &shell, None));
+    let worker = app_worker::install_binary(dir);
+    external.insert(app_worker::WORKER.into(), worker);
     fs::write(
         dir.join("components.json"),
         serde_json::to_vec_pretty(&json!({
@@ -1306,16 +1311,15 @@ async fn installed_app_launches_through_the_gateway_runtime_http_path() -> Resul
         gateway.log.lock().unwrap()
     );
     let id = body["capsule_id"].as_str().unwrap_or("");
-    ensure!(!id.is_empty(), "{body}");
+    let log = gateway.log.lock().unwrap().clone();
+    ensure!(!id.is_empty(), "{body}\n{log}");
     ensure!(runtime_capsule(&lab.dir, &lab.cid, "running").await? == id);
     Ok(())
 }
 
 #[tokio::test]
-async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> Result<()> {
-    use elastos_server::runtime_control::{
-        read_runtime_coords, RuntimeCoords, RUNTIME_KIND_MANAGED_HOME,
-    };
+async fn gateway_restart_ends_a_revoked_bundle_left_by_an_earlier_gateway() -> Result<()> {
+    use elastos_server::runtime_control::{read_runtime_coords, RUNTIME_KIND_MANAGED_HOME};
     let lab = lab().await?;
     let home = lab.consumer_home.path();
     let dir = &lab.dir;
@@ -1336,6 +1340,7 @@ async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> 
     for name in ["components.json", "config.toml"] {
         fs::copy(dir.join(name), child_data.join(name))?;
     }
+    app_worker::install_binary(&child_data);
     let mut child = elastos(&child_home)
         .args(["serve", "--addr", &format!("127.0.0.1:{}", free_port())])
         .env("XDG_DATA_HOME", &child_share)
@@ -1403,10 +1408,19 @@ async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> 
     ensure!(refreshed["sequence"] == 2);
     fs::rename(&offline, &path)?;
     ensure!(runtime_capsule(dir, &lab.cid, "running").await? == id);
-    let _restarted = start_gateway(home, dir)?;
-    ensure!(runtime_capsule(dir, &lab.cid, "stopped").await? == id);
-    runtime.still_running()?;
-    let after: RuntimeCoords = serde_json::from_slice(&fs::read(path)?)?;
-    ensure!(after == coords, "gateway replaced the surviving Runtime");
+    // A new gateway ends the apps' Runtime that an earlier one left, because
+    // that Runtime has no way to reach it. The withdrawn app ends with it.
+    let restarted = start_gateway(home, dir)?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while runtime.child.try_wait()?.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("the earlier Runtime is still running")??;
+    ensure!(read_runtime_coords(&path).await.as_ref() != Some(&coords));
+    // The Runtime that takes its place does not open the withdrawn app.
+    is_revoked(&launch(&bind_url(&restarted), dir, "notes-app").await?)?;
     Ok(())
 }

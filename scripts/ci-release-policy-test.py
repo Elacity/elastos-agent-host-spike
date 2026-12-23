@@ -1777,7 +1777,8 @@ class ReleasePolicyTests(unittest.TestCase):
         def title(step):
             return re.match(r"(?:name|uses): ([^\n]+)", step)[1]
         first, second = whole(main), whole(agents)
-        own = ["allow confined engine tests", "cargo test with prototype-agents", "cargo test custody without product-bundle",
+        own = ["allow confined engine tests", "build the programs of the two-Home test",
+               "cargo test with prototype-agents", "cargo test custody without product-bundle",
                "Agent Host real guest and joined planner rows"]
         self.assertEqual([title(step) for step in second if step not in first], own)
         for name in own:
@@ -1789,7 +1790,7 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):", name)
         # Both prepare in the same order, and the agents job ends as the other one does.
         self.assertEqual(second[:6], first[:6])
-        self.assertEqual([title(step) for step in second[10:]],
+        self.assertEqual([title(step) for step in second[11:]],
                          ["report Rust compile memory after every compile", "remove the lib-test swap",
                           "Rust compile cache statistics", "Rust compile cache holds no Actions credential"])
         allow = second[6]
@@ -1840,6 +1841,13 @@ class ReleasePolicyTests(unittest.TestCase):
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lint") if step.startswith("name: ")]
         self.assertEqual(order[order.index(cap):order.index(cap) + 5],
                          [cap, "cargo clippy", "unsupported operating system arm", report, remove])
+        # The run at dd70aff67 lost it in lab-standin, whose scaffold journey compiles the lib-test.
+        for name in (cap, report, remove):
+            self.assertEqual(named("lab-standin", name), named("musl-check-linux", name), name)
+        self.assertIn("        run: |\n" + join, named("lab-standin", "generated Bus v2 scaffold journey"))
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lab-standin") if step.startswith("name: ")]
+        self.assertLess(order.index(cap), order.index("generated Bus v2 scaffold journey"))
+        self.assertEqual(order[-2:], [report, remove])
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
@@ -6681,6 +6689,93 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         owner.observe_once()
 
+    def test_finite_census_accepts_a_private_copy_only_in_its_place_with_installed_bytes(self):
+        for name, copy in (("ipfs-provider", "provider"), ("kubo", "kubo")):
+            for fault in (None, "bytes", "folder", "name", "program"):
+                with self.subTest(name=name, fault=fault), tempfile.TemporaryDirectory() as temp:
+                    owner, _ = self.finite_owner(Path(temp))
+                    installed = owner.data / "bin" / ("unlisted-tool" if fault == "program" else name)
+                    installed.write_bytes(name.encode())
+                    folder = owner.data / "provider-copies" / ("elastos-other-aB3dE6" if fault == "folder" else "elastos-provider-aB3dE6")
+                    folder.mkdir(parents=True)
+                    executable = folder / ("other" if fault == "name" else installed.name if fault == "program" else copy)
+                    executable.write_bytes(b"changed" if fault == "bytes" else name.encode())
+                    rows = self.process_rows(owner)
+                    rows[104] = dict(rows[102], pid=104, start_ticks=804, executable=str(executable),
+                                     device=executable.stat().st_dev, inode=executable.stat().st_ino)
+                    with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                            mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                        if fault:
+                            with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
+                                owner.observe_once()
+                        else:
+                            self.assertEqual(owner.observe_once()[104]["role"], "other")
+                            self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(name.encode()).hexdigest())
+
+    def test_finite_census_asks_root_which_program_hides_and_accepts_only_the_app_worker(self):
+        for fault in (None, "path", "file", "checksum", "ended"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                worker = owner.data / "bin/elastos-component-worker"
+                worker.write_bytes(b"fixture app worker")
+                checksum = "sha256:" + hashlib.sha256(b"other" if fault == "checksum" else worker.read_bytes()).hexdigest()
+                manifest = json.loads((owner.data / "components.json").read_text())
+                manifest["external"][worker.name] = {"platforms": {"linux-amd64": {"checksum": checksum}}}
+                (owner.data / "components.json").write_text(json.dumps(manifest))
+                file = worker.stat()
+
+                def command(tool, *arguments):
+                    self.assertEqual(arguments[-1], "/proc/104/exe")
+                    if fault == "ended":
+                        raise subprocess.CalledProcessError(1, tool)
+                    if tool == "readlink":
+                        return ("/usr/bin/other" if fault == "path" else str(worker)) + "\n"
+                    return f"{file.st_dev} {file.st_ino + (fault == 'file')}\n"
+
+                owner.command = mock.Mock(side_effect=command)
+                rows = self.process_rows(owner)
+                hidden = {key: value for key, value in dict(rows[102], pid=104, start_ticks=804).items()
+                          if key not in ("executable", "device", "inode")}
+
+                def identity(pid, retained=None, protected=None, **_):
+                    return dict(hidden, **protected(hidden, retained)) if pid == 104 else dict(rows[pid])
+
+                with self.observations(owner, {**rows, 104: hidden}), \
+                        mock.patch.dict(self.globals, {"linux_process_identity": identity}), \
+                        mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "close"), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    if fault == "ended":
+                        self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == 1104
+                        self.assertNotIn(104, owner.observe_once())
+                    elif fault:
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
+                            owner.observe_once()
+                    else:
+                        self.assertEqual(owner.observe_once()[104]["executable"], str(worker.resolve()))
+                        owner.observe_once()
+                        # Root is asked once for each process.
+                        self.assertEqual([call.args[0] for call in owner.command.call_args_list], ["readlink", "stat"])
+
+    def test_finite_identity_keeps_a_removed_copy_and_needs_a_name_for_a_hidden_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc, executable = Path(temp) / "proc", Path(temp) / "copy"
+            executable.write_bytes(b"fixture; never executed")
+            self.proc_process(proc, executable=executable)
+            read = self.journey["linux_process_identity"]
+            identity = read(100, proc)
+            with mock.patch.object(Path, "resolve", side_effect=FileNotFoundError("removed")):
+                self.assertTrue(self.journey["same_process"](identity, read(100, proc, retained=identity)))
+                for retained in (None, dict(identity, inode=identity["inode"] + 1), dict(identity, start_ticks=1)):
+                    with self.assertRaises(FileNotFoundError):
+                        read(100, proc, retained=retained)
+            with mock.patch.object(Path, "resolve", side_effect=PermissionError("hidden")):
+                with self.assertRaises(PermissionError):
+                    read(100, proc, retained=identity)
+                named = {"executable": "/fixture/worker", "device": 1, "inode": 2}
+                hidden = read(100, proc, protected=lambda *_: named)
+                self.assertEqual({key: hidden[key] for key in named}, named)
+
     def test_finite_census_omitted_child_accepts_only_same_birth_zombie(self):
         for state, ticks in (("Z", 803), ("S", 803), ("Z", 804)):
             with self.subTest(state=state, ticks=ticks), tempfile.TemporaryDirectory() as temp:
@@ -8339,6 +8434,7 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
 # every shard; each of these runs in exactly one.
 SOURCE_HOME_JOURNEY_SHARDS = {
     "installed Documents typed frame and removed web paths": "core",
+    "installed app worker": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
     "local AI engine box on an installed Home": "core",
@@ -8355,7 +8451,7 @@ SOURCE_HOME_SUMMARY = "summarize installed model journey"
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
                         "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
-ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
+ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths", "installed app worker",
                      "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
                      "local AI engine box on an installed Home",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}

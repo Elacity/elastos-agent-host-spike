@@ -6,8 +6,8 @@ answer grows, this test looks at the two live programs, the engine and the model
 - it tries what they must not do, such as opening Home's keys, settings and other files, running or starting
   another program, reaching an address and signalling another process. needed_facts() in
   scripts/installed-engine-box.py lists what is asked of each program on each system.
-The model provider's manifest on disk was changed after the release was signed, to one that grants nothing. Home
-must keep to the copy inside its own signed program, so the engine still answers.
+First the model provider's manifest on disk is changed after the release was signed, to one that grants nothing. Home
+must refuse to start that provider and say why. Then the change is undone, and the same Home offers the model.
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
@@ -30,6 +30,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from app_workers import workers
 from v3home import LIMIT, ROOT, Case, Home, NoResult, script
 
 box = script("installed-engine-box")
@@ -95,17 +96,42 @@ def add_engine(home, installed):
     (home.data / "components.json").write_text(json.dumps(components, sort_keys=True) + "\n")
 
 
+def refusals(home):
+    """What Home's logs say about a model provider that is not the signed one."""
+    logs = {home.folder / "home.log", home.data / "update-controller/runtime.log"}
+    said = "".join(log.read_text(errors="replace") for log in logs if log.is_file())
+    return [line for line in said.splitlines()
+            if "The signed release does not admit the installed model-provider: " in line and "capsule.json" in line]
+
+
 with Case("SEC-CON-1") as case:
     with case.check("SEC-CON-1") as proven:
         installed = {}
         home = case.home().install(edit=lambda new: add_engine(new, installed))
-        box.plant_manifest(home.data)
+        undo = box.plant_manifest(home.data)
         engine, provider = installed["engine_sha256"], box.sha256(home.data / "bin/model-provider")
         owner = Owner(home)
         try:
             owner.start()
             home.enrol()
+            # The provider's manifest was changed after signing, so the provider does not start.
+            try:
+                owner.open_assistant()
+            except AssertionError as refused:
+                assert "is not offered the local model" in str(refused), refused
+            else:
+                raise AssertionError("Home offers the model although its provider's manifest was changed")
+            told = refusals(home)
+            assert told, "Home does not say that it refused the changed model provider"
+            assert not workers(home, "model-provider"), "the changed model provider runs"
+            assert not box.engine_processes(home.data), "an engine runs without its provider"
+            home.stop()
+            undo()
+            owner.start()
             owner.open_assistant()
+            assert refusals(home) == told, "Home still refuses the model provider after the change was undone"
+            # The look that found no provider before does find it now.
+            assert workers(home, "model-provider"), "Home offers the model, but no model provider is seen"
             seen = [box.answer(owner, engine, provider)]
             # The second start also asks the model provider for timings, as the installed journey in CI does.
             owner.extra = {box.TIMING: "1"}

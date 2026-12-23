@@ -197,6 +197,10 @@ where
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    #[cfg(all(debug_assertions, unix))]
+    if crate::update_controller::cutover_object_probe_handled(&provider_registry).await? {
+        return Ok(());
+    }
     let _dev_receipt = record_dev_mode_loopback_carrier(&data_dir, carrier_service.as_ref()).await;
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
@@ -1055,26 +1059,55 @@ for line in sys.stdin:
             ),
             0o700,
         );
+        let bytes = std::fs::read(&path).unwrap();
         let checksum = format!(
             "sha256:{}",
-            hex::encode(elastos_runtime::signature::hash_content(
-                &std::fs::read(&path).unwrap()
-            ))
+            hex::encode(elastos_runtime::signature::hash_content(&bytes))
         );
-        let manifest = serde_json::json!({"external":{"ipfs-provider":{
-            "install_path":"bin/ipfs-provider",
-            "provider_runtime":{"role":"provider", "substrate":"native", "execution":"native-provider",
-                "runtime_abi":"elastos.provider-stdio/v1", "provides":"elastos://ipfs/*"},
-            "platforms":{setup::detect_platform():{"install_path":"bin/ipfs-provider", "checksum":checksum}}
-        }}, "profiles":{}, "capsules":{}});
+        // A real signed release names kubo beside ipfs-provider. The start
+        // pins that program; this fixture does not run a daemon.
+        let kubo_path = bin.join("kubo");
+        crate::test_support::write_from_child(&kubo_path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let kubo_bytes = std::fs::read(&kubo_path).unwrap();
+        let kubo_checksum = format!(
+            "sha256:{}",
+            hex::encode(elastos_runtime::signature::hash_content(&kubo_bytes))
+        );
+        let platform = setup::detect_platform();
+        // A real signed release names this provider's bytes: release path,
+        // size and CID, then a signed capsule record over that row.
+        let manifest = serde_json::json!({"external":{
+            "ipfs-provider":{
+                "install_path":"bin/ipfs-provider",
+                "provider_runtime":{"role":"provider", "substrate":"native", "execution":"native-provider",
+                    "runtime_abi":"elastos.provider-stdio/v1", "provides":"elastos://ipfs/*"},
+                "platforms":{platform.clone():{
+                    "install_path":"bin/ipfs-provider",
+                    "checksum":checksum,
+                    "release_path":"ipfs-provider",
+                    "size":bytes.len(),
+                    "cid":crate::installed_release::tests::raw_cid(&bytes)
+                }}
+            },
+            "kubo":{
+                "install_path":"bin/kubo",
+                "platforms":{platform:{
+                    "install_path":"bin/kubo",
+                    "checksum":kubo_checksum,
+                    "release_path":"kubo",
+                    "size":kubo_bytes.len(),
+                    "cid":crate::installed_release::tests::raw_cid(&kubo_bytes)
+                }}
+            }
+        }, "profiles":{}, "capsules":{}});
         std::fs::write(
             root.path().join("components.json"),
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
         // The gateway start admits ipfs-provider against this Home's signed
-        // release, so the fixture Home carries one over its components.json.
-        crate::installed_release::tests::sign_test_install(root.path());
+        // release. The release carries that provider's signed capsule record.
+        crate::installed_release::tests::sign_native_test_install(root.path());
         root
     }
 

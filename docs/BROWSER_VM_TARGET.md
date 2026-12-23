@@ -377,9 +377,19 @@ the matching `bin/initrd` when initramfs boot is used, and
 `browser-vm/rootfs.ext4` with its matching
 `browser-vm/browser-vm-rootfs-manifest.json`. Linux crosvm readiness requires
 `/dev/kvm`, `bin/crosvm`, `bin/vmlinux`, `browser-vm/initrd`, and the same
-rootfs contract. A gateway without KVM can consume an approved remote Engine.
+rootfs contract. A gateway without KVM can consume an approved remote Engine
+that another Home shares through Runtime.
 Protocol 2.1 requires that Engine to report readiness; a local socket alone
 provides diagnostic connectivity evidence.
+
+A Home with a signed release starts only the Browser programs of that release.
+Its Engine selection names each of them by its place in the Home's `bin` folder,
+also the launcher, Python, TURN and debugfs, and names the Home's own data folder
+and platform. A name that is missing, empty or a link refuses the Engine, and so
+does a selection that is gone. Home checks this before the adapter starts, before
+each readiness question and before each launch. `elastos setup` adds names that an
+older selection lacks. An owner's own launcher, such as
+`bin/browser-vm-remote-vz-launcher`, works in source Homes only.
 
 `scripts/setup-source-home.sh` consumes a verified image set. Its artifact
 helper checks rootfs, kernel and initrd against the same build manifest before
@@ -567,7 +577,7 @@ generator/stager for:
 
 - `bin/browser-vm-engine-supervisor`
 - `bin/browser-vm-control-service`
-- `bin/browser-vm-remote-vz-launcher`
+- `bin/browser-vm-remote-vz-launcher` (source Homes only)
 - `bin/browser-vz-engine-supervisor` for Linux ARM64 and macOS
 - verified links to an existing rootfs, kernel, initrd and matching build manifest
 

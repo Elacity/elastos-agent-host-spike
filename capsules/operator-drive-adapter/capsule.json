@@ -7,12 +7,12 @@
   "role": "provider",
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
-  "provides": "elastos://operator-drive-adapter/*",
+  "provides": "localhost://operator-drive-adapter/*",
   "authority": {
     "reason": "Attaches an operator-managed resolver namespace to localhost://WebSpaces without exposing resolver credentials, host paths, or raw backend APIs to app capsules.",
     "capabilities": [
       {
-        "resource": "elastos://operator-drive-adapter/*",
+        "resource": "localhost://operator-drive-adapter/*",
         "actions": ["read", "write"],
         "operations": ["status", "metadata_index", "read_bytes", "write_bytes"]
       }
@@ -32,38 +32,38 @@
       "methods": [
         {
           "id": "status",
-          "description": "Request status through the operator-drive-adapter Runtime provider boundary for elastos://operator-drive-adapter/*.",
+          "description": "Request status through the operator-drive-adapter Runtime provider boundary for localhost://operator-drive-adapter/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://operator-drive-adapter/*",
+          "resource": "localhost://operator-drive-adapter/*",
           "operation": "status"
         },
         {
           "id": "metadata_index",
-          "description": "Request metadata index through the operator-drive-adapter Runtime provider boundary for elastos://operator-drive-adapter/*.",
+          "description": "Request metadata index through the operator-drive-adapter Runtime provider boundary for localhost://operator-drive-adapter/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://operator-drive-adapter/*",
+          "resource": "localhost://operator-drive-adapter/*",
           "operation": "metadata_index"
         },
         {
           "id": "read_bytes",
-          "description": "Request read bytes through the operator-drive-adapter Runtime provider boundary for elastos://operator-drive-adapter/*.",
+          "description": "Request read bytes through the operator-drive-adapter Runtime provider boundary for localhost://operator-drive-adapter/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://operator-drive-adapter/*",
+          "resource": "localhost://operator-drive-adapter/*",
           "operation": "read_bytes"
         },
         {
           "id": "write_bytes",
-          "description": "Request write bytes through the operator-drive-adapter Runtime provider boundary for elastos://operator-drive-adapter/*.",
+          "description": "Request write bytes through the operator-drive-adapter Runtime provider boundary for localhost://operator-drive-adapter/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://operator-drive-adapter/*",
+          "resource": "localhost://operator-drive-adapter/*",
           "operation": "write_bytes"
         }
       ]

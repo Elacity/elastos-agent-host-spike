@@ -950,7 +950,61 @@ async fn net_exit_test_state(cache_dir: &std::path::Path) -> GatewayState {
 /// still checks KVM, the signed release and the probe on every open.
 fn install_browser_home_fixture(data: &std::path::Path) {
     install_linux_arm64_browser_supervisor(data);
+    #[cfg(unix)]
+    install_browser_host_programs(data);
     crate::setup::install_signed_browser_vm_image_fixture(data);
+}
+
+/// The host programs of the release and a selection that names them, as setup
+/// leaves them behind. The image fixture then signs the rows. An Engine is
+/// asked nothing without them.
+#[cfg(unix)]
+fn install_browser_host_programs(data: &std::path::Path) {
+    let platform = crate::setup::detect_platform();
+    let path = data.join("components.json");
+    let mut components: Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(_) => json!({"external": {}, "profiles": {}}),
+    };
+    let programs = [
+        "browser-vm-engine-supervisor",
+        "browser-vz-engine-supervisor",
+        "turnserver",
+        "python3",
+        "debugfs",
+    ];
+    std::fs::create_dir_all(data.join("bin")).unwrap();
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    for name in programs {
+        let place = format!("bin/{name}");
+        if !data.join(&place).exists() {
+            crate::test_support::write_from_child(&data.join(&place), name.as_bytes(), 0o755);
+        }
+        let bytes = std::fs::read(data.join(&place)).unwrap();
+        components["external"][name] = json!({"platforms": {(platform.as_str()): {
+            "release_path": name, "install_path": place, "size": bytes.len(),
+            "cid": crate::installed_release::tests::raw_cid(&bytes),
+            "checksum": format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
+        }}});
+    }
+    components["profiles"]["browser-host"] = json!({"components": programs});
+    std::fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
+    let own = |name: &str| data.join("bin").join(name);
+    let selection = json!({"adapters": [{"id": "fixture-engine", "kind": "chromium_microvm",
+    "display_modes": ["webrtc_remote_display"], "supervisor": {
+        "program": own("browser-vm-engine-supervisor"), "env": {
+            "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": own("browser-vz-engine-supervisor"),
+            "ELASTOS_BROWSER_VM_DATA_DIR": data,
+            "ELASTOS_BROWSER_VM_PLATFORM": platform,
+            "ELASTOS_BROWSER_VM_PYTHON": own("python3"),
+            "ELASTOS_BROWSER_VM_TURN_PROGRAM": own("turnserver"),
+            "ELASTOS_DEBUGFS_BIN": own("debugfs"),
+        }}}]});
+    std::fs::write(
+        data.join("config/browser-engine-adapter.json"),
+        serde_json::to_vec(&selection).unwrap(),
+    )
+    .unwrap();
 }
 
 /// For a Browser Home built without the image fixture: a Linux ARM64 Home
@@ -1652,7 +1706,7 @@ mod recovery;
 mod remote_engine;
 mod remote_model;
 #[cfg(unix)]
-mod resident_launch;
+pub(in crate::api) mod resident_launch;
 mod room;
 mod s5_fences;
 #[cfg(test)]

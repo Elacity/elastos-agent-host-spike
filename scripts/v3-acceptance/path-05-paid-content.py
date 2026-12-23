@@ -17,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 
+from app_workers import Watch, settled, workers
 from v3home import LIMIT, ROOT, Case, NoResult, script
 
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2-paid"
@@ -26,7 +27,6 @@ DENIED = "this person does not hold the paid item"
 INSTALLED = "paid-installed"
 WASM = "bus-v2-paid.component.wasm"
 OPEN = "paid-content-unlocked"
-WORKER = "elastos-component-worker"
 
 
 class LocalChain:
@@ -265,14 +265,17 @@ def app_bundle(home, name, wasm, item="7"):
 
 
 def refused(home, cid, status, words, what):
-    """The launch is refused, and no worker process of the app exists afterwards.
+    """The launch is refused, and no worker process was started for it.
 
-    Apps still run on a thread of Home's app Runtime. The Rust tests of the paid app look at that thread."""
-    before = [pid for pid, command in home.children() if WORKER in command]
-    reply = home.launch(cid)
+    Every app runs in a worker process of its own, and a worker compiles it before that and then ends. So this looks
+    all the time, and not only afterwards. It waits first until Home compiles no other app ahead."""
+    settled(home)
+    before = set(workers(home))
+    with Watch(home) as watch:
+        reply = home.launch(cid)
     assert reply.status == status and words in reply.text, f"{what}: {reply}"
-    after = [pid for pid, command in home.children() if WORKER in command]
-    assert after == before, f"{what}: an app process was started"
+    assert not watch.seen, f"{what}: {len(watch.seen)} worker processes were started"
+    assert set(workers(home)) == before, f"{what}: the running apps changed"
 
 
 def paid_path(home, chain):
@@ -336,8 +339,13 @@ def paid_path(home, chain):
         assert reply.status == 400 and all(words in reply.text for words in broke), f"the holder's broken app: {reply}"
 
         # 2. The holder starts it, and the app itself verifies the proof.
-        reply = home.launch(cid)
+        settled(home)
+        with Watch(home) as watch:
+            reply = home.launch(cid)
         assert reply.status == 200, f"the holder cannot start the paid app: {reply}"
+        # The look that found no worker at each refusal does find one: it compiles this app, and another runs it.
+        compiled, running = watch.split()
+        assert compiled and running, f"the holder's app has {len(compiled)} ended and {len(running)} running workers"
         first = Screen(home, reply.json["id"])
         assert first.open and first.proof, f"the app did not accept its proof: {first.why!r}"
         old = first.proof

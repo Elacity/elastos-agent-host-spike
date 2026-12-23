@@ -1,7 +1,7 @@
 //! Cargo owns inventory/results. This parser owns both the table and receipt.
 
 use crate::identity::{sha256, Observation, ProbeIdentity, PREFIX};
-use crate::runtime::Launch;
+use crate::runtime::{Launch, APP_WORKER};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -350,6 +350,10 @@ impl Evidence {
             self.failures
                 .push("missing localhost-provider SHA-256".into());
         }
+        // Every launched app ran in this program, not in the Runtime itself.
+        if !self.identities.launched.is_empty() && self.identities.worker.is_none() {
+            self.failures.push(format!("missing {APP_WORKER} SHA-256"));
+        }
         // A skipped probe row does not waive this. A per-effect miss keeps
         // its own reason below and does not replace it.
         if self.identities.launched.is_empty() {
@@ -442,6 +446,7 @@ struct Identities {
     /// names the installed binary.
     runtime_conflict: bool,
     provider: Option<String>,
+    worker: Option<String>,
     built: BTreeMap<String, ProbeIdentity>,
     launched: BTreeMap<String, ProbeIdentity>,
 }
@@ -475,14 +480,19 @@ impl Identities {
                     }
                     self.runtime = Some(RuntimeIdentity { path, sha256 });
                 }
-                "localhost-provider" => {
+                "localhost-provider" | APP_WORKER => {
                     if !hex(&sha256, 64) {
                         return Err(format!("malformed {role} SHA-256"));
                     }
-                    if self.provider.as_ref().is_some_and(|old| old != &sha256) {
+                    let known = if role == APP_WORKER {
+                        &mut self.worker
+                    } else {
+                        &mut self.provider
+                    };
+                    if known.as_ref().is_some_and(|old| old != &sha256) {
                         return Err(format!("conflicting {role} SHA-256"));
                     }
-                    self.provider = Some(sha256);
+                    *known = Some(sha256);
                 }
                 _ => return Err("malformed native role".into()),
             },
@@ -1390,6 +1400,7 @@ pub fn render_bound_run(
             .as_ref()
             .and_then(|runtime| runtime.path.as_deref()),
         "localhost_provider_sha256": evidence.identities.provider,
+        "app_worker_sha256": evidence.identities.worker,
         "probes": evidence.identities.launched.values().collect::<Vec<_>>(),
         "build_only_probes": evidence.identities.built.values().collect::<Vec<_>>(),
         "missing_or_invalid": evidence.failures,

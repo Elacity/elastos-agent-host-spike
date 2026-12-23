@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://archive/object",
+          "resource": "localhost://archive/object",
           "operation": "open",
           "input_schema": {
             "schema": "elastos.archive.open/v1",
@@ -64,7 +64,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://archive/entry",
+          "resource": "localhost://archive/entry",
           "operation": "extract"
         }
       ]

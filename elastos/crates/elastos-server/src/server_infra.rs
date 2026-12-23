@@ -68,6 +68,9 @@ const CONTENT_REPAIR_SCHEDULER_DEFAULT_MAX_ATTEMPTS: u64 = 3;
 const CONTENT_REPAIR_SCHEDULER_DEFAULT_FAILURE_BUDGET: u64 = 5;
 const BROWSER_ENGINE_PROVIDER_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL_PROVIDER_ID: &str = "model-provider";
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+static MODEL_PROVIDER_SPAWNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 const MODEL_PROVIDER_PROTOCOL_VERSION: &str = "elastos.model-provider/v1";
 const MODEL_PROVIDER_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(all(test, unix))]
@@ -1942,7 +1945,8 @@ async fn setup_server_infrastructure_impl(
                             }
                         }
                     }
-                    Err(_) => tracing::warn!("Skipping media-provider because startup failed"),
+                    // The refusal names the setup command that repairs it.
+                    Err(error) => tracing::warn!("Skipping media-provider: {error}"),
                 }
             }
             Ok(None) => tracing::info!("media-provider is installed but unconfigured"),
@@ -1989,6 +1993,7 @@ async fn setup_server_infrastructure_impl(
                             let admitted =
                                 binaries::AdmittedProvider::admit(&data_dir, "model-provider")
                                     .map_err(|error| {
+                                        tracing::warn!("The signed release does not admit the installed model-provider: {error:#}");
                                         provider::bridge::BridgeError::Refused(error.to_string())
                                     })?
                                     .ok_or_else(|| {
@@ -2040,6 +2045,9 @@ async fn setup_server_infrastructure_impl(
                     };
                     match bridge_result {
                         Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
+                            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+                            MODEL_PROVIDER_SPAWNS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(unix)]
                             let projection_changed =
                                 model_config.extra["offers"] != confined_config.extra["offers"];
@@ -2354,15 +2362,25 @@ async fn setup_server_infrastructure_impl(
     }
 
     let browser_engine_adapter = if browser_available {
-        binaries::resolve_verified_native_provider_binary("browser-engine-adapter")
+        binaries::resolve_verified_native_provider_binary("browser-engine-adapter").and_then(
+            |adapter| {
+                // Init starts the Browser control service from the installed
+                // files, with the selection checked here.
+                adapter
+                    .map(|adapter| {
+                        elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)
+                            .map(|selection| (adapter, selection))
+                    })
+                    .transpose()
+            },
+        )
     } else {
         Ok(None)
     };
     match browser_engine_adapter {
-        Ok(Some(path)) => {
+        Ok(Some((path, selection))) => {
             let browser_engine_config = provider::BridgeProviderConfig {
-                extra: browser_engine_adapter_config_from_env(&data_dir)
-                    .unwrap_or(serde_json::Value::Null),
+                extra: selection.unwrap_or(serde_json::Value::Null),
                 ..Default::default()
             };
             match provider::ProviderBridge::spawn_with_owned_helpers(&path, browser_engine_config)
@@ -3106,14 +3124,6 @@ fn exit_provider_config_from_env(data_dir: &std::path::Path) -> Option<serde_jso
     )
 }
 
-fn browser_engine_adapter_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    provider_config_from_env_or_file(
-        data_dir,
-        "ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG",
-        "browser-engine-adapter.json",
-    )
-}
-
 fn browser_local_exit_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
     provider_config_from_env_or_file(
         data_dir,
@@ -3151,9 +3161,12 @@ fn provider_config_from_env_or_file(
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use tests::sign_test_home;
+
 #[cfg(unix)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn configured_carrier_listener_is_optional_and_strict() {
         let dir = tempfile::tempdir().unwrap();
@@ -3205,7 +3218,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn an_absent_peering_file_and_peer_store_yield_no_peering() {
@@ -3657,7 +3670,7 @@ mod tests {
             !grants.exists(),
             "the fresh Home already stored a provider grant"
         );
-        let (stdout, log) = run_grant_free_runtime_probe(&scratch, &home, &xdg, &data);
+        let (stdout, log) = grant_free_home::run_probe(&scratch, &home, &xdg, &data);
         let facts = probe_facts(&stdout, &log);
         assert_eq!(facts["grant_file_before"], false, "{facts}");
         assert_eq!(facts["grant_file_after"], false, "{facts}");
@@ -3699,43 +3712,6 @@ mod tests {
             }
         }
         (scratch, home, xdg, data)
-    }
-
-    fn run_grant_free_runtime_probe(
-        scratch: &TempDir,
-        home: &Path,
-        xdg: &Path,
-        data: &Path,
-    ) -> (String, String) {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "--nocapture",
-                "server_infra::tests::grant_free_home_approved_provider_runtime_probe",
-            ])
-            .env("HOME", home)
-            .env("XDG_DATA_HOME", xdg)
-            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
-            .env("XDG_STATE_HOME", scratch.path().join("state"))
-            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-            .env("TMPDIR", scratch.path())
-            .env("RUST_LOG", "elastos=warn")
-            .env("ELASTOS_FENCE_HOME_ROOT", data)
-            .env("ELASTOS_GRANT_FREE_RUNTIME_PROBE", "1")
-            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
-            .env_remove("ELASTOS_UPDATE_RESTART")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let log = format!("{stderr}\n{stdout}");
-        assert!(
-            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
-            "home probe failed ({}): {log}",
-            output.status
-        );
-        (stdout, log)
     }
 
     #[tokio::test]
@@ -14875,7 +14851,10 @@ fn main() {
         );
 
         let data_dir = crate::sources::default_data_dir();
-        let config = browser_engine_adapter_config_from_env(&data_dir).unwrap();
+        let platform = elastos_server::setup::detect_platform();
+        let config = elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)
+            .unwrap()
+            .unwrap();
         assert_eq!(config["adapters"][0]["id"], "linux-proof");
         assert_eq!(config["adapters"][0]["kind"], "contract_proof");
         assert_eq!(
@@ -15132,7 +15111,6 @@ fn main() {
     /// Install `source` as this Home's `custody-provider` under a signed
     /// release, as `elastos setup` would.
     #[cfg(unix)]
-    #[cfg(feature = "product-bundle")]
     fn install_signed_custody_provider(data_dir: &Path, source: &Path) -> PathBuf {
         install_signed_providers(data_dir, &[("custody-provider", source)]).remove(0)
     }
@@ -15141,7 +15119,10 @@ fn main() {
     /// signed release, as `elastos setup` would. Every native provider start
     /// admits its executable against the served Home's signed release.
     #[cfg(unix)]
-    fn install_signed_providers(data_dir: &Path, providers: &[(&str, &Path)]) -> Vec<PathBuf> {
+    pub(crate) fn install_signed_providers(
+        data_dir: &Path,
+        providers: &[(&str, &Path)],
+    ) -> Vec<PathBuf> {
         use sha2::{Digest as _, Sha256};
         let bin_dir = data_dir.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -15177,6 +15158,21 @@ fn main() {
             );
             installed.push(binary);
         }
+        // A release that ships ipfs-provider ships the kubo it starts.
+        if external.contains_key("ipfs-provider") {
+            let kubo = b"#!/bin/sh\nexit 1\n";
+            crate::test_support::write_from_child(&bin_dir.join("kubo"), kubo, 0o700);
+            external.insert(
+                "kubo".to_string(),
+                serde_json::json!({
+                    "install_path": "bin/kubo",
+                    "platforms": {(elastos_server::setup::detect_platform()): {
+                        "install_path": "bin/kubo",
+                        "checksum": format!("sha256:{}", hex::encode(Sha256::digest(kubo)))
+                    }}
+                }),
+            );
+        }
         let components = serde_json::to_vec(&serde_json::json!({
             "external": external, "capsules": {}, "profiles": {}
         }))
@@ -15190,7 +15186,14 @@ fn main() {
     /// release with a trusted source, as an installed Home has. Native
     /// provider starts admit their executable against this release.
     #[cfg(unix)]
-    fn sign_test_home(data_dir: &Path) {
+    pub(crate) fn sign_test_home(data_dir: &Path) {
+        sign_test_home_except(data_dir, &[]);
+    }
+
+    /// Sign the Home as [`sign_test_home`] does, and leave each name in `omit`
+    /// without a signed capsule record.
+    #[cfg(unix)]
+    pub(crate) fn sign_test_home_except(data_dir: &Path, omit: &[&str]) {
         use elastos_common::localhost::{
             publisher_release_head_path, publisher_release_manifest_path,
         };
@@ -15226,11 +15229,24 @@ fn main() {
         let runtime_bytes = b"fixture runtime";
         fs::write(&runtime, runtime_bytes).unwrap();
         // These native rows use fixture bytes in place of published artifacts.
-        // Sign their exact release descriptions without requiring capsule roots
-        // in the Home before startup.
+        // A real signed release carries a signed capsule record for each
+        // native provider the Home starts. Sign that row without requiring a
+        // capsule root in the Home before startup.
         let platform = elastos_server::setup::detect_platform();
-        let (mut v1, mut v2) = (Vec::new(), Vec::new());
-        for name in ["object-provider", "did-provider", "wallet-provider"] {
+        let mut records = Vec::new();
+        for name in [
+            "object-provider",
+            "did-provider",
+            "wallet-provider",
+            "ipfs-provider",
+            "kubo",
+            "availability-provider",
+            "custody-provider",
+            "model-provider",
+        ] {
+            if omit.contains(&name) {
+                continue;
+            }
             let Some(component) = components
                 .get_mut("external")
                 .and_then(|rows| rows.get_mut(name))
@@ -15243,6 +15259,19 @@ fn main() {
             row["release_path"] = serde_json::json!(format!("{name}-{platform}"));
             row["cid"] = serde_json::json!(cid(&bytes));
             row["size"] = serde_json::json!(bytes.len());
+            records.push((name, version, row.clone()));
+        }
+        // A capsule member has a separate archive record, as does each dependency.
+        for (name, component) in components["external"].as_object().unwrap() {
+            for section in [component, &component["capsule_metadata"]] {
+                let row = &section["platforms"][&platform];
+                if row["extract_path"].is_string() && !omit.contains(&name.as_str()) {
+                    records.push((name.as_str(), component["version"].clone(), row.clone()));
+                }
+            }
+        }
+        let (mut v1, mut v2) = (Vec::new(), Vec::new());
+        for (name, version, row) in records {
             let payload = serde_json::json!({
                 "schema": "elastos.capsule.record/v1",
                 "name": name, "platform": platform, "capsule_version": version,
@@ -15259,7 +15288,7 @@ fn main() {
             );
             let mut payload = payload;
             payload["schema"] = serde_json::json!("elastos.capsule.record/v2");
-            payload["bundle_cid"] = row["cid"].clone();
+            payload["bundle_cid"] = row.get("bundle_cid").unwrap_or(&row["cid"]).clone();
             v2.push(
                 serde_json::from_slice::<serde_json::Value>(&signed(
                     payload,
@@ -15495,6 +15524,348 @@ fn main() {
                 });
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_host_rejects_outside_paths_for_target_and_extra() {
+        use crate::provider_host::ProviderHostPlan;
+        let temp = TempDir::new().unwrap();
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        let outside = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(
+            &data,
+            &[("ipfs-provider", &outside), ("custody-provider", &outside)],
+        );
+        // Keep the signed bytes, basename and bin parent. Only the Home differs.
+        let alias = data.parent().unwrap().join("other/bin/ipfs-provider");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::copy(&installed[0], &alias).unwrap();
+        for target in ["ipfs-provider", installed[0].to_str().unwrap()] {
+            let plan = ProviderHostPlan::resolve(data.clone(), target, &[], None).unwrap();
+            assert_eq!(plan.provider_names(), ["ipfs-provider"]);
+            let extras = [target.to_owned()];
+            ProviderHostPlan::resolve(data.clone(), "custody-provider", &extras, None).unwrap();
+        }
+        for path in [&alias, &outside] {
+            let path = path.to_str().unwrap();
+            for (target, extras) in [(path, vec![]), ("custody-provider", vec![path.to_owned()])] {
+                let err = ProviderHostPlan::resolve(data.clone(), target, &extras, None)
+                    .expect_err("the outside copy is not the installed provider path");
+                assert!(format!("{err:#}").contains("provider path"), "{err:#}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_host_rechecks_extras_before_composition_and_bytes_at_spawn() {
+        use crate::provider_host::ProviderHostPlan;
+        let permit = crate::test_support::enter_heavy_test().await;
+        let temp = Arc::new(TempDir::new().unwrap());
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        // Satisfy the custody prerequisite without creating a host identity.
+        let custody = elastos_server::protected_content_runtime::inactive_custody_state_root(&data);
+        owner_only_test_dir(&custody);
+        fs::write(data.join("config.toml"), "protected_content = false\n").unwrap();
+        let source = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(
+            &data,
+            &[("ipfs-provider", &source), ("custody-provider", &source)],
+        );
+        let plan = ProviderHostPlan::resolve(
+            data.clone(),
+            "custody-provider",
+            &["ipfs-provider".into()],
+            None,
+        )
+        .unwrap();
+        let binary = &installed[0];
+        fs::write(binary, b"changed after resolution").unwrap();
+        let error = TestProviderHost::compose(&permit, &temp, &plan)
+            .await
+            .err()
+            .expect("composition must refuse the changed extra");
+        for path in [
+            "host-process.lock",
+            "identity",
+            "run/provider-host.ready.json",
+        ] {
+            assert!(
+                !data.join(path).exists(),
+                "composition created {path} before refusal: {error:#}"
+            );
+        }
+        assert!(
+            format!("{error:#}").contains("differs from signed release digest"),
+            "{error:#}"
+        );
+
+        fs::copy(&source, binary).unwrap();
+        ProviderHostPlan::resolve(data.clone(), binary.to_str().unwrap(), &[], None).unwrap();
+        let checked = checked_native_provider_with_data_dir(&data, binary);
+        checked.verify_at_spawn().unwrap();
+        fs::write(binary, b"changed after admission").unwrap();
+        assert_eq!(
+            checked.verify_at_spawn().unwrap_err(),
+            "provider executable differs from verified release checksum"
+        );
+        let registry = Arc::new(provider::ProviderRegistry::new());
+        let err = crate::test_support::on_provider_runtime(register_ipfs_provider_plane(
+            &registry, binary, &data,
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("provider signed release admission refused"),
+            "{err:#}"
+        );
+    }
+
+    fn install_host_capsule(
+        data: &Path,
+        manifest: serde_json::Value,
+        files: &[(&str, &[u8])],
+    ) -> serde_json::Value {
+        use sha2::{Digest as _, Sha256};
+        let name = manifest["name"].as_str().unwrap();
+        let folder = data.join("capsules").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for (path, bytes) in files {
+            fs::write(folder.join(path), bytes).unwrap();
+        }
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        tar.append_dir_all("pkg", &folder).unwrap();
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let digest = hex::encode(Sha256::digest(&archive));
+        let cid = raw_artifact_cid(&archive);
+        let cache = data.join("capsules/.archives");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join(&digest), &archive).unwrap();
+        fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
+        fs::write(
+            folder.join(".elastos-artifact-sha256"),
+            format!("{digest}\n"),
+        )
+        .unwrap();
+        serde_json::json!({"platforms": {(elastos_server::setup::detect_platform()): {
+            "release_path": format!("{name}-capsule.tar.gz"), "extract_path": "pkg",
+            "install_path": format!("capsules/{name}"), "checksum": format!("sha256:{digest}"),
+            "size": archive.len(), "cid": cid, "bundle_cid": elastos_server::stage_cmd::bundle_cid(&folder).unwrap()
+        }}})
+    }
+
+    #[test]
+    fn provider_host_refuses_a_changed_dependency_of_a_signed_member() {
+        use crate::provider_host::ProviderHostPlan;
+        let temp = TempDir::new().unwrap();
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        let name = "ipfs-provider";
+        let source = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(&data, &[(name, &source)]);
+        let path = data.join("components.json");
+        let mut components: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../capsules/ipfs-provider/capsule.json"
+        ))
+        .unwrap();
+        manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+        components["external"][name]["capsule_metadata"] =
+            install_host_capsule(&data, manifest, &[]);
+        let dep = serde_json::json!({"schema":"elastos.capsule/v1","name":"dep","version":"0.1.0",
+            "role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin","requires":[]});
+        components["external"]["dep"] =
+            install_host_capsule(&data, dep, &[("payload.bin", b"dep")]);
+        fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
+        sign_test_home(&data);
+        let targets = [name, installed[0].to_str().unwrap()];
+        for target in targets {
+            ProviderHostPlan::resolve(data.clone(), target, &[], None).unwrap();
+        }
+        fs::write(data.join("capsules/dep/payload.bin"), b"bad").unwrap();
+        for target in targets {
+            let err = ProviderHostPlan::resolve(data.clone(), target, &[], None)
+                .expect_err("a changed dependency must stop provider resolution");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("dep") && message.contains("installed bytes differ"),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_host_refuses_a_corrupt_release_even_in_dev_mode() {
+        let temp = TempDir::new().unwrap();
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        let source = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(&data, &[("ipfs-provider", &source)]);
+        fs::write(data.join("config.toml"), "dev_mode = true").unwrap();
+        fs::write(
+            elastos_common::localhost::publisher_release_manifest_path(&data),
+            b"bad",
+        )
+        .unwrap();
+        for target in ["ipfs-provider", installed[0].to_str().unwrap()] {
+            let err =
+                crate::provider_host::ProviderHostPlan::resolve(data.clone(), target, &[], None)
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Installed release envelope verification failed"),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// The provider host admits each native provider against the signed
+    /// release. A release that lists records and omits this provider's record
+    /// is refused, and the refusal names that provider.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_host_without_its_signed_capsule_record_is_refused_by_name() {
+        use sha2::{Digest as _, Sha256};
+        let permit = crate::test_support::enter_heavy_test().await;
+        let temp = Arc::new(TempDir::new().unwrap());
+        let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data_dir);
+        let source = write_mock_ipfs_provider(temp.path());
+        let bytes = fs::read(&source).unwrap();
+        let binary = data_dir.join("bin/ipfs-provider");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        crate::test_support::write_from_child(&binary, &bytes, 0o700);
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let components = serde_json::json!({
+            "external": {
+                "ipfs-provider": {
+                    "install_path": "bin/ipfs-provider",
+                    "provider_runtime": {
+                        "role": "provider",
+                        "substrate": "native",
+                        "runtime_abi": "elastos.provider-stdio/v1",
+                        "execution": "native-provider",
+                        "provides": "elastos://ipfs/*"
+                    },
+                    "platforms": {
+                        (elastos_server::setup::detect_platform()): {
+                            "install_path": "bin/ipfs-provider",
+                            "checksum": checksum
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&components).unwrap(),
+        )
+        .unwrap();
+        sign_test_home(&data_dir);
+        let plan = crate::provider_host::ProviderHostPlan::resolve(
+            data_dir.clone(),
+            binary.to_str().unwrap(),
+            &[],
+            Some("127.0.0.1:0"),
+        )
+        .unwrap();
+        // The new release omits the provider. Check a fresh plan and the one already resolved.
+        sign_test_home_except(&data_dir, &["ipfs-provider"]);
+        let error =
+            crate::provider_host::ProviderHostPlan::resolve(data_dir, "ipfs-provider", &[], None)
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no signed capsule record for ipfs-provider"),
+            "{error:#}"
+        );
+        let error = match TestProviderHost::compose(&permit, &temp, &plan).await {
+            Ok(_) => panic!("a provider host without the provider's record must be refused"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no signed capsule record for ipfs-provider"),
+            "{message}"
+        );
+    }
+
+    /// The Linux model-startup probe signs its Home through `sign_test_home`.
+    /// That release admits model-provider by its signed capsule record. The
+    /// probe never reaches Init when the signer omits that name.
+    #[cfg(unix)]
+    #[test]
+    fn model_startup_home_admits_its_signed_model_provider_record() {
+        use sha2::{Digest as _, Sha256};
+        let temp = TempDir::new().unwrap();
+        let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data_dir);
+        let binary = data_dir.join("bin/model-provider");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        let bytes = b"model-provider-fixture";
+        fs::write(&binary, bytes).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let components = serde_json::json!({
+            "external": {
+                "model-provider": {
+                    "version": "test",
+                    "install_path": "bin/model-provider",
+                    "provider_runtime": {
+                        "role": "provider",
+                        "substrate": "native",
+                        "runtime_abi": "elastos.provider-stdio/v1",
+                        "execution": "native-provider",
+                        "provides": "elastos://model/*"
+                    },
+                    "platforms": {
+                        (elastos_server::setup::detect_platform()): {
+                            "checksum": checksum,
+                            "source": binary.to_string_lossy(),
+                            "strategy": "local-copy"
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&components).unwrap(),
+        )
+        .unwrap();
+        let capsule = data_dir.join("capsules/model-provider");
+        fs::create_dir_all(&capsule).unwrap();
+        fs::write(
+            capsule.join("capsule.json"),
+            include_str!("../../../../capsules/model-provider/capsule.json"),
+        )
+        .unwrap();
+        sign_test_home(&data_dir);
+        let admitted = elastos_server::binaries::AdmittedProvider::admit_path(
+            &data_dir,
+            "model-provider",
+            &binary,
+        )
+        .unwrap_or_else(|error| panic!("model-provider admission refused: {error:#}"));
+        assert!(
+            admitted.is_some(),
+            "model-provider admission returned no row"
+        );
     }
 
     #[cfg(unix)]
@@ -15734,6 +16105,7 @@ fn main() {
                 Some(config) => fs::write(&config_path, config).unwrap(),
                 None => fs::remove_file(&config_path).unwrap(),
             }
+            let custody_binary = install_signed_custody_provider(&data_dir, &custody_binary);
             let plan = crate::provider_host::ProviderHostPlan::resolve(
                 data_dir,
                 custody_binary.to_str().unwrap(),
@@ -15924,6 +16296,7 @@ fn main() {
         let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
         owner_only_test_dir(&data_dir);
 
+        let custody_binary = install_signed_custody_provider(&data_dir, &custody_binary);
         let plan = crate::provider_host::ProviderHostPlan::resolve(
             data_dir,
             custody_binary.to_str().unwrap(),
@@ -16099,7 +16472,7 @@ fn main() {
     }
 
     /// Fix one scratch directory's mode so it does not follow the operator umask.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn set_scratch_mode(directory: &Path, mode: u32) {
         fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
     }
@@ -16107,32 +16480,55 @@ fn main() {
     /// Install the probe as the model provider below one scratch data root. The
     /// startup path verifies the binary against that root's manifest and reads
     /// the operator model config below it, so it reaches only scratch files.
-    #[cfg(target_os = "linux")]
-    fn staged_model_probe() -> StagedModelProbe {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn staged_model_probe() -> StagedModelProbe {
         let scratch = TempDir::new().unwrap();
         // Startup refuses an identity root writable by others, so the probe's
         // own scratch roots are 0700 whatever the operator umask is.
         set_scratch_mode(scratch.path(), 0o700);
-        let root = scratch.path().join("data/elastos");
+        let root = second_host_data_dir(scratch.path(), &scratch.path().join("data"));
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        for directory in [&root, &scratch.path().join("data")] {
+        for directory in root.ancestors().take_while(|path| *path != scratch.path()) {
             set_scratch_mode(directory, 0o700);
         }
         let probe = bin.join("model-provider");
         let source = scratch.path().join("probe.rs");
-        fs::write(
-            &source,
-            include_str!("../../elastos-runtime/tests/fixtures/linux_model_seccomp_probe.rs"),
+        #[cfg(target_os = "linux")]
+        let program =
+            include_str!("../../elastos-runtime/tests/fixtures/linux_model_seccomp_probe.rs");
+        #[cfg(target_os = "macos")]
+        let program = r##"
+            use std::io::{self, BufRead as _, Write as _};
+
+            fn main() {
+                let mut stdout = io::stdout().lock();
+                for line in io::stdin().lock().lines() {
+                    let line = line.unwrap();
+                    writeln!(stdout, "{}", r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1"}}"#).unwrap();
+                    stdout.flush().unwrap();
+                    if line.contains("shutdown") { break; }
+                }
+            }
+        "##;
+        fs::write(&source, program).unwrap();
+        let built = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new("rustc")
+                .args(["--edition", "2021", "-o"])
+                .arg(&probe)
+                .arg(&source)
+                .kill_on_drop(true)
+                .output(),
         )
+        .await
+        .expect("model probe build timed out")
         .unwrap();
-        let built = Command::new("rustc")
-            .args(["--edition", "2021", "-o"])
-            .arg(&probe)
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "probe build failed");
+        assert!(
+            built.status.success(),
+            "probe build failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
         fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
         use sha2::Digest as _;
         let checksum = format!(
@@ -16193,10 +16589,141 @@ fn main() {
         StagedModelProbe { scratch, root }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     struct StagedModelProbe {
         scratch: TempDir,
         root: PathBuf,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn managed_child_and_gateway_spawn_exactly_one_model_provider() {
+        use elastos_common::localhost::{
+            publisher_release_head_path, publisher_release_manifest_path,
+        };
+        const PROBE: &str = "ELASTOS_TEST_MODEL_GATEWAY";
+
+        // Run each startup in a fresh process so the Home, role and spawn count are private.
+        async fn run(home: &Path, gateway: &Path, subordinate: bool) {
+            let xdg = home.join(if subordinate { ".local/share" } else { "data" });
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROBE, gateway)
+                .kill_on_drop(true);
+            if subordinate {
+                crate::runtime_control::configure_subordinate_runtime(
+                    command.as_std_mut(),
+                    gateway,
+                    home,
+                );
+            } else {
+                command
+                    .env_remove("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+                    .env("HOME", home)
+                    .env("XDG_DATA_HOME", &xdg)
+                    .env("ELASTOS_CAPSULE_BIN_DIR", gateway.join("bin"));
+            }
+            let limit = Duration::from_secs(if subordinate { 15 } else { 30 });
+            let result = tokio::time::timeout(limit, command.output())
+                .await
+                .expect("model startup timed out")
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let count = second_host_data_dir(home, &xdg).join(".model-spawns");
+            assert_eq!(
+                fs::read_to_string(count).unwrap(),
+                if subordinate { "0" } else { "1" },
+                "unexpected model-provider spawn count for {home:?}"
+            );
+        }
+
+        let Some(gateway) = std::env::var_os(PROBE).map(PathBuf::from) else {
+            // The probe replaces the serve arguments. Keep its environment writer
+            // tied to the command that ensure_managed_runtime actually starts.
+            let writer = include_str!("runtime_control.rs")
+                .split_once("async fn ensure_managed_runtime(")
+                .unwrap()
+                .1
+                .split_once("prepared.attach_std(&mut child")
+                .unwrap()
+                .0;
+            assert!(writer.contains("configure_subordinate_runtime(&mut child,"));
+            let _heavy = crate::test_support::enter_heavy_test().await;
+            let probe = staged_model_probe().await;
+            run(probe.scratch.path(), &probe.root, false).await;
+            return;
+        };
+        let data = default_data_dir();
+        let home = gateway.join("managed-runtimes/home/home");
+        let child = second_host_data_dir(&home, &home.join(".local/share"));
+        let owner = data == gateway;
+        assert!(owner || data == child);
+        assert!(binaries::AdmittedProvider::admit(&data, MODEL_PROVIDER_ID)
+            .unwrap()
+            .is_some());
+        elastos_server::tls_provider::install_process_provider().unwrap();
+        // Both profiles run the same model startup without the unrelated localhost helper.
+        let mut infra = if owner {
+            setup_gateway_infrastructure()
+        } else {
+            setup_control_plane_infrastructure()
+        }
+        .await
+        .unwrap();
+        let route = infra
+            .provider_registry
+            .registration_for_uri("elastos://model/offers")
+            .await
+            .map(|registration| registration.route);
+        if owner {
+            // Project the signed release and operator offer, sharing the gateway's bin/.
+            for source in [
+                gateway.join("components.json"),
+                gateway.join("sources.json"),
+                publisher_release_head_path(&gateway),
+                publisher_release_manifest_path(&gateway),
+                gateway.join("capsules/model-provider/capsule.json"),
+                model_provider_config_path(&gateway),
+            ] {
+                let destination = child.join(source.strip_prefix(&gateway).unwrap());
+                owner_only_test_dir(destination.parent().unwrap());
+                fs::copy(source, destination).unwrap();
+            }
+            owner_only_test_dir(&child.join("providers"));
+            run(&home, &gateway, true).await;
+        }
+        if route.is_some() {
+            infra
+                .provider_registry
+                .unregister_sub_provider("model")
+                .await
+                .unwrap();
+        }
+        if let Some(carrier) = infra.carrier_service.as_mut() {
+            carrier.shutdown().await.unwrap();
+        }
+        let spawns = MODEL_PROVIDER_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+        fs::write(data.join(".model-spawns"), spawns.to_string()).unwrap();
+        if owner {
+            assert_eq!(route.as_deref(), Some("model"), "gateway model route");
+        } else {
+            assert!(
+                route.is_none(),
+                "the managed child registered the model route"
+            );
+            assert!(
+                binaries::resolve_verified_native_provider_binary(MODEL_PROVIDER_ID)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -16231,7 +16758,7 @@ fn main() {
     #[tokio::test]
     async fn linux_model_startup_starts_provider_through_the_egress_filtered_spawn() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let probe = staged_model_probe();
+        let probe = staged_model_probe().await;
         let root = probe.root.clone();
         let Output {
             status,
@@ -16949,6 +17476,66 @@ fn main() {
         .await;
         assert_eq!(peer_id, None, "an empty peer id is not an identity");
     }
+}
+
+// The signed fixtures in server_infra::tests are shared with publish.rs.
+// Scope the probe separately so it can use the private test module header
+// that main.rs requires when checking production restart marker uses.
+#[cfg(all(test, unix))]
+macro_rules! test_fixture {
+    ($name:ident, $helper:ident, $module:item) => {
+        mod $name {
+            $module
+            pub(super) use tests::$helper;
+        }
+    };
+}
+
+#[cfg(all(test, unix))]
+test_fixture! { grant_free_home, run_probe,
+#[cfg(test)]
+mod tests {
+    use super::super::tests::ENV_LOCK;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    pub(in super::super) fn run_probe(
+        scratch: &TempDir,
+        home: &Path,
+        xdg: &Path,
+        data: &Path,
+    ) -> (String, String) {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "server_infra::tests::grant_free_home_approved_provider_runtime_probe",
+            ])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("XDG_STATE_HOME", scratch.path().join("state"))
+            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+            .env("TMPDIR", scratch.path())
+            .env("RUST_LOG", "elastos=warn")
+            .env("ELASTOS_FENCE_HOME_ROOT", data)
+            .env("ELASTOS_GRANT_FREE_RUNTIME_PROBE", "1")
+            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+            .env_remove("ELASTOS_UPDATE_RESTART")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let log = format!("{stderr}\n{stdout}");
+        assert!(
+            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
+            "home probe failed ({}): {log}",
+            output.status
+        );
+        (stdout, log)
+    }
+}
 }
 
 #[cfg(all(test, unix))]

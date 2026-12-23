@@ -199,11 +199,8 @@ pub(super) async fn append_inbox_requests(
             let cid = &update.cid;
             let publisher = app.publisher_did;
             let mut body = format!("Publisher: {publisher}\nBundle: {cid}\nRequested permissions");
-            for ask in &update.asks {
-                let actions = ask.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>();
-                let resource = ask.resource.escape_debug();
-                body.push_str(&format!("\n{} on {resource}", actions.join(", ")));
-            }
+            let asks = crate::capability_summary::summarize_app_asks(&app.app_name, &update.asks);
+            body.push_str(&format!("\n{}", asks.render()));
             notifications.entries.push(HomeNotificationEntrySummary {
                 id: format!("app-update-request:{cid}"),
                 source_app: "inbox".into(),
@@ -263,7 +260,12 @@ pub(super) async fn append_inbox_requests(
             notifications.unread_count += usize::from(!card.read);
             notifications.entries.push(card);
         }
-        append_runtime_capability_notifications(notifications, home_asks);
+        append_runtime_capability_notifications(
+            notifications,
+            &state.data_dir,
+            context.principal_id(),
+            home_asks,
+        );
     }
     // A Guest, including an admin who was just demoted, sees no agent ask.
     if crate::agents::owner_is_admin_now(&state.data_dir, context.principal_id()).ok() == Some(true)
@@ -622,20 +624,76 @@ fn own_rest<'a>(resource: &'a str, root: &str) -> Option<&'a str> {
     Some(rest)
 }
 
+// Files require an exact owner root. Services follow the same resource
+// checks at display and decision time, including read-only Wallet status.
+enum AgentAsk<'a> {
+    File(&'a str),
+    Service,
+}
+
+fn agent_ask_location<'a>(
+    agent: &OwnedAgent,
+    ask: &'a RuntimeCapabilityPendingRequest,
+) -> Result<AgentAsk<'a>, &'static str> {
+    use crate::bundle_admission::{ask_is_canonical, ask_matches_runtime_resource};
+    use crate::provider_resource::{request_target, RequestTarget, WALLET_STATUS_RESOURCE};
+    use elastos_common::localhost::{
+        canonicalize_resource_uri, is_localhost_root_name, parse_local_service_uri,
+    };
+    if let Some(path) = own_rest(&ask.resource, &agent.root) {
+        return Ok(AgentAsk::File(path));
+    }
+    let uri = canonicalize_resource_uri(&ask.resource);
+    if uri
+        .strip_prefix("localhost://")
+        .and_then(|s| s.split('/').next())
+        .is_some_and(is_localhost_root_name)
+    {
+        return Err("a path outside the agent's own folder is not pending");
+    }
+    let invalid_alias = uri.strip_prefix("elastos://").is_some_and(|rest| {
+        let name = rest.split('/').next().unwrap_or_default();
+        name.bytes().any(|b| b.is_ascii_uppercase())
+            || name.contains(['[', ']'])
+            || is_localhost_root_name(name)
+            || rest.contains(['?', '#'])
+            || rest.split('/').any(|part| part == "..")
+    });
+    if invalid_alias
+        || !ask_is_canonical(&uri)
+        || (uri.starts_with("localhost://") && parse_local_service_uri(&uri).is_none())
+    {
+        return Err("A service request with an invalid address cannot be approved.");
+    }
+    if ask_matches_runtime_resource(&uri) {
+        return Err("A service reserved for Runtime cannot be approved in Inbox.");
+    }
+    match request_target(&uri) {
+        RequestTarget::Other => Ok(AgentAsk::Service),
+        RequestTarget::Wallet if uri == WALLET_STATUS_RESOURCE && ask.action == "read" => {
+            Ok(AgentAsk::Service)
+        }
+        RequestTarget::Wallet => Err("Only read access to Wallet status can be granted here. Open Wallet for other requests."),
+        RequestTarget::Launch => Err("A launch request cannot be approved in Inbox."),
+        RequestTarget::BrowserInternet => Err("Browser Internet access cannot be approved in Inbox."),
+    }
+}
+
 fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Option<String> {
     let word = match ask.action.as_str() {
-        "read" | "write" => ask.action.as_str(),
+        "read" | "write" | "execute" => ask.action.as_str(),
         _ => "use",
     };
-    let place = if ask.resource.starts_with("localhost://") {
-        match own_rest(&ask.resource, &agent.root)?.rsplit_once('/') {
+    let own = agent_ask_location(agent, ask).ok()?;
+    let place = if let AgentAsk::File(path) = own {
+        match path.rsplit_once('/') {
             Some((dir, _)) if !dir.is_empty() => format!("{dir} in its own folder"),
             _ => "its own folder".to_string(),
         }
     } else {
         ask.resource.clone()
     };
-    let who = if ask.resource.starts_with("elastos://") {
+    let who = if matches!(own, AgentAsk::Service) {
         format!("{} ({})", agent.name, agent.id)
     } else {
         agent.name.clone()
@@ -747,18 +805,101 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
 
 pub(super) fn append_runtime_capability_notifications(
     notifications: &mut HomeNotificationsSummary,
+    data_dir: &std::path::Path,
+    principal_id: &str,
     capability_requests: Vec<RuntimeCapabilityPendingRequest>,
 ) {
+    #[cfg(unix)]
+    {
+        let open: Vec<_> = capability_requests
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .collect();
+        super::super::home_door::keep_cards(data_dir, &open);
+    }
     for request in capability_requests {
+        let Some(body) = capability_request_body(data_dir, principal_id, &request) else {
+            continue;
+        };
         push_capability_card(
             notifications,
             format!("capability-request:{}", request.request_id),
             &request.action,
-            app_ask_sentence(&request),
+            body,
             format!("capability-approve-request:{}", request.request_id),
             request.requested_at,
         );
     }
+}
+
+#[cfg(unix)]
+fn card_request(request: &RuntimeCapabilityPendingRequest) -> super::super::home_door::Request<'_> {
+    super::super::home_door::Request {
+        id: &request.request_id,
+        launch: &request.session_id,
+        resource: &request.resource,
+        action: &request.action,
+    }
+}
+
+/// Refuses an answer to a request that this person may not answer, as the
+/// child lists that request now.
+#[cfg(unix)]
+async fn ensure_may_answer(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    use super::super::home_door::{show_card, Shown};
+    let coords = load_live_runtime_coords(data_dir)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
+    let open = read_pending(&coords).await?;
+    let request = open
+        .iter()
+        .find(|request| request.request_id == request_id)
+        .ok_or_else(|| anyhow::anyhow!("This request is no longer open."))?;
+    let shown = show_card(data_dir, principal_id, &card_request(request));
+    anyhow::ensure!(
+        !matches!(shown, Shown::Hidden),
+        "Only the person who opened this app can answer its request, as Inbox shows it."
+    );
+    Ok(())
+}
+
+/// What the card says. An app that this person opened by its bundle is named
+/// from Home's own record. An app that someone else opened has no card here.
+fn capability_request_body(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    request: &RuntimeCapabilityPendingRequest,
+) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use super::super::home_door::{show_card, Shown};
+        match show_card(data_dir, principal_id, &card_request(request)) {
+            Shown::Theirs(app) => {
+                return Some(match request.resource.as_str() {
+                    "elastos://messaging/inbox/send" => {
+                        format!("{app} wants to send messages to your contacts as you.")
+                    }
+                    "elastos://messaging/inbox/next_event" => {
+                        format!(
+                            "{app} wants to read messages that your contacts send to your apps."
+                        )
+                    }
+                    // An app of a signed bundle is named with its publisher.
+                    _ if !request.asking.app.is_empty() => app_ask_sentence(request),
+                    resource => format!("{app} requests {} access to {resource}.", request.action),
+                });
+            }
+            Shown::Hidden => return None,
+            Shown::Unknown => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (data_dir, principal_id);
+    Some(app_ask_sentence(request))
 }
 
 fn capability_request_title(action: &str) -> String {
@@ -1181,10 +1322,26 @@ async fn dispatch_inbox_action(
         {
             return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
         }
-        return match approve {
+        #[cfg(unix)]
+        ensure_may_answer(data_dir, context.principal_id(), request_id).await?;
+        // Taken before the answer: once the child has it, the request is no
+        // longer open, and another look at Inbox forgets the card. An approval
+        // counts here first, because the app can use it at once.
+        #[cfg(unix)]
+        let person = context.principal_id();
+        #[cfg(unix)]
+        let card = super::super::home_door::take_card(data_dir, person, request_id)
+            .filter(|card| approve && super::super::home_door::allow(data_dir, card));
+        let answered = match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
         };
+        #[cfg(unix)]
+        if let (Err(_), Some(card)) = (&answered, &card) {
+            super::super::home_door::disallow(data_dir, card);
+        }
+        let answered = answered?;
+        return Ok(answered);
     }
     if let Some(request_id) = action_id.strip_prefix("service-approve-request:") {
         let discovery_service = state.collaboration_discovery_service.clone();
@@ -1647,11 +1804,11 @@ async fn answer_agent_ask(
         let _ = decide_capability(&coords, request_id, false).await;
         return Err(error);
     }
-    if ask.resource.starts_with("localhost://") && own_rest(&ask.resource, &agent.root).is_none() {
+    if let Err(reason) = agent_ask_location(agent, ask) {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
         decide_capability(&coords, request_id, false).await?;
-        anyhow::bail!("a path outside the agent's own folder is not pending");
+        anyhow::bail!("{reason}");
     }
     // One answer at a time, so two approvals of one ask mint one grant.
     #[cfg(test)]
@@ -1830,6 +1987,10 @@ fn sign_agent_grant(
     )
 }
 
+/// Withdraws a grant in the Runtime behind `coords`. Only agents use it. Home
+/// also remembers what a person allowed an app it opened, in `home_door`. A
+/// route that withdraws such an app's grant must end it there too, or the app
+/// keeps using messages: `home_door` has to learn that call first.
 async fn revoke_capability(coords: &crate::runtime_control::RuntimeCoords, request_id: &str) {
     let Ok(client) = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
@@ -2183,6 +2344,76 @@ mod tests {
     }
 
     #[test]
+    fn ns1_inbox_distinguishes_local_services_from_agent_files() {
+        for (uri, action) in [
+            ("elastos://chain/meta/networks", "read"),
+            ("elastos://sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "read"),
+            ("elastos://wallet/meta/status", "read"),
+            ("localhost://wallet/meta/status", "read"),
+            ("localhost://model/runs/myRunId", "read"),
+            ("localhost://model/runs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "read"),
+            ("localhost://model/offers", "read"),
+            ("localhost://did/get_did", "execute"),
+            ("localhost://inspect/submit_agent_plan", "write"),
+            ("localhost://did/*", "execute"),
+            ("elastos://did/get_did", "execute"),
+        ] {
+            let body = ask_sentence(&agent("owner-a"), &ask(uri, action)).unwrap();
+            assert!(body.starts_with("Notes (agent-1) asks to "), "{body}");
+            assert!(body.ends_with(&format!("requests {action} access to {uri}.")));
+        }
+        for uri in [
+            "elastos://DID/get_did",
+            "elastos://[::1]/x",
+            "elastos://DiD/get_did",
+            "elastos://UsersAI/other",
+            "elastos://chain/foo/../bar",
+            "elastos://model/offers?x",
+            "elastos://model/offers#x",
+            "localhost://DID/get_did",
+            "localhost://DiD/get_did",
+            "localhost://UsersAI/else",
+            "localhost://usersAI/name",
+            "localhost://users/name",
+            "localhost://*/x",
+            "localhost://did/?x",
+            "localhost://did/get_did#x",
+            "localhost://did//x",
+            "localhost://did/./x",
+            "localhost://did/../x",
+            "localhost://did/",
+            "localhost://[::1]/x",
+            "localhost://net/resolve",
+            "localhost://exit/open_stream",
+            "localhost://wallet/accounts",
+            "localhost://launch/content/*",
+            "localhost://browser/internet",
+            "localhost://did/*/x",
+            "localhost://chain/x",
+        ] {
+            assert_eq!(
+                ask_sentence(&agent("owner-a"), &ask(uri, "read")),
+                None,
+                "{uri}"
+            );
+        }
+        for (uri, reason) in [
+            ("localhost://wallet/meta/status", "Only read access to Wallet status can be granted here. Open Wallet for other requests."),
+            ("elastos://launch/content/*", "A launch request cannot be approved in Inbox."),
+            ("localhost://browser/internet", "Browser Internet access cannot be approved in Inbox."),
+            ("localhost://net/resolve", "A service reserved for Runtime cannot be approved in Inbox."),
+            ("localhost://did/../x", "A service request with an invalid address cannot be approved."),
+            ("localhost://UsersAI/else", "a path outside the agent's own folder is not pending"),
+        ] {
+            assert_eq!(agent_ask_location(&agent("owner-a"), &ask(uri, "write")).err(), Some(reason), "{uri}");
+        }
+        let file = "localhost://UsersAI/notes/Plans: July 🌞.txt";
+        assert!(ask_sentence(&agent("owner-a"), &ask(file, "read"))
+            .unwrap()
+            .contains(file));
+    }
+
+    #[test]
     fn the_card_names_the_agent_its_folder_and_the_runtime() {
         let body = ask_sentence(
             &agent("owner-a"),
@@ -2275,6 +2506,8 @@ mod tests {
         let mut notes = HomeNotificationsSummary::default();
         append_runtime_capability_notifications(
             &mut notes,
+            std::path::Path::new("/no-such-home"),
+            "person:a",
             vec![RuntimeCapabilityPendingRequest {
                 request_id: "cap-1".into(),
                 agent_id: String::new(),

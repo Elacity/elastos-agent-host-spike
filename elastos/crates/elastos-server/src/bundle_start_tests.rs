@@ -421,7 +421,7 @@ impl RealBridge {
         })
         .await
         .expect("a request inside the asks reaches the shell");
-        assert_eq!(pending.resource.as_str(), PROBE);
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, Action::Read);
         assert!(
             self.provider.requests.lock().await.is_empty(),
@@ -2144,6 +2144,62 @@ async fn folder_slot_rechecks_module_creator_against_the_slot_signer() {
     home.runtime.run_local(&folder, vec![]).await.unwrap();
 }
 
+/// An offered app is opened once in a worker, and only after the whole of it
+/// was admitted. A record that its publisher did not sign is found before.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_offered_app_is_admitted_before_it_is_opened() {
+    use elastos_compute::providers::ComponentProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (publisher, other) = (key(53), key(54));
+    let home = Home::trusting(&[&publisher]).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let provider = ComponentProvider::in_workers(Arc::new(move |_, _| {
+        count.fetch_add(1, SeqCst);
+        Box::pin(async { Err("not started here".into()) })
+    }));
+    let storage = elastos_storage::providers::LocalFSProvider::new(home.dir.path().join("offers"));
+    let runtime = Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(Arc::new(provider)),
+    );
+    let trusted = [hex::encode(publisher.verifying_key().to_bytes())];
+    runtime
+        .configure_capsule_admission(home.dir.path(), &trusted, false)
+        .await
+        .unwrap();
+    for (signer, code, opened) in [
+        (&other, "bundle_record_unparsed", 0),
+        (&publisher, "bundle_start_failed", 1),
+    ] {
+        let mut bytes = v2_resident_bytes();
+        let creator = did(&publisher.verifying_key());
+        let record = module_record("offer", &creator, &sha256_hex(&bytes), signer);
+        bytes.push(0); // custom section id
+        wasm_encoder::Encode::encode(
+            &wasm_encoder::CustomSection {
+                name: "elastos.module.v1".into(),
+                data: record.as_bytes().into(),
+            },
+            &mut bytes,
+        );
+        let folder = home.bundle(code, &v2_manifest("offer", serde_json::json!([])), &bytes);
+        let (bundle, report) = crate::stage_cmd::staged_walk(&folder).unwrap();
+        let cid = bundle.cid().to_string();
+        let signature = home.dir.path().join(format!("{cid}.offer.sig.json"));
+        fs::write(&signature, signed(&cid, &publisher)).unwrap();
+        let refusal = runtime
+            .admit_app_offer(&home.data(), &signature, &bundle, &report)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code(), code, "{refusal}");
+        assert_eq!(asked.load(SeqCst), opened);
+        assert!(!home.slot_file(&cid, "capsule.json").exists());
+    }
+}
+
 /// P2-12 slice P12-a on the product path: a by-CID start of a component with
 /// one `elastos.module.v1` record runs as before; with two it is refused at
 /// admission, before anything loads.
@@ -2176,7 +2232,7 @@ async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
     assert_eq!(refusal_code(&result), Err("bundle_record_unparsed"));
     let cid = home.plant_slot("two-records", &manifest("two-records"), two, &publisher);
     let refusal = home.run(&cid, None).await.unwrap_err();
-    assert_eq!(refusal.code(), "bundle_not_a_component");
+    assert_eq!(refusal.code(), "bundle_record_unparsed");
     assert!(
         refusal.to_string().contains("elastos.module.v1"),
         "{refusal}"
@@ -2568,16 +2624,17 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     // impl that owns the type is the anchor, and the close matches that
     // function's own indent.
     assert_eq!(source.matches("impl VerifiedBundle {").count(), 1);
-    let maker = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
+    let maker = fn_body(&source, "impl VerifiedBundle {", "async fn check(");
     let walk = ["checked_bundle", "_within_reported("].concat();
     assert_eq!(start.matches(&walk).count(), 0);
     assert_eq!(closure.matches(&walk).count(), 0);
     assert_eq!(resident.matches(&walk).count(), 0);
     assert_eq!(member.matches(&walk).count(), 0);
-    // The one walk lives in the closure verifier. The member calls it, then
+    // The member selects the release child or the slot walk, then
     // the moment after it, then the one maker. The CID, the signature, the
     // manifest and the imports are that maker, in that order.
     let walked = [
+        "verify_release_child(",
         "verify_bundle_closure(",
         "after_walk(asked)",
         "VerifiedBundle::check(",
@@ -2598,8 +2655,9 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     );
     let order = [
         "bundle.cid() != *asked",
-        "bundle_admission::check_bundle_signature(signature, asked, trust)",
-        "bundle_admission::admit_bundle_manifest(",
+        "bundle_admission::signed_bundle(&signature, bundle, trust)",
+        "AdmissionPolicy::ClosureNode(",
+        "admit_capsule(store, source, policy, budget, store)",
         "validate_component_imports_for_manifest(",
     ];
     let places: Vec<usize> = order
@@ -2625,12 +2683,24 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert!(!closure.contains("signature_verifier"));
     assert!(!start.contains("signature_verifier"));
     assert!(!resident.contains("signature_verifier"));
+    let launch = "installed_launch_release_pins(data_dir)";
+    assert_eq!(closure.matches(launch).count(), 1);
+    assert!(closure.find(launch) < closure.find(reading));
     assert_eq!(
         closure
-            .matches(", view, &mut left, &mut after_walk)")
+            .matches("bundle_admission::non_unix_installed_release_blocks_stage(data_dir)?")
             .count(),
-        2
+        1,
+        "a host that cannot check a release refuses a Home that has one"
     );
+    assert!(closure.contains("let view = (&*trust, &revocations);"));
+    assert!(closure.contains("let ctx = (view, release.as_deref());"));
+    assert!(closure.contains("let mut walk = (&mut left, &mut after_walk);"));
+    for call in ["&asked, None", "&pinned, Some(name)"] {
+        assert!(closure.contains(&format!(
+            ".admit_closure_member(data_dir, {call}, ctx, &mut walk)"
+        )));
+    }
     assert!(!member.contains("signature_verifier"));
     assert!(!member.contains("self.check_bundle_signature"));
     assert!(trust_now.contains("self.signature_verifier.read().await"));
@@ -2648,17 +2718,37 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let install = body_of("pub(crate) async fn admit_app_install(");
     assert_eq!(install.matches(".admit_bundle_closure(").count(), 1);
     assert_eq!(production.matches(".admit_bundle_closure(").count(), 3);
-    assert_eq!(production.matches("admit_bundle_manifest(").count(), 1);
-    // Folder admission passes the same budget into both policy branches.
+    // Both policies receive the same limit. A CID lookup also uses it to
+    // size the walk before accounting for the publication manifest.
     // These references do not add reads to the start-by-CID path.
     let folder = body_of("async fn admit_folder_on_unix(");
     assert_eq!(folder.matches("admit_capsule(").count(), 2);
     assert_eq!(
         folder
-            .matches("bundle_admission::BUNDLE_WALK_BUDGET,")
+            .matches("bundle_admission::BUNDLE_WALK_BUDGET")
             .count(),
-        2
+        3
     );
+    assert_eq!(folder.matches("folder_walk_budget(").count(), 1);
+    let policy = "AdmissionPolicy::ClosureNode(";
+    assert_eq!(production.matches(policy).count(), 1);
+    let admission = include_str!("bundle_admission.rs");
+    let node = fn_body(admission, "admit_capsule(", "let finish_node =");
+    // The closure closes with `};`. A bare `}` continues into `admit_capsule`.
+    let close = node
+        .find("\n    };\n")
+        .expect("finish_node closes on its own line");
+    let node = &node[..close];
+    assert_eq!(node.matches("admit_bundle_manifest_in(").count(), 1);
+    assert!(
+        !node.contains("return finish_node("),
+        "finish_node span overruns admit_capsule"
+    );
+    assert!(
+        !node.contains("admit_stored_bundle"),
+        "finish_node span overruns into admit_stored_bundle"
+    );
+    assert_eq!(admission.matches("return finish_node(").count(), 2);
     assert_eq!(
         production.matches("self.signature_verifier.read()").count(),
         2,
@@ -2669,16 +2759,23 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         7,
         "every admission site reads trust via trust_now()"
     );
-    // Main's five budget names are the two by-CID hand-offs, the closure
-    // walk, the slot walk, and budget_after. Folder admission adds the same
-    // constant on both policy branches. Installation uses the same fixed
-    // budget and requires a program root, which makes the eighth.
+    // Slice 2 has seven budget references. G2a adds the held folder walk
+    // and keeps the original budget for both walked and archived components.
+    // Installation uses the same fixed budget and requires a program root.
     assert!(install.contains("let budget = bundle_admission::BUNDLE_WALK_BUDGET;"));
     assert!(install.contains(".admit_bundle_closure(data_dir, cid, budget, false,"));
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 8);
-    assert!(
-        production.contains("budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report)")
+    // An offered app is checked under the budget of staging.
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 11);
+    // Shared admission charges the held root before it closes dependencies.
+    let admission_source = include_str!("bundle_admission.rs").replace("\r\n", "\n");
+    let admission = fn_body(
+        &admission_source,
+        "enum AdmissionPolicy",
+        "async fn admit_capsule(",
     );
+    assert!(admission.contains("budget_after(budget, &walked.report),"));
+    assert!(admission.contains("(manifest, budget_after(budget, &report), parts)"));
+    assert!(admission.contains("archive.remaining_closure_budget"));
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
     assert_eq!(production.matches(handed_over).count(), 1);
@@ -2693,7 +2790,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         2
     );
     assert_eq!(closure.matches("let mut left = budget;").count(), 1);
-    assert_eq!(production.matches("&mut left").count(), 2);
+    assert_eq!(production.matches("&mut left").count(), 1);
     assert_eq!(production.matches("left.max_").count(), 4);
     for shrinks in [
         "left.max_entries = left.max_entries.saturating_sub(report.entries);",
@@ -2843,13 +2940,13 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
     };
     assert_eq!(module.matches("struct VerifiedBundle {").count(), 1);
     assert_eq!(module.matches("impl VerifiedBundle {").count(), 1);
-    assert_eq!(module.matches("pub(crate) fn check(").count(), 1);
+    assert_eq!(module.matches("pub(crate) async fn check(").count(), 1);
     let in_module: Vec<&str> = module
         .lines()
         .filter(|line| verified_bundle_literal(line, true))
         .collect();
     assert_eq!(in_module.len(), 1, "{in_module:?}");
-    let check = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
+    let check = fn_body(&source, "impl VerifiedBundle {", "async fn check(");
     let in_check: Vec<&str> = check
         .lines()
         .filter(|line| verified_bundle_literal(line, true))
@@ -2890,11 +2987,13 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
         &body[..body.find("\n    }\n").unwrap()]
     };
     assert_eq!(
-        closure
-            .matches("(VerifiedBundle, AcceptedSignature)")
+        source
+            .matches("(VerifiedBundle, Option<AcceptedSignature>)")
             .count(),
         1
     );
+    assert!(check.contains("(Self, Option<AcceptedSignature>)"));
+    assert!(closure.contains("accepted.ok_or(BundleRefusal::SignatureNotAccepted)?"));
     let start = {
         let body = &source[source.find("pub(crate) async fn start_by_bundle(").unwrap()..];
         &body[..body.find("\n    }\n").unwrap()]
@@ -4117,9 +4216,35 @@ async fn an_ask_that_covers_a_whole_scheme_is_refused_at_a_start_by_cid() {
             format!("bundle_ask_too_wide: the ask for {wide:?} covers a whole scheme")
         );
     }
+    // A name that only looks like a service is refused too.
+    for odd in [
+        "elastos://Did/*",
+        "elastos://PEER/*",
+        "elastos://d\u{131}d/*",
+        "elastos://localhost/*",
+        "elastos://localhost://did/*",
+        "localhost://elastos/*",
+        "elastos://./did/*",
+        "elastos://did/./*",
+        "elastos://did//*",
+        "elastos://did/../*",
+        "elastos://did/*?x",
+        "localhost://localhost:did/*",
+        "localhost://DID/*",
+        "localhost://System/*",
+        "localhost://users/*",
+    ] {
+        let cid = home
+            .staged("odd", &asking(odd), &quiet_component(), &publisher)
+            .await;
+        let refusal = home.run(&cid, None).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_manifest_invalid", "{odd}");
+    }
     for named in [
         "elastos://did/*",
+        "localhost://did/*",
         "elastos://a",
+        "elastos://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/*",
         "elastos://launch/content/*",
         "localhost://Users/self/Documents/*",
     ] {
@@ -6093,7 +6218,7 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
         "a signature grants nothing: the audit log has a capability_grant {grants:?}"
     );
     assert_eq!(pending.len(), 1, "the core files one request: {pending:?}");
-    assert_eq!(pending[0]["resource"], PROBE);
+    assert_eq!(pending[0]["resource"], "localhost://test/bus/probe");
     assert_eq!(pending[0]["action"], "read");
     assert_ne!(
         pending[0]["session_id"].as_str(),
@@ -6184,7 +6309,7 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
         "the live view lists the shell's one grant: {view:?}"
     );
     assert_eq!(view[0]["session_id"], session);
-    assert_eq!(view[0]["resource"], PROBE);
+    assert_eq!(view[0]["resource"], "localhost://test/bus/probe");
     assert_eq!(view[0]["action"], "read");
     let seen = home.bridge.provider.requests.lock().await.clone();
     assert_eq!(seen.len(), 1, "the provider sees one read: {seen:?}");
@@ -6246,7 +6371,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-fn module_record(name: &str, creator_did: &str, module_sha256: &str, key: &SigningKey) -> String {
+pub(crate) fn module_record(
+    name: &str,
+    creator_did: &str,
+    module_sha256: &str,
+    key: &SigningKey,
+) -> String {
     let mut record = serde_json::json!({
         "schema": "elastos.module.v1",
         "name": name,
@@ -9560,18 +9690,696 @@ int main(void) {
         assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct ReleasedProvider {
+        runtime: Arc<Runtime>,
+        hold: tempfile::TempDir,
+        fixture: crate::installed_release::tests::Fixture,
+        cid: String,
+        scheme: String,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn content_archive(name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+        (
+            name.to_string(),
+            crate::setup::tests::pack_manifest(
+                &crate::setup::release_closure_tests::closure_manifest(name, &[]),
+                &[("payload.bin", bytes)],
+            ),
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn trust_publisher(data: &Path, publisher: &SigningKey) {
+        use sha2::{Digest, Sha256};
+        let did = crate::crypto::encode_did_key(&publisher.verifying_key()).unwrap();
+        let text = hex::encode(&Sha256::digest(publisher.verifying_key().as_bytes())[..8]);
+        let fingerprint = text
+            .as_bytes()
+            .chunks(4)
+            .map(|part| std::str::from_utf8(part).unwrap())
+            .collect::<Vec<_>>()
+            .join("-");
+        let value = toml::Value::try_from(serde_json::json!({
+            "trusted_publishers": [{
+                "did": did,
+                "fingerprint": fingerprint,
+                "approved_at": 1700000000
+            }]
+        }))
+        .unwrap();
+        fs::write(data.join("config.toml"), toml::to_string(&value).unwrap()).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn replace_dependency(data: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = data.join("capsules/provider-dep/payload.bin");
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&path, permissions).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b'x');
+        fs::write(&path, bytes).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn released_provider(
+        member: bool,
+        scheme: &str,
+        alter_dependency: bool,
+    ) -> ReleasedProvider {
+        released_provider_with(
+            member,
+            scheme,
+            alter_dependency,
+            serde_json::json!([{"name": "provider-dep", "kind": "capsule"}]),
+        )
+        .await
+    }
+
+    /// A second signed Home. The approval surface is the requirement-free
+    /// fixture. A member plants the release tree, including its receipts.
+    /// `requires` is the member manifest's dependency list.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn released_provider_with(
+        member: bool,
+        scheme: &str,
+        alter_dependency: bool,
+        requires: serde_json::Value,
+    ) -> ReleasedProvider {
+        let publisher = key(144);
+        let (origin, origin_cid) = fixture_manifest(true, |manifest| {
+            manifest["provides"] = format!("elastos://{scheme}/*").into();
+            manifest["authority"]["capabilities"][0]["resource"] =
+                format!("elastos://{scheme}/*").into();
+        })
+        .await;
+        let manifest_bytes = fs::read(origin.slot_file(&origin_cid, "capsule.json")).unwrap();
+        let binary = fs::read(origin.slot_file(&origin_cid, ENTRYPOINT)).unwrap();
+        let origin_slot = bundle_slot(&origin.data(), &origin_cid.parse().unwrap());
+        let walked =
+            crate::bundle_admission::walk_folder(&origin_slot, BUNDLE_WALK_BUDGET).unwrap();
+        let admitted = crate::bundle_admission::admit_bundle_manifest(&walked.bundle).unwrap();
+        let surface = admitted.surface;
+        let name = admitted.manifest.name;
+        let publisher_did = did(&publisher.verifying_key());
+        let mut member_manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        member_manifest["requires"] = requires;
+        let provider_archive = crate::setup::tests::pack_manifest(
+            &member_manifest,
+            &[(ENTRYPOINT, binary.as_slice())],
+        );
+        let dep = content_archive("provider-dep", b"provider dependency");
+        let archives = if member {
+            vec![dep, ("example-provider".into(), provider_archive)]
+        } else {
+            vec![content_archive("anchor", b"signed home anchor")]
+        };
+        let (fixture, admission, _) = crate::setup::release_closure_tests::signed_closure_with_seed(
+            &archives,
+            &[],
+            &[],
+            Some([144; 32]),
+        );
+        let cid = if member {
+            crate::setup::release_closure_tests::install_row(
+                &fixture,
+                &admission,
+                "provider-dep",
+                &archives[0].1,
+                true,
+            )
+            .await;
+            let row = crate::setup::release_closure_tests::install_row(
+                &fixture,
+                &admission,
+                "example-provider",
+                &archives[1].1,
+                true,
+            )
+            .await;
+            let record = admission.pins.as_ref().unwrap().record(&row).unwrap();
+            let installed = fixture.data.join(row.info().install_path.as_ref().unwrap());
+            let cid = crate::stage_cmd::bundle_cid(&installed).unwrap();
+            assert_eq!(cid, record.bundle_cid, "the planted tree is the signed row");
+            let parsed = cid.parse().unwrap();
+            let slot = bundle_slot(&fixture.data, &parsed);
+            crate::setup::copy_dir_recursive(&installed, &slot).unwrap();
+            fs::write(
+                bundle_signature_path(&fixture.data, &parsed),
+                signed(&cid, &publisher),
+            )
+            .unwrap();
+            make_executable(&slot.join(ENTRYPOINT));
+            cid
+        } else {
+            let parsed = origin_cid.parse().unwrap();
+            let slot = bundle_slot(&fixture.data, &parsed);
+            crate::setup::copy_dir_recursive(&origin_slot, &slot).unwrap();
+            fs::write(
+                bundle_signature_path(&fixture.data, &parsed),
+                signed(&origin_cid, &publisher),
+            )
+            .unwrap();
+            make_executable(&slot.join(ENTRYPOINT));
+            origin_cid
+        };
+        if alter_dependency {
+            replace_dependency(&fixture.data);
+        }
+        trust_publisher(&fixture.data, &publisher);
+        install::stage_provider(
+            &fixture.data,
+            &cid,
+            &publisher_did,
+            &surface,
+            Some(&name),
+            crate::bundle_admission::BundleKind::Provider,
+            || Ok(()),
+        )
+        .unwrap();
+        crate::api::gateway::approve_bundle_for_start_test(&fixture.data, &cid).await;
+        let (runtime, hold) = crate::runtime::tests::test_runtime().await;
+        runtime
+            .configure_capsule_admission(&fixture.data, &[], false)
+            .await
+            .unwrap();
+        ReleasedProvider {
+            runtime: Arc::new(runtime),
+            hold,
+            fixture,
+            cid,
+            scheme: scheme.to_string(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn retain_provider(
+        heavy: &crate::test_support::HeavyTestPermit,
+        home: ReleasedProvider,
+        registry: &Arc<ProviderRegistry>,
+    ) -> (Arc<Runtime>, PathBuf, String, String) {
+        let runtime = Arc::clone(&home.runtime);
+        let shutdown_runtime = Arc::clone(&home.runtime);
+        let shutdown_registry = Arc::clone(registry);
+        heavy.on_release(async move {
+            install::shutdown_approved_providers(&shutdown_runtime, &shutdown_registry).await;
+        });
+        let data = home.fixture.data.clone();
+        let cid = home.cid.clone();
+        let scheme = home.scheme.clone();
+        heavy.keep_until_released(home.hold);
+        heavy.keep_until_released(home.fixture);
+        (runtime, data, cid, scheme)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn assert_provider_stays_down(
+        runtime: &Runtime,
+        data: &Path,
+        cid: &str,
+        scheme: &str,
+        registry: &Arc<ProviderRegistry>,
+        code: &str,
+    ) {
+        let started =
+            crate::test_support::on_provider_runtime(start(runtime, registry, data, cid)).await;
+        assert!(started.is_err(), "provider started");
+        let error = started.unwrap_err();
+        assert!(format!("{error:#}").contains(code), "{error:#}");
+        assert!(registry.schemes().await.is_empty());
+        assert!(runtime.running_bundle_providers.lock().await.is_empty());
+        assert!(
+            !data.join(format!("provider-{cid}")).exists(),
+            "refusal precedes confined spawn"
+        );
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn released_name_only_provider_starts_and_reconciles() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let home = released_provider(true, "example", false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (runtime, data, cid, _) = retain_provider(&heavy, home, &registry);
+        let _host = crate::host_lock::acquire_host_process_lock(&data, "serve", "fixture").unwrap();
+        crate::test_support::on_provider_runtime(install::start_approved_provider_bundle_within(
+            &runtime,
+            &registry,
+            &data,
+            &cid,
+            BUNDLE_WALK_BUDGET,
+        ))
+        .await
+        .expect("a name-only release member starts");
+        let pid = probe(&registry).await;
+        stop(&runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &runtime, &registry, &data,
+        ))
+        .await;
+        let pid = probe(&registry).await;
+        stop(&runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn released_home_refuses_a_foreign_provider() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let home = released_provider(false, "released-foreign", false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (runtime, data, cid, scheme) = retain_provider(&heavy, home, &registry);
+        assert_provider_stays_down(
+            &runtime,
+            &data,
+            &cid,
+            &scheme,
+            &registry,
+            "bundle_not_release_row",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn released_member_refuses_a_changed_dependency() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let home = released_provider(true, "released-dep", true).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (runtime, data, cid, scheme) = retain_provider(&heavy, home, &registry);
+        assert_provider_stays_down(
+            &runtime,
+            &data,
+            &cid,
+            &scheme,
+            &registry,
+            "installed bytes differ",
+        )
+        .await;
+    }
+
+    /// A signed program whose pinned dependency is absent. Closure would
+    /// report that absence. The start reports the kind first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_signed_program_is_refused_before_its_missing_dependency() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let publisher = key(144);
+        let home = Home::trusting(&[&publisher]).await;
+        trust(&home, &[&publisher]).await;
+        let cid = home.plant_slot(
+            "program",
+            &manifest_pinning("program", &[("missing", ASKS_NOTHING_CID)]),
+            &quiet_component(),
+            &publisher,
+        );
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let error = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("provider_bundle_kind_mismatch"), "{text}");
+        assert!(
+            !text.contains("bundle_missing") && !text.contains("bundle_requirement"),
+            "{text}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct ApprovedSuccessor {
+        _heavy: crate::test_support::HeavyTestPermit,
+        runtime: Arc<Runtime>,
+        registry: Arc<ProviderRegistry>,
+        data: PathBuf,
+        cid: String,
+    }
+
+    /// R1 approved a provider. Its requirements can be empty, named or pinned.
+    /// R2 names a new folder for that provider. The old folder still supplies
+    /// the update comparison. The signed approval stays on the old folder, and
+    /// the new folder needs a fresh approval. The old folder still cannot start.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn prove_superseded_provider_needs_fresh_approval(
+        requires: serde_json::Value,
+        scheme: &str,
+    ) -> ApprovedSuccessor {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let ReleasedProvider {
+            runtime,
+            hold,
+            fixture,
+            cid: old_cid,
+            scheme,
+        } = released_provider_with(true, scheme, false, requires).await;
+        let data = fixture.data.clone();
+        let registry = Arc::new(ProviderRegistry::new());
+        let shutdown_runtime = Arc::clone(&runtime);
+        let shutdown_registry = Arc::clone(&registry);
+        heavy.on_release(async move {
+            install::shutdown_approved_providers(&shutdown_runtime, &shutdown_registry).await;
+        });
+        let old_slot = bundle_slot(&data, &old_cid.parse().unwrap());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(old_slot.join("capsule.json")).unwrap()).unwrap();
+        // A second compiled probe has its own fixture path and a valid executable
+        // signature. Keep its out-of-root file alive through the launch check.
+        let (replacement, replacement_cid) = self::fixture(true).await;
+        let binary = fs::read(replacement.slot_file(&replacement_cid, ENTRYPOINT)).unwrap();
+        assert_ne!(binary, fs::read(old_slot.join(ENTRYPOINT)).unwrap());
+        heavy.keep_until_released(replacement.dir);
+        let provider_archive =
+            crate::setup::tests::pack_manifest(&manifest, &[(ENTRYPOINT, binary.as_slice())]);
+        let dep = content_archive("provider-dep", b"provider dependency");
+        let archives = vec![dep, ("example-provider".into(), provider_archive)];
+        let (successor, admission, _) =
+            crate::setup::release_closure_tests::signed_closure_with_seed(
+                &archives,
+                &[],
+                &[],
+                Some([144; 32]),
+            );
+        crate::setup::release_closure_tests::install_row(
+            &successor,
+            &admission,
+            "provider-dep",
+            &archives[0].1,
+            true,
+        )
+        .await;
+        let row = crate::setup::release_closure_tests::install_row(
+            &successor,
+            &admission,
+            "example-provider",
+            &archives[1].1,
+            true,
+        )
+        .await;
+        let installed = successor
+            .data
+            .join(row.info().install_path.as_ref().unwrap());
+        let new_cid = bundle_cid(&installed).unwrap();
+        assert_ne!(new_cid, old_cid);
+        adopt_successor_release(&successor.data, &data);
+        let parsed = new_cid.parse().unwrap();
+        let slot = bundle_slot(&data, &parsed);
+        crate::setup::copy_dir_recursive(&installed, &slot).unwrap();
+        fs::write(
+            bundle_signature_path(&data, &parsed),
+            signed(&new_cid, &key(144)),
+        )
+        .unwrap();
+        make_executable(&slot.join(ENTRYPOINT));
+        let compared = crate::bundle_admission::stored_provider_surface(&data, &old_cid)
+            .unwrap()
+            .expect("a superseded provider still compares");
+        let successor_surface = crate::bundle_admission::stored_provider_surface(&data, &new_cid)
+            .unwrap()
+            .expect("the next release row has a surface");
+        assert!(!compared.approval_may_move);
+        assert!(!successor_surface.approval_may_move);
+        assert_eq!(
+            compared.admitted.manifest.name,
+            successor_surface.admitted.manifest.name
+        );
+        assert_provider_stays_down(
+            runtime.as_ref(),
+            &data,
+            &old_cid,
+            &scheme,
+            &registry,
+            "bundle_not_release_row",
+        )
+        .await;
+        let publisher_did = did(&key(144).verifying_key());
+        install::stage_provider(
+            &data,
+            &new_cid,
+            &publisher_did,
+            &successor_surface.admitted.surface,
+            Some(&successor_surface.admitted.manifest.name),
+            crate::bundle_admission::BundleKind::Provider,
+            || Ok(()),
+        )
+        .unwrap();
+        install::with_store(&data, false, |store| {
+            assert_eq!(
+                store.replacements.get(&new_cid).map(String::as_str),
+                Some(old_cid.as_str()),
+                "the update still names its predecessor"
+            );
+            assert!(
+                !store.grants.contains_key(&new_cid),
+                "a superseded approval does not move"
+            );
+            assert!(
+                store.pending.contains_key(&new_cid),
+                "the successor needs a fresh approval"
+            );
+            let kept = store.grants.get(&old_cid).expect("the old approval stays");
+            assert_eq!(kept.request.bundle_cid, old_cid);
+            assert_eq!(
+                kept.signed_approval
+                    .as_ref()
+                    .and_then(|event| event.challenge_id.as_deref()),
+                Some(old_cid.as_str())
+            );
+            Ok(((), false))
+        })
+        .unwrap();
+        let cards = install::pending_cards(&data).expect("inbox cards");
+        assert_eq!(cards.len(), 1, "one fresh approval");
+        let card = &cards[0];
+        assert_eq!(card.request.bundle_cid, new_cid);
+        let shown = card
+            .update
+            .as_ref()
+            .expect("a fresh approval shows a card")
+            .as_ref()
+            .expect("the fresh approval card reads");
+        assert_eq!(shown.scheme, card.request.scheme);
+        assert!(!shown.scheme.is_empty(), "scheme is blank");
+        assert_eq!(shown.operations, card.request.operations);
+        assert_eq!(shown.asks, card.request.asks);
+        assert_eq!(shown.rights, card.request.rights);
+        let again = install::pending_cards(&data).expect("inbox cards again");
+        let shown_again = again[0]
+            .update
+            .as_ref()
+            .expect("the stored card is still there")
+            .as_ref()
+            .expect("the stored card still reads");
+        assert_eq!(shown_again, shown);
+        assert_provider_stays_down(
+            runtime.as_ref(),
+            &data,
+            &new_cid,
+            &scheme,
+            &registry,
+            "provider_install_grant_missing",
+        )
+        .await;
+        crate::api::gateway::approve_bundle_for_start_test(&data, &new_cid).await;
+        install::with_store(&data, false, |store| {
+            assert!(!store.pending.contains_key(&new_cid));
+            let granted = &store.grants[&new_cid];
+            assert_eq!(granted.request, card.request);
+            let event = granted.signed_approval.as_ref().unwrap();
+            assert_eq!(event.challenge_id.as_deref(), Some(new_cid.as_str()));
+            Ok(((), false))
+        })
+        .unwrap();
+        heavy.keep_until_released(hold);
+        heavy.keep_until_released(fixture);
+        heavy.keep_until_released(successor);
+        ApprovedSuccessor {
+            _heavy: heavy,
+            runtime,
+            registry,
+            data,
+            cid: new_cid,
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_update_returns_the_release_pin_error_before_persisting() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let data = home.data();
+        let slot = bundle_slot(&data, &old.parse().unwrap());
+        let walked = crate::bundle_admission::walk_folder(&slot, BUNDLE_WALK_BUDGET).unwrap();
+        let previous = crate::bundle_admission::admit_bundle_manifest(&walked.bundle).unwrap();
+        fs::create_dir(data.join("installation")).unwrap();
+        let expected = crate::setup::installed_launch_release_pins(&data)
+            .err()
+            .expect("an installation without a trusted source")
+            .to_string();
+        let mut persisted = false;
+        let result = install::stage_provider(
+            &data,
+            ASKS_NOTHING_CID,
+            &did(&key(144).verifying_key()),
+            &previous.surface,
+            Some(&previous.manifest.name),
+            crate::bundle_admission::BundleKind::Provider,
+            || {
+                persisted = true;
+                Ok(())
+            },
+        );
+        assert!(!persisted);
+        assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_approval_on_the_provider_without_requirements() {
+        prove_superseded_provider_needs_fresh_approval(serde_json::json!([]), "released-empty")
+            .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn pinned_provider_requirements() -> serde_json::Value {
+        let (name, archive) = content_archive("provider-dep", b"provider dependency");
+        let cid = crate::setup::release_closure_tests::recorded_member_cid(&name, &archive);
+        serde_json::json!([{"name": name, "kind": "capsule", "cid": cid}])
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_approval_on_the_provider_with_an_explicit_pin() {
+        prove_superseded_provider_needs_fresh_approval(
+            pinned_provider_requirements(),
+            "released-pinned",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn probe_approved_successor(requires: serde_json::Value, scheme: &str) {
+        let home = prove_superseded_provider_needs_fresh_approval(requires, scheme).await;
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &home.registry,
+            &home.data,
+            &home.cid,
+        ))
+        .await
+        .expect("the newly approved successor starts");
+        let pid = probe_on(&home.registry, scheme).await;
+        stop(&home.runtime, &home.registry, &home.cid)
+            .await
+            .unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_starts_the_approved_successor_without_requirements() {
+        probe_approved_successor(serde_json::json!([]), "updated-empty").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_starts_the_approved_successor_with_an_explicit_pin() {
+        probe_approved_successor(pinned_provider_requirements(), "updated-pinned").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_the_name_only_provider_surface() {
+        prove_superseded_provider_needs_fresh_approval(
+            serde_json::json!([{"name": "provider-dep", "kind": "capsule"}]),
+            "released-upgrade",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_an_external_requirement_surface() {
+        prove_superseded_provider_needs_fresh_approval(
+            serde_json::json!([{"name": "kubo", "kind": "external"}]),
+            "released-external",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn adopt_successor_release(from: &Path, to: &Path) {
+        fs::copy(from.join("components.json"), to.join("components.json")).unwrap();
+        for name in [
+            "installation/release-head.json",
+            "installation/release.json",
+        ] {
+            fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+        fs::copy(
+            elastos_common::localhost::publisher_release_head_path(from),
+            elastos_common::localhost::publisher_release_head_path(to),
+        )
+        .unwrap();
+        fs::copy(
+            elastos_common::localhost::publisher_release_manifest_path(from),
+            elastos_common::localhost::publisher_release_manifest_path(to),
+        )
+        .unwrap();
+        let head = fs::read(elastos_common::localhost::installation_release_head_path(
+            to,
+        ))
+        .unwrap();
+        let mut sources: serde_json::Value =
+            serde_json::from_slice(&fs::read(to.join("sources.json")).unwrap()).unwrap();
+        sources["sources"][0]["head_cid"] = serde_json::Value::String(release_head_cid(&head));
+        fs::write(
+            to.join("sources.json"),
+            serde_json::to_vec(&sources).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn release_head_cid(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        cid::Cid::new_v1(
+            0x55,
+            cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap(),
+        )
+        .to_string()
+    }
+
     async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
         probe_on(registry, "example").await
     }
 
     async fn probe_on(registry: &ProviderRegistry, scheme: &str) -> libc::pid_t {
+        probe_name(registry, &format!("elastos://{scheme}/probe")).await
+    }
+
+    async fn probe_name(registry: &ProviderRegistry, name: &str) -> libc::pid_t {
         let response = registry
-            .route(
-                &format!("elastos://{scheme}/probe"),
-                "fixture",
-                ResourceAction::Read,
-                None,
-            )
+            .route(name, "fixture", ResourceAction::Read, None)
             .await
             .unwrap();
         let ResourceResponse::Data(data) = response else {
@@ -10387,6 +11195,43 @@ int main(void) {
             Ok(((), true))
         })
         .unwrap();
+    }
+
+    /// A signed provider is staged, approved and started from its bundle. The
+    /// name in its own manifest, old or new, is where it is registered, and
+    /// one running program answers under both spellings.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn ns1_an_installed_provider_answers_under_both_spellings_of_its_name() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        for claim in ["elastos://example/*", "localhost://example/*"] {
+            let (home, cid) = fixture_manifest(true, |manifest| {
+                manifest["provides"] = claim.into();
+                manifest["authority"]["capabilities"][0]["resource"] = claim.into();
+            })
+            .await;
+            approve(&home, &cid).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cid,
+            ))
+            .await
+            .unwrap();
+            let old = probe_name(&registry, "elastos://example/probe").await;
+            let new = probe_name(&registry, "localhost://example/probe").await;
+            assert_eq!(old, new, "{claim}: one program has both names");
+            for odd in ["localhost://Example/probe", "elastos://EXAMPLE/probe"] {
+                let found = registry
+                    .route(odd, "fixture", ResourceAction::Read, None)
+                    .await;
+                assert!(found.is_err(), "{claim}: {odd} reached it: {found:?}");
+            }
+            stop(&home.runtime, &registry, &cid).await.unwrap();
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -12168,8 +13013,6 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
 /// Reading an absent device identity leaves the Home without identity files.
 #[tokio::test]
 async fn start_resident_by_bundle_binds_guest_context() {
-    use elastos_compute::ComputeProvider;
-
     let publisher = key(137);
     let home = Home::trusting(&[&publisher]).await;
     empty_installed_inventory(&home.data());
@@ -12185,6 +13028,37 @@ async fn start_resident_by_bundle_binds_guest_context() {
             &publisher,
         )
         .await;
+    check_guest_context(home, cid).await;
+}
+
+pub(crate) fn modular_manifest() -> serde_json::Value {
+    let mut m: serde_json::Value = serde_json::from_str(&manifest("modular-context")).unwrap();
+    m.as_object_mut().unwrap().remove("bus_contract");
+    m.as_object_mut().unwrap().remove("wit_world_sha256");
+    let id = "elastos:core@0.1";
+    m["wit_interfaces"][id] = elastos_common::wit_interface_sha256(id).unwrap().into();
+    m
+}
+
+#[tokio::test]
+async fn modular_bundle_requires_a_resident_start() {
+    let publisher = key(137);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let guest = include_str!("../../../tests/fixtures/components/v2-context.wat")
+        .replace("elastos:bus/", "elastos:core/")
+        .replace("@2.0.0", "@0.1.0");
+    let bytes = wat::parse_str(guest).unwrap();
+    let json = modular_manifest().to_string();
+    let cid = home.staged("modular", &json, &bytes, &publisher).await;
+    let err = home.run(&cid, Some(PERSON)).await.unwrap_err();
+    let refusal = crate::runtime::BOUNDED_V2_REFUSAL;
+    assert_eq!(err.to_string(), format!("bundle_start_failed: {refusal}"));
+    check_guest_context(home, cid).await;
+}
+
+async fn check_guest_context(home: Home, cid: String) {
+    use elastos_compute::ComputeProvider;
     let component = home.runtime.component_guests().unwrap();
     #[cfg(unix)]
     let devices = ["-", "existing"];
@@ -12386,7 +13260,10 @@ async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied
     })
     .await
     .expect("asking v2 resident must file its pending capability request");
-    assert_eq!(pending.resource.as_str(), ask_resource);
+    assert_eq!(
+        pending.resource.as_str(),
+        "localhost://conformance/bus-v2-fixture"
+    );
     assert_eq!(pending.action, Action::Read);
     assert_eq!(
         bridge.runtime.ceiling_of(asking.id.as_str()),
@@ -14840,6 +15717,140 @@ async fn catalog_refresh_body_limit_is_exactly_1024_bytes() -> anyhow::Result<()
     Ok(())
 }
 
+/// An app of another publisher that brings a helper of its own is refused on
+/// every way in, before any of it is stored. Its other apps are updated.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_with_a_helper_of_its_own_is_not_installed() -> anyhow::Result<()> {
+    use crate::app_catalog::publish_catalog_app;
+    use crate::app_install::*;
+    use serde_json::json;
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let home = Home::trusting(&[]).await;
+    let data = home.data();
+    empty_installed_inventory(&data);
+    let source = catalog_source(&data, key.did())?;
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    home.runtime
+        .configure_capsule_admission(&data, &[], false)
+        .await?;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let app = |name: &str, version: &str, helper: Option<&str>| {
+        let mut app: serde_json::Value =
+            serde_json::from_str(&v2_manifest(name, json!([]))).unwrap();
+        app["version"] = json!(version);
+        if let Some(cid) = helper {
+            app["requires"] = json!([{"name": "example-provider", "kind": "capsule", "cid": cid}]);
+        }
+        home.bundle(&format!("{name}-{version}"), &app.to_string(), &bytes)
+    };
+    for name in ["notes-app", "tasks-app"] {
+        let folder = app(name, "0.1.0", None);
+        check_folder(&data, &folder)?;
+        let cid = home.stage(&folder, key.signing_key()).await;
+        install_or_update_staged_app(&home.runtime, &data, &cid).await?;
+    }
+    let version = |name: &str| {
+        let apps = list_installed_apps(&data).unwrap();
+        let app = apps.into_iter().find(|app| app.app_name == name).unwrap();
+        app.active_version
+    };
+    let provider = home.bundle("helper", &provider_manifest().to_string(), b"fixture");
+    let helper = bundle_cid(&provider)?;
+    // Refresh: first the helper is not on this Home, then somebody stored it.
+    for next in ["0.2.0", "0.3.0"] {
+        let folder = app("notes-app", next, Some(&helper));
+        publish_catalog_app(remote, &folder)?;
+        publish_catalog_app(remote, &app("tasks-app", next, None))?;
+        let refresh = crate::app_catalog_sync::refresh_publisher_catalog(
+            &home.runtime,
+            &data,
+            key.did(),
+            &source,
+        );
+        let refused = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
+        assert_eq!(refused.unwrap_err().to_string(), NEEDS_HELPER);
+        assert!(!home
+            .slot_file(&bundle_cid(&folder)?, "capsule.json")
+            .exists());
+        assert_eq!(
+            (version("notes-app"), version("tasks-app")),
+            ("0.1.0".into(), next.into())
+        );
+        home.stage(&provider, key.signing_key()).await;
+    }
+    // Another app of the list needs the helper, and this update needs that app.
+    let middle = app("middle-app", "0.1.0", Some(&helper));
+    publish_catalog_app(remote, &middle)?;
+    let next = app("notes-app", "0.4.0", Some(&bundle_cid(&middle)?));
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(next.join("capsule.json"))?)?;
+    manifest["requires"][0]["name"] = json!("middle-app");
+    std::fs::write(next.join("capsule.json"), manifest.to_string())?;
+    publish_catalog_app(remote, &next)?;
+    let refresh = crate::app_catalog_sync::refresh_publisher_catalog(
+        &home.runtime,
+        &data,
+        key.did(),
+        &source,
+    );
+    let refused = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
+    assert_eq!(refused.unwrap_err().to_string(), NEEDS_HELPER);
+    for folder in [&middle, &next] {
+        let slot = home.slot_file(&bundle_cid(folder)?, "capsule.json");
+        assert!(!slot.exists());
+    }
+    // The viewer of Home's own release is stored as before.
+    let documents =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+    check_folder(&data, &documents)?;
+    let viewer = home.stage(&documents, key.signing_key()).await;
+    assert!(home.slot_file(&viewer, "capsule.json").is_file());
+    // The terminal says it before it stores the app and before it asks the
+    // owner, and Home itself refuses one that is here.
+    let folder = app("new-app", "0.1.0", Some(&helper));
+    assert_eq!(
+        check_folder(&data, &folder).unwrap_err().to_string(),
+        NEEDS_HELPER
+    );
+    let cid = home.stage(&folder, key.signing_key()).await;
+    let told = describe_staged_app(&data, &cid).unwrap_err();
+    assert_eq!(told.to_string(), NEEDS_HELPER);
+    let refused = install_or_update_staged_app(&home.runtime, &data, &cid).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(told_to_owner(&refused).as_deref(), Some(NEEDS_HELPER));
+    // An app further down that is gone from this Home is no helper. The check
+    // of its pins says what is missing.
+    let needs = |name: &str, needed: &str, cid: &str| {
+        let folder = app(name, "0.1.0", Some(cid));
+        let file = folder.join("capsule.json");
+        let mut app: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        app["requires"][0]["name"] = json!(needed);
+        std::fs::write(&file, app.to_string()).unwrap();
+        folder
+    };
+    let base = home
+        .stage(&app("base-app", "0.1.0", None), key.signing_key())
+        .await;
+    let folder = needs("upper-app", "base-app", &base);
+    let upper = home.stage(&folder, key.signing_key()).await;
+    let folder = needs("top-app", "upper-app", &upper);
+    let top = home.stage(&folder, key.signing_key()).await;
+    std::fs::remove_dir_all(home.slot_file(&base, "capsule.json").parent().unwrap())?;
+    check_folder(&data, &folder)?;
+    describe_staged_app(&data, &top)?;
+    let refused = install_or_update_staged_app(&home.runtime, &data, &top).await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains(&base), "{refused}");
+    assert_eq!(list_installed_apps(&data)?.len(), 2);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn app_catalog_refresh_stops_revoked_resident_and_retries_failed_update() -> anyhow::Result<()>
@@ -15240,7 +16251,18 @@ async fn home_launch_refuses_ambiguous_app_name() -> anyhow::Result<()> {
     let other = stage_notes(&home, &two, "0.2.0", &["read"]).await;
     write_approved_publishers_config(&data, &[&one, &two]);
     let router = notes_gateway(&data, &first).await?;
-    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &other).await?;
+    // Home takes no second one of this name.
+    let refused =
+        crate::app_install::install_or_update_staged_app(&home.runtime, &data, &other).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        crate::app_install::NAME_TAKEN
+    );
+    // An older list can still hold two.
+    let mut namesake = crate::app_install::list_installed_apps(&data)?.remove(0);
+    namesake.publisher_did = crate::bundle_admission::tests::did(&two.verifying_key());
+    namesake.active_cid = other;
+    crate::app_install::list_app_for_test(&data, namesake)?;
     let (status, body) = launch_notes(&router, &data).await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(
@@ -15964,6 +16986,324 @@ fn assert_catalog_path_refused(result: anyhow::Result<impl std::fmt::Debug>, mar
         !text.contains(marker),
         "refused catalog path leaked {marker}: {text}"
     );
+}
+
+#[cfg(unix)]
+mod release_by_cid {
+    use super::*;
+    use crate::setup::release_closure_tests as rows;
+    use serde_json::{json, Value};
+
+    fn program(name: &str) -> Value {
+        serde_json::from_str(&manifest(name)).unwrap()
+    }
+
+    fn needs(mut manifest: Value, child: &str) -> Value {
+        manifest["requires"] = json!([{"name":child,"kind":"capsule"}]);
+        manifest
+    }
+
+    fn release(members: &[(Value, &[u8])]) -> crate::installed_release::tests::Fixture {
+        let archive = |(m, bytes): &(Value, &[u8])| {
+            let payload = crate::setup::tests::pack_manifest(m, &[(ENTRYPOINT, bytes)]);
+            (m["name"].as_str().unwrap().to_owned(), payload)
+        };
+        let archives: Vec<_> = members.iter().map(archive).collect();
+        let (fixture, admission, _) =
+            rows::signed_closure_with_seed(&archives, &[], &[], Some([71; 32]));
+        for (name, archive) in archives {
+            rows::plant_release_tree(&fixture, &admission, &name, &archive);
+        }
+        fixture
+    }
+
+    #[tokio::test]
+    async fn member_program_opens_its_named_program_once() {
+        let publisher = key(71);
+        let other = key(72);
+        let home = Home::trusting(&[&publisher, &other]).await;
+        let quiet = quiet_component();
+        let member = needs(program("root"), "dep");
+        let fixture = release(&[(member, &quiet), (program("dep"), &quiet)]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep = bundle_cid(&data.join("capsules/dep")).unwrap();
+        let mut seen = vec![];
+        let budget = BUNDLE_WALK_BUDGET;
+        let runtime = &home.runtime;
+        let run = runtime.run_by_bundle_observed(data, &root, vec![], None, budget, |cid| {
+            seen.push(cid.to_string())
+        });
+        let (handle, accepted) = run.await.unwrap();
+        assert_eq!(handle.manifest.name, "root");
+        assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+        assert_eq!(seen, [root.clone(), dep.clone()]);
+
+        let path = bundle_signature_path(data, &dep.parse().unwrap());
+        fs::write(&path, signed(&dep, &other)).unwrap();
+        let run = || runtime.run_by_bundle(data, &root, vec![], None);
+        let err = run().await.unwrap_err();
+        assert_eq!(err.code(), "bundle_signature_not_accepted");
+        fs::write(path, signed(&dep, &publisher)).unwrap();
+        run().await.unwrap();
+    }
+
+    /// The held walk is compared with the child's signed archive before load.
+    /// A changed installed file refuses with `bundle_release_bytes` and
+    /// starts nothing. Skipping that comparison lets the launch continue.
+    #[tokio::test]
+    async fn a_changed_release_child_is_refused_before_load() {
+        let publisher = key(71);
+        let home = Home::trusting(&[&publisher]).await;
+        let quiet = quiet_component();
+        let member = needs(program("root"), "dep");
+        let fixture = release(&[(member, &quiet), (program("dep"), &quiet)]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep_file = data.join("capsules/dep").join(ENTRYPOINT);
+        let mut bytes = fs::read(&dep_file).unwrap();
+        assert!(!bytes.is_empty(), "the child entrypoint is empty");
+        bytes[0] ^= 0xff;
+        fs::write(&dep_file, bytes).unwrap();
+        let mut seen = Vec::new();
+        let err = home
+            .runtime
+            .run_by_bundle_observed(data, &root, vec![], None, BUNDLE_WALK_BUDGET, |cid| {
+                seen.push(cid.to_string())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "bundle_release_bytes", "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("installed bytes differ from the signed release archive"),
+            "{text}"
+        );
+        assert_eq!(seen, [root]);
+        assert!(home.runtime.list_capsules().await.is_empty());
+    }
+
+    /// A release dependency carries no slot signature. The start still lists it
+    /// with the publisher its signed record names, so a withdrawal that arrives
+    /// after it was admitted refuses the app before its guest runs.
+    #[tokio::test]
+    async fn a_release_child_withdrawn_after_admission_refuses_the_start() {
+        let publisher = key(71);
+        let home = Home::trusting(&[&publisher]).await;
+        let quiet = quiet_component();
+        let member = needs(program("root"), "dep");
+        let fixture = release(&[(member, &quiet), (program("dep"), &quiet)]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep = bundle_cid(&data.join("capsules/dep")).unwrap();
+        let notice = withdrawal(&publisher, &dep);
+        let budget = BUNDLE_WALK_BUDGET;
+        let run = home
+            .runtime
+            .run_by_bundle_observed(data, &root, vec![], None, budget, |cid| {
+                if cid.to_string() == dep {
+                    record_revocations(home.dir.path(), std::slice::from_ref(&notice)).unwrap();
+                }
+            });
+        let refused = run.await.err();
+        assert!(
+            matches!(&refused, Some(BundleRefusal::Revoked { cid, .. }) if cid == &dep),
+            "{refused:?}"
+        );
+    }
+
+    /// An install reads every stored signature again. A release dependency has
+    /// none, and that must not refuse the app that needs it.
+    #[tokio::test]
+    async fn an_app_that_needs_a_release_child_can_be_installed() {
+        let publisher = key(71);
+        let wasm = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let v2 = |name: &str| {
+            let mut manifest = program(name);
+            manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
+            manifest["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+            manifest
+        };
+        let fixture = release(&[(needs(v2("root"), "dep"), &wasm), (v2("dep"), &wasm)]);
+        let data = &fixture.data;
+        let runtime = runtime_refusing_unsigned(data, &[&publisher]).await;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep = bundle_cid(&data.join("capsules/dep")).unwrap();
+        let app = runtime.admit_app_install(data, &root).await.unwrap();
+        let stored: Vec<_> = app.signatures.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(stored, [&root]);
+        assert!(app.members.iter().any(|(cid, _)| *cid == dep));
+        let installed = crate::app_install::install_or_update_staged_app(&runtime, data, &root)
+            .await
+            .unwrap();
+        assert_eq!(installed.active_cid, root);
+    }
+
+    #[tokio::test]
+    async fn foreign_program_is_refused_even_with_a_trusted_signature() {
+        let publisher = key(71);
+        let home = Home::trusting(&[&publisher]).await;
+        let fixture = release(&[(program("anchor"), &quiet_component())]);
+        let folder = home.bundle("foreign", &manifest("foreign"), &quiet_component());
+        let cid = rows::sign_slot(&fixture.data, &folder, &publisher);
+        let data = &fixture.data;
+        let run = home.runtime.run_by_bundle(data, &cid, vec![], None);
+        assert_eq!(run.await.err().unwrap().code(), "bundle_not_release_row");
+    }
+
+    /// The owner's approval of a publisher covers that publisher's own apps in
+    /// a Home with a signed release. It does not cover a name the release uses,
+    /// and a key that is only trusted still vouches through the release alone.
+    #[tokio::test]
+    async fn an_approved_publishers_app_starts_beside_a_release() {
+        let (publisher, maker) = (key(71), key(72));
+        let quiet = quiet_component();
+        let fixture = release(&[(program("anchor"), &quiet)]);
+        let data = &fixture.data;
+        let runtime = runtime_refusing_unsigned(data, &[&publisher]).await;
+        let sources = tempfile::tempdir().unwrap();
+        let folder = |name: &str, requires: Value| {
+            let folder = sources.path().join(name);
+            let mut manifest = program(name);
+            manifest["requires"] = requires;
+            fs::create_dir_all(&folder).unwrap();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            fs::write(folder.join("capsule.json"), bytes).unwrap();
+            fs::write(folder.join(ENTRYPOINT), &quiet).unwrap();
+            folder
+        };
+        let stage = async |folder: &Path, signer: &SigningKey| {
+            let cid = bundle_cid(folder).unwrap();
+            let signature = sources.path().join(format!("{cid}.sig.json"));
+            fs::write(&signature, signed(&cid, signer)).unwrap();
+            let staged = stage_bundle(&runtime, data, folder, &signature).await;
+            staged
+                .map(|staged| staged.cid)
+                .map_err(|error| error.code())
+        };
+        let start = async |cid: &str| {
+            let run = runtime.run_by_bundle(data, cid, vec![], None).await;
+            run.map(|(handle, _)| handle.manifest.name.clone())
+                .map_err(|error| error.code())
+        };
+
+        let part = folder("guest-part", json!([]));
+        assert_eq!(
+            stage(&part, &maker).await,
+            Err("bundle_signature_not_accepted")
+        );
+        write_approved_publishers_config(data, &[&maker]);
+        let part = stage(&part, &maker).await.unwrap();
+        let requires = json!([{"name": "guest-part", "kind": "capsule", "cid": part}]);
+        let guest = stage(&folder("guest", requires), &maker).await.unwrap();
+        assert_eq!(start(&guest).await.as_deref(), Ok("guest"));
+
+        // Its dependency is checked as its own bytes are.
+        let file = bundle_slot(data, &part.parse().unwrap()).join(ENTRYPOINT);
+        let writable = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600);
+        fs::set_permissions(&file, writable).unwrap();
+        let kept = fs::read(&file).unwrap();
+        fs::write(&file, [&kept[..], b"\0"].concat()).unwrap();
+        assert_eq!(start(&guest).await, Err("bundle_cid_mismatch"));
+        fs::write(&file, kept).unwrap();
+        start(&guest).await.unwrap();
+
+        // The release keeps its own names, and a trusted key is no approval.
+        let named = folder("anchor", json!([]));
+        assert_eq!(stage(&named, &maker).await, Err("bundle_not_release_row"));
+        let planted = rows::sign_slot(data, &named, &maker);
+        assert_eq!(start(&planted).await, Err("bundle_not_release_row"));
+        let foreign = folder("foreign", json!([]));
+        assert_eq!(
+            stage(&foreign, &publisher).await,
+            Err("bundle_not_release_row")
+        );
+
+        write_approved_publishers_config(data, &[]);
+        assert_eq!(
+            start(&guest).await,
+            Err("bundle_signature_not_accepted"),
+            "the approval was withdrawn"
+        );
+    }
+
+    // Manifest, entrypoint and two receipts per member.
+    #[tokio::test]
+    async fn content_keeps_the_walked_page_and_core() {
+        pictures(false, 12, None).await;
+    }
+
+    #[tokio::test]
+    async fn content_refuses_a_program_in_the_page_position() {
+        pictures(true, 12, Some("bundle_member_kind_refused")).await;
+    }
+
+    #[tokio::test]
+    async fn content_refuses_one_entry_over_budget() {
+        pictures(false, 11, Some("bundle_walk_over_budget")).await;
+    }
+
+    async fn pictures(wrong_kind: bool, max_entries: usize, refusal: Option<&str>) {
+        let home = Home::trusting(&[&key(71)]).await;
+        let mut core = program("core");
+        core["asks"] = json!([{"resource": PROBE, "actions": ["read"]}]);
+        let page = needs(page_manifest("page", &[]), "core");
+        let content = needs(content_manifest("pictures", &[]), "page");
+        let quiet = quiet_component();
+        let viewer: (_, &[u8]) = match wrong_kind {
+            true => (program("page"), &quiet),
+            false => (page, b"original"),
+        };
+        let fixture = release(&[(content, b"picture"), viewer, (core, &calling_component())]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/pictures"), &key(71));
+        let calls = home.calls.clone();
+        home.runtime.set_bridge_hostcall(Arc::new(move |_, id, person| {
+            let mut seen = calls.lock().unwrap();
+            seen.push((id.into(), person.map(str::to_owned), None));
+            let response = if seen.len() == 1 {
+                json!({"type":"capability_token","token":"fixture"})
+            } else {
+                json!({"type":"resource_result","result":{"status":"ok","data":{}},"audit":"test"})
+            };
+            Ok(json!({"id":1,"response":response}).to_string())
+        }));
+        let slot = bundle_slot(data, &root.parse().unwrap());
+        let mut edits = [
+            (slot, b"changed".to_vec()),
+            (data.join("capsules/page"), b"changed".to_vec()),
+            (data.join("capsules/core"), quiet),
+        ]
+        .map(|(dir, bytes)| (bundle_cid(&dir).unwrap(), dir, bytes))
+        .into_iter();
+        let change = |cid: &elastos_bundle_identity::LabCid| {
+            let (expected, dir, bytes) = edits.next().unwrap();
+            assert_eq!(expected, cid.to_string());
+            fs::write(dir.join(ENTRYPOINT), bytes).unwrap();
+        };
+        let budget = Budget {
+            max_entries,
+            ..BUNDLE_WALK_BUDGET
+        };
+        let person = Some(PERSON.into());
+        let run = home
+            .runtime
+            .start_by_bundle(data, &root, vec![], person, budget, change);
+        if let Some(code) = refusal {
+            assert_eq!(run.await.err().unwrap().code(), code);
+            assert!(home.calls().is_empty());
+            return;
+        }
+        let started = run.await.unwrap();
+        assert!(edits.next().is_none());
+        assert_eq!(started.page.unwrap().files[ENTRYPOINT], b"original");
+        let file = format!("elastos://launch/content/{ENTRYPOINT}");
+        assert_eq!(started.launch.unwrap().read(&file).unwrap(), b"picture");
+        assert_eq!(home.calls().len(), 2, "the original core called the bridge");
+    }
 }
 
 #[cfg(unix)]

@@ -47,7 +47,10 @@ wits = {
 if manifest.get("runtime_abi") != "elastos.component/v1":
     raise SystemExit("manifest runtime_abi must be elastos.component/v1")
 contract = manifest.get("bus_contract")
-if contract not in wits:
+pins = manifest.get("wit_interfaces", {})
+if not isinstance(pins, dict):
+    raise SystemExit("wit_interfaces must be an object")
+if not pins and contract not in wits:
     raise SystemExit(f"manifest bus_contract {contract!r} must be one of: {', '.join(sorted(wits))}")
 if manifest.get("execution") != "component":
     raise SystemExit("manifest execution must be component")
@@ -57,6 +60,21 @@ if not isinstance(entrypoint, str) or not entrypoint.endswith(".component.wasm")
     raise SystemExit("component manifest must name a .component.wasm entrypoint")
 if pathlib.PurePosixPath(entrypoint).is_absolute() or ".." in pathlib.PurePosixPath(entrypoint).parts:
     raise SystemExit("component entrypoint must stay within the capsule directory")
+
+if pins:
+    packages = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2",
+                "elastos:messaging@0.1": "messaging-0.1"}
+    if "elastos:core@0.1" not in pins or "bus_contract" in manifest or "wit_world_sha256" in manifest:
+        raise SystemExit("pin core and omit the legacy contract and hash")
+    for pin, digest in pins.items():
+        if pin not in packages:
+            raise SystemExit(f"unknown WIT package {pin}")
+        path = root / "elastos/wit/packages" / packages[pin] / "package.wit"
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise SystemExit(f"incorrect WIT digest for {pin}")
+    contract = "+".join(sorted(pins))
+    print(f"{entrypoint}\t{contract}")
+    sys.exit(0)
 
 wit_path = wits[contract]
 wit_hash = hashlib.sha256(wit_path.read_bytes()).hexdigest()
@@ -125,7 +143,7 @@ CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 # can componentize without rewriting the source tree.
 OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
 COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
-if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+if [[ "$BUS_CONTRACT" != "elastos:bus@v1" ]]; then
     # The v2 encoder accepts the optional proof interface. Runtime checks
     # manifest.access at admission. Both kinds of guest pin the same Bus WIT.
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")

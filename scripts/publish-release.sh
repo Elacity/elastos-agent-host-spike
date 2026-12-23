@@ -99,6 +99,7 @@ REQUIRED_SUPPORTED_CAPSULES=(
 )
 SUPPORT_BINARY_ASSETS=(
     shell
+    elastos-component-worker
     localhost-provider
     did-provider
     net-provider
@@ -291,6 +292,11 @@ PY
 
 resolve_capsule_dir() {
     local capsule="$1"
+    if [[ "$capsule" == elastos-component-worker ]]; then
+        [[ -f "elastos/crates/$capsule/Cargo.toml" ]] || return 1
+        echo "elastos/crates/$capsule"
+        return 0
+    fi
     if [[ -f "capsules/${capsule}/Cargo.toml" ]] || [[ -f "capsules/${capsule}/capsule.json" ]]; then
         echo "capsules/${capsule}"
         return 0
@@ -943,12 +949,20 @@ build_packaged_media_tools_archive() {
     echo "$archive"
 }
 
+stage_support_binary() {
+    local updates="$1" name="$2" stage_dir="$3" platform="$4" setup_platform="$5"
+    local target="$6" use_cross="$7" binary release_path="${name}-${setup_platform}"
+    binary=$(build_support_binary "$name" "$platform" "$target" "$use_cross") || return
+    cp "$binary" "$stage_dir/$release_path" || return
+    record_direct_asset "$updates" "$name" "$stage_dir/$release_path" "bin/$name" "$release_path"
+}
+
 build_supported_direct_assets() {
     local platform="$1"
     local setup_platform="$2"
     local target="${3:-}"
     local use_cross="${4:-false}"
-    local stage_dir updates_json name binary staged install_path release_path archive executable_checksum
+    local stage_dir updates_json name binary staged release_path archive executable_checksum
 
     stage_dir="${TMPDIR}/supported-assets-${platform}"
     mkdir -p "$stage_dir" || return
@@ -961,12 +975,8 @@ build_supported_direct_assets() {
     updates_json=$(record_direct_asset "$updates_json" media-tools "$staged" "tools/media-tools" "$release_path" media-tools) || return
 
     for name in "${SUPPORT_BINARY_ASSETS[@]}"; do
-        binary=$(build_support_binary "$name" "$platform" "$target" "$use_cross") || return
-        release_path="${name}-${setup_platform}"
-        staged="${stage_dir}/${release_path}"
-        cp "$binary" "$staged" || return
-        install_path="bin/${name}"
-        updates_json=$(record_direct_asset "$updates_json" "$name" "$staged" "$install_path" "$release_path") || return
+        updates_json=$(stage_support_binary "$updates_json" "$name" "$stage_dir" \
+            "$platform" "$setup_platform" "$target" "$use_cross") || return
     done
 
     # Home CLI remains one capsule; its terminal renderer makes this archive native.
@@ -1109,6 +1119,7 @@ build_platform_independent_provider_capsule_metadata_assets() {
     mkdir -p "$stage_dir" || return
     updates_json='{}'
 
+    # Keep shell in the host binary assets until installed updaters accept its capsule contract.
     providers=$(provider_capsule_names) || return
     while IFS= read -r provider; do
         [[ -n "$provider" ]] || continue

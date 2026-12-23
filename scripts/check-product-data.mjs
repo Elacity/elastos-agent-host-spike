@@ -20,7 +20,10 @@ const rawBackends = new Set([
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const text = (value) => typeof value === "string" && value.trim().length > 0;
 const resource = (value) => text(value) && /^(elastos|localhost):\/\/[^\s]+$/.test(value);
-const backend = (value) => value?.match(/^elastos:\/\/([^/?#]+)/)?.[1];
+const backend = (value) => {
+  const name = value.match(/^(?:elastos|localhost):\/\/(?:\/|\.\/)*([^/?#]+)/)?.[1]?.toLowerCase();
+  return name?.startsWith("exit:") ? "exit" : name;
+};
 const requireList = (value, label) => {
   assert(Array.isArray(value), `${label} must be an array`);
   return value;
@@ -72,7 +75,9 @@ export function validateCapsule(manifest, label = manifest?.name) {
     assert(!manifest.providers, `${label}: Runtime owns provider implementation selection`);
     assert(!manifest.microvm?.http_port, `${label}: Runtime owns microVM ingress`);
     for (const value of [...(manifest.capabilities ?? []), ...(permissions.storage ?? [])]) {
-      assert(!rawBackends.has(backend(value)), `${label}: Runtime owns backend resource ${value}`);
+      const name = backend(value);
+      assert(name && name !== "." && name !== ".." && !name.startsWith("["), `${label}: invalid resource name ${value}`);
+      assert(!rawBackends.has(name), `${label}: Runtime owns backend resource ${value}`);
     }
     for (const dependency of manifest.requires ?? []) assert(dependency.kind !== "external", `${label}: Runtime owns external dependencies`);
   }
@@ -123,17 +128,17 @@ export function validateCapsule(manifest, label = manifest?.name) {
 
 // Security-relevant published affordances: risk, approval, audit, resource, operation.
 const methodContracts = [
-  ["home-gui", "elastos.shell.gui", "desktop.render", "read", "runtime_policy", "summary", "elastos://home/desktop", "render"],
-  ["home-gui", "elastos.shell.gui", "capsule.open", "launch", "runtime_policy", "event", "elastos://capsules/*", "launch"],
-  ["home-cli", "elastos.shell.cli", "facts.search", "read", "runtime_policy", "summary", "elastos://home/facts", "search"],
-  ["home-cli", "elastos.shell.cli", "capsule.open", "launch", "runtime_policy", "event", "elastos://capsules/*", "launch"],
-  ["browser", "elastos.browser.page", "page.open", "launch", "runtime_policy", "event", "elastos://browser/page", "open"],
-  ["browser", "elastos.browser.page", "exit.select", "write", "runtime_policy", "event", "elastos://browser/exit", "select"],
-  ["wallet", "elastos.wallet.accounts", "approval.sign", "payment", "user", "full", "elastos://wallet/sign", "sign"],
-  ["inbox", "elastos.inbox.approvals", "request.approve", "privileged", "user", "full", "elastos://inbox/request", "approve"],
-  ["services", "elastos.services.offers", "browser.exit.select", "write", "runtime_policy", "event", "elastos://browser/exit", "select"],
-  ["people", "elastos.people.contacts", "people.summary", "read", "runtime_policy", "summary", "elastos://people", "read"],
-  ["system", "elastos.system.shell", "shell.switch", "privileged", "user", "event", "elastos://home/shell", "switch"],
+  ["home-gui", "elastos.shell.gui", "desktop.render", "read", "runtime_policy", "summary", "localhost://home/desktop", "render"],
+  ["home-gui", "elastos.shell.gui", "capsule.open", "launch", "runtime_policy", "event", "localhost://capsules/*", "launch"],
+  ["home-cli", "elastos.shell.cli", "facts.search", "read", "runtime_policy", "summary", "localhost://home/facts", "search"],
+  ["home-cli", "elastos.shell.cli", "capsule.open", "launch", "runtime_policy", "event", "localhost://capsules/*", "launch"],
+  ["browser", "elastos.browser.page", "page.open", "launch", "runtime_policy", "event", "localhost://browser/page", "open"],
+  ["browser", "elastos.browser.page", "exit.select", "write", "runtime_policy", "event", "localhost://browser/exit", "select"],
+  ["wallet", "elastos.wallet.accounts", "approval.sign", "payment", "user", "full", "localhost://wallet/sign", "sign"],
+  ["inbox", "elastos.inbox.approvals", "request.approve", "privileged", "user", "full", "localhost://inbox/request", "approve"],
+  ["services", "elastos.services.offers", "browser.exit.select", "write", "runtime_policy", "event", "localhost://browser/exit", "select"],
+  ["people", "elastos.people.contacts", "people.summary", "read", "runtime_policy", "summary", "localhost://people", "read"],
+  ["system", "elastos.system.shell", "shell.switch", "privileged", "user", "event", "localhost://home/shell", "switch"],
   ["library", "elastos.library.objects", "object.choose", "read", "user", "event"],
   ["documents", "elastos.documents.editor", "document.open", "read", "runtime_policy", "event"],
   ["archive-manager", "elastos.archive.viewer", "entry.extract", "write", "user", "event"],
@@ -141,12 +146,12 @@ const methodContracts = [
   ["marketplace", "elastos.marketplace.catalog", "capsule.install", "privileged", "user", "full"],
   ["gba-ucity", "elastos.content.asset", "asset.open", "launch", "runtime_policy", "event"],
   ...["wallet-metamask", "wallet-unisat", "wallet-walletconnect"].map((name) => [name, "elastos.wallet.approval-method", "method.connect", "privileged", "user", "event"]),
-  ["browser-engine-adapter", "elastos.provider.browser.engine", "launch", "launch", "runtime_policy", "event", "elastos://browser-engine/*", "launch"],
-  ["exit-provider", "elastos.provider.exit", "open_stream", "write", "runtime_policy", "event", "elastos://exit/*", "open_stream"],
-  ["net-provider", "elastos.provider.net", "stream", "write", "runtime_policy", "event", "elastos://net/*", "stream"],
+  ["browser-engine-adapter", "elastos.provider.browser.engine", "launch", "launch", "runtime_policy", "event", "localhost://browser-engine/*", "launch"],
+  ["exit-provider", "elastos.provider.exit", "open_stream", "write", "runtime_policy", "event", "localhost://exit/*", "open_stream"],
+  ["net-provider", "elastos.provider.net", "stream", "write", "runtime_policy", "event", "localhost://net/*", "stream"],
   ["chain-provider", "elastos.provider.chain", "broadcast_transaction", "payment", "user", "full", "elastos://chain/*", "broadcast_transaction"],
-  ["wallet-provider", "elastos.provider.wallet", "status", "read", "runtime_policy", "summary", "elastos://wallet/meta/status", "status"],
-  ["object-provider", "elastos.provider.object", "delete_permanently", "privileged", "user", "full", "elastos://object/*", "delete_permanently"],
+  ["wallet-provider", "elastos.provider.wallet", "status", "read", "runtime_policy", "summary", "localhost://wallet/meta/status", "status"],
+  ["object-provider", "elastos.provider.object", "delete_permanently", "privileged", "user", "full", "localhost://object/*", "delete_permanently"],
 ];
 const schemaContracts = [
   ["documents", "elastos.documents.editor", "document.open", "input_schema", "elastos.documents.document-open/v1", "library_object"],
@@ -188,16 +193,33 @@ export function validateContracts(manifests) {
   same(browser.execution, "web-projection", "Browser execution");
   same(browser.entrypoint, "browser/index.html", "Browser entrypoint");
   same(browser.role, "app", "Browser role");
-  for (const capability of ["page", "display", "exit", "profile", "wallet-bridge"]) assert(browser.capabilities.includes(`elastos://browser/${capability}`), `Browser: ${capability} capability`);
-  for (const capability of browser.capabilities) assert(backend(capability) === "browser", `Browser: Runtime owns raw backend ${capability}`);
+  for (const capability of ["page", "display", "exit", "profile", "wallet-bridge"]) assert(browser.capabilities.includes(`localhost://browser/${capability}`), `Browser: ${capability} capability`);
+  for (const capability of browser.capabilities) {
+    assert(resource(capability), "browser: invalid resource URI");
+    assert(capability.startsWith("localhost://browser/"), `Browser: Runtime owns raw backend ${capability}`);
+  }
   for (const name of ["browser-engine-adapter", "exit-provider", "net-provider", "wallet-provider"]) assert(browser.requires.some((entry) => entry.name === name && entry.kind === "capsule"), `Browser: ${name} dependency`);
-  same(manifests["wallet-provider"].provides, "elastos://wallet/meta/status", "Wallet public namespace");
+  same(manifests["wallet-provider"].provides, "localhost://wallet/meta/status", "Wallet public namespace");
   same(manifests["wallet-provider"].interfaces.flatMap((iface) => iface.methods).map((entry) => entry.id), ["status"], "Wallet exposes read-only status");
   assert(manifests["did-provider"].authority.capabilities.every((entry) => !entry.operations?.includes("sign")), "DID provider uses typed signing intents");
   for (const name of ["people", "inbox", "wallet", "system"]) same(manifests[name].window_policy, "single", `${name}: single window policy`);
   same(manifests["gba-nonogram"].role, "content", "Nonogram role");
   same(manifests["gba-nonogram"].type, "data", "Nonogram type");
   same(manifests["gba-nonogram"].viewer, "gba-emulator", "Nonogram viewer");
+  // These are the published contracts. Installed manifests may still use old names.
+  for (const manifest of Object.values(manifests)) {
+    const { name, provides, capabilities, permissions, authority, interfaces } = manifest;
+    const names = [
+      ...(provides === undefined ? [] : [provides]), ...(capabilities ?? []), ...(permissions?.storage ?? []),
+      ...(authority?.capabilities ?? []).map(c => c.resource),
+      ...(interfaces ?? []).flatMap(i => i.methods.map(method => method.resource)),
+    ];
+    for (const uri of names) {
+      assert(resource(uri), `${name}: invalid resource URI`);
+      if (["elastos://chain/*", "elastos://availability/*", "elastos://content/asset"].includes(uri)) continue;
+      assert(uri.startsWith("localhost://"), `${name}: use localhost:// for ${uri}`);
+    }
+  }
 }
 
 const homeCore = [

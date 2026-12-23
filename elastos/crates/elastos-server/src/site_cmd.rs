@@ -1159,12 +1159,11 @@ fn format_domain_hint(domain: &str) -> String {
 }
 
 fn get_tunnel_binary() -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
-    // tunnel-provider finds the installed cloudflared beside its own path.
+    // The checked start pins cloudflared and places it beside the provider.
     crate::resolve_verified_provider_binary(
         "tunnel-provider",
         "tunnel-provider not found. Run:\n\n  elastos setup --with cloudflared,tunnel-provider",
     )
-    .map(|binary| binary.with_sibling("cloudflared"))
 }
 
 fn get_site_binary() -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
