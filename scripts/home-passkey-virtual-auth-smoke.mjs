@@ -839,6 +839,9 @@ function delay(ms) {
 // it has, so this owner answers "Later" and goes on. The published release has
 // no Home lock and answers 404.
 async function openHomeKeys(page, token) {
+  // A page that an older release loaded has no such question, and nobody can
+  // answer it there. It comes when Home is loaded again.
+  if (!await page.locator("#home-keys").count()) return;
   const status = await browserApi(page, token, "/api/auth/home/lock-status");
   if (status.status === 404) return;
   assert(status.ok, "Home did not report its lock", status);
@@ -4672,6 +4675,7 @@ async function checkSystemUpdate(page, passkey) {
       // for terminal approval before the next signed update.
       await page.reload({ waitUntil: "domcontentloaded" });
       await waitForSignedHome(page, 60_000);
+      await sameAccount("Home lost the account when its updated page was loaded");
       await wrapUpdateRecoveryKey(page, passphrase);
       const closed = await systemWallet(systemToken);
       assert(closed.status === 423 && closed.body?.code === "home_locked",
