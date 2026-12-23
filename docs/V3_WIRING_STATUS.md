@@ -21,7 +21,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 
 | What it does | Production caller | In `elastos` |
 | --- | --- | --- |
-| CORE-2 opens browser Home and checks the installation marker | wired `require_legacy_home_launch` at `elastos/crates/elastos-server/src/update_controller.rs:1043` | Yes on Unix. A managed root requires the system service (`update_controller.rs:171-182`). |
+| CORE-2 opens browser Home and checks the installation marker | wired `require_legacy_home_launch` at `elastos/crates/elastos-server/src/update_controller.rs:1128` | Yes on Unix. A managed root requires the system service (`update_controller.rs:171-182`). |
 | CORE-2 hands the gateway a public identity from a separate authority | not yet wired — only fixtures connect `ManagedStartup` to the startup channel and prepare managed files (U02) | No. `server_infra.rs:1021` and `localhost_file_migration.rs:2054` use `cfg(all(test, unix))`. The message types compile via `lib.rs:74`. |
 | SEC-CON starts Wallet with its admitted rights | wired `spawn_confined` at `elastos/crates/elastos-server/src/server_infra.rs:541` | Yes on supported hosts |
 | SEC-CON starts the DID provider with its admitted rights | wired `spawn_confined` at `elastos/crates/elastos-server/src/server_infra.rs:1563` | Yes on supported hosts |
@@ -79,7 +79,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | ID-1 runs an admitted agent under its own identity, for its program and its grants | wired `from_admission` at `elastos/crates/elastos-server/src/runtime.rs:5798` | Yes. An app learns the identity of its person only after they allow it. |
 | ID-1 signs each plan that an agent hands in | wired `sign_agent_envelope` at `elastos/crates/elastos-server/src/api/gateway_inspect_actions/agent_plan.rs:190` | Yes on Unix. Home checks the signature at the approval and again before the step runs. |
 | SEC-NSU wraps the recovery key on owner request | wired `wrap` at `elastos/crates/elastos-server/src/api/home_lock_gateway.rs:549` | Yes on Unix with default `passphrase-unlock` |
-| SEC-NSU unlocks the wrapped Home key and the wallet with it | wired `open_home_wallet` at `elastos/crates/elastos-server/src/api/home_lock_gateway.rs:580` | Yes on Unix with default `passphrase-unlock` |
+| SEC-NSU unlocks the wrapped Home key and the wallet with it | wired `open_home_wallet` at `elastos/crates/elastos-server/src/api/home_lock_gateway.rs:581` | Yes on Unix with default `passphrase-unlock` |
 | SEC-NSU checks remaining sessions after sign-out | wired `lock_if_idle` at `elastos/crates/elastos-server/src/api/auth_gateway.rs:1320` | Yes on Unix |
 | SEC-NSU locks the Home key vault and the wallet | wired `lock_under_gate` at `elastos/crates/elastos-server/src/api/home_lock_gateway.rs:491` | Yes on Unix |
 | SEC-NSU binds object reads to the supplied key | wired `bind` at `elastos/crates/elastos-server/src/library.rs:1432` | Yes. The object helper takes the key with each request. |
@@ -93,8 +93,8 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:3186` | Yes |
 | SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:160` |
 | UPG-1 checks archive records for explicit rollback | wired `validate_rollback_archive_records` at `elastos/crates/elastos-server/src/update.rs:1445` | Yes |
-| UPG-1 recovers an interrupted update during restart | wired `pending_restart_recovery` at `elastos/crates/elastos-server/src/update_controller.rs:313` | Yes |
-| UPG-1 waits for the candidate or restored Home to become ready | wired `supervise_new_generation_until_ready` at `elastos/crates/elastos-server/src/update_controller.rs:2045` | Yes |
+| UPG-1 recovers an interrupted update during restart | wired `pending_restart_recovery` at `elastos/crates/elastos-server/src/update_controller.rs:395` | Yes |
+| UPG-1 waits for the candidate or restored Home to become ready | wired `supervise_new_generation_until_ready` at `elastos/crates/elastos-server/src/update_controller.rs:2130` | Yes |
 | UPG-1 restores the previous release after a failed candidate start | wired `auto_rollback_failed_generation` at `elastos/crates/elastos-server/src/update.rs:2189` | Yes for controller-managed updates |
 | CC-1 scaffolds a Bus v2 project | wired `init_bus2_capsule_in` at `elastos/crates/elastos-server/src/init_cmd.rs:8` | Yes |
 | CC-2 builds a clean bundle and computes its CID | wired `assemble_clean_bundle` at `elastos/crates/elastos-server/src/build_cmd.rs:291` | Yes. Host path check at `build_cmd.rs:413`. |
