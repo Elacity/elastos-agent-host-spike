@@ -99,6 +99,8 @@ const KEPT_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct Workers {
     home: PathBuf,
     pub kept: Mutex<Vec<(PathBuf, Arc<Made>)>>,
+    #[cfg(target_os = "macos")]
+    copy: Arc<elastos_runtime::provider::CheckedCopy>,
 }
 
 impl Workers {
@@ -106,6 +108,8 @@ impl Workers {
         Self {
             home: home.to_path_buf(),
             kept: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            copy: Arc::default(),
         }
     }
 
@@ -165,10 +169,13 @@ impl Workers {
 
     async fn worker(&self) -> std::result::Result<(CheckedExecutable, String), String> {
         let home = self.home.clone();
-        tokio::task::spawn_blocking(move || pinned_worker(&home))
+        let pinned = tokio::task::spawn_blocking(move || pinned_worker(&home))
             .await
             .map_err(|err| err.to_string())?
-            .map_err(|err| format!("{err:#}"))
+            .map_err(|err| format!("{err:#}"));
+        #[cfg(target_os = "macos")]
+        let pinned = pinned.map(|(worker, pin)| (worker.with_checked_copy(&self.copy), pin));
+        pinned
     }
 
     fn find(&self, app: &str, worker: &str) -> Option<Arc<Made>> {

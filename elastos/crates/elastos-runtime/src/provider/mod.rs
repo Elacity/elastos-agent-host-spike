@@ -84,6 +84,8 @@ pub use bridge::{
 pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
+#[cfg(target_os = "macos")]
+pub use checked_executable::CheckedCopy;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
 pub use registry::STAGED_CONTENT_PUBLISH_OP;
 pub use registry::{

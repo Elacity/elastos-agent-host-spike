@@ -1724,6 +1724,8 @@ impl ProviderBridge {
         }
         if component_key == "elastos-component-worker" {
             bridge.worker_ready(INIT_TIMEOUT).await?;
+            #[cfg(target_os = "macos")]
+            bridge.confirm_copy().await?;
         } else {
             bridge.init_provider(config, INIT_TIMEOUT).await?;
         }
@@ -1814,6 +1816,22 @@ impl ProviderBridge {
         Err(BridgeError::InitFailed(format!(
             "worker Ready failed: {detail}"
         )))
+    }
+
+    /// Before a worker gets an app: the copy it started from is still the
+    /// checked one. Otherwise the worker ends, and nothing was given to it.
+    #[cfg(target_os = "macos")]
+    async fn confirm_copy(&self) -> Result<(), BridgeError> {
+        let confirmed = match self.executable_copy.lock().await.as_ref() {
+            Some(copy) => copy.confirm_started(),
+            None => Ok(()),
+        };
+        let Err(why) = confirmed else {
+            return Ok(());
+        };
+        self.abandon_child_for_restart().await;
+        self.executable_copy.lock().await.take();
+        Err(BridgeError::Refused(why))
     }
 
     fn install_chain_resolver(&self, resolver: Arc<super::chain_resolver::ChainResolver>) {

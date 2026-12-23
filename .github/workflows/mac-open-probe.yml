@@ -1,0 +1,95 @@
+name: mac open probe
+
+# Not for merging: a one-off measurement on GitHub's Mac. It runs only when its own
+# branch is pushed. Both jobs time the first open of Documents on an installed release
+# Home. "each-start" is the commit of run 51030873385 (middle 508 ms, limit 500), where
+# every worker starts from a new private copy. "one-copy" is that same commit with one
+# checked copy per run of Home, and nothing else changed.
+on:
+  push:
+    branches: [claude/mac-open-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  open:
+    name: open (${{ matrix.copy }})
+    runs-on: macos-15
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - copy: each-start
+            commit: 6557a4d07a6d38fdad9a28986809c8194d31d51f
+          - copy: one-copy
+            commit: ${{ github.sha }}
+    env:
+      CARGO_TERM_COLOR: never
+      ELASTOS_COLLABORATION_STARTUP_MODE: isolated
+      SETUP_SOURCE_HOME_INSTALL_KUBO: '0'
+      SETUP_SOURCE_HOME_INSTALL_LLAMA_SERVER: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ matrix.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: install the media tools
+        timeout-minutes: 15
+        run: |
+          brew install ffmpeg
+      # Playwright 1.59.1's installer hangs extracting Chromium under Node 26.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: prepare the browser
+        timeout-minutes: 20
+        run: |
+          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/performance-browser"
+          npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --with-deps --only-shell
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - name: build and install a release Home
+        run: |
+          test_home="$RUNNER_TEMP/performance-home"
+          tools="$RUNNER_TEMP/performance-media-tools"
+          install -d -m 700 "$test_home" "$tools"
+          for tool in ffmpeg ffprobe; do install -m 700 "$(command -v "$tool")" "$tools/$tool"; done
+          export ELASTOS_NODE_BIN="$(command -v node)" SETUP_SOURCE_HOME_MEDIA_TOOLS_DIR="$tools"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME="$test_home" XDG_DATA_HOME="$test_home/.local/share" scripts/setup-source-home.sh
+      - name: time ten first opens of a prepared app, and five of one not prepared yet
+        timeout-minutes: 60
+        env:
+          CI_HOME: ${{ runner.temp }}/performance-home
+        run: |
+          umask 077
+          data="$CI_HOME/Library/Application Support/elastos" helper=elastos/target/release/elastos-component-worker
+          cargo build --locked --manifest-path elastos/Cargo.toml --release -p elastos-component-worker
+          [[ -x "$helper" ]] || helper="$data/bin/elastos-component-worker"
+          { echo "=== ${{ matrix.copy }}, prepared app"
+            python3 scripts/perf-gate.py "$CI_HOME" "$data" "$RUNNER_TEMP/open/prepared/run" --rounds 10 --helper "$helper" || true
+            echo "=== ${{ matrix.copy }}, opened before it was prepared"
+            PERF_NO_PREPARE=1 python3 scripts/perf-gate.py "$CI_HOME" "$data" "$RUNNER_TEMP/open/early/run" --helper "$helper" || true
+          } 2>&1 | tee open.log
+          { echo '```'; grep -E '^(===|round|ok|OVER|FAIL|helper:)' open.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # The limits are read by a person. Only a missing reading fails this job.
+          test -s "$RUNNER_TEMP/open/prepared/run/perf.json" && test -s "$RUNNER_TEMP/open/early/run/perf.json"
+      - name: keep the readings
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: mac-open-${{ matrix.copy }}
+          path: ${{ runner.temp }}/open/*/run/perf.json
+          retention-days: 7
+          if-no-files-found: warn
