@@ -1,6 +1,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use std::env;
+use std::path::PathBuf;
+use std::process::Command;
 
 fn loader_digest(name: &str, path: &str) {
     println!("cargo:rerun-if-changed={path}");
@@ -13,18 +15,55 @@ fn loader_digest(name: &str, path: &str) {
     );
 }
 
-/// The debug programs of this crate have grown past the 128 MiB that one ARM64
-/// branch can reach. GNU ld adds the stubs for longer jumps too late for some
-/// of them ("relocation truncated to fit"), unless it adds them more often.
-/// Release programs are far smaller and link as before.
+/// Debug tests and programs on ARM64 Linux link with rust-lld from the pinned
+/// toolchain: gcc takes `-B.../gcc-ld` and `-fuse-ld=lld`. If that toolchain has
+/// no rust-lld, GNU ld still gets `--stub-group-size=33554432` so they link.
 fn let_arm_linux_debug_programs_link() {
     let is = |key: &str, want: &str| env::var(key).as_deref() == Ok(want);
-    if is("CARGO_CFG_TARGET_ARCH", "aarch64")
+    if !(is("CARGO_CFG_TARGET_ARCH", "aarch64")
         && is("CARGO_CFG_TARGET_OS", "linux")
         && is("CARGO_CFG_TARGET_ENV", "gnu")
-        && is("PROFILE", "debug")
+        && is("PROFILE", "debug"))
     {
-        println!("cargo:rustc-link-arg=-Wl,--stub-group-size=33554432");
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    println!("cargo:rerun-if-env-changed=RUSTUP_TOOLCHAIN");
+    println!("cargo:rerun-if-env-changed=RUSTUP_HOME");
+    if let Some(gcc_ld) = toolchain_gcc_ld() {
+        println!("cargo:rustc-link-arg=-B{}", gcc_ld.display());
+        println!("cargo:rustc-link-arg=-fuse-ld=lld");
+        return;
+    }
+    println!("cargo:rustc-link-arg=-Wl,--stub-group-size=33554432");
+}
+
+fn toolchain_gcc_ld() -> Option<PathBuf> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8(output.stdout).ok()?;
+    let sysroot = sysroot.trim_end_matches(['\r', '\n']);
+    if sysroot.contains([':', '\n', '\r']) {
+        return None;
+    }
+    let sysroot = PathBuf::from(sysroot);
+    let host = env::var("HOST").ok()?;
+    let bin = sysroot.join("lib/rustlib").join(host).join("bin");
+    if bin.is_dir() {
+        println!("cargo:rerun-if-changed={}", bin.display());
+    }
+    let rust_lld = bin.join("rust-lld");
+    let gcc_ld = bin.join("gcc-ld");
+    if rust_lld.is_file() && gcc_ld.join("ld.lld").is_file() {
+        Some(gcc_ld)
+    } else {
+        None
     }
 }
 
