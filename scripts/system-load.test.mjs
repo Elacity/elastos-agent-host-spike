@@ -174,7 +174,12 @@ test("System opened during an update asks as long as an open window does, then s
         if (runtimeUpdateActive) throw new Error("System still polls"); });`)(
       150, { setTimeout: (resume, delay) => { seen.waited += delay; queueMicrotask(resume); } }, seen.notice, () => ({}),
       async () => { throw new TypeError("Failed to fetch"); },
-      async () => { seen.asks += 1; if (seen.asks > 1_000) return new Promise(() => {}); return answer(seen.asks, held); },
+      async () => {
+        seen.asks += 1;
+        // Ends a wait that has no limit, so that the count below names the fault.
+        if (seen.asks > 1_000) throw Object.assign(held, { status: 499 });
+        return answer(seen.asks, held);
+      },
       () => { seen.reloads += 1; });
     return { seen, held, ended: start(held) };
   };
