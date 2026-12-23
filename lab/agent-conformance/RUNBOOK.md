@@ -11,8 +11,8 @@ The command uses cached dependencies, the pinned Rust toolchain and its
 Reserve 12 GiB for builds plus 2 GiB free. The
 lease procedure is in [scripts/README.md](../../scripts/README.md#local-pre-push-gate).
 The command prints typed `version identity: {...}` observations above one table
-from Cargo's test inventory and result lines. Native records identify `elastos`
-and `localhost-provider` by SHA-256. Probe records carry the component SHA-256
+from Cargo's test inventory and result lines. Native records identify `elastos`,
+`localhost-provider` and `elastos-component-worker` by SHA-256. Probe records carry the component SHA-256
 and complete bundle lab CID, with separate `build_only` and `launched` kinds.
 The suite runs first. After it has exited, the command checks that no process
 it started for the suite is still alive: each suite command runs in its own
@@ -629,7 +629,7 @@ What each A14 row means:
 
 | Row | PASS means |
 | --- | --- |
-| `versions_receipt` | the receipt names the commit, the Runtime and provider hashes and every launched probe the rows needed |
+| `versions_receipt` | the receipt names the commit, the Runtime, provider and app worker hashes and every launched probe the rows needed |
 | `review_binding` | every review in the file passed and names the commit checked out, on a clean tree, the file is outside the repository, and the reviews name two different reviewer families |
 | `staged_bundle` | the receipt names the lab CID of each bundle the suite staged and launched |
 | `installed_runtime` | the installed binary and `components.json` have the hashes its `release.json` names, `release-head.json` names that `release.json`, and the release names this repository commit; its records are read, its data folder did not run |
