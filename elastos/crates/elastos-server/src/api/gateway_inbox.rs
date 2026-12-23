@@ -277,10 +277,14 @@ pub(super) async fn append_inbox_requests(
         theirs,
     );
     for ask in others {
-        let homes = crate::principal_did::belongs(&ask.resource)
-            == crate::principal_did::Belongs::ToTheHome;
-        if homes && viewer.is_some() && ask.principal_did.as_deref() == viewer {
-            append_waiting_for_the_owner(notifications, &ask);
+        let opened = viewer.is_some() && ask.principal_did.as_deref() == viewer;
+        #[cfg(unix)]
+        let opened = opened || {
+            let person = context.principal_id();
+            super::super::home_door::opened_by(&state.data_dir, &ask.session_id, person)
+        };
+        if opened {
+            append_waiting(notifications, &ask);
         }
     }
     // A Guest, including an admin who was just demoted, sees no agent ask.
@@ -866,23 +870,32 @@ async fn ensure_may_answer(
     }
 }
 
-/// An app that this person opened asks for something of the Home. They read
-/// who can allow it; there is nothing for them to press.
-fn append_waiting_for_the_owner(
+/// An app that this person opened asks for something of the Home, or for the
+/// files of another person. They read who can allow it; there is nothing for
+/// them to press.
+fn append_waiting(
     notifications: &mut HomeNotificationsSummary,
     ask: &RuntimeCapabilityPendingRequest,
 ) {
+    use crate::principal_did::{belongs, Belongs};
+    let (title, waits) = match belongs(&ask.resource) {
+        Belongs::ToTheHome => (
+            "Waiting for the owner",
+            "asks for something that belongs to this Home. The owner of this Home has to allow it.",
+        ),
+        Belongs::ToFolder(_) => (
+            "Waiting for another person",
+            "asks for files of another person on this Home. That person has to allow it.",
+        ),
+        Belongs::ToTheAsker | Belongs::ToNobody => return,
+    };
     notifications.unread_count += 1;
     notifications.entries.push(HomeNotificationEntrySummary {
         id: format!("capability-request:{}", ask.request_id),
         source_app: SYSTEM_CAPSULE_ID.to_string(),
         kind: "capability_request".to_string(),
-        title: "Waiting for the owner".to_string(),
-        body: format!(
-            "{} asks for something that belongs to this Home. The owner of this Home has to allow \
-             it.",
-            asking_name(&ask.asking)
-        ),
+        title: title.to_string(),
+        body: format!("{} {waits}", asking_name(&ask.asking)),
         severity: "info".to_string(),
         created_at: ask.requested_at,
         ..Default::default()
@@ -968,7 +981,7 @@ async fn ensure_shown(
     let shown = show_card(data_dir, principal_id, &card_request(request));
     anyhow::ensure!(
         !matches!(shown, Shown::Hidden),
-        "Only the person who opened this app can answer its request, as Inbox shows it."
+        "This request can only be answered by the person it is shown to, as Inbox shows it."
     );
     Ok(())
 }

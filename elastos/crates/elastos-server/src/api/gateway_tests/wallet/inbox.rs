@@ -313,6 +313,11 @@ impl CapabilityRuntime {
                                     row["principal_did"] = json!(did);
                                     row["resource"] = json!("localhost://people/self/identity");
                                     row["action"] = json!("read");
+                                } else if let Some(asked) = request_id.strip_prefix("files-of:") {
+                                    let (launch, root) = asked.split_once('|').unwrap();
+                                    row["session_id"] = json!(launch);
+                                    row["resource"] = json!(format!("{root}/Documents/*"));
+                                    row["action"] = json!("read");
                                 } else if let Some(root) = request_id.strip_prefix("files:") {
                                     row["resource"] = json!(format!("{root}/Documents/*"));
                                     row["action"] = json!("read");
@@ -660,6 +665,85 @@ async fn test_inbox_asks_each_person_alone_for_their_files() {
         let answered = inbox_capability_action(&app, theirs, &approve).await;
         assert_eq!(answered, StatusCode::OK);
         assert_eq!(runtime.granted.lock().await.last(), Some(&request));
+    }
+}
+
+/// One person opens an app from Home, and it asks for the folder of another.
+/// The owner of the folder sees and answers that, as an admin and as a guest.
+/// Who opened the app reads that it waits, and has nothing to press.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_asks_the_owner_of_a_folder_whoever_opened_the_app() {
+    use super::super::resident_launch::{approve, stage, stager};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let admin = passkey_authority_with_name(dir, Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let admin_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &admin);
+    let guest_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &guest);
+    approve(dir, true);
+    let cid = stage(&stager(dir).await, dir, "photos", true).await;
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let _home = crate::api::home_door::host(dir, registry);
+    let runtime = CapabilityRuntime::start(dir).await;
+    for (launch, opener, openers, owner, owners) in [
+        ("app-1", &admin, &admin_inbox, &guest, &guest_inbox),
+        ("app-2", &guest, &guest_inbox, &admin, &admin_inbox),
+    ] {
+        let context = HomeLaunchTokenContext::for_test(
+            opener.principal_id.clone(),
+            opener.session_id.clone(),
+            Some(opener.proof_binding_id.clone()),
+            opener.grant_id.clone(),
+            crate::auth::PrincipalKind::Human,
+        );
+        crate::api::home_door::record_launch(dir, launch, &cid, &context);
+        assert!(crate::api::home_door::opened_by(
+            dir,
+            launch,
+            &opener.principal_id
+        ));
+        let root = crate::auth::principal_stored_localhost_root(Some(dir), &owner.principal_id);
+        let root = root.unwrap();
+        for decision in ["approve", "deny"] {
+            let request = format!("files-of:{launch}|{root}/{decision}");
+            runtime.file_request(dir, &request).await;
+            let card = |summary: Value| {
+                let entries = summary["notifications"]["entries"].as_array().unwrap();
+                let id = format!("capability-request:{request}");
+                let mut cards = entries.iter().filter(|entry| entry["id"] == id);
+                let card = cards.next().cloned();
+                assert!(cards.next().is_none());
+                card.unwrap_or_else(|| panic!("{request} is not shown"))
+            };
+            let summary = |inbox| get_json(&app, "null", "/api/apps/inbox/summary", inbox);
+            let waits = card(summary(openers).await);
+            assert!(waits["action_ref"].is_null(), "{waits}");
+            let body = waits["body"].as_str().unwrap();
+            assert!(body.ends_with("That person has to allow it."), "{body}");
+            let asks = card(summary(owners).await);
+            assert!(!asks["action_ref"].is_null(), "{asks}");
+            assert!(asks["body"].as_str().unwrap().starts_with("photos "));
+            for tried in ["approve", "deny"] {
+                let action = format!("capability-{tried}-request:{request}");
+                let refused = inbox_capability_action(&app, openers, &action).await;
+                assert_eq!(refused, StatusCode::FORBIDDEN);
+            }
+            let action = format!("capability-{decision}-request:{request}");
+            let answered = inbox_capability_action(&app, owners, &action).await;
+            assert_eq!(answered, StatusCode::OK);
+            let settled = match decision {
+                "approve" => &runtime.granted,
+                _ => &runtime.denied,
+            };
+            assert_eq!(settled.lock().await.last(), Some(&request));
+            assert!(runtime.pending.lock().await.is_empty());
+        }
     }
 }
 

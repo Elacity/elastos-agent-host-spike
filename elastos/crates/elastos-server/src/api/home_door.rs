@@ -524,11 +524,28 @@ pub(in crate::api) fn keep_cards(data_dir: &Path, open: &[&str]) {
     });
 }
 
-/// A person's messages and files are theirs alone. Anything else that an app
-/// asks for is the owner's to answer; Inbox decides that before it asks here.
+/// What is only about the person who opened the app is theirs alone, and so
+/// are their messages. The files of a person and what belongs to the Home are
+/// answered by somebody else, whoever opened the app. Inbox decides by whom
+/// before it asks here.
 fn may_see(record: &Launch, principal_id: &str, resource: &str) -> bool {
-    let homes = crate::principal_did::belongs(resource) == crate::principal_did::Belongs::ToTheHome;
-    homes && !resource.starts_with(MESSAGING) || record.context.principal_id() == principal_id
+    use crate::principal_did::{belongs, Belongs};
+    let openers = record.context.principal_id() == principal_id;
+    match belongs(resource) {
+        Belongs::ToFolder(_) => true,
+        Belongs::ToTheHome => openers || !resource.starts_with(MESSAGING),
+        Belongs::ToTheAsker => openers,
+        Belongs::ToNobody => false,
+    }
+}
+
+/// Whether this person opened the app of this launch.
+pub(in crate::api) fn opened_by(data_dir: &Path, launch: &str, principal_id: &str) -> bool {
+    with_home(data_dir, |home| {
+        let launch = home.launches.get(launch);
+        launch.is_some_and(|launch| launch.context.principal_id() == principal_id)
+    })
+    .unwrap_or(false)
 }
 
 /// Keeps the request as this person now sees it. Inbox asks this when it
