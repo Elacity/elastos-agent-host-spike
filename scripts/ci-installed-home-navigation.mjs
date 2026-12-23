@@ -150,13 +150,13 @@ export async function returnInstalledHome(page, assistant, evidence, timeout = 1
 // Either way the page reloads once Home is open.
 export const installedHomePassphrase = "installed Home passphrase";
 
-export async function openInstalledHomeKeys(page, action = "Set passphrase", timeout = 60000) {
+export async function openInstalledHomeKeys(page, action = "Set passphrase", timeout = 60000, passphrase = installedHomePassphrase) {
   const dialog = page.locator("#home-keys");
   const button = dialog.getByRole("button", { name: action, exact: true });
   await button.waitFor({ state: "visible", timeout });
   const fields = dialog.locator("input:enabled");
   for (let index = 0; index < await fields.count(); index += 1) {
-    await fields.nth(index).fill(installedHomePassphrase);
+    await fields.nth(index).fill(passphrase);
   }
   const reloaded = page.waitForEvent("domcontentloaded", { timeout });
   await button.click();

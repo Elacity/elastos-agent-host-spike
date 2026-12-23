@@ -4709,7 +4709,16 @@ import { createHash, randomUUID } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const request_id = "a".repeat(32);
 const HOME_PASSPHRASE = "the phrase of the page test";
-const openHomeKeys = async () => {};
+// Like the real one: the owner of an updated Home answers "Later" once, on a page that asks.
+const openHomeKeys = async () => { if (newPage && !phrase) later++; };
+const openInstalledHomeKeys = async (_, action, timeout, passphrase) => {
+  check.deepEqual([action, passphrase], ["Unlock Home", phrase]);
+  check(locked && newPage, "no passphrase question on this page");
+  check(reloaded, "the owner did not load the page after the restart");
+  if (corrupt === "unlock") throw new Error("the passphrase question stayed");
+  unlocks++;
+  locked = false;
+};
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
 let now, approvals, opens, verified, readyAt, dropAt, stage, nextFrom = 4;
@@ -4718,6 +4727,7 @@ const performance = {now: () => now};
 Date.now = performance.now;
 const delay = async ms => { now += ms; };
 const currentPasskey = () => {
+  check(!locked, "asked a locked Home for its passkeys");
   if (missing()) {
     verified = true;
     if (corrupt === "changed_owner") return {...passkey, principal_id: "other"};
@@ -4732,11 +4742,17 @@ const refreshCurrentHomeToken = () => {
 };
 const markers = [], waitForJourneyEvidence = async (read, predicate) => check(predicate(await read()));
 const existsSync = name => {
+  // Home has restarted when the runner says so, and is locked if it has a passphrase.
+  if (name.startsWith("restart-") && phrase) [locked, reloaded] = [corrupt !== "stays_open", false];
   if (!name.startsWith("controller-")) return Boolean(markers.push(name));
+  if (name === "controller-next-updated.json" && approvals >= nextFrom && phrase && !nextLocked) {
+    [nextLocked, locked, reloaded] = [true, true, false];
+  }
   return name === (approvals >= nextFrom ? "controller-next-updated.json" : "controller-updated.json")
     && (approvals !== dropAt || now >= readyAt);
 };
 const waitForSignedHome = async (_, timeout) => {
+  if (locked) throw new Error("a locked Home shows no desktop");
   if (missing() && ["signed_out", "locked"].includes(corrupt)) {
     throw new Error(`page.waitForFunction: Timeout ${timeout}ms exceeded.`);
   }
@@ -4748,8 +4764,9 @@ const moved = () => (missing() && corrupt === "moved") || (opens && corrupt === 
 const homeUrl = "http://localhost:8090/home/#home_token=fixture";
 const otherUrl = "http://localhost:8090/home/#home_token=changed";
 const page = { url: () => moved() ? otherUrl : homeUrl,
-  screenshot: async () => {}, reload: async () => {},
+  screenshot: async () => {}, reload: async () => { reloaded = true; newPage ||= "updated.json" in files; },
   locator(selector) {
+    if (selector === "#home-keys") return {count: async () => newPage ? 1 : 0};
     check.equal(selector, `#home-cli-mint-prompt[data-request-id="${request_id}"] #home-cli-mint-approve`);
     return {click: async () => { approved = true; }};
   },
@@ -4768,9 +4785,12 @@ function journeyStates() {
     offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
     offer("next"), updated("3.0.1"), offer("next")];
 }
-let locked = false, wallets = 0;
+let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
-const readSystemUpdateState = () => states.length === 1 ? states[0] : states.shift();
+const readSystemUpdateState = () => {
+  check(!locked, "read System of a locked Home");
+  return states.length === 1 ? states[0] : states.shift();
+};
 const capsuleFrameForTarget = () => missing() ? null : ({locator: selector => ({evaluate: async () => {
   if (selector === "#runtime-update-apply") approvals++;
 }}),
@@ -4791,11 +4811,11 @@ const renameSync = (tmp, name) => {
   if (name === "updated.json" || name === "next-updated.json") files[name] = files[tmp];
 };
 function browserApi(_, token, path, opts) {
-  if (path === "/api/auth/home/unlock") {
-    check.equal(opts.body.passphrase, phrase);
-    unlocks++;
-    locked = false;
-    return {ok: true, body: {locked: corrupt === "unlock", kek_backend: "passphrase-argon2id"}};
+  if (path === "/api/auth/home/lock-status") return {ok: true, status: 200, body: {locked}};
+  if (locked) {
+    check.equal(path, "/api/apps/home/summary");
+    refusals++;
+    return corrupt === "summary_open" ? {ok: true, status: 200, body: {}} : {ok: false, status: 423, body: {code: "home_locked"}};
   }
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
   // The export restores Profile coverage, as the Recovery Kit hand-off does.
@@ -4879,7 +4899,9 @@ const delivery = /^Home did not deliver the approved terminal grant$/;
 const failures = {wallet_changed: /^Home changed the wallet account at rollback$/,
   wallet_closed: /^Home did not show its one wallet account at rollback$/,
   wallet_second: /^Home did not show its one wallet account at rollback$/,
-  wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^Home did not unlock at cutover$/,
+  wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
+  stays_open: /^Home did not refuse its apps before the owner unlocked it at undo$/,
+  summary_open: /^Home did not refuse its apps before the owner unlocked it at cutover$/,
   request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
   id: registration, pending: registration, claim: delivery, delivery, grant: delivery,
   profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
@@ -4893,15 +4915,18 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
   [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
+  [newPage, reloaded, nextLocked, later, refusals] = [false, false, false, 0, 0];
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   states = journeyStates();
   if (!retry) states.splice(2, 1);
+  delete files["updated.json"];
   const run = checkSystemUpdate(page, passkey);
   if (corrupt) await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
   else {
     await run;
     check.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
-    check.equal(unlocks, retry ? 4 : 0);
+    // The passphrase, the next update, Undo and the crash each leave Home locked. It gives nothing first.
+    check.deepEqual([unlocks, refusals, later > 0], retry ? [4, 4, true] : [0, 0, true]);
     check.equal(wallets, retry ? 12 : 8);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     if (retry) console.log(JSON.stringify(rows));
@@ -4979,6 +5004,7 @@ for (const mode of ["cli", "system"]) {
   process.env.HOME_VIRTUAL_AUTH_CRASH = mode;
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = "1";
   [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
+  [newPage, reloaded, nextLocked, later, refusals] = [false, false, false, 0, 0];
   [reads, writes, rows, appearance, doc, recoveryExports, corrupt] = [0, 0, {}, null, null, 0, null];
   const first = offer("new", "2.0.2", "3.0.0");
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first),

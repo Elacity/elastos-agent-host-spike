@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
 import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 
 import {
@@ -4546,6 +4547,7 @@ async function checkSystemUpdate(page, passkey) {
     await frame.locator("#runtime-update-apply").evaluate((button) => button.click());
   };
   let same_passkey, same_principal, binding, root, preference, wallet_account_sha256;
+  const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? HOME_PASSPHRASE : null;
   const sameAccount = async (message) => {
     const refreshed = await refreshCurrentHomeToken(page);
     assert(refreshed.ok && refreshed.homeToken, message, { status: refreshed.status });
@@ -4557,6 +4559,26 @@ async function checkSystemUpdate(page, passkey) {
     await openHomeKeys(page, refreshed.homeToken);
     return refreshed.homeToken;
   };
+  // After each restart a Home with a passphrase gives nothing until its owner
+  // loads the page and types the passphrase. Returns whether that was needed.
+  let unlocks = 0, passphraseSet = false;
+  const unlockAfterRestart = async () => {
+    // A page from before the update has no such question.
+    if (!passphrase || !await page.locator("#home-keys").count()) return false;
+    const { ok, homeToken } = await refreshCurrentHomeToken(page);
+    if (!ok || !homeToken) return false;
+    const status = await browserApi(page, homeToken, "/api/auth/home/lock-status");
+    if (!status.ok || status.body?.locked !== true) return false;
+    const refused = await browserApi(page, homeToken, "/api/apps/home/summary");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openInstalledHomeKeys(page, "Unlock Home", 60_000, passphrase);
+    if (refused.status === 423 && refused.body?.code === "home_locked") unlocks += 1;
+    return true;
+  };
+  const wasLocked = (name) => {
+    assert(unlocks > 0, `Home did not refuse its apps before the owner unlocked it at ${name}`);
+    unlocks = 0;
+  };
   // The controller publishes "updated" after Home starts. System can disappear
   // with the old shell. Check the signed page before opening System once through
   // the desktop. Never reload Home, sign in again or send another approval.
@@ -4564,7 +4586,7 @@ async function checkSystemUpdate(page, passkey) {
   // including any pre-open check. Signed Home then has a separate 60 s wait.
   const reconnected = async (name, version, seconds, accountMessage) => {
     const ready = join(SYSTEM_UPDATE_DIR, `controller-${name}.json`);
-    let opened = false;
+    let opened = false, unlocked = false;
     const verifyHome = async () => {
       await waitForSignedHome(page, 60_000);
       const currentToken = await sameAccount(accountMessage);
@@ -4582,6 +4604,7 @@ async function checkSystemUpdate(page, passkey) {
       || (state.same_window === false && upToDate(version)(state)));
     const sample = async () => {
       if (!existsSync(ready)) return { controller: "pending" };
+      if (!unlocked) unlocked = await unlockAfterRestart();
       if (!opened && !capsuleFrameForTarget(page, "system")) {
         // openDesktopAppWindow would navigate back to Home from another page.
         await verifyHome();
@@ -4603,18 +4626,11 @@ async function checkSystemUpdate(page, passkey) {
     assert(existsSync(join(SYSTEM_UPDATE_DIR, `restart-${name}.json`)), `the runner did not restart Home after ${name}`);
     let signed = false;
     while (!signed && Date.now() < deadline) {
-      signed = await page.reload({ waitUntil: "domcontentloaded" })
+      signed = await page.reload({ waitUntil: "domcontentloaded" }).then(unlockAfterRestart)
         .then(() => waitForSignedHome(page, 15_000)).then(() => true, () => false);
     }
     assert(signed, message);
     return sameAccount(message);
-  };
-  const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? HOME_PASSPHRASE : null;
-  const unlock = async (name, token) => {
-    const result = await browserApi(page, token, "/api/auth/home/unlock",
-      { method: "POST", body: { passphrase }, timeoutMs: 30_000 });
-    assert(result.ok && result.body?.locked === false && result.body.kek_backend === "passphrase-argon2id",
-      "Home did not unlock at " + name);
   };
   // The account made on the published release is the only one, at every stage.
   const checkWallet = async (name, frame) => {
@@ -4631,7 +4647,7 @@ async function checkSystemUpdate(page, passkey) {
   };
   const checkData = async (name, token) => {
     const initial = name === "before";
-    if (passphrase && ["next", "undo", "crash"].includes(name)) await unlock(name, token);
+    if (passphraseSet) wasLocked(name);
     let root_encrypted, recovery_binding_matches;
     if (initial) {
       const saved = await browserApi(page, token, "/api/apps/home/appearance/preferences",
@@ -4680,7 +4696,10 @@ async function checkSystemUpdate(page, passkey) {
       const closed = await systemWallet(systemToken);
       assert(closed.status === 423 && closed.body?.code === "home_locked",
         "a locked Home did not refuse its wallet", { status: closed.status });
-      await unlock(name, await sameAccount("Home lost the account while wrapping the recovery key"));
+      assert(await unlockAfterRestart(), "Home stayed open after the owner set a passphrase");
+      wasLocked(name);
+      passphraseSet = true;
+      await sameAccount("Home lost the account while wrapping the recovery key");
     }
     await checkWallet(name, await openDesktopAppWindow(page, "system"));
     shownFrame = null;
