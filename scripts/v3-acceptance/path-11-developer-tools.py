@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import app_journey
-from v3home import ROOT, Case, NoResult, NotConnected, said
+from v3home import ROOT, Case, NoResult, NotConnected, Outside, said
 
 ROOM = 2 * 1024 ** 3
 
@@ -20,7 +20,7 @@ def builder(pin, folder):
     them. If not, that is no word about the program."""
     image, engine = pin["builder_image"], shutil.which("docker") or shutil.which("podman")  # the order elastos uses
     if not engine or subprocess.run([engine, "image", "inspect", image], capture_output=True).returncode:
-        raise NoResult(f"this machine needs docker or podman with {image} already fetched")
+        raise Outside("tool", f"this machine needs docker or podman with {image} already fetched")
     # rustc and not `true`: under QEMU small programs ran and only the compiler crashed.
     trial, shared = f"v3-cc2-trial-{os.getpid()}", Path(tempfile.mkdtemp(prefix="builder-", dir=folder))
     (shared / "question").write_text(shared.name)
@@ -36,14 +36,14 @@ def builder(pin, folder):
     finally:  # a container that hangs outlives the command that started it
         subprocess.run([engine, "rm", "--force", trial], capture_output=True, timeout=60)
     if tried.returncode or "host: x86_64-unknown-linux-gnu" not in tried.stdout:
-        raise NoResult(f"this machine cannot run the amd64 builder: {said(tried.stderr or tried.stdout)}")
+        raise Outside("tool", f"this machine cannot run the amd64 builder: {said(tried.stderr or tried.stdout)}")
     answer = shared / "answer"
     if not answer.is_file() or answer.read_text() != shared.name:
         raise NoResult("the builder cannot read and write a folder of this machine")
     # The build also reads this machine's own copy of the wasm32 library, and it needs some room.
     rustup = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
     if not list(rustup.glob(f"toolchains/{pin['rust_channel']}-*/lib/rustlib/wasm32-unknown-unknown")):
-        raise NoResult(f"this machine needs the wasm32-unknown-unknown target of Rust {pin['rust_channel']}")
+        raise Outside("tool", f"this machine needs the wasm32-unknown-unknown target of Rust {pin['rust_channel']}")
     if shutil.disk_usage(os.environ["V3_WORK"]).free < ROOM:
         raise NoResult("this machine has under 2 GB of free disk space")
 

@@ -1019,12 +1019,21 @@ mod tests {
             .await
         };
         let (registry, calls) = engine().await;
-        assert!(matches!(
-            ask(registry).await,
-            Err(BrowserCompatibilityError::EngineNotReady {
-                reason: BrowserEngineReadinessReason::ArtifactInvalid
-            })
-        ));
+        let refused = ask(registry).await.unwrap_err();
+        // Where Home has no Engine for this computer, setup cannot repair it.
+        if crate::setup::browser_available(&crate::setup::detect_platform()) {
+            assert!(matches!(
+                refused,
+                BrowserCompatibilityError::EngineNotReady {
+                    reason: BrowserEngineReadinessReason::ArtifactInvalid
+                }
+            ));
+        } else {
+            assert!(matches!(
+                refused,
+                BrowserCompatibilityError::EngineUnavailable
+            ));
+        }
         assert!(calls.lock().unwrap().is_empty());
 
         // The same Engine answers once the selection is accepted.

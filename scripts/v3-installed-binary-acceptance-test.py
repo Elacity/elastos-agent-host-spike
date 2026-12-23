@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -36,8 +37,13 @@ PROGRAM = """#!{python}
 import http.server, os, signal, socket, subprocess, sys
 from pathlib import Path
 words = sys.argv[1:]
+if Path("ends").exists(): sys.exit("Error: it does not want to")
+if Path("taken").exists():
+    port = Path("port").read_text()
+    sys.exit(f"Error: Port {port} is in use, perhaps by another Home on this computer." if words[0] == "home"
+             else f"Error: Home cannot start because another program is using port {port};")
 if words == ["home", "--browser", "--no-open"] and not Path("alone").exists():
-    child = subprocess.Popen([sys.executable, __file__, "home", "--browser"], start_new_session=False, process_group=0)
+    child = subprocess.Popen([sys.executable, __file__, "home", "--browser"], preexec_fn=lambda: os.setpgid(0, 0))
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
     Path("update-words").write_text("the controller")
     sys.exit(child.wait())
@@ -57,6 +63,29 @@ LAUNCHER = RAN + """home = c.homes[0]; home.port = 1
   home.open_from_launcher("app", "bafy")
   proven("opened")
 """
+
+
+class PortTest(unittest.TestCase):
+    def test_a_machine_without_ipv6_still_answers_whether_the_port_is_free(self):
+        place = Path(__file__).resolve().parent / "v3-acceptance/v3home.py"
+        spec = importlib.util.spec_from_file_location("v3home_port", place)
+        v3home = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v3home)
+        real = socket.socket
+
+        def only_ipv4(family=socket.AF_INET, *rest, **named):
+            if family == socket.AF_INET6:
+                raise OSError(97, "Address family not supported by protocol")
+            return real(family, *rest, **named)
+
+        with real() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            port = held.getsockname()[1]
+            with mock.patch.object(socket, "socket", only_ipv4):
+                self.assertFalse(v3home.port_is_free(port))
+        with mock.patch.object(socket, "socket", only_ipv4):
+            self.assertTrue(v3home.port_is_free(port))
 
 
 class TableTest(unittest.TestCase):
@@ -100,8 +129,12 @@ class TableTest(unittest.TestCase):
         # The script asks this before the build.
         env.setdefault("V3_COMMIT", subprocess.run([sys.executable, str(self.run_py), "--source"], env=env,
                                                    capture_output=True, text=True).stdout.strip())
-        done = subprocess.run([sys.executable, str(self.run_py), "--tests", str(self.tests), "--out", str(self.root / "out"),
-                               "--private", str(self.private), *options], env=env, capture_output=True, text=True)
+        # What the runner says goes to a file, so that a test can wait for it while the runner still runs.
+        with (self.root / "said").open("w") as said:
+            done = subprocess.run([sys.executable, str(self.run_py), "--tests", str(self.tests), "--out",
+                                   str(self.root / "out"), "--private", str(self.private), *options], env=env,
+                                  stdout=subprocess.PIPE, stderr=said, text=True)
+        done.stderr = (self.root / "said").read_text()
         self.assertTrue((self.root / "out/v3-acceptance.json").is_file(), done.stderr)
         result = json.loads((self.root / "out/v3-acceptance.json").read_text())
         self.assertEqual(done.stdout, (self.root / "out/v3-acceptance.txt").read_text())
@@ -407,7 +440,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                           "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
-                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home",
+                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home", "build": "shipped",
                 "program_sha256": "e" * 64, "rows": rows,
                 "passed": sorted(row["check"] for row in rows if row["state"] == "PASS")}, **changes)))
         done = subprocess.run([sys.executable, str(self.run_py.with_name("combine.py")), *map(str, paths), "--out",
@@ -447,6 +480,31 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         every = [(system, one, {}) for system in systems]
         self.assertEqual(self.combine(*every)[1]["CC-4"], "PASS")
         self.assertEqual(self.combine(*every, ("Linux-aarch64", {"CC-4": "FAIL"}, {}))[1]["CC-4"], "FAIL")
+        # Linux ARM64 from the lab and from GitHub: a run that found nothing out for a reason outside Home is set aside and
+        # named in the row. It hides no failure and no missing part, whatever the order, and makes no quick pass count.
+        lab, github = ("Linux-aarch64", {"CC-4": "NO RESULT"}, {}, {"outside": ["service"]}), ("Linux-aarch64", one, {})
+        others = [result for result in every if result[0] != "Linux-aarch64"]
+        for both in ((lab, github), (github, lab)):
+            done, rows = self.combine(*others, *both)
+            self.assertEqual(rows["CC-4"], "PASS", done.stderr)
+            self.assertRegex(done.stdout, r"(?m)^CC-4 +passes on all 3 .*Linux ARM64: [^/]+/result-\d\.json set aside, a public "
+                             r"service could not be reached$")
+            aside, = json.loads((self.root / "both.json").read_text())["rows"][
+                [row["check"] for row in json.loads((self.root / "both.json").read_text())["rows"]].index("CC-4")]["set_aside"]
+            self.assertEqual((aside["system"], aside["reason"]), ("Linux ARM64", "a public service could not be reached"))
+            # Any other NO RESULT is a run that may have failed: a pass beside it closes nothing, however often it is repeated.
+            for state in ("FAIL", "NOT CONNECTED", "NO RESULT"):
+                found = ("Linux-aarch64", {"CC-4": state}, {})
+                for three in ((*both, found), (found, *both), (both[0], found, both[1])):
+                    self.assertEqual(self.combine(*others, *three)[1]["CC-4"], state)
+        self.assertEqual(self.combine(*others, github, ("Linux-aarch64", {"CC-4": "NO RESULT"}, {}), github)[1]["CC-4"],
+                         "NO RESULT")
+        for state, kinds in (("NO RESULT", ["slow"]), ("NO RESULT", []), ("NO RESULT", "port"), ("FAIL", ["port"])):
+            odd = ("Linux-aarch64", {"CC-4": state}, {}, {"outside": kinds})
+            self.assertIn("a reason outside Home", self.combine(*others, github, odd)[0].stderr)
+        self.assertEqual(self.combine(*others, lab)[1]["CC-4"], "NO RESULT")
+        self.assertEqual(self.combine(*others, lab, ("Linux-aarch64", one, {"build": "quick"}))[1]["CC-4"], "NO RESULT")
+        self.assertIn("different commits", self.combine(*others, ("Linux-aarch64", one, {"commit": "d" * 40}))[0].stderr)
         # With the quick start a pass is shown and counts for nothing. A failure counts, and a pass with the person's
         # start beside it counts too.
         quick, system = {"start": "gateway"}, "Linux-aarch64"
@@ -454,11 +512,18 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         gateway = (system, one, quick, quick)
         done, rows = self.combine(*rest, gateway)
         self.assertEqual(rows["CC-4"], "NO RESULT", done.stderr)
-        self.assertRegex(done.stdout, r"(?m)^CC-4 +NO RESULT +PASS +gateway only +PASS +Linux ARM64: not started as a person")
+        self.assertRegex(done.stdout, r"(?m)^CC-4 +NO RESULT +PASS +quick only +PASS +Linux ARM64: not started as a person")
         self.assertEqual(self.combine(*every, gateway)[1]["CC-4"], "PASS")
         self.assertEqual(self.combine(*rest, (system, {"CC-4": "FAIL"}, quick, quick))[1]["CC-4"], "FAIL")
         self.assertEqual(self.combine(*every, (system, {"CC-4": "FAIL"}, quick, quick))[1]["CC-4"], "FAIL")
-        # A path that needs two Homes at once may have the second one that way, and the table says which. No other may.
+        # The same for a build that no release ships, and both reasons are named.
+        for build in ("quick", "given"):
+            done, rows = self.combine(*rest, (system, one, {"build": build}))
+            self.assertEqual(rows["CC-4"], "NO RESULT", done.stderr)
+            self.assertRegex(done.stdout, r"(?m)^CC-4 .*quick only +PASS +Linux ARM64: not what a release ships$")
+        done = self.combine(*rest, (system, one, dict(quick, build="quick"), quick))[0]
+        self.assertIn("Linux ARM64: not started as a person does and not what a release ships", done.stdout)
+        # A check that needs two Homes at once may have the second one that way, and the table says which. No other may.
         beside = {"start": "home+second"}
         done, rows = self.combine(*rest, (system, one, {}, beside))
         self.assertEqual(rows["CC-4"], "PASS", done.stderr)
@@ -467,11 +532,78 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertEqual(self.combine(*((name, three, {}) for name in systems if name != system),
                                       (system, three, {}, beside))[1]["CORE-3"], "NO RESULT")
         # A check that uses no Home at all.
-        self.assertEqual(self.combine(*rest, (system, one, {}, {"start": "none"}))[1]["CC-4"], "PASS")
+        # Only a check of the developer's commands alone may do that, and never in a run with the quick start.
+        done, rows = self.combine(*rest, (system, one, {}, {"start": "none"}))
+        self.assertEqual(rows["CC-4"], "NO RESULT")
+        self.assertRegex(done.stdout, r"(?m)^CC-4 .*quick only +PASS +Linux ARM64: no Home was started$")
+        for whole, wanted in (({}, "PASS"), ({"start": "gateway"}, "NO RESULT")):
+            told = [(name, {"CC-2": "PASS"}, whole, {"start": "none"}) for name in systems]
+            self.assertEqual(self.combine(*told)[1]["CC-2"], wanted)
         # A check that no result names is not closed.
         self.assertEqual(self.combine(*every, options=["--require-all"])[0].returncode, 1)
         self.assertEqual(self.combine(*((system, {}, {}) for system in systems),
                                       options=["--require-all"])[0].returncode, 1)
+
+    def test_a_check_in_two_halves_needs_both(self):
+        def halves(first, second):
+            blocks = "".join(f' with c.check("{name}") as proven:\n  home = install(c); home.run("version")\n  {what}\n'
+                             for name, what in (("WEB-1", first), ("WEB-1/B", second)) if what)
+            _, rows, result = self.table({"path-09-a.py": USE + 'with Case("WEB-1") as c:\n' + blocks}, "--path", "9")
+            self.assertEqual("WEB-1" in result["passed"], rows["WEB-1"]["state"] == "PASS")
+            return rows["WEB-1"]
+        good, bad, slow = 'proven("fine")', 'assert False, "wrong"', 'raise TimeoutError("slow")'
+        for first, second, state in ((good, good, "PASS"), (good, bad, "FAIL"), (bad, good, "FAIL"), (good, None, "NO RESULT"),
+                                     (None, good, "NO RESULT"), (good, slow, "NO RESULT"), (slow, bad, "FAIL"),
+                                     (good, 'raise NotConnected("no")', "NOT CONNECTED")):
+            with self.subTest(first=first, second=second):
+                row = halves(first, second)
+                self.assertEqual(row["state"], state, self.private.read_text())
+                self.assertIn("WEB-1/B, with the test's own servers, proves", row["reason"])
+                self.assertEqual(set(row["halves"]), {"WEB-1", "WEB-1/B"})
+        # The table of three systems: a half that is missing, or a word that is better than the worse half, is refused.
+        systems = ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")
+
+        def told(state, first="PASS", second="PASS", start="home", **more):
+            both = {"WEB-1": {"state": first, "start": start}, "WEB-1/B": {"state": second, "start": "gateway"}}
+            row = dict({"start": start, "halves": both}, **more)
+            return self.combine(*((name, {"WEB-1": state}, {}, row) for name in systems))
+        done, rows = told("PASS")
+        self.assertEqual(rows["WEB-1"], "PASS", done.stderr)
+        self.assertIn("WEB-1: WEB-1 itself, with the real public addresses, proves", done.stdout)
+        self.assertEqual(told("PASS", start="gateway")[1]["WEB-1"], "NO RESULT")
+        for name, result in {"no halves": told("PASS", halves=None), "one half": told("PASS", halves={
+                "WEB-1": {"state": "PASS", "start": "home"}}), "a better word": told("PASS", second="FAIL"),
+                "a hidden failure": told("NO RESULT", second="FAIL"), **{name: told("PASS", halves={
+                    "WEB-1": {"state": "PASS", **first}, "WEB-1/B": {"state": "PASS", **second}})
+                    for name, first, second in (
+                        ("a row that hides how its own half was started", {"start": "gateway"}, {"start": "gateway"}),
+                        ("a second half that used no Home", {"start": "home"}, {"start": "none"}),
+                        ("a second half without its start", {"start": "home"}, {}),
+                        ("a second half with an unknown start", {"start": "home"}, {"start": "somehow"}))}}.items():
+            with self.subTest(name):
+                self.assertIn("refused", result[0].stderr)
+        halved = {"halves": {"CC-4": {"state": "PASS", "start": "home"}}}
+        self.assertIn("refused", self.combine((systems[0], {"CC-4": "PASS"}, {}, halved))[0].stderr)
+
+    def test_only_a_reason_outside_home_is_marked_so(self):
+        def row(ending, after=""):
+            start = "import v3home\nfrom v3home import NoResult\n"
+            return self.table({"path-04-a.py": start + RAN + ending + "\n" + after}, "--path", "4")[1]["CC-4"]
+        spec = importlib.util.spec_from_file_location("run", self.run_py)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        kinds = subprocess.run([sys.executable, "-c", "import v3home; print(*v3home.Outside.KINDS)"], capture_output=True,
+                               text=True, cwd=self.run_py.parent).stdout.split()
+        self.assertEqual(sorted(run.OUTSIDE), sorted(kinds))
+        for kind in run.OUTSIDE:
+            told = row(f'raise v3home.Outside("{kind}", "not here")')
+            self.assertEqual((told["state"], told["outside"]), ("NO RESULT", [kind]))
+        for ending in ('raise NoResult("[port] taken")', 'raise TimeoutError("[tool] none")', 'assert False, "[service] down"',
+                       'raise v3home.Outside("slow", "busy")', 'proven("fine")'):
+            with self.subTest(ending):
+                self.assertNotIn("outside", row(ending))
+        # The test goes wrong afterwards as well: then nobody knows what happened to Home.
+        self.assertNotIn("outside", row('raise v3home.Outside("tool", "not here")', "import os\nos._exit(3)\n"))
 
     def test_a_result_that_contradicts_itself_is_refused(self):
         one, row = {"CC-4": "PASS"}, {"check": "CC-4", "path": 4, "state": "PASS", "ran": True}
@@ -488,6 +620,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 "a word for true": ("Linux-x86_64", one, {}, {"ran": "false"}),
                 "rows missing": ("Linux-x86_64", one, {"rows": [row]}),
                 "another system": ("Windows-x86_64", one, {}),
+                "no word about the build": ("Linux-x86_64", one, {"build": None}),
+                "a build nobody knows": ("Linux-x86_64", one, {"build": "mine"}),
                 "no word about the start": ("Linux-x86_64", one, {"start": None}),
                 "no word about one start": ("Linux-x86_64", one, {}, {"start": None}),
                 "a person's start in a quick run": ("Linux-x86_64", one, {"start": "gateway"}, {"start": "home"}),
@@ -592,7 +726,7 @@ esac
           (home.data / file).parent.mkdir(parents=True, exist_ok=True); (home.data / file).write_text(text)
   home.log = home.folder / "home.log"; home.log.write_text("could not start the installed app: an older start")
   (home.data / "logs").mkdir()
-  def start():
+  def launch(*_):  # the file has changed by now, and it had not when Home started
       runtime = own = ""
       home.opens = True
       for name, line in SECOND.items():
@@ -612,8 +746,11 @@ esac
               break
       (home.data / "logs/runtime.log").write_text(runtime)
       home.log.open("a").write(own)
-  home.stop, home.start = (lambda: None), start
-  home.post = lambda *_: type("Reply", (), dict(status=200, json=dict(capsule_id="a" if home.opens else None)))
+      return type("Reply", (), dict(status=200, json=dict(capsule_id="a" if home.opens else None)))
+  def start():
+      for name in SECOND:
+          assert (home.data / f"bin/{{name}}").read_text() == "the file", "a person's start repairs a changed file"
+  home.stop, home.start, home.post = (lambda: None), start, launch
   providers_of_the_second_process(home, "app")
   proven("refused")
 """, seconds=20)[0], state)
@@ -733,13 +870,22 @@ esac
                  ("PASS", "gateway")),
                 ("without the update controller", "(one.folder / 'alone').touch(); one.start()", "home",
                  ("NO RESULT", "home")),
+                # Without the turn-taking of these tests: the program itself finds its port taken. No word about the program.
+                ("a port that somebody took meanwhile", "(one.folder / 'taken').touch(); one.start()", "home",
+                 ("NO RESULT", "home")),
+                # The same while the other program takes every call and never answers one.
+                ("a port with somebody silent", "v3home.port_is_free = lambda _: True; (one.folder / 'taken').touch(); "
+                 "held = socket.create_server(('127.0.0.1', v3home.PERSON_PORT)); one.start()", "home",
+                 ("NO RESULT", "home")),
+                ("a program that ends", "(one.folder / 'ends').touch(); one.start()", "home", ("FAIL", "home")),
                 ("a port that somebody has", "held = socket.create_server(('127.0.0.1', v3home.PERSON_PORT)); one.start()",
                  "home", ("NO RESULT", "none"))):
             with self.subTest(name):
                 state, way, private, table = self.start(code, start)
                 self.assertEqual((state, way), wanted, private)
                 self.assertIn(f"Home was started with `elastos {'home --browser' if start == 'home' else 'gateway'}`", table)
-                self.assertEqual("closes no check" in table, start == "gateway")
+                self.assertEqual("the quick way. That closes no check" in table, start == "gateway")
+                self.assertIn("The programs are given from outside. That closes no check.", table)
                 self.assertEqual("Not every Home of these checks was started so: CC-4" in table,
                                  start == "home" and way not in ("home", "none"))
         self.assertIn("V3_START", subprocess.run(
@@ -758,6 +904,31 @@ esac
         rows = self.table({"path-01-a.py": text}, "--path", "1", extra={"V3_START": "home"})[1]
         self.assertEqual((rows["CORE-2"]["start"], rows["SEC-CON-2"]["start"]), ("home", "home+second"))
 
+    def test_a_home_that_another_check_started_is_told_too(self):
+        """The first check stops the shared Home and starts it again in the quick way. The second one only uses it."""
+        self.start("one.start()")  # the stand-in program and its settings
+        text = (self.tests / "path-04-a.py").read_text().split("\n  one = home(")[0]
+        text = text.replace('with Case("CC-4") as c:', 'with Case("CORE-2", "SEC-CON-2") as c:')
+        text = text.replace('with c.check("CC-4") as proven:', 'if True:') + """
+  one = home("one")
+  one.start()
+  with c.check("CORE-2"):
+      one.stop()
+      one.start(env=dict(OTHER="1"))
+      raise NotConnected("no")
+  with c.check("SEC-CON-2"):
+      USE
+      raise NotConnected("no")
+"""
+        (self.tests / "path-04-a.py").unlink()
+        for use, wanted in (("one.get('/')", "gateway"), ("one.command('version')", "gateway"),
+                            ("one.children()", "gateway"), ("one.host", "gateway"), ("pass", "home")):
+            with self.subTest(use):
+                rows = self.table({"path-01-a.py": text.replace("USE", use)}, "--path", "1",
+                                  extra={"V3_START": "home"})[1]
+                self.assertEqual((rows["CORE-2"]["start"], rows["SEC-CON-2"]["start"]), ("gateway", wanted),
+                                 self.private.read_text())
+
     def test_only_what_home_started_counts_as_its_child(self):
         """Neither the update controller nor Home itself, and nothing is left after a stop."""
         state, _, private, _ = self.start("""one.start()
@@ -774,13 +945,38 @@ esac
         for start, waits in (("home", True), ("gateway", False)):
             with self.subTest(start), turn.open("a") as held:
                 fcntl.flock(held, fcntl.LOCK_EX)
-                threading.Timer(2, lambda: fcntl.flock(held, fcntl.LOCK_UN)).start()
-                began = time.monotonic()
-                # The path has less time than the wait takes: waiting for the turn is not part of it.
-                state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
+                (self.root / "said").write_text("")
+                freed, over = threading.Event(), threading.Event()
+
+                def free_when_the_runner_waits():
+                    # Not after a fixed time: a busy machine may need longer than that to reach the port.
+                    ends = time.monotonic() + 60
+                    while time.monotonic() < ends and "waiting: another run" not in (self.root / "said").read_text():
+                        if over.wait(0.1):
+                            return
+                    if over.wait(2):
+                        return
+                    freed.set()
+                    fcntl.flock(held, fcntl.LOCK_UN)
+
+                other = threading.Thread(target=free_when_the_runner_waits)
+                if waits:
+                    other.start()
+                try:
+                    state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
+                finally:
+                    over.set()  # also when the runner failed early: the thread ends before its lock file is closed
+                    if waits:
+                        other.join()
                 self.assertEqual((state, "waiting: another run" in done.stderr), ("PASS", waits), done.stderr)
-                self.assertTrue(not waits or time.monotonic() - began >= 2)
-                time.sleep(0 if waits else 2.2)
+                # The quick way passes while the other run still holds the port; the person's start only after it.
+                self.assertEqual(freed.is_set(), waits)
+        # Somebody who never lets go holds nobody up for ever.
+        with turn.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            state, private, _, _ = self.one(code, extra={"V3_START": "home", "V3_TURN_SECONDS": "1"})
+        self.assertEqual(state, "NO RESULT")
+        self.assertIn("another run kept Home's port 8090 for more than 1 seconds", private)
 
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
@@ -803,13 +999,14 @@ esac
         tree, name = self.root / "harness", next(SOURCE.glob("path-04-*.py")).name
         test = self.run_py.parent / name
         (tree / "rust-toolchain.toml").write_text('channel = "1.95.0"\n')
-        test.write_text(RAN + 'proven("fine")\n')
+        used = RAN + 'c.homes[0].started_as("home")\n  '
+        test.write_text(used + 'proven("fine")\n')
         self.git("init", "-q", "-b", "main", tree=tree)
         self.save(tree)
 
         def every(main="main", again=True, systems=3, **changes):
             if again:
-                self.table({}, "--path", "4", extra={"V3_TREE": str(tree), "V3_START": "home"})
+                self.table({}, "--path", "4", extra={"V3_TREE": str(tree), "V3_START": "home", "V3_BUILD": "shipped"})
             result = json.loads((self.root / "out/v3-acceptance.json").read_text())
             paths = []
             for system in ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")[:systems]:
@@ -832,7 +1029,7 @@ esac
             self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
-        test.write_text(RAN + 'proven("better")\n')
+        test.write_text(used + 'proven("better")\n')
         self.save(tree)
         self.assertRegex(every().stdout, r"CC-4 +passes on all 3")
         self.git("checkout", "-q", "main", tree=tree)
@@ -878,7 +1075,7 @@ esac
         def state(change=None, on="Linux aarch64", machines=systems):
             paths = []
             for machine in machines:
-                receipt = {"source": dict(source), "machine": f"{machine}, 8 cores", "gate_sha256": measured_by,
+                receipt = {"source": dict(source), "machine": f"{machine}, 8 cores, Some Processor", "gate_sha256": measured_by,
                            "gate_parts_sha256": dict(parts),
                            "runtime_sha256": "sha256:" + "e" * 64,
                            "helper_basis": "started by Home, running Documents", "packages": {"documents": 9},
@@ -894,6 +1091,9 @@ esac
             done, rows = self.combine(("Darwin-arm64", {}, {"commit": commit}), ("Linux-aarch64", {}, {"commit": commit}),
                                       options=["--main", "main", *paths])
             self.assertEqual(done.returncode, 0, done.stderr)
+            told = [line for line in done.stdout.splitlines() if line.startswith("PERF-1 on ")]
+            self.assertTrue(all("(8 cores, Some Processor): " in line for line in told), told)
+            self.notes = "\n".join(told)
             return rows["PERF-1"], "PERF-1     closed" in done.stdout
 
         def each(*path):
@@ -913,6 +1113,7 @@ esac
             return [{"program": "elastos-component-worker", "bytes": size}]
         self.assertEqual(state(), ("PASS", True))
         self.assertEqual(state(lambda r: r.pop("results")), ("PASS", True))  # nobody reads the gate's own verdict
+        self.assertEqual(self.notes.count("opening an app 9 of 500 ms, Home at rest"), 3, self.notes)
         self.assertEqual(state(machines=()), ("NO RESULT", False))
         for missing in systems:
             self.assertEqual(state(machines=[name for name in systems if name != missing]), ("NO RESULT", False))

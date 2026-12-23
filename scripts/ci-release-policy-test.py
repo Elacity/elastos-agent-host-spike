@@ -1489,6 +1489,88 @@ class ReleasePolicyTests(unittest.TestCase):
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
 
+    def test_the_installed_paths_build_what_a_release_ships(self):
+        """One place says how a release is built. The release job, the platform table and the v3 paths agree with it."""
+        root = WORKFLOW.parents[2]
+        platforms = runpy.run_path(str(root / "scripts/release-platform-input.py"))["PLATFORMS"]
+        release = (WORKFLOW.parent / "release-package.yml").read_text()
+        clean = {name: value for name, value in os.environ.items()
+                 if name not in ("MACOSX_DEPLOYMENT_TARGET", "V3_START", "CARGO_TARGET_DIR") and "MUSL" not in name}
+        external = json.loads((root / "components.json").read_text())["external"]
+        integrity = runpy.run_path(str(root / "scripts/components-release-integrity-check.py"))
+        names = re.search(r"SUPPORT_BINARY_ASSETS=\((.*?)\)", (root / "scripts/publish-release.sh").read_text(), re.S)[1].split()
+        for name, (platform, target, _) in platforms.items():
+            told = subprocess.run(["bash", "-c", "source scripts/publish-release.sh; release_build_settings " + platform + """
+                echo "$RELEASE_TARGET|${RELEASE_TARGET_ARGS[*]+${RELEASE_TARGET_ARGS[*]}}"
+                env | grep -E '^(MACOSX_DEPLOYMENT_TARGET|CARGO_TARGET_.*_LINKER)='"""],
+                                  cwd=root, env=clean, capture_output=True, text=True, check=True).stdout.splitlines()
+            mac = platform.startswith("darwin")
+            self.assertEqual(told[0], f"{target}|" + ("" if mac else f"--target {target}"))
+            setting, value = told[1].split("=")
+            self.assertEqual(len(told), 2)
+            self.assertRegex(release, rf'(?m)^      {setting}: "?{re.escape(value)}"?$')
+            if not mac:
+                self.assertRegex(release, rf"(?m)^            platform: {name}\n            target: {target}$")
+            # The v3 paths: a stand-in for cargo writes down each build and its settings.
+            system, machine = {"linux-amd64": ("Linux", "x86_64"), "linux-arm64": ("Linux", "aarch64"),
+                               "darwin-arm64": ("Darwin", "arm64")}[platform]
+            with tempfile.TemporaryDirectory() as directory, self.subTest(platform):
+                folder = Path(directory)
+                (folder / "cargo").write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                                              "with open(os.environ['BUILDS'], 'a') as out: out.write(json.dumps("
+                                              "[os.getcwd(), sys.argv[1:], os.environ.get(os.environ['SETTING']), "
+                                              "os.environ.get('ELASTOS_RELEASE_VERSION'), "
+                                              "sorted(set(os.environ) & set(os.environ['OWN'].split()))]) + '\\n')\n")
+                (folder / "uname").write_text(f'#!/bin/sh\n[ "$1" = -m ] && echo {machine} || echo {system}\n')
+                for shim in ("cargo", "uname"):
+                    (folder / shim).chmod(0o755)
+                # What somebody sets for their own builds does not reach the shipped one.
+                own = {"CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+                       "RUSTFLAGS": "-Cdebug-assertions", "CARGO_ENCODED_RUSTFLAGS": "-g", "CARGO_BUILD_TARGET": "x",
+                       "CARGO_TARGET_X_LINKER": "ld", "CFLAGS_x": "-g", "CC": "false",
+                       "ELASTOS_RELEASE_RELAY_URL": "https://example.invalid"}
+                (folder / "cargo-home").mkdir()
+                dirty = {**clean, **own, "OWN": " ".join(own), "CARGO_HOME": str(folder / "cargo-home")}
+                done = subprocess.run(
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--out", str(folder / "out")], cwd=root,
+                    env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "builds"), "SETTING": setting,
+                         "CARGO_TARGET_DIR": str(folder / "target"), "PATH": f"{folder}:{os.environ['PATH']}"},
+                    capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0)  # nothing was built, so there is no program to test
+                # Building ahead of a run makes the same programs and leaves nothing beside them.
+                ahead = subprocess.run(
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only"], cwd=root,
+                    env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "ahead"), "SETTING": setting,
+                         "CARGO_TARGET_DIR": str(folder / "ahead-target"), "PATH": f"{folder}:{os.environ['PATH']}"},
+                    capture_output=True, text=True)
+                if not mac:  # there the signing step needs a real program
+                    self.assertEqual(ahead.returncode, 0, ahead.stderr)
+                    self.assertEqual(list((folder / "ahead-target").iterdir()), [])
+                    self.assertEqual((folder / "ahead").read_text(), (folder / "builds").read_text())
+                builds = [json.loads(line) for line in (folder / "builds").read_text().splitlines()]
+                self.assertEqual(builds.pop(0)[1][-4:], ["-p", "elastos-bundle-identity", "--bin", "bundle-cid"])
+                version = re.search(r'(?ms)^\[workspace\.package\]\n.*?^version = "(.*?)"$',
+                                    (root / "elastos/Cargo.toml").read_text())[1]
+                start = ["build", "--locked", "--release", "--message-format=json-render-diagnostics",
+                         *([] if mac else ["--target", target])]
+                for build in builds:
+                    self.assertEqual((build[1][:len(start)], build[2:]), (start, [value, version, []]), build)
+                rest = [(Path(build[0]).name, build[1][len(start):]) for build in builds]
+                self.assertEqual(rest.pop(0), ("elastos", ["-p", "elastos-server", "--bin", "elastos"]))
+                # A machine whose own Cargo settings change every build cannot make the shipped one.
+                (folder / "config.toml").write_text("[profile.release]\nlto = false\n")
+                other = subprocess.run(
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only"], cwd=root,
+                    env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "other"), "SETTING": setting,
+                         "CARGO_HOME": str(folder), "CARGO_TARGET_DIR": str(folder / "other-target"),
+                         "PATH": f"{folder}:{os.environ['PATH']}"}, capture_output=True, text=True)
+                self.assertNotEqual(other.returncode, 0)
+                self.assertIn("this would not be the shipped build", other.stderr)
+                if platform in external["browser-vz-engine-supervisor"]["platforms"]:
+                    self.assertEqual(rest.pop(), ("elastos", ["-p", "elastos-vz", "--bin", "browser-vz-engine-supervisor"]))
+                self.assertEqual(rest, [(one, []) for one in [*names, "home-cli"]
+                                        if integrity["resolve_platform_info"](external[one], platform)[1] is not None])
+
     def test_arm64_musl_compile_cache(self):
         # Start from the same pinned actions as test-elastos. Only compiler
         # objects and registry inputs can return, never a built helper or test.
@@ -2844,9 +2926,50 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertFalse(evaluate(field(concurrency, "cancel-in-progress"), context))
             self.assertEqual(len(set(groups)), 1 if shared else 3, (event, ref))
 
+    def test_the_installed_paths_get_a_browser_only_with_its_libraries(self):
+        source = (WORKFLOW.parent / "v3-installed-paths.yml").read_text()
+        libraries = source.split("- name: install Playwright system libraries\n", 1)[1].split("\n      - ", 1)[0]
+        browser = source.split("- name: install the browser of the paths that click through a page\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("        id: playwright-libraries\n", libraries)
+        # Both may fail without failing the job. "conclusion" would say success all the same; "outcome" tells the truth.
+        self.assertIn("        continue-on-error: true\n", libraries)
+        self.assertIn("        if: steps.playwright-libraries.outcome == 'success'\n", browser)
+
     def test_a_run_of_the_installed_paths_on_the_branch_always_finishes(self):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
-        self.assertEqual(field(jobs(source)["v3-installed-paths"], "V3_START"), "home")
+        job = jobs(source)["v3-installed-paths"]
+        self.assertEqual((field(job, "V3_START"), field(job, "V3_BUILD")), ("home", "shipped"))
+        # Both Linux systems get the same steps, each on a machine of its own kind with the target its release has.
+        platforms = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/release-platform-input.py"))["PLATFORMS"].values()
+        rows = [dict(re.findall(r"(\w+): (\S+)", row))
+                for row in job.split("        include:\n", 1)[1].split("    runs-on:", 1)[0].split("          - ")[1:]]
+        self.assertEqual(rows, [
+            {"result": "v3-installed-paths" + suffix, "os": "ubuntu-24.04" + machine, "arch": arch, "target": target}
+            for suffix, machine, arch in (("", "", "amd64"), ("-arm64", "-arm", "arm64"))
+            for name, target, _ in platforms if name == "linux-" + arch])
+        self.assertEqual((field(job, "fail-fast"), field(job, "runs-on")), ("false", "${{ matrix.os }}"))
+        self.assertIn("          targets: wasm32-unknown-unknown,${{ matrix.target }}\n", job)
+        only_one = [step for step in steps("v3-installed-paths", jobs(source)) if "matrix.arch ==" in step]
+        self.assertEqual([field(step, "if") for step in only_one], ["matrix.arch == 'amd64'"])
+        self.assertIn("docker pull --platform=linux/amd64", only_one[0])
+        self.assertNotIn("CARGO_PROFILE", job)  # a release has no profile of its own
+        # The browser of the paths, with ci.yml's pins, before the paths run. A browser that does not install costs
+        # its own rows, never the table.
+        def packages(block, name):
+            return re.search(rf"(?m)^ *{name}: >-\n((?: +[^\n]*\n)+?)(?=\n| *run:)", block)[1].split()
+        libraries, = [step for step in steps("v3-installed-paths", jobs(source)) if "install Playwright system libraries" in step]
+        self.assertEqual(packages(libraries, "CI_APT_PACKAGES"), packages(SOURCE, "CI_PLAYWRIGHT_APT_PACKAGES"))
+        browser, = [step for step in steps("v3-installed-paths", jobs(source)) if "playwright install chromium" in step]
+        for step in (libraries, browser):
+            self.assertEqual(field(step, "continue-on-error"), "true")
+        engine = "elastos/tools/browser-playwright-engine"
+        for line in (f"npm ci --ignore-scripts --prefix {engine}", f"npx --prefix {engine} playwright install chromium"):
+            self.assertIn(f"          {line}\n", browser)
+            self.assertIn(line, SOURCE)
+        self.assertIn(f'"ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/{engine}/node_modules/playwright/index.mjs"', browser)
+        self.assertEqual(json.loads((WORKFLOW.parents[2] / engine / "package.json").read_text())["dependencies"]["playwright"], "1.59.1")
+        self.assertLess(job.index("ELASTOS_PLAYWRIGHT_MODULE="), job.index("scripts/v3-installed-binary-acceptance.sh"))
+        self.assertEqual(re.findall(r"node-version: '(\d+)'", job), ["24", "26"])
         concurrency = source.split("\nconcurrency:\n", 1)[1].split("\njobs:\n", 1)[0]
         for event, ref in (("pull_request", "refs/pull/9/merge"), ("push", "refs/heads/spike/agent-host"),
                            ("schedule", "refs/heads/spike/agent-host"), ("workflow_dispatch", "refs/heads/spike/agent-host")):
@@ -4538,7 +4661,19 @@ class ReleasePolicyTests(unittest.TestCase):
         workflow_jobs = jobs(source)
         self.assertEqual(source.count("uses: ./.github/workflows/engine-llama-amd64.yml\n"), 1)
         # A failed engine job must not take the other rows of the table with it.
-        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "engine-llama-amd64")
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "[engine-llama-amd64, engine-llama-arm64]")
+        # The ARM64 engine: the machine, the container and the recipe of ci.yml, whose cache this job reads but never writes.
+        def recipe(source_jobs):
+            job = source_jobs["engine-llama-arm64"]
+            named = {step.splitlines()[0]: step for step in steps("engine-llama-arm64", source_jobs)}
+            restore = named["name: restore pinned ARM64 engine"]
+            return ([field(job, name) for name in ("runs-on", "image", "BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS")],
+                    [run_script(named[f"name: {name}"]) for name in (
+                        "install engine build tools", "bind engine cache to build recipe",
+                        "build and validate pinned ARM64 engine")],
+                    [field(restore, name) for name in ("uses", "path", "key")])
+        self.assertEqual(recipe(workflow_jobs), recipe(JOBS))
+        self.assertNotIn("actions/cache/save@", source)
         self.assertEqual(field(workflow_jobs["v3-installed-paths"], "if"), "${{ !cancelled() }}")
         all_steps = steps("v3-installed-paths", workflow_jobs)
         download, = [step for step in all_steps if "actions/download-artifact@" in step]
@@ -4550,21 +4685,24 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual(field(step, "continue-on-error"), "true")
         self.assertNotIn("V3_ENGINE", install)
         script, repo = run_script(check), WORKFLOW.parents[2]
-        for engine, model, given in ((0, 0, True), (1, 0, False), (0, 1, False)):
-            with self.subTest(engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
+        for arch, engine, model, given in ((arch, *case) for arch in ("amd64", "arm64")
+                                           for case in ((0, 0, True), (1, 0, False), (0, 1, False))):
+            with self.subTest(arch=arch, engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
                 root, env_file = Path(directory), Path(directory) / "env"
                 (root / "scripts/build").mkdir(parents=True)
                 shutil.copy2(repo / "scripts/release-upstream-recipes.json", root / "scripts")
                 (root / "scripts/build/build-llama-server-bundle.sh").write_text(
-                    f'[[ "$CI_LLAMA_AMD64_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || exit 9\nexit {engine}\n')
+                    f'[[ "$CI_LLAMA_{arch.upper()}_SHA256" =~ ^[0-9a-f]{{64}}$ && "$*" == '
+                    f'"--platform linux-{arch} --verify-archive $RUNNER_TEMP/llama-{arch}-bundle" ]] || exit 9\nexit {engine}\n')
                 for path, status in ((root / "scripts/pinned-model-consumer-proof.sh", model), (root / "sudo", 0)):
                     path.write_text(f"#!/bin/sh\nexit {status}\n")
                     path.chmod(0o700)
                 env_file.write_text("")
                 done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True, timeout=30, env={
                     **os.environ, "PATH": directory + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": directory,
-                    "GITHUB_ENV": str(env_file)})
+                    "GITHUB_ENV": str(env_file), "ENGINE_ARCH": arch})
                 self.assertEqual(done.returncode == 0, given, done.stderr)
+                self.assertEqual(f"ubuntu22.04-{arch}-cpu" in env_file.read_text(), given)
                 names = [line.split("=")[0] for line in env_file.read_text().splitlines()]
                 self.assertEqual(names, ["V3_ENGINE_ARCHIVE", "V3_ENGINE_MODEL"] if given else [])
 
@@ -6585,12 +6723,17 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
         rules = {"bytes": "its bytes are not those of the installed program", "gone": "its file or the installed one is gone",
                  "folder": "in another place or under another name", "name": "in another place or under another name",
                  "program": "in another place or under another name", "runtime": "in another place or under another name"}
-        for (name, copy), runtime, fault in itertools.product((("ipfs-provider", "provider"), ("kubo", "kubo")), ("", second),
-                                                              (None, "ended", *rules)):
+        cases = [*itertools.product((("ipfs-provider", "provider"), ("kubo", "kubo")), ("", second), (None, "ended", *rules)),
+                 *itertools.product((("tunnel-provider", "provider"), ("cloudflared", "cloudflared"), ("media-provider", "provider")),
+                                    ("", second), (None,))]
+        for (name, copy), runtime, fault in cases:
             with self.subTest(name=name, runtime=runtime, fault=fault), tempfile.TemporaryDirectory() as temp:
                 owner, _ = self.finite_owner(Path(temp))
                 if fault == "runtime":
                     runtime = "managed-runtimes/other/home/.local/share/elastos"
+                # Three of them share the file name of their copy, so all are installed.
+                for program in self.journey["COPIED_PROGRAMS"]:
+                    (owner.data / "bin" / program).write_bytes(program.encode())
                 installed = owner.data / "bin" / ("unlisted-tool" if fault == "program" else name)
                 installed.write_bytes(name.encode())
                 folder = owner.data / runtime / "provider-copies" / ("elastos-other-aB3dE6" if fault == "folder" else "elastos-provider-aB3dE6")
@@ -6616,6 +6759,89 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     else:
                         self.assertEqual(owner.observe_once()[104]["role"], "other")
                         self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(name.encode()).hexdigest())
+
+    def test_finite_census_refuses_other_programs_in_the_second_runtimes_folder(self):
+        for place in ("bin/localhost-provider", "bin/stranger", "libexec/engine/llama-server"):
+            with self.subTest(place=place), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                executable = owner.data / "managed-runtimes/home/home/.local/share/elastos" / place
+                executable.parent.mkdir(parents=True)
+                # The bytes are installed ones: the place alone refuses it.
+                executable.write_bytes((owner.data / "bin/elastos").read_bytes())
+                rows = self.process_rows(owner)
+                rows[104] = dict(rows[102], pid=104, start_ticks=804, executable=str(executable),
+                                 device=executable.stat().st_dev, inode=executable.stat().st_ino)
+                with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    with self.assertRaisesRegex(RuntimeError, re.escape(place) + ", started by bin/elastos: not a place Home starts programs from"):
+                        owner.observe_once()
+
+    def test_finite_census_checks_every_program_it_saw_before_it_leaves_an_ended_process_out(self):
+        # Each way out: the process ends before its handle, at it, at the second look,
+        # after an earlier census, before its command line, or with its copy.
+        ways = ("no_handle", "ended_at_handle", "ended_at_second_look", "known", "command", "first_copy_gone")
+        for way, stranger in itertools.product(ways, (False, True)):
+            with self.subTest(way=way, stranger=stranger), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                copy = owner.data / "provider-copies/elastos-provider-aB3dE6/provider"
+                copy.parent.mkdir(parents=True)
+                for path in (owner.data / "bin/ipfs-provider", owner.data / "stranger", copy):
+                    path.write_bytes(b"fixture provider")
+                rows = self.process_rows(owner)
+
+                def program(path):
+                    return dict(rows[102], pid=104, start_ticks=804, executable=str(path),
+                                device=path.stat().st_dev, inode=path.stat().st_ino)
+
+                seen = program(owner.data / ("stranger" if stranger else "bin/ipfs-provider"))
+                looks = [seen]
+                if way == "first_copy_gone":
+                    looks = [program(copy), seen]
+                    copy.unlink()
+                elif way == "ended_at_second_look":
+                    looks = [seen, None]
+                elif way == "known":
+                    owner.known[104] = dict(program(copy), exe_sha256="earlier", role="other")
+                    owner.fds[104] = 1104
+
+                def identity(pid, **_):
+                    if pid != 104:
+                        return dict(rows[pid])
+                    look = looks.pop(0) if len(looks) > 1 else looks[0]
+                    if look is None:
+                        raise FileNotFoundError("fixture process ended")
+                    return dict(look)
+
+                def handle(pid, flags):
+                    if pid == 104 and way == "no_handle":
+                        raise ProcessLookupError("fixture process ended")
+                    return pid + 1000
+
+                asked = []
+
+                def exited(fd, timeout=0):
+                    if fd != 1104:
+                        return False
+                    asked.append(timeout)
+                    # In these ways it still runs when its handle is opened.
+                    return len(asked) > 1 or way in ("ended_at_handle", "known")
+
+                with self.observations(owner, {**rows, 104: seen}):
+                    read = self.globals["bounded_text"]
+
+                    def text(path, *limits):
+                        if way == "command" and Path(path) == Path("/proc/104/cmdline"):
+                            raise FileNotFoundError("fixture process ended")
+                        return read(path, *limits)
+
+                    with mock.patch.dict(self.globals, {"linux_process_identity": identity, "pidfd_exited": exited, "bounded_text": text}), \
+                            mock.patch.object(os, "getuid", return_value=1001), mock.patch.object(os, "close"), \
+                            mock.patch.object(os, "pidfd_open", side_effect=handle, create=True):
+                        if stranger:
+                            with self.assertRaisesRegex(RuntimeError, "outside installed artifacts: stranger, started by bin/elastos: not a place"):
+                                owner.observe_once()
+                        else:
+                            self.assertNotIn(104, owner.observe_once())
 
     def test_finite_census_names_the_program_it_refuses_and_nothing_private(self):
         fixed = "finite journey child executable is outside installed artifacts"
