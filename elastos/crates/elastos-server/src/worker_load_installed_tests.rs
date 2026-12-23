@@ -983,14 +983,17 @@ async fn a_prepared_program_goes_with_its_app() {
     count(0).await;
 }
 
-/// A lock ends the preparing and drops the programs it made.
+/// A lock ends the preparing and drops the programs it made. Until Home is
+/// unlocked nothing is prepared again.
+#[cfg(feature = "passphrase-unlock")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_lock_drops_the_prepared_apps() {
     let (_, home, folder) = installed(true, parked_guest(), worker_binary()).await;
     let data = home.path().canonicalize().unwrap();
     let workers = Arc::new(worker_load_home::Workers::new(&data));
     let runtime = Arc::new(runtime_of(&data, workers.clone().provider()).await);
-    runtime.prepare_apps(vec![folder]);
+    runtime.serve_a_home_with_a_passphrase(&data);
+    runtime.prepare_apps(vec![folder.clone()]);
     let made = async {
         while workers.kept.lock().unwrap().is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -998,7 +1001,11 @@ async fn a_home_lock_drops_the_prepared_apps() {
     };
     let within = std::time::Duration::from_secs(30);
     tokio::time::timeout(within, made).await.unwrap();
-    assert!(runtime.lock_active_home_state().await);
+    assert!(runtime.lock_home_for_test().await);
+    assert!(workers.kept.lock().unwrap().is_empty());
+    let component = runtime.component_guests().unwrap();
+    let again = runtime.prepare_app(&component, &folder).await;
+    assert!(again.unwrap_err().to_string().contains("home_locked"));
     assert!(workers.kept.lock().unwrap().is_empty());
 }
 

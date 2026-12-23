@@ -1031,6 +1031,8 @@ pub struct Runtime {
     /// activation's ending watcher so the entry it wrote at admission can be
     /// ended without the Runtime handle.
     running_capsules: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
+    /// The apps that run without a row in that registry.
+    unlisted: Arc<StdMutex<UnlistedApps>>,
     /// The starts of listed activations, for [`Launch`].
     openings: StdMutex<HashMap<String, Opening>>,
     /// The one task that prepares apps ahead of a person's press.
@@ -1638,6 +1640,46 @@ impl Drop for LaunchHeld {
             Err(poisoned) => poisoned.into_inner(),
         };
         launches.remove(&self.id);
+    }
+}
+
+/// Apps without a row among the running capsules, by their capsule ids: a
+/// bounded component while its start runs, and a virtual machine until it is
+/// stopped. A Home lock finds them here.
+type UnlistedApps = HashMap<String, (Arc<dyn ComputeProvider>, CapsuleHandle)>;
+
+/// One start on that list, for as long as the start runs.
+struct Unlisted {
+    list: Arc<StdMutex<UnlistedApps>>,
+    id: String,
+    /// The app runs on after its start returned.
+    stays: bool,
+}
+
+impl Unlisted {
+    fn new(
+        list: &Arc<StdMutex<UnlistedApps>>,
+        provider: &Arc<dyn ComputeProvider>,
+        handle: &CapsuleHandle,
+    ) -> Self {
+        let id = handle.id.0.clone();
+        list.lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(id.clone(), (provider.clone(), handle.clone()));
+        Self {
+            list: list.clone(),
+            id,
+            stays: false,
+        }
+    }
+}
+
+impl Drop for Unlisted {
+    fn drop(&mut self) {
+        if !self.stays {
+            let mut list = self.list.lock().unwrap_or_else(|err| err.into_inner());
+            list.remove(&self.id);
+        }
     }
 }
 
@@ -3482,6 +3524,7 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            unlisted: Default::default(),
             openings: StdMutex::default(),
             preparing: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
@@ -3530,6 +3573,7 @@ impl Runtime {
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
+            unlisted: Default::default(),
             openings: StdMutex::default(),
             preparing: StdMutex::default(),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
@@ -5806,6 +5850,36 @@ impl Runtime {
             .map(|authority| shared_home_bundle_and_trust_dir(&authority.data_dir))
     }
 
+    /// A Home with a passphrase for this Runtime, as a served one has it.
+    #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+    pub(crate) fn serve_a_home_with_a_passphrase(&self, dir: &Path) {
+        use elastos_runtime::capability::{
+            pending::PendingRequestStore, CapabilityManager, CapabilityStore,
+        };
+        elastos_identity::load_or_create_did(dir).unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let authority = InstanceAuthority {
+            pending_store: Arc::new(PendingRequestStore::new(audit.clone())),
+            capability_manager: Arc::new(CapabilityManager::new(
+                Arc::new(CapabilityStore::new()),
+                audit,
+                Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+            )),
+            data_dir: dir.to_path_buf(),
+            persist_revocations: false,
+        };
+        *self.instance_authority.write().unwrap() = Some(authority);
+    }
+
+    /// Locks that Home as its gateway does: the vault, then the apps.
+    #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+    pub(crate) async fn lock_home_for_test(&self) -> bool {
+        crate::HomeKeyVault::lock(&self.apps_home().unwrap());
+        assert!(self.home_is_locked());
+        self.lock_active_home_state().await
+    }
+
     /// Whether this Runtime's Home is locked, so that no app may start or be
     /// prepared. A Runtime without a Home has no lock.
     pub(crate) fn home_is_locked(&self) -> bool {
@@ -5828,8 +5902,12 @@ impl Runtime {
         handle: CapsuleHandle,
     ) -> std::result::Result<CapsuleHandle, LaunchError> {
         if self.home_is_locked() {
-            self.stop_capsule_with_reason(&handle.id.0, "Home locked")
+            let row = self
+                .stop_capsule_with_reason(&handle.id.0, "Home locked")
                 .await?;
+            if row.is_none() {
+                self.stop(&handle).await?;
+            }
             return Err(ElastosError::PermissionDenied("home_locked".into()).into());
         }
         Ok(handle)
@@ -8445,9 +8523,23 @@ impl Runtime {
                 return Err(StartFailure::Bundle(refusal));
             }
         }
+        // Nor does a Home lock find a row. It finds this list, or it came
+        // before the app stood there, and then the app does not start.
+        let mut unlisted = Unlisted::new(&self.unlisted, &provider, handle);
+        let locked = || ElastosError::PermissionDenied("home_locked".into());
+        if self.home_is_locked() {
+            let stopped = provider.stop(handle).await;
+            self.release_launch_context(&handle.id).await;
+            stopped?;
+            return Err(locked().into());
+        }
         let start = provider.start(handle).await;
+        unlisted.stays = start.is_ok() && !handle.manifest.is_component_capsule();
         self.release_launch_context(&handle.id).await;
-        start.map_err(StartFailure::from)
+        start.map_err(|error| match self.home_is_locked() {
+            true => locked().into(),
+            false => error.into(),
+        })
     }
 
     /// The installed list, read again after the load. `listed` is what it said
@@ -9194,7 +9286,29 @@ impl Runtime {
                 ))
             })?;
 
-        provider.stop(handle).await
+        provider.stop(handle).await?;
+        self.unlisted_apps().remove(&handle.id.0);
+        Ok(())
+    }
+
+    fn unlisted_apps(&self) -> std::sync::MutexGuard<'_, UnlistedApps> {
+        self.unlisted.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Ends every app without a row, as a Home lock does with the others.
+    #[cfg(unix)]
+    async fn stop_unlisted_apps(&self) -> bool {
+        let apps: Vec<_> = self.unlisted_apps().values().cloned().collect();
+        let stops = apps.iter().map(|(provider, handle)| async move {
+            let stopped = provider.stop(handle).await.is_ok();
+            if stopped {
+                self.unlisted_apps().remove(&handle.id.0);
+            }
+            stopped
+        });
+        (futures_util::future::join_all(stops).await)
+            .into_iter()
+            .all(|stopped| stopped)
     }
 
     /// Register a running capsule with the runtime
@@ -9360,10 +9474,11 @@ impl Runtime {
                 None => true,
             }
         };
-        let (apps, machines) = tokio::join!(apps, machines);
+        let (apps, unlisted, machines) = tokio::join!(apps, self.stop_unlisted_apps(), machines);
         let guests = self.component_provider.as_deref();
         (self.shared_files.end_all(&self.host_state(), guests)).await;
-        machines
+        unlisted
+            && machines
             && apps
                 .into_iter()
                 .all(|stop| stop.is_ok_and(|end| end.is_none_or(|r| r.ended_at.is_some())))
@@ -17304,6 +17419,46 @@ pub(crate) mod tests {
             .await
             .expect("the guest starts");
         handle.id.0
+    }
+
+    /// A bounded app has no row for a Home lock to stop. The lock ends it all
+    /// the same, long before its own time is up, and the start says why.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_home_lock_ends_an_app_without_a_row() {
+        let (runtime, dir) = component_runtime().await;
+        runtime.serve_a_home_with_a_passphrase(dir.path());
+        runtime
+            .configure_capsule_admission(dir.path(), &[], true)
+            .await
+            .unwrap();
+        let folder = dir.path().join("spin");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("capsule.json"), component_manifest_json("spin")).unwrap();
+        std::fs::write(folder.join("app.component.wasm"), spin_component()).unwrap();
+        let start = async {
+            let started = runtime.run_local(&folder, Vec::new()).await;
+            (started, std::time::Instant::now())
+        };
+        let lock = async {
+            while runtime.unlisted_apps().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // Its guest code runs by now. A guest that is not there yet is
+            // taken away, which ends the start too.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let at = std::time::Instant::now();
+            (runtime.lock_home_for_test().await, at)
+        };
+        let both = async { tokio::join!(start, lock) };
+        let within = std::time::Duration::from_secs(60);
+        let ((started, ended), (locked, at)) = tokio::time::timeout(within, both).await.unwrap();
+        assert!(locked);
+        let why = started.unwrap_err().to_string();
+        assert!(why.contains("home_locked"), "{why}");
+        let took = ended.duration_since(at);
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert!(runtime.unlisted_apps().is_empty());
     }
 
     #[cfg(unix)]

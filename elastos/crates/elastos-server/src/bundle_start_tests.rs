@@ -5222,7 +5222,7 @@ async fn the_runtime_api_opens_and_reads_a_kept_launch_by_the_pages_token() {
 
 /// A lock forgets every launch that is kept for its page. An open whose start
 /// still runs keeps its place, so the bound on such starts holds.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "passphrase-unlock"))]
 #[tokio::test]
 async fn a_home_lock_forgets_what_a_person_had_open() {
     use crate::page_launch::{take_place, KeptRead};
@@ -5233,14 +5233,48 @@ async fn a_home_lock_forgets_what_a_person_had_open() {
     let opened = runtime.open_for_page(&home.data(), &cid, PERSON).await;
     let opened = opened.unwrap();
     let _starting = take_place(&runtime.page_launches, PERSON).unwrap();
+    runtime.serve_a_home_with_a_passphrase(&home.data());
     let read = || {
         let what = KeptRead::Content(ENTRYPOINT);
         runtime.read_kept_launch(&opened.id, PERSON, &opened.page, what)
     };
     assert!(read().is_some());
-    assert!(runtime.lock_active_home_state().await);
+    assert!(runtime.lock_home_for_test().await);
     assert!(read().is_none());
     assert_eq!(runtime.kept_launch_count(), 1);
+    let refused = runtime.open_for_page(&home.data(), &cid, PERSON).await;
+    assert!(format!("{:?}", refused.err()).contains("home_locked"));
+}
+
+/// A lock that comes while a start by CID still reads its files. The program
+/// never runs: it would have called the bridge.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn a_start_that_meets_a_home_lock_runs_nothing() {
+    let publisher = key(98);
+    let home = Home::trusting(&[&publisher]).await;
+    let asks = serde_json::json!([{"resource": PROBE, "actions": ["read"]}]);
+    let asking = manifest_with("asking", "asks", asks);
+    let cid = home
+        .staged("asking", &asking, &calling_component(), &publisher)
+        .await;
+    let data = home.data();
+    home.runtime.serve_a_home_with_a_passphrase(&data);
+    let _ = home.run(&cid, Some(PERSON)).await;
+    assert_eq!(home.calls().len(), 1);
+    let started = home.runtime.run_by_bundle_observed(
+        &data,
+        &cid,
+        Vec::new(),
+        Some(PERSON.to_string()),
+        BUNDLE_WALK_BUDGET,
+        |_| {
+            crate::HomeKeyVault::lock(&data);
+        },
+    );
+    let refusal = started.await.unwrap_err();
+    assert_eq!(refusal, BundleRefusal::StartFailed("home_locked".into()));
+    assert_eq!(home.calls().len(), 1, "the program ran after the lock");
 }
 
 /// D1a-all. The Runtime keeps at most sixteen launches for everyone together:
