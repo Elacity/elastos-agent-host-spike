@@ -6603,7 +6603,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                             self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(name.encode()).hexdigest())
 
     def test_finite_census_asks_root_which_program_hides_and_accepts_only_the_app_worker(self):
-        for fault in (None, "path", "file", "checksum", "ended"):
+        for fault in (None, "path", "file", "checksum", "ended", "missing", "sudo", "uid", "replaced", "replaced_binding"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 owner, _ = self.finite_owner(Path(temp))
                 worker = owner.data / "bin/elastos-component-worker"
@@ -6615,20 +6615,30 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 file = worker.stat()
 
                 def command(tool, *arguments):
-                    self.assertEqual(arguments[-1], "/proc/104/exe")
-                    if fault == "ended":
+                    asked.append(tool)
+                    if fault == "sudo" or fault == "ended" and tool != "true":
                         raise subprocess.CalledProcessError(1, tool)
+                    if tool == "true":
+                        return ""
+                    self.assertEqual(arguments[-1], "/proc/104/exe")
+                    # The first sighting asks twice: once before and once after the pidfd.
+                    replaced = asked.count("readlink") > {"replaced": 2, "replaced_binding": 1}.get(fault, 99)
                     if tool == "readlink":
-                        return ("/usr/bin/other" if fault == "path" else str(worker)) + "\n"
+                        return ("/usr/bin/other" if fault == "path" or replaced else str(worker)) + "\n"
                     return f"{file.st_dev} {file.st_ino + (fault == 'file')}\n"
 
+                asked = []
                 owner.command = mock.Mock(side_effect=command)
                 rows = self.process_rows(owner)
+                if fault == "missing":
+                    worker.unlink()
                 hidden = {key: value for key, value in dict(rows[102], pid=104, start_ticks=804).items()
                           if key not in ("executable", "device", "inode")}
+                if fault == "uid":
+                    hidden["uid"] = 9999
 
-                def identity(pid, retained=None, protected=None, **_):
-                    return dict(hidden, **protected(hidden, retained)) if pid == 104 else dict(rows[pid])
+                def identity(pid, protected=None, **_):
+                    return dict(hidden, **protected(hidden)) if pid == 104 else dict(rows[pid])
 
                 with self.observations(owner, {**rows, 104: hidden}), \
                         mock.patch.dict(self.globals, {"linux_process_identity": identity}), \
@@ -6638,14 +6648,55 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     if fault == "ended":
                         self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == 1104
                         self.assertNotIn(104, owner.observe_once())
+                    elif fault == "sudo":
+                        # Even when the process ends meanwhile, a failed look is no answer.
+                        self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == 1104
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            owner.observe_once()
+                    elif fault == "uid":
+                        with self.assertRaisesRegex(RuntimeError, "UID differs"):
+                            owner.observe_once()
+                        self.assertEqual(asked, [])
+                    elif fault == "replaced":
+                        # Same PID, UID and start tick, another program: a later look sees it.
+                        self.assertIn(104, owner.observe_once())
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
+                            owner.observe_once()
                     elif fault:
                         with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
                             owner.observe_once()
                     else:
                         self.assertEqual(owner.observe_once()[104]["executable"], str(worker.resolve()))
-                        owner.observe_once()
-                        # Root is asked once for each process.
-                        self.assertEqual([call.args[0] for call in owner.command.call_args_list], ["readlink", "stat"])
+                        self.assertIn(104, owner.observe_once())
+                        self.assertEqual(asked, ["readlink", "stat"] * 3)
+
+    def test_finite_census_checks_both_programs_when_one_starts_during_binding(self):
+        for before, after in (("bin/elastos", "bin/ipfs-provider"), ("bin/elastos", "stranger"), ("stranger", "bin/ipfs-provider")):
+            with self.subTest(before=before, after=after), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                (owner.data / "bin/ipfs-provider").write_bytes(b"fixture provider")
+                (owner.data / "stranger").write_bytes(b"unowned fixture")
+                rows = self.process_rows(owner)
+
+                def program(name):
+                    path = owner.data / name
+                    return dict(rows[102], pid=104, start_ticks=804, executable=str(path),
+                                device=path.stat().st_dev, inode=path.stat().st_ino)
+
+                looks = [program(before), program(after)]
+                with self.observations(owner, {**rows, 104: looks[1]}), \
+                        mock.patch.dict(self.globals, {"linux_process_identity": lambda pid, **_: dict(
+                            rows[pid] if pid != 104 else looks.pop(0) if len(looks) > 1 else looks[0])}), \
+                        mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "close"), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    if "stranger" in (before, after):
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
+                            owner.observe_once()
+                        self.assertNotIn(104, owner.known)
+                    else:
+                        self.assertEqual(owner.observe_once()[104]["executable"], str(owner.data / after))
+                        self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(b"fixture provider").hexdigest())
 
     def test_finite_identity_keeps_a_removed_copy_and_needs_a_name_for_a_hidden_one(self):
         with tempfile.TemporaryDirectory() as temp:

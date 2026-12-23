@@ -318,7 +318,7 @@ def linux_process_identity(pid, proc=Path("/proc"), retained=None, protected=Non
     except PermissionError:
         if protected is None:
             raise
-        identity.update(protected(identity, retained))
+        identity.update(protected(identity))
     except FileNotFoundError:
         # A dead main thread can leave live siblings. The caller retains its
         # flags=0 pidfd and checks whole-process exit; state Z is no exit proof.
@@ -681,23 +681,34 @@ class FiniteRuntime:
             detail[key] = sample
         self.census_gap = detail
 
-    def protected_worker(self, identity, retained):
+    def protected_worker(self, identity):
         """An app's process shows its executable to root only. Ask as root, and
-        accept nothing but the installed app worker: its path and its file."""
+        accept nothing but the installed app worker: its path and its file.
+        Ask each time: a program that starts another in its place keeps its PID,
+        UID and start tick, so no earlier answer holds."""
+        if identity["uid"] != os.getuid():
+            raise RuntimeError("finite journey child UID differs")
         worker = (self.data / "bin" / APP_WORKER).resolve()
-        metadata = worker.stat()
-        seen = {"executable": str(worker), "device": metadata.st_dev, "inode": metadata.st_ino}
-        if retained and same_birth(identity, retained) and all(retained[key] == seen[key] for key in seen):
-            return seen
+        try:
+            metadata = worker.stat()
+        except FileNotFoundError as error:
+            raise RuntimeError("finite journey child executable is outside installed artifacts") from error
         link = f"/proc/{identity['pid']}/exe"
         try:
             path = self.command("readlink", link).rstrip("\n")
             file = self.command("stat", "--dereference", "--format=%d %i", link).split()
         except subprocess.CalledProcessError as error:
+            # A sudo that fails says nothing about the process, and fails here too.
+            self.command("true")
             raise FileNotFoundError(link) from error  # it ended; the caller asks its pidfd
         if path != str(worker) or file != [str(metadata.st_dev), str(metadata.st_ino)]:
             raise RuntimeError("finite journey child executable is outside installed artifacts")
-        return seen
+        return {"executable": str(worker), "device": metadata.st_dev, "inode": metadata.st_ino}
+
+    def accepted_program(self, pid, executable):
+        """The unit's own helper, or an installed program."""
+        return (pid == int(self.binding["MainPID"]) and executable == Path(sys.executable).resolve()
+                or self.installed_program(executable))
 
     def installed_program(self, executable):
         """Installed bytes, in their own place or in the private copy Home makes to start them."""
@@ -777,8 +788,12 @@ class FiniteRuntime:
                             continue
                         raise
                     # The same process can have started its program meanwhile.
+                    # Both programs count: the first one is checked here, the
+                    # second one below.
                     if not same_birth(identity, rebound):
                         raise RuntimeError("finite journey process changed during pidfd binding")
+                    if not same_process(identity, rebound) and not self.accepted_program(pid, Path(identity["executable"])):
+                        raise RuntimeError("finite journey child executable is outside installed artifacts")
                     identity = rebound
                 except BaseException:
                     os.close(fd)
@@ -800,9 +815,8 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey observed retired guard process")
             executable = Path(identity["executable"])
             if retained is None or not same_process(retained, identity):
-                helper = pid == int(self.binding["MainPID"]) and executable == Path(sys.executable).resolve()
                 try:
-                    if not helper and not self.installed_program(executable):
+                    if not self.accepted_program(pid, executable):
                         raise RuntimeError("finite journey child executable is outside installed artifacts")
                     identity["exe_sha256"] = digest(executable)
                 except FileNotFoundError:
