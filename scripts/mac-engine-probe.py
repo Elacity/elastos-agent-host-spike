@@ -71,7 +71,7 @@ class Folder:
         shutil.copytree(kept, self.code) if kept else self.code.mkdir(mode=0o700)
         self.entry = {"DIRHELPER_USER_DIR_SUFFIX": self.path.name}
         self.rules = "\n".join([
-            '(allow mach-lookup (global-name "com.apple.bsd.dirhelper"))',
+            '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.membership"))',
             f'(allow file-read-metadata (literal "/var") (literal "{self.path}"))',
             f'(allow file-read* file-write-create file-write-data file-write-unlink (subpath "{self.code}"))']) + "\n"
 
