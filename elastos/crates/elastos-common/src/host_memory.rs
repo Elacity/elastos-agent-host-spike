@@ -468,7 +468,7 @@ fn macos_host_memory() -> io::Result<HostMemory> {
 /// Whether this macOS runs inside a virtual machine (`kern.hv_vmm_present` is 1).
 /// An unreadable answer counts as a real Mac, the ordinary case.
 #[cfg(target_os = "macos")]
-pub(crate) fn in_virtual_mac() -> bool {
+pub fn in_virtual_mac() -> bool {
     let mut present: libc::c_int = 0;
     let mut len = std::mem::size_of_val(&present);
     // SAFETY: the sysctl is an int and `len` is its size.
@@ -481,11 +481,17 @@ pub(crate) fn in_virtual_mac() -> bool {
             0,
         )
     };
-    read == 0 && len == std::mem::size_of_val(&present) && present == 1
+    says_virtual((read == 0 && len == std::mem::size_of_val(&present)).then_some(present))
+}
+
+/// Only a readable 1 means a virtual Mac.
+#[cfg(any(target_os = "macos", test))]
+fn says_virtual(present: Option<i32>) -> bool {
+    present == Some(1)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn in_virtual_mac() -> bool {
+pub fn in_virtual_mac() -> bool {
     false
 }
 
@@ -729,6 +735,28 @@ mod tests {
         // Counts too large to add up refuse the observation.
         assert_eq!(macos_room(total, u64::MAX, 1, 16_384), None);
         assert_eq!(macos_room(total, u64::MAX / 2, 0, 16_384), None);
+    }
+    #[test]
+    fn only_a_readable_one_is_a_virtual_mac() {
+        assert!(says_virtual(Some(1)));
+        for present in [None, Some(0), Some(-1), Some(2)] {
+            assert!(!says_virtual(present), "{present:?}");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn no_other_system_is_a_virtual_mac() {
+        assert!(!in_virtual_mac());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn this_mac_is_virtual_exactly_when_sysctl_says_so() {
+        let said = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.hv_vmm_present"])
+            .output()
+            .unwrap();
+        assert!(said.status.success());
+        assert_eq!(in_virtual_mac(), said.stdout == b"1\n");
     }
     #[test]
     fn macos_pressure_level_unknown_or_unreadable_is_critical() {

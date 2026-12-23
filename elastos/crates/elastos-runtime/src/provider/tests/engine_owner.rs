@@ -782,7 +782,7 @@ fn start_witness_child(
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
             .unwrap()
             .with_home_data_dir(&offer.base),
-        args: engine_args(offer, &engine_plan::socket_path(bind).unwrap()).unwrap(),
+        args: engine_args(offer, &engine_plan::socket_path(bind).unwrap(), false).unwrap(),
         stdio: os_entry::ChildStdio {
             stdin,
             stdout,
@@ -833,6 +833,30 @@ fn read_start_witness(observer: OwnedFd, to_eof: bool) -> Result<Vec<u8>, String
             Err(error) => return Err(error.to_string()),
         }
     }
+}
+
+/// The launch line follows the Mac it runs on. The saved offer keeps its 99 layers.
+#[tokio::test]
+async fn a_virtual_mac_launch_line_names_no_graphics_device() {
+    let mut fixture = Fixture::new();
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["gpu_layers"] = 99.into();
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let line = |virtual_mac| -> Vec<String> {
+        let args = engine_args(&offer, std::path::Path::new("/s/engine.sock"), virtual_mac);
+        let args = args.unwrap().into_iter();
+        args.map(|arg| arg.into_string().unwrap()).collect()
+    };
+    let after = |line: &[String], flag: &str| {
+        let at = line.iter().position(|arg| arg == flag)?;
+        line.get(at + 1).cloned()
+    };
+    let (real, virtual_mac) = (line(false), line(true));
+    assert_eq!(after(&real, "--gpu-layers").as_deref(), Some("99"));
+    assert_eq!(after(&real, "--device"), None);
+    assert_eq!(after(&virtual_mac, "--gpu-layers").as_deref(), Some("0"));
+    assert_eq!(after(&virtual_mac, "--device").as_deref(), Some("none"));
+    assert_eq!(offer.settings.gpu_layers, 99);
 }
 
 // The child receives the host's EPERM answer before any engine instruction.

@@ -4,7 +4,7 @@ use super::{
     rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
-    local_engine::{LocalLlamaFault, Offer, StartRefusal},
+    local_engine::{in_virtual_mac, LocalLlamaFault, Offer, StartRefusal},
     ProviderAuthority,
 };
 use std::{
@@ -14,7 +14,7 @@ use std::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, PermissionsExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -463,10 +463,10 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
     }
     Ok(ends)
 }
-fn engine_args(offer: &Offer, socket: &std::path::Path) -> Result<Vec<CString>, String> {
+fn engine_args(offer: &Offer, socket: &Path, virtual_mac: bool) -> Result<Vec<CString>, String> {
     offer
         .settings
-        .launch_arguments(&offer.weight.path, socket, &offer.alias)
+        .launch_arguments(virtual_mac, &offer.weight.path, socket, &offer.alias)
         .iter()
         .map(|arg| {
             CString::new(arg.as_bytes())
@@ -571,7 +571,7 @@ fn launch(
         admitted,
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
             .with_home_data_dir(&offer.base),
-        args: engine_args(&offer, &socket)?,
+        args: engine_args(&offer, &socket, in_virtual_mac())?,
         stdio: os_entry::ChildStdio {
             stdin,
             stdout,

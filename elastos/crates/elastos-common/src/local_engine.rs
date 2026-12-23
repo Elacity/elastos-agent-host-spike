@@ -80,7 +80,7 @@ pub const UBATCH_SIZE: u64 = 128;
 const BASE_SCRATCH: u64 = 512 * MIB;
 const MIN_HEADROOM: u64 = 1024 * MIB;
 
-pub use crate::host_memory::{HostMemory, MemoryPressure};
+pub use crate::host_memory::{in_virtual_mac, HostMemory, MemoryPressure};
 
 fn fits(host: HostMemory, required: u64) -> bool {
     required <= host.available && host.pressure != MemoryPressure::Critical
@@ -540,7 +540,7 @@ mod tests {
             enable_thinking: false,
         };
         let (weight, socket) = (Path::new("model.gguf"), Path::new("engine.sock"));
-        let real = settings.launch_arguments_on(false, weight, socket, "alias");
+        let real = settings.launch_arguments(false, weight, socket, "alias");
         assert_eq!(real, settings.arguments(weight, socket, "alias"));
         let mut expected = real.clone();
         let layers = real.iter().position(|arg| arg == "--gpu-layers").unwrap() + 1;
@@ -548,17 +548,8 @@ mod tests {
         expected[layers] = "0".into();
         expected.extend(["--device".into(), "none".into()]);
         assert_eq!(
-            settings.launch_arguments_on(true, weight, socket, "alias"),
+            settings.launch_arguments(true, weight, socket, "alias"),
             expected
-        );
-        assert_eq!(
-            settings.launch_arguments(weight, socket, "alias"),
-            settings.launch_arguments_on(
-                crate::host_memory::in_virtual_mac(),
-                weight,
-                socket,
-                "alias"
-            )
         );
     }
 
@@ -796,22 +787,12 @@ impl Settings {
         Ok(())
     }
 
-    /// What Runtime starts the engine with on this host.
-    pub fn launch_arguments(
-        &self,
-        weight: &Path,
-        socket: &Path,
-        alias: &str,
-    ) -> Vec<std::ffi::OsString> {
-        let virtual_mac = crate::host_memory::in_virtual_mac();
-        self.launch_arguments_on(virtual_mac, weight, socket, alias)
-    }
-
+    /// What Runtime starts the engine with; `virtual_mac` is `host_memory::in_virtual_mac`.
     /// On GitHub's virtual Mac the graphics device gave a 135M model only a few tokens
     /// a second, so a long answer met the run's time limit. A virtual Mac uses the
     /// processor instead. Zero layers alone would still offer prompt batches to the
     /// graphics device, so no device is named either.
-    fn launch_arguments_on(
+    pub fn launch_arguments(
         &self,
         virtual_mac: bool,
         weight: &Path,
