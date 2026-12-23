@@ -437,7 +437,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             rows = [dict({"check": check, "path": numbers[check], "state": states.get(check) or "NOT CONNECTED",
                           "ran": states.get(check) is not None, "test": "branch", "start": changes.get("start") or "home",
                           "test_file": f"scripts/v3-acceptance/path-{numbers[check]:02d}-x.py",
-                          "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
+                          "test_sha256": "a", "helpers": {}}, **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
                 "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home", "build": "shipped",
@@ -996,6 +996,28 @@ esac
                         every(main="no-such-branch")):
             self.assertRegex(changed.stdout, r"CC-4 +passes on all 3 +PASS +PASS +PASS", changed.stderr)
             self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
+        # Neither does a helper file: one that is imported, also by another helper, or one that is started. The runner notes
+        # them while the test runs, and the result names them.
+        for name, text in (("named_words.py", 'from deeper_words import WORDS\n'), ("deeper_words.py", 'WORDS = "fine"\n')):
+            (test.parent / name).write_text(text)
+        (test.parent.parent / "a-page.mjs").write_text("// a page\n")
+        test.write_text("import subprocess, v3home\nfrom named_words import WORDS\n"
+                        "subprocess.run(['/bin/cat', str(v3home.ROOT / 'scripts/a-page.mjs')], stdout=subprocess.DEVNULL)\n"
+                        + used + 'proven(WORDS)\n')
+        self.save(tree)
+        done = every()
+        self.assertRegex(done.stdout, r"CC-4 +closed", done.stderr)
+        row, = [row for row in json.loads((self.root / "out/v3-acceptance.json").read_text())["rows"] if row["ran"]]
+        parts = {name: hashlib.sha256((tree / name).read_bytes()).hexdigest() for name in (
+            "scripts/a-page.mjs", "scripts/v3-acceptance/deeper_words.py", "scripts/v3-acceptance/named_words.py")}
+        self.assertEqual({name: row["helpers"].get(name) for name in parts}, parts)
+        for name in parts:
+            with self.subTest(name):
+                other = every(again=False, helpers=dict(row["helpers"], **{name: "a" * 64}))
+                self.assertRegex(other.stdout, r"CC-4 +passes on all 3", other.stderr)
+                self.assertIn("or a helper file of it, is not the one in this commit", other.stdout)
+        for wrong in (None, {"scripts/a-page.mjs": None}, {"../a-page.mjs": "a" * 64}):
+            self.assertIn("does not say which helper files", every(again=False, helpers=wrong).stderr)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
         test.write_text(used + 'proven("better")\n')

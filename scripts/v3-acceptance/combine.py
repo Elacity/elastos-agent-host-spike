@@ -97,6 +97,10 @@ def inspect(path, result):
         if row["ran"] not in (True, False) or (row.get("test_file") or row["state"] == "PASS") and \
                 not re.fullmatch(own, row.get("test_file") or ""):
             refuse(f"says that {row['check']} was tested by {row.get('test_file')}, not by a test of its path")
+        if row["ran"] and not (isinstance(row.get("helpers"), dict) and all(
+                name.startswith("scripts/") and ".." not in name and re.fullmatch(r"[0-9a-f]{64}", sha256 or "")
+                for name, sha256 in row["helpers"].items())):
+            refuse(f"does not say which helper files the test of {row['check']} used")
         # Both halves or no result at all, and never a better word than the worse one of them.
         halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
         if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or
@@ -190,8 +194,10 @@ def main(argv=None):
                 files, _ = run.test_files(row["path"], run.HERE, Path("/nowhere"))
                 known = [run.digest(files[0])] if len(files) == 1 else []
                 if row["test"] == "shared" and row["test_sha256"] not in known or \
-                        tests.setdefault(row["check"], row["test_sha256"]) != row["test_sha256"]:
-                    raise SystemExit(f"refused: {row['check']} was tested by another version of its test; run it again")
+                        tests.setdefault(row["check"], (row["test_sha256"], row["helpers"])) != \
+                        (row["test_sha256"], row["helpers"]):
+                    raise SystemExit(f"refused: {row['check']} was tested by another version of its test or of a helper "
+                                     "file; run it again")
             states = seen[row["check"]]
             if row["ran"]:
                 as_a_person = result["start"] == "home" and (
@@ -213,7 +219,9 @@ def main(argv=None):
     runner = all(same(commit, f"scripts/{name}", run.digest(run.HERE.parent / name)) for name in (
         "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-acceptance/combine.py",
         "v3-installed-binary-acceptance.sh"))
-    ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"])
+    # What a test asks is also in its helper files, so those must be the commit's own as well.
+    ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"]) and all(
+                same(commit, name, sha256) for name, sha256 in row["helpers"].items())
             for result in results for row in result["rows"] if row["ran"]}
     seen["PERF-1"], notes = perf([json.loads(path.read_text()) for path in options.perf], commit)
     ours["PERF-1"] = True  # perf() compares it with the commit itself
@@ -248,7 +256,7 @@ def main(argv=None):
         lines.append("Not closed although it passes: " + (
             "this is not main's newest commit." if not on_main else
             "this runner is not the one on main." if not runner else
-            "the test that ran is not the one in this commit."))
+            "the test that ran, or a helper file of it, is not the one in this commit."))
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")
