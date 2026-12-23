@@ -645,15 +645,11 @@ pub(crate) async fn run(status: bool, json: bool, cli_launch_token: bool) -> any
 
     install_gateway_terminal_parent_watchdog();
     let data_dir = default_data_dir();
-    let started = runtime_control::runtime_of_an_open_home(&data_dir).await?;
     let _logging_guard = LoggingSuppressionGuard::enter();
     let _quiet_runtime_notices = ScopedEnvVar::set("ELASTOS_QUIET_RUNTIME_NOTICES", "1");
     let coords_override = data_dir.join("home-runtime-coords.json");
     std::env::set_var("ELASTOS_RUNTIME_COORDS_FILE", &coords_override);
-    let coords = match started {
-        Some(coords) => coords,
-        None => runtime_control::ensure_runtime_for_home(&data_dir).await?,
-    };
+    let coords = runtime_control::ensure_runtime_for_home(&data_dir).await?;
     run_managed_dashboard(
         data_dir,
         coords,

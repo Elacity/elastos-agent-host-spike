@@ -66,6 +66,7 @@ pub async fn run_capsule(
                 capsule_args.join(" ")
             );
         }
+        crate::runtime_control::refuse_with_a_passphrase(&crate::default_data_dir()).await?;
         return crate::provider_host::run(plan).await;
     }
     if !with.is_empty() || carrier_addr.is_some() {
@@ -92,8 +93,7 @@ pub async fn run_capsule(
     let kind = manifest.as_ref().map(|manifest| manifest.execution_type());
     if kind == Some(elastos_common::CapsuleType::Data) {
         // It takes the place of the running Home, so it cannot ask that Home.
-        let why = crate::runtime_control::NO_DATA_FOLDER;
-        crate::runtime_control::refuse_with_a_passphrase(&data_dir, why).await?;
+        crate::runtime_control::refuse_with_a_passphrase(&data_dir).await?;
     }
     // After the fetch, which can take long, and before anything starts.
     crate::runtime_control::refuse_start_while_home_is_locked(&data_dir).await?;

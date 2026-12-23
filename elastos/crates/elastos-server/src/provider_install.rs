@@ -2157,6 +2157,7 @@ pub async fn begin_stored_bundle(
             signer_did: accepted.signer_did,
         });
     }
+    crate::runtime_control::refuse_with_a_passphrase(data_dir).await?;
     let registry = Arc::new(ProviderRegistry::new());
     let lock = crate::host_lock::acquire_host_process_lock(data_dir, "run", "bundle")?;
     let started = start_approved_provider_bundle(runtime, &registry, data_dir, cid).await?;

@@ -1310,14 +1310,12 @@ pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<S
 
 const UNLOCK_FIRST: &str = "Home is locked, so it starts no app. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
 const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home --browser` and unlock it. Then run this command again.";
-const OPEN_HOME_FIRST: &str = "Home is unlocked, but it has not started its apps yet. Open Home in your browser once. Then run this command again.";
 const HOME_LOCKED_NOW: &str = "Home is locked, so this app has ended. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
-const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start it with `elastos home --browser` and unlock it. Then run this command again.";
+const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start Home and unlock it. Then run this command again.";
 const HOME_SILENT: &str = "Home did not say whether it is open, so it starts no app. Run this command again in a moment. If this goes on, restart Home.";
 const HOME_SILENT_NOW: &str = "Home did not say whether it is open, so this app has ended. Run this command again in a moment. If this goes on, restart Home.";
-/// Why a command that needs this Home for itself starts nothing there.
-pub const NO_DATA_FOLDER: &str = "`elastos run` opens no data folder on a Home with a passphrase.";
-pub const SERVE_NO_APP: &str = "`elastos serve` starts no app on a Home with a passphrase. Unlock the running Home and use `elastos run`.";
+const HOME_HAS_A_PASSPHRASE: &str = "This Home has a passphrase, so this command starts nothing there. Open Home with `elastos home --browser` and use its pages.";
+const SERVED_HOME_HAS_A_PASSPHRASE: &str = "This Home has a passphrase, so this command starts nothing there. Home runs without its pages now. Stop `elastos serve`, then open Home with `elastos home --browser`.";
 const ASK_HOME_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A command starts an app in its own process, where Home's keys are never
@@ -1340,28 +1338,21 @@ pub async fn refuse_start_while_home_is_locked(data_dir: &Path) -> anyhow::Resul
     Ok(())
 }
 
-/// The Runtime that Home started for its apps, for a command that uses it too.
-/// Only an open Home can give that Runtime its key, so on a Home with a
-/// passphrase no command starts it. `None`: no passphrase, start it as needed.
-pub async fn runtime_of_an_open_home(data_dir: &Path) -> anyhow::Result<Option<RuntimeCoords>> {
-    refuse_start_while_home_is_locked(data_dir).await?;
+/// For a command that works in the place of Home. Only Home itself takes the
+/// passphrase, so nobody could unlock what this command starts, and no lock
+/// would reach it.
+pub async fn refuse_with_a_passphrase(data_dir: &Path) -> anyhow::Result<()> {
     let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
     if !only_home_knows_whether_it_is_open(&home).await {
-        return Ok(None);
+        return Ok(());
     }
-    let coords = read_runtime_coords(&home_runtime_coord_path(data_dir)).await;
-    let coords = coords.filter(|coords| coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME);
-    coords
-        .map(Some)
-        .ok_or_else(|| anyhow::anyhow!(OPEN_HOME_FIRST))
-}
-
-/// For a command that cannot run beside Home and never opens its keys, so on a
-/// Home with a passphrase nobody could unlock it in time.
-pub async fn refuse_with_a_passphrase(data_dir: &Path, why: &'static str) -> anyhow::Result<()> {
-    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
-    anyhow::ensure!(!only_home_knows_whether_it_is_open(&home).await, why);
-    Ok(())
+    let without_pages = running_home(&home)
+        .await
+        .is_some_and(|home| home.is_operator_runtime());
+    anyhow::bail!(match without_pages {
+        true => SERVED_HOME_HAS_A_PASSPHRASE,
+        false => HOME_HAS_A_PASSPHRASE,
+    })
 }
 
 /// Runs an app of the command line only if Home is open now, and for as long as

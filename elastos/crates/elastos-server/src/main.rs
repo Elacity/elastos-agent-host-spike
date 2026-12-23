@@ -1617,6 +1617,97 @@ async fn run() -> anyhow::Result<()> {
     run_cli(Cli::parse()).await
 }
 
+/// What a command does on a Home with a passphrase.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WithAPassphrase {
+    /// It starts no part of Home, or it is Home itself, which takes the passphrase.
+    AsAlways,
+    /// It runs an app, only while Home is open (`while_home_stays_open`).
+    WhileHomeIsOpen,
+    /// It would start parts of Home that nobody can unlock.
+    Refused,
+}
+
+/// The one table of commands. It names each of them, so a new command does not
+/// compile without its line here.
+fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
+    use WithAPassphrase::{AsAlways, Refused, WhileHomeIsOpen};
+    let refused_if = |starts_home: bool| if starts_home { Refused } else { AsAlways };
+    match command {
+        Commands::Home {
+            browser,
+            status,
+            json,
+            cli_launch_token,
+            ..
+        } => refused_if(!(*browser || *status || *json || *cli_launch_token)),
+        Commands::Chat { .. } => Refused,
+        Commands::Serve { capsule, cid, .. } => refused_if(capsule.is_some() || cid.is_some()),
+        // The pages of a person's own website are plain files.
+        Commands::Open { uri, .. } => refused_if(site_cmd::parse_public_site_uri(uri).is_none()),
+        // A data folder and a provider are refused once `elastos run` has read what it got.
+        Commands::Run { .. } => WhileHomeIsOpen,
+        Commands::Capsule {
+            command: None,
+            lifecycle,
+            interactive,
+            ..
+        } => match capsule_cmd::takes_the_terminal(lifecycle, *interactive) {
+            true => Refused,
+            false => WhileHomeIsOpen,
+        },
+        Commands::Capsule {
+            command: Some(command),
+            ..
+        } => match command {
+            CapsuleSubcommand::Init { .. }
+            | CapsuleSubcommand::Renew { .. }
+            | CapsuleSubcommand::Build(_)
+            | CapsuleSubcommand::Sign { .. }
+            | CapsuleSubcommand::Dev { .. }
+            | CapsuleSubcommand::Install { .. }
+            | CapsuleSubcommand::Remove { .. } => AsAlways,
+        },
+        Commands::Inbox { .. }
+        | Commands::Keys(_)
+        | Commands::Sign { .. }
+        | Commands::Verify { .. }
+        | Commands::Publish { .. }
+        | Commands::Catalog(_)
+        | Commands::PublishRelease { .. }
+        | Commands::Share { .. }
+        | Commands::Content(_)
+        | Commands::Tls(_)
+        | Commands::UpdateController { .. }
+        | Commands::Config(_)
+        | Commands::CollaborationConfig(_)
+        | Commands::ProtectedContentConfig(_)
+        | Commands::Identity(_)
+        | Commands::Emergency(_)
+        | Commands::Security(_)
+        | Commands::Init { .. }
+        | Commands::BuildCapsule { .. }
+        | Commands::Attest { .. }
+        | Commands::Shares(_)
+        | Commands::Site(_)
+        | Commands::Webspace(_)
+        | Commands::Room(_)
+        | Commands::Node(_)
+        | Commands::SignPayload { .. }
+        | Commands::SignBundle { .. }
+        | Commands::StageBundle { .. }
+        | Commands::Gateway { .. }
+        | Commands::Setup { .. }
+        | Commands::Source(_)
+        | Commands::PrincipalRootMigrate { .. }
+        | Commands::PrincipalRootUpgrade { .. }
+        | Commands::PrincipalRootCleanup { .. }
+        | Commands::InstallRelease { .. }
+        | Commands::Version
+        | Commands::Update { .. } => AsAlways,
+    }
+}
+
 async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
@@ -1625,6 +1716,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         json: false,
         cli_launch_token: false,
     });
+    if with_a_passphrase(&command) == WithAPassphrase::Refused {
+        runtime_control::refuse_with_a_passphrase(&default_data_dir()).await?;
+    }
     if matches!(&command, Commands::Home { browser: true, .. }) {
         // A pending Home restart belongs to the retained controller; this execs it.
         elastos_server::update_controller::resume_restart_recovery()?;
@@ -3125,6 +3219,45 @@ mod tests {
         assert!(
             super::Cli::try_parse_from(["elastos", "capsule", "build", "--vendor", "v"]).is_err()
         );
+    }
+
+    mod with_a_passphrase {
+        use clap::{CommandFactory, Parser};
+        include!("../tests/fixtures/commands_with_a_passphrase.rs");
+
+        /// The table of the test that runs the program names each command, and
+        /// the program's own table says the same about each row.
+        #[test]
+        fn every_command_has_its_rule() {
+            use super::super::{Cli, Commands, WithAPassphrase};
+            let cli = Cli::command();
+            let named = |words: &[&str]| COMMANDS.iter().any(|(_, row)| row.starts_with(words));
+            for command in cli.get_subcommands() {
+                let name = command.get_name();
+                assert!(named(&[name]), "`elastos {name}` has no row");
+            }
+            for command in cli.find_subcommand("capsule").unwrap().get_subcommands() {
+                let name = command.get_name();
+                assert!(named(&["capsule", name]), "`capsule {name}` has no row");
+            }
+            for (expect, row) in COMMANDS {
+                let line = std::iter::once(&"elastos").chain(row.iter());
+                let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{row:?} {e}"));
+                let command = cli.command.unwrap_or(Commands::Home {
+                    browser: false,
+                    no_open: false,
+                    status: false,
+                    json: false,
+                    cli_launch_token: false,
+                });
+                let rule = match expect {
+                    Refused => WithAPassphrase::Refused,
+                    RefusedOnceRead | WhileHomeIsOpen => WithAPassphrase::WhileHomeIsOpen,
+                    AsAlways => WithAPassphrase::AsAlways,
+                };
+                assert_eq!(super::super::with_a_passphrase(&command), rule, "{row:?}");
+            }
+        }
     }
 
     #[test]

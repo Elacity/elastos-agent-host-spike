@@ -39,10 +39,7 @@ async fn runtime_for_capsule(
                 return Ok(coords);
             }
         }
-        return match crate::runtime_control::runtime_of_an_open_home(&data_dir).await? {
-            Some(coords) => Ok(coords),
-            None => crate::runtime_control::ensure_runtime_for_home(&data_dir).await,
-        };
+        return crate::runtime_control::ensure_runtime_for_home(&data_dir).await;
     }
 
     crate::runtime_control::read_operator_runtime_coords(&coords_path)
@@ -197,16 +194,20 @@ async fn run_component_capsule(
     Ok(())
 }
 
+pub(crate) fn takes_the_terminal(lifecycle: &str, interactive: bool) -> bool {
+    interactive || lifecycle.trim().eq_ignore_ascii_case("interactive")
+}
+
 pub async fn run_capsule(
     name: String,
     config: Option<String>,
     lifecycle: String,
     interactive: bool,
 ) -> anyhow::Result<()> {
-    let interactive_surface = interactive || lifecycle.trim().eq_ignore_ascii_case("interactive");
+    let interactive_surface = takes_the_terminal(&lifecycle, interactive);
     let target_name = name.clone();
-    crate::runtime_control::refuse_start_while_home_is_locked(&default_data_dir()).await?;
     let coords = runtime_for_capsule(interactive_surface).await?;
+    crate::runtime_control::refuse_start_while_home_is_locked(&default_data_dir()).await?;
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
 
     let client = elastos_server::tls_provider::reqwest_client();

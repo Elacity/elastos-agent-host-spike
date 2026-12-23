@@ -316,6 +316,9 @@ struct HomeTerminalCleanupTarget {
 enum HomeTerminalStartError {
     PolicyRefused,
     GuestRefused,
+    /// It would be `elastos home`, which starts nothing on this Home.
+    #[cfg(unix)]
+    HomeHasPassphrase,
     Capacity(HomeTerminalCapacityError),
     #[cfg(unix)]
     ExecutableRefused(anyhow::Error),
@@ -546,6 +549,12 @@ pub(super) async fn home_cli_terminal_start(
         }
         Err(HomeTerminalStartError::PolicyRefused) => home_terminal_policy_refusal(),
         Err(HomeTerminalStartError::GuestRefused) => home_terminal_guest_refusal(),
+        #[cfg(unix)]
+        Err(HomeTerminalStartError::HomeHasPassphrase) => (
+            StatusCode::CONFLICT,
+            "This Home has a passphrase, so its terminal does not start.",
+        )
+            .into_response(),
         Err(HomeTerminalStartError::Capacity(err)) => home_terminal_capacity_response(err),
         #[cfg(unix)]
         Err(HomeTerminalStartError::ExecutableRefused(error)) => {
@@ -835,6 +844,9 @@ async fn start_home_terminal_session(
     close_home_terminal_cleanup_targets(cleanup).await;
 
     let command_spec = home_terminal_command()?;
+    if !command_spec.os_shell && crate::home_key_custody::has_passphrase(data_dir) {
+        return Err(HomeTerminalStartError::HomeHasPassphrase);
+    }
     let pty = open_home_terminal_pty(size)?;
     let runtime = if command_spec.os_shell {
         None
@@ -3293,6 +3305,33 @@ mod tests {
             ));
             assert!(!marker.exists(), "substitute shell never runs");
         }
+    }
+
+    /// Home's own terminal is `elastos home`, which starts nothing on a Home
+    /// with a passphrase. A terminal program of the host is not Home.
+    #[tokio::test]
+    async fn the_home_terminal_does_not_start_with_a_passphrase() {
+        use super::super::gateway_tests::home_system::{EnvRestore, HOME_GATEWAY_TEST_ENV_LOCK};
+        let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let start = || async {
+            let size = HomeTerminalSize {
+                cols: 100,
+                rows: 32,
+            };
+            let context = test_home_terminal_context("terminal-phrase", "phrase-session", "grant");
+            start_home_terminal_session(context, size, None, home.path()).await
+        };
+        let refused = |result| matches!(result, Err(HomeTerminalStartError::HomeHasPassphrase));
+        let _program = EnvRestore::set(HOME_TERMINAL_PROGRAM_ENV, "/bin/sh".to_string());
+        std::env::remove_var(HOME_TERMINAL_PROGRAM_ENV);
+        assert!(!refused(start().await), "a Home without a passphrase");
+        let auth = home.path().join("ElastOS/System/Auth");
+        std::fs::create_dir_all(&auth).unwrap();
+        std::fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
+        assert!(refused(start().await));
+        std::env::set_var(HOME_TERMINAL_PROGRAM_ENV, "/bin/sh");
+        assert!(!refused(start().await), "a program of the host");
     }
 
     #[tokio::test]

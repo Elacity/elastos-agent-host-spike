@@ -1390,6 +1390,17 @@ fn a_home_without_pages_locks_from_the_command_line() -> Result<()> {
         expect("wrap-keys", Some(PHRASE), false)?;
         assert_keys_wrapped(&dir)?;
         run_says("bundle_missing")?;
+        // This Home has no pages, so the way on starts with its end.
+        let output = Command::new(env!("CARGO_BIN_EXE_elastos"))
+            .arg("home")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &home)
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !output.status.success() && text.contains("Stop `elastos serve`, then open Home"),
+            "{text}"
+        );
         expect("lock", None, true)?;
         expect("status", None, true)?;
         run_says("run `elastos security unlock`")?;

@@ -11,6 +11,7 @@ let terminalStartCount = 0;
 let activeShellRequestCount = 0;
 let resolveRetriedTerminalStart = null;
 let terminalPolicyRefused = false;
+let terminalHomeHasPassphrase = false;
 
 class FakeElement {
   constructor(selector = "") {
@@ -204,6 +205,9 @@ globalThis.fetch = async (url, init = {}) => {
   requests.push({ url: String(url), method: init.method || "GET", headers: init.headers || {}, body });
   if (url === "/api/apps/home-cli/terminal/sessions") {
     terminalStartCount += 1;
+    if (terminalHomeHasPassphrase) {
+      return failedResponse(409, "This Home has a passphrase, so its terminal does not start.");
+    }
     if (terminalPolicyRefused) {
       return failedResponse(403, "Web terminal requires host developer mode and closed guest registration.");
     }
@@ -432,6 +436,19 @@ assert(
   "home-cli fallback sent recovery to the wrong parent origin",
   parentMessages,
 );
+
+terminalHomeHasPassphrase = true;
+for (const listener of fallbackRefresh.listeners.get("click") || []) {
+  listener();
+}
+await waitFor(
+  () => output.textContent.includes("This Home has a passphrase, so its terminal does not start."),
+  "home-cli did not say that a Home with a passphrase has no terminal",
+  () => ({ output: output.textContent, requests }),
+);
+assert(!output.textContent.includes("developer mode"), "home-cli sent a person to a setting that does not help");
+assert(fallbackRefresh.hidden === true, "home-cli offered a refresh that cannot help");
+terminalHomeHasPassphrase = false;
 
 terminalPolicyRefused = true;
 for (const listener of fallbackRefresh.listeners.get("click") || []) {

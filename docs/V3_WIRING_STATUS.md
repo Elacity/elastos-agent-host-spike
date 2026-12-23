@@ -40,7 +40,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | KIT-2 checks the schema, creator and entry digest of a supplied module record | wired `admit_module_record` at `elastos/crates/elastos-server/src/bundle_admission.rs:2422` | Yes |
 | KIT-2 verifies the module signature and the app's parts | wired `admit_entrypoint_records` at `elastos/crates/elastos-server/src/bundle_admission.rs:2197` | Yes. Every admission checks the record and hands the parts on, `bundle_admission.rs:1342,1402,1450,1483,1608,1672,1743,2358,2510`. |
 | KIT-2 gives a starting app its checked parts | wired `set_module_bundle` at `elastos/crates/elastos-server/src/runtime.rs:6490` | Yes. A start by CID uses `runtime.rs:7536`. |
-| APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1678` | Yes. The CLI checks Unix support at `main.rs:1620,2336`. |
+| APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1772` | Yes. The CLI checks Unix support at `main.rs:1620,2336`. |
 | APP-4 validates dependency pins in the manifest | wired `validate_pins` at `elastos/crates/elastos-common/src/manifest.rs:1015` | Yes |
 | NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:3448` | Yes |
 | NS-1 uses the same local service name for grants and dispatch | wired `canonical_resource_name` at `elastos/crates/elastos-server/src/resource_bridge.rs:3903` | Yes. An old `elastos://` name of a local service becomes its `localhost://` name there. |
@@ -59,7 +59,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CORE-3 compiles an app and its parts in a worker of its own, never in Home | wired `compile` at `elastos/crates/elastos-server/src/worker_load_home.rs:218` | Yes. The worker does it in `elastos-compute/src/providers/component/worker.rs:552`. The in-process compiler is reached in test builds only. |
 | CORE-3 supplies the confined `elastos-component-worker` executable | wired `installed_component_digest` at `elastos/crates/elastos-server/src/worker_load_home.rs:349` | Separate binary. The signed release names it, setup installs it, and a missing or changed one refuses every app. |
 | CORE-3 runs Bus v1 and v2 guests in the worker, and Home answers their calls | wired `run_app` at `elastos/crates/elastos-server/src/worker_load_home.rs:155` | Yes. Home's end is `WorkerBus` in `elastos-compute/src/providers/component/app_bus.rs:509`. Messages between people are such calls too. |
-| CORE-3 launches every app of a Home in that worker | wired `app_provider` at `elastos/crates/elastos-server/src/main.rs:2969` | Yes on Unix. Other hosts refuse apps. |
+| CORE-3 launches every app of a Home in that worker | wired `app_provider` at `elastos/crates/elastos-server/src/main.rs:3063` | Yes on Unix. Other hosts refuse apps. |
 | KIT-1 reads the resident frame for its principal | wired `resident_frame_body` at `elastos/crates/elastos-server/src/api/routes.rs:236` | Yes |
 | KIT-1 delivers text, changes and button presses to a resident | wired `submit_v2_frame` at `elastos/crates/elastos-server/src/api/routes.rs:399` | Yes. Change and press use `api/routes.rs:441,481`. |
 | APP-1 maps archive operations to read and write permissions | wired `provider_operation_action` at `elastos/crates/elastos-server/src/resource_bridge.rs:3983` | Yes. Mappings in `provider_resource.rs:465-483`. |
@@ -89,7 +89,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2434` | Yes. This reads local TOML. |
 | WEB-1 requires an owner-approved, signed gateway policy | not yet wired — startup checks configuration without a signed envelope (U16) | No signature requirement |
 | Peer service checks the installed capsule before starting its helper | wired `verify_installed_release_capsule` at `elastos/crates/elastos-server/src/carrier_service.rs:285` | Yes |
-| Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2459` | Yes for classification. Dynamic loading is deferred beyond this release. |
+| Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2460` | Yes for classification. Dynamic loading is deferred beyond this release. |
 | SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:3186` | Yes |
 | SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:160` |
 | UPG-1 checks archive records for explicit rollback | wired `validate_rollback_archive_records` at `elastos/crates/elastos-server/src/update.rs:1445` | Yes |

@@ -884,6 +884,15 @@ pub(crate) fn apps_locked(dir: &Path) -> bool {
         )
 }
 
+/// Whether this Home has a passphrase, open or not.
+#[cfg(unix)]
+pub(crate) fn has_passphrase(dir: &Path) -> bool {
+    !matches!(
+        HomeKeyVault::inspect(dir),
+        Ok(HomeKeyState::FreshUninitialized | HomeKeyState::NoPassphrase(_))
+    )
+}
+
 #[cfg(unix)]
 pub(crate) fn idle_secs(configured: Option<&str>) -> u64 {
     let default = crate::auth::AUTH_SESSION_TTL_SECS;

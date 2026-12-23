@@ -520,56 +520,105 @@ fn give_it_a_passphrase(data_dir: &Path) {
     fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
 }
 
-/// Only the running Home knows whether it is open. A Home with a passphrase
-/// that is locked, or does not run, starts no app from the command line.
 #[cfg(unix)]
-#[test]
-fn a_locked_home_starts_no_app_from_the_command_line() {
-    let key = SigningKey::from_bytes(&[94; 32]);
-    let (home, data_dir) = trusted_home(&key);
-    let bundle = bundle_named(home.path(), "locked", &manifest_named("locked", None));
-    let staged = stage_signed(home.path(), &bundle, &key);
-    let cid = staged["cid"].as_str().unwrap();
-    let folder = bundle.to_str().unwrap();
-    let capsule = ["capsule", "locked", "--interactive"];
-    let forms: [&[&str]; 3] = [&["run", "--bundle", cid], &["run", folder], &capsule];
-    let refused = |says: &str| {
-        for form in forms {
-            let run = command(home.path(), form);
-            assert!(!run.status.success(), "{form:?} {}", text(&run));
-            assert!(text(&run).contains(says), "{form:?} {}", text(&run));
+mod with_a_passphrase {
+    include!("fixtures/commands_with_a_passphrase.rs");
+
+    /// Walks the table on a Home that is stopped, locked, silent and open. What
+    /// is refused starts nothing and names the way on; an app starts only while
+    /// Home is open.
+    #[test]
+    fn each_command_keeps_to_the_table() {
+        use super::*;
+        let key = SigningKey::from_bytes(&[94; 32]);
+        let (home, data_dir) = trusted_home(&key);
+        let bundle = bundle_named(home.path(), "app", &manifest_named("app", None));
+        let staged = stage_signed(home.path(), &bundle, &key);
+        let app_cid = staged["cid"].as_str().unwrap();
+        let provider = stored_provider(&data_dir);
+        let data = home.path().join("pages");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("index.html"), "<p>page</p>").unwrap();
+        let manifest = serde_json::json!({"schema": "elastos.capsule/v1", "version": "0.1.0",
+            "name": "pages", "role": "content", "type": "data", "entrypoint": "index.html"});
+        fs::write(data.join("capsule.json"), manifest.to_string()).unwrap();
+        let rows = COMMANDS.iter().filter(|(expect, _)| *expect != AsAlways);
+        let rows = rows.map(|(expect, row)| {
+            let word = |word: &&str| match *word {
+                "APP" => bundle.to_str().unwrap().to_string(),
+                "DATA" => data.to_str().unwrap().to_string(),
+                word => word
+                    .replace("APP-CID", app_cid)
+                    .replace("PROVIDER-CID", provider),
+            };
+            (*expect, row.iter().map(word).collect::<Vec<_>>())
+        });
+        let rows: Vec<_> = rows.collect();
+        let says = |row: &[String], ran: bool, says: &str| {
+            let args: Vec<_> = row.iter().map(String::as_str).collect();
+            let output = command(home.path(), &args);
+            assert_eq!(output.status.success(), ran, "{row:?} {}", text(&output));
+            assert!(text(&output).contains(says), "{row:?} {}", text(&output));
+        };
+        let apps = |row: &[String]| row[0] == "run";
+        // Without a passphrase nothing is asked, and no Home has to run.
+        for (_, row) in rows
+            .iter()
+            .filter(|(e, r)| *e == WhileHomeIsOpen && apps(r))
+        {
+            says(row, true, "");
         }
-    };
-    // Without a passphrase nothing is asked, and no Home has to run.
-    for form in &forms[..2] {
-        let run = command(home.path(), form);
-        assert!(run.status.success(), "{form:?} {}", text(&run));
+
+        give_it_a_passphrase(&data_dir);
+        let refused = |why: &str| {
+            for (_, row) in rows.iter().filter(|(e, _)| *e != WhileHomeIsOpen) {
+                says(row, false, why);
+            }
+            assert!(!data_dir.join("home-runtime-coords.json").exists());
+            assert!(!data_dir.join("host-process.lock").exists());
+        };
+        let starts = |ran: bool, why: &str| {
+            for (_, row) in rows.iter().filter(|(e, _)| *e == WhileHomeIsOpen) {
+                // An installed Home runs only the apps of its release as capsules.
+                if !ran || apps(row) {
+                    says(row, ran, why);
+                }
+            }
+        };
+        // Stopped.
+        refused("Open Home with `elastos home --browser` and use its pages.");
+        for (_, row) in rows.iter().filter(|(e, _)| *e == WhileHomeIsOpen) {
+            let why = match apps(row) {
+                true => "Start it with `elastos home --browser` and unlock it.",
+                false => "This command requires a running runtime.",
+            };
+            says(row, false, why);
+        }
+        // Running without its pages, so that way on would end at a Home that is there already.
+        let stop_first = "Stop `elastos serve`, then open Home with `elastos home --browser`.";
+        home_that_answers(&data_dir, &bundle, Some(false));
+        refused(stop_first);
+        starts(false, "or run `elastos security unlock`.");
+        // A failure says nothing about a lock, so nobody is sent to unlock.
+        home_that_answers(&data_dir, &bundle, None);
+        refused(stop_first);
+        starts(
+            false,
+            "Home did not say whether it is open, so it starts no",
+        );
+        home_that_answers(&data_dir, &bundle, Some(true));
+        refused(stop_first);
+        starts(true, "");
     }
 
-    give_it_a_passphrase(&data_dir);
-    let start_home = "Start it with `elastos home --browser` and unlock it.";
-    refused(start_home);
-    // A Runtime for apps that these commands start would never get Home's key.
-    let starts_none = |says: &str| {
-        for form in ["home", "chat"] {
-            let run = command(home.path(), &[form]);
-            assert!(!run.status.success(), "{form} {}", text(&run));
-            assert!(text(&run).contains(says), "{form} {}", text(&run));
-        }
-        assert!(!data_dir.join("home-runtime-coords.json").exists());
-    };
-    starts_none(start_home);
-    home_that_answers(&data_dir, &bundle, Some(false));
-    refused("or run `elastos security unlock`.");
-    // A failure says nothing about a lock, so nobody is sent to unlock.
-    home_that_answers(&data_dir, &bundle, None);
-    refused("Home did not say whether it is open, so it starts no");
-    home_that_answers(&data_dir, &bundle, Some(true));
-    starts_none("Open Home in your browser once.");
-    // An installed Home runs only the apps of its release as capsules.
-    for form in &forms[..2] {
-        let run = command(home.path(), form);
-        assert!(run.status.success(), "{form:?} {}", text(&run));
+    /// A provider in this Home's store. Its record is read before its signature.
+    fn stored_provider(data_dir: &std::path::Path) -> &'static str {
+        let cid = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
+        let slot = data_dir.join("capsules/by-cid").join(cid);
+        std::fs::create_dir_all(&slot).unwrap();
+        let manifest = r#"{"schema":"elastos.capsule/v1","name":"example-provider","version":"0.1.0","role":"provider","type":"native-provider","execution":"native-provider","runtime_abi":"elastos.provider-stdio/v1","entrypoint":"probe"}"#;
+        std::fs::write(slot.join("capsule.json"), manifest).unwrap();
+        cid
     }
 }
 
@@ -580,7 +629,7 @@ fn a_locked_home_starts_no_app_from_the_command_line() {
 fn a_capsule_does_not_start_when_home_locks_while_it_is_fetched() {
     let (home, data_dir) = development_home();
     let bundle = bundle_named(home.path(), "late", &manifest_named("late", None));
-    let form = ["capsule", "late", "--interactive"];
+    let form = ["capsule", "late"];
     home_that_answers(&data_dir, &bundle, Some(true));
     let run = command(home.path(), &form);
     assert!(run.status.success(), "{}", text(&run));
@@ -590,34 +639,6 @@ fn a_capsule_does_not_start_when_home_locks_while_it_is_fetched() {
     let run = command(home.path(), &form);
     assert!(!run.status.success(), "{}", text(&run));
     assert!(text(&run).contains("Home is locked"), "{}", text(&run));
-}
-
-/// Some commands take the place of the running Home, so nobody can unlock it for
-/// them. They say so, and name no way that would end at the same refusal.
-#[cfg(unix)]
-#[test]
-fn a_command_that_replaces_home_says_that_a_passphrase_keeps_it_out() {
-    let key = SigningKey::from_bytes(&[96; 32]);
-    let (home, data_dir) = home_without_release(&key);
-    let data = home.path().join("pages");
-    fs::create_dir_all(&data).unwrap();
-    fs::write(data.join("index.html"), "<p>page</p>").unwrap();
-    let manifest = serde_json::json!({"schema": "elastos.capsule/v1", "version": "0.1.0",
-        "name": "pages", "role": "content", "type": "data", "entrypoint": "index.html"});
-    fs::write(data.join("capsule.json"), manifest.to_string()).unwrap();
-    let app = bundle_named(home.path(), "app", MANIFEST);
-    stage_signed(home.path(), &app, &key);
-    give_it_a_passphrase(&data_dir);
-    let run = "`elastos run` opens no data folder on a Home with a passphrase.";
-    let serve = "`elastos serve` starts no app on a Home with a passphrase.";
-    for (args, says) in [
-        (vec!["run", data.to_str().unwrap()], run),
-        (vec!["serve", "--capsule", app.to_str().unwrap()], serve),
-    ] {
-        let refused = command(home.path(), &args);
-        assert!(!refused.status.success(), "{args:?} {}", text(&refused));
-        assert!(text(&refused).contains(says), "{args:?} {}", text(&refused));
-    }
 }
 
 /// An app that runs already ends too, soon after Home locks or goes away, and
@@ -642,7 +663,7 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
     let forms: [(_, _, &[&str]); 3] = [
         (&home, &data_dir, &["run", "--bundle", cid]),
         (&home, &data_dir, &["run", folder]),
-        (&other, &other_data, &["capsule", "busy", "--interactive"]),
+        (&other, &other_data, &["capsule", "busy"]),
     ];
     for (home, data_dir, form) in forms {
         let silent = "Home did not say whether it is open, so this app has ended.";
