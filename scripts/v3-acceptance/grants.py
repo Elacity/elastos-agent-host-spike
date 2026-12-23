@@ -5,6 +5,8 @@ import hashlib
 import os
 import struct
 
+from v3home import NoResult
+
 # Ed25519 as RFC 8032 writes it down. Slow and open to anybody who measures it: for test keys only.
 P = 2 ** 255 - 19
 L = 2 ** 252 + 27742317777372353535851937790883648493
@@ -82,7 +84,10 @@ class Grant:
 
     @classmethod
     def read(cls, stored):
-        data, at = base64.b64decode(stored, validate=True), 0
+        try:
+            data, at, version = base64.b64decode(stored, validate=True), 0, "unknown"
+        except ValueError as error:
+            raise NoResult(f"this test cannot read a kept permission: {error}") from error
 
         def take(form):
             nonlocal at
@@ -95,11 +100,16 @@ class Grant:
 
         def maybe(read):
             return read() if take("B") else None
-        assert take("B") == 2, "the kept permission has another version than this test knows"
-        grant = cls(take("16s"), text(), take("32s"), text(), take("I"), take("Q"), bool(take("B")),
-                    maybe(lambda: take("B")), maybe(lambda: take("I")), take("QQ"), maybe(lambda: take("QQ")),
-                    base64.b64decode(text()), maybe(text))
-        assert at == len(data) and grant.stored() == stored, "this test does not read a kept permission as Home does"
+        try:
+            version = take("B")
+            grant = version == 2 and cls(
+                take("16s"), text(), take("32s"), text(), take("I"), take("Q"), bool(take("B")),
+                maybe(lambda: take("B")), maybe(lambda: take("I")), take("QQ"), maybe(lambda: take("QQ")),
+                base64.b64decode(text()), maybe(text))
+        except (struct.error, ValueError, TypeError) as error:
+            raise NoResult(f"this test cannot read a kept permission of version {version}: {error}") from error
+        if not grant or at != len(data) or grant.stored() != stored:
+            raise NoResult(f"this test does not read a kept permission of version {version} as Home does")
         return grant
 
     def stored(self):
@@ -137,7 +147,8 @@ class Grant:
 def with_one_fault(stored, seed):
     """{what is wrong: the permission}. `seed` is the key that Home signs with. Each one has a single fault."""
     grant, other = Grant.read(stored), os.urandom(32)
-    assert grant.issuer == public(seed) and grant.signed(seed).stored() == stored, \
-        "this test does not sign a permission as Home does, so its faults would prove nothing"
+    assert grant.issuer == public(seed), "Home's kept permission does not name Home's own key"
+    if grant.signed(seed).stored() != stored:
+        raise NoResult("this test does not sign a permission as Home does, so its faults would prove nothing")
     return {"signed with another key, although it names Home's own": grant.signed(other).stored(),
             "signed with Home's own key, but naming another": dataclasses.replace(grant, issuer=public(other)).signed(seed).stored()}

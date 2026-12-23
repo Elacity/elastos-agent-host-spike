@@ -463,6 +463,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 self.assertEqual((done.returncode, rows.get("CC-4")), (0, "NO RESULT"), done.stderr)
         self.assertIn("another version of its test or of a helper", both(dict(early, **{page: "d" * 64}), full)[0].stderr)
         self.assertIn("does not say which helper files", both({}, full, state="PASS")[0].stderr)
+        # A PASS that says it did not run is refused in words too, also when it says nothing about its files.
+        self.assertIn("refused: ", both(None, full, state="PASS", ran=False)[0].stderr)
 
     def test_a_check_closes_only_when_all_three_systems_pass(self):
         checks = ("CORE-1", "BUS-1", "NS-1", "KIT-2", "CC-1", "CC-2")
@@ -1063,11 +1065,16 @@ esac
         self.git("init", "-q", "-b", "main", tree=tree)
         self.save(tree)
 
-        def every(main="main", again=True, systems=3, **changes):
+        def every(main="main", again=True, systems=3, early=None, **changes):
             if again:
                 self.table({}, "--path", "4", extra={"V3_TREE": str(tree), "V3_START": "home", "V3_BUILD": "shipped"})
             result = json.loads((self.root / "out/v3-acceptance.json").read_text())
             paths = []
+            if early:  # one more run on the first system, which ended before its test could say anything
+                paths.append(self.root / "early.json")
+                rows = [dict(row, state="NO RESULT", outside=["port"], start="none", helpers=early) if row["ran"] else row
+                        for row in result["rows"]]
+                paths[-1].write_text(json.dumps(dict(result, platform="Darwin-arm64", rows=rows, passed=[])))
             for system in ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")[:systems]:
                 paths.append(self.root / f"{system}.json")
                 rows = [dict(row, **changes) if row["ran"] else row for row in result["rows"]]
@@ -1106,6 +1113,12 @@ esac
                 other = every(again=False, helpers=dict(row["helpers"], **{name: "a" * 64}))
                 self.assertRegex(other.stdout, r"CC-4 +passes on all 3", other.stderr)
                 self.assertIn("or a helper file of it, is not the one in this commit", other.stdout)
+        # Every run of a check counts for this, also one that was set aside and names a file that the others do not.
+        own = {"scripts/v3-acceptance/v3home.py": row["helpers"]["scripts/v3-acceptance/v3home.py"]}
+        self.assertRegex(every(again=False, early=own).stdout, r"CC-4 +closed")
+        other = every(again=False, early=dict(own, **{"scripts/not-in-the-commit.mjs": "a" * 64}))
+        self.assertRegex(other.stdout, r"CC-4 +passes on all 3", other.stderr)
+        self.assertIn("or a helper file of it, is not the one in this commit", other.stdout)
         # Every test uses v3home.py, so a list without it, and an empty one, is no list.
         for wrong in (None, {"scripts/a-page.mjs": None}, {"../a-page.mjs": "a" * 64}, {}, parts):
             self.assertIn("does not say which helper files", every(again=False, helpers=wrong).stderr)

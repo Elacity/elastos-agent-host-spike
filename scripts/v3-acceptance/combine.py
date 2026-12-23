@@ -104,7 +104,7 @@ def inspect(path, result):
                 name.startswith("scripts/") and ".." not in name and re.fullmatch(r"[0-9a-f]{64}", sha256 or "")
                 for name, sha256 in row["helpers"].items())):
             refuse(f"does not say which helper files the test of {row['check']} used")
-        if row["state"] == "PASS" and SHARED not in row["helpers"]:
+        if row["state"] == "PASS" and SHARED not in (row.get("helpers") or {}):
             refuse(f"does not say which helper files the test of {row['check']} used: every test uses {SHARED}")
         kinds = row.get("outside")
         if kinds is not None and (row["state"] != "NO RESULT" or not isinstance(kinds, list) or not kinds or
