@@ -31,6 +31,19 @@ UPSTREAM = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.p
 BOX = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py")))
 SIGNING = runpy.run_path(str(Path(__file__).with_name("holder-canary-fixture.py")))
 APP_WORKER = "elastos-component-worker"
+# Run as root. It answers with numbers, so the machine's language does not matter,
+# and with the path it saw even if the process ends right after.
+ROOT_LOOK = """
+import json, os, sys
+seen = {}
+try:
+    seen["path"] = os.readlink(sys.argv[1])
+    file = os.stat(sys.argv[1])
+    seen["file"] = [file.st_dev, file.st_ino]
+except OSError as error:
+    seen["errno"] = error.errno
+print(json.dumps(seen))
+"""
 # Home starts these from a private copy, and nothing else on Linux.
 COPIED_PROGRAMS = ("ipfs-provider", "kubo", "tunnel-provider", "cloudflared", "media-provider")
 DISK_RESERVE_BYTES = 2 * 1024 ** 3
@@ -694,14 +707,15 @@ class FiniteRuntime:
         except FileNotFoundError as error:
             raise RuntimeError("finite journey child executable is outside installed artifacts") from error
         link = f"/proc/{identity['pid']}/exe"
-        try:
-            path = self.command("readlink", link).rstrip("\n")
-            file = self.command("stat", "--dereference", "--format=%d %i", link).split()
-        except subprocess.CalledProcessError as error:
-            # A sudo that fails says nothing about the process, and fails here too.
-            self.command("true")
-            raise FileNotFoundError(link) from error  # it ended; the caller asks its pidfd
-        if path != str(worker) or file != [str(metadata.st_dev), str(metadata.st_ino)]:
+        seen = json.loads(self.command(sys.executable, "-I", "-c", ROOT_LOOK, link))
+        # A path that was seen counts, also when the process ended after it.
+        if seen.get("path", str(worker)) != str(worker):
+            raise RuntimeError("finite journey child executable is outside installed artifacts")
+        if seen.get("errno") in (errno.ENOENT, errno.ESRCH):
+            raise FileNotFoundError(link)  # it ended; the caller asks its pidfd
+        if "errno" in seen:
+            raise OSError(seen["errno"], os.strerror(seen["errno"]), link)
+        if seen["file"] != [metadata.st_dev, metadata.st_ino]:
             raise RuntimeError("finite journey child executable is outside installed artifacts")
         return {"executable": str(worker), "device": metadata.st_dev, "inode": metadata.st_ino}
 
