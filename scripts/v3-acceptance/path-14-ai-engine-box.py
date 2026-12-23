@@ -43,7 +43,7 @@ import v3home
 from pathlib import Path
 
 from app_workers import workers
-from v3home import LIMIT, ROOT, Case, Home, NoResult, script
+from v3home import LIMIT, ROOT, Case, Home, NoResult, Outside, script
 
 box = script("installed-engine-box")
 box.PATIENCE = LIMIT  # a busy machine is slow, not wrong
@@ -63,7 +63,7 @@ def pinned_engine():
 def given(variable, name, known):
     path = Path(os.environ.get(variable) or Path(os.environ["V3_SAFE"]) / "inputs" / name)
     if not path.is_file():
-        raise NoResult(f"{name} is not on this machine; set {variable}")
+        raise Outside("tool", f"{name} is not on this machine; set {variable}")
     if box.sha256(path) != known:
         raise NoResult(f"{name} is not the file this test was written for; its SHA-256 is {box.sha256(path)}")
     return path

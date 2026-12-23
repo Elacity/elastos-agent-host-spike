@@ -10,9 +10,11 @@ of run.TWO_HOMES a second Home may use the gateway; the last lines name these ch
 A check of run.HALVES passes only when both halves of the same run passed. The first half must have started Home as a
 person does; the last lines say which half proves what.
 
-A system may have more than one result, for Linux ARM64 one of the lab and one of GitHub's machine. The worst one counts,
-with one exception: a run that found nothing out (NO RESULT) takes nothing from a run of the same commit that passed as
-above. The last lines name each such run.
+A system may have more than one result, for Linux ARM64 one of the lab and one of GitHub's machine. The worst one
+counts, so nobody can repeat a run until it passes. One exception: NO RESULT for a reason outside Home (run.OUTSIDE: its
+port was taken before the start, a public service was down, a test tool was missing) is set aside when a run of the
+same commit passed as above. The check's row names every such run. A hang, a time-out, a crash or a program that was
+left running is never set aside.
 
 A check is "closed" only when, besides that, the commit is main's newest one (REF, by default
 origin/spike/agent-host; run `git fetch` first) and has this very test and this runner. So everything a test uses is
@@ -42,15 +44,16 @@ import run  # noqa: E402 - the runner beside this file
 SYSTEMS = {"Darwin-arm64": "Mac ARM64", "Linux-aarch64": "Linux ARM64", "Linux-x86_64": "Linux x86-64"}
 # The worst state wins, so nothing one system found is hidden by the other. merge() says what NO RESULT is worth.
 ORDER = ("FAIL", "NO RESULT", "NOT CONNECTED", "PASS")
+ASIDE = "NO RESULT, outside Home"
 QUICK = "quick only"  # it passes, but not with the shipped programs, or not with Home started as a person does
 
 
 def merge(states):
-    """All results of one system, in any order. A quick pass adds nothing to a result that counts, and a run that found
-    nothing out takes nothing from a pass that counts. What any run did find out stays: FAIL and NOT CONNECTED."""
+    """All results of one system, in any order. A quick pass adds nothing to a result that counts. ASIDE, a NO RESULT for a
+    reason outside Home, takes nothing from a pass that counts; without one it is a NO RESULT like any other."""
     counted = [state for state in states if state != QUICK]
-    if "PASS" in counted:
-        counted = [state for state in counted if state != "NO RESULT"]
+    counted = [state for state in counted if state != ASIDE] if "PASS" in counted else [
+        "NO RESULT" if state == ASIDE else state for state in counted]
     return min(counted, key=ORDER.index) if counted else QUICK
 
 
@@ -97,10 +100,15 @@ def inspect(path, result):
         if row["ran"] not in (True, False) or (row.get("test_file") or row["state"] == "PASS") and \
                 not re.fullmatch(own, row.get("test_file") or ""):
             refuse(f"says that {row['check']} was tested by {row.get('test_file')}, not by a test of its path")
+        kinds = row.get("outside")
+        if kinds is not None and (row["state"] != "NO RESULT" or not isinstance(kinds, list) or not kinds or
+                                  not set(kinds) <= set(run.OUTSIDE)):
+            refuse(f"gives a reason outside Home for {row['check']} that nobody knows")
         # Both halves or no result at all, and never a better word than the worse one of them.
         halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
         if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or
-                    any(half["state"] not in ORDER or not told(half.get("start")) for half in halves.values()) or
+                    any(not isinstance(half, dict) or half.get("state") not in ORDER or not told(half.get("start")) or
+                        half["state"] == "PASS" and half["start"] == "none" for half in halves.values()) or
                     halves[row["check"]]["start"] != row["start"] or
                     ORDER.index(row["state"]) > min(ORDER.index(half["state"]) for half in halves.values())) or \
                 halves and not two:
@@ -183,6 +191,7 @@ def main(argv=None):
     seen, tests = {check: {} for _, checks in run.PATHS.values() for check in checks}, {}
     seen["PERF-1"], second, reasons, unknown, found = {}, {}, {}, [], {}
     for path, result in zip(options.results, results):
+        place = f"{path.resolve().parent.name}/{path.name}"  # every run writes the same file name into its own folder
         system = SYSTEMS[result["platform"]]
         for row in result["rows"]:
             if row["ran"]:
@@ -201,12 +210,12 @@ def main(argv=None):
                     *([] if as_a_person else ["no Home was started"] if row["start"] == "none" else
                       ["not started as a person does"]),
                     *(["not what a release ships"] if result["build"] != "shipped" else [])]
-                state = QUICK if why else row["state"]
+                state = QUICK if why else ASIDE if row.get("outside") else row["state"]
                 found.setdefault((row["check"], system), []).append(state)
                 states[system] = merge(found[row["check"], system])
                 reasons[row["check"], system] = " and ".join(why)
-                if state == "NO RESULT":
-                    unknown.append((row["check"], system, path.name))
+                if state == ASIDE:
+                    unknown.append((row["check"], system, place, "; ".join(run.OUTSIDE[kind] for kind in row["outside"])))
                 if state == "PASS" and row["start"] == "home+second":
                     second[row["check"]] = run.TWO_HOMES[row["check"]]
     on_main = (git("rev-parse", "--verify", f"{options.main}^{{commit}}") or b"").decode().strip() == commit
@@ -226,7 +235,9 @@ def main(argv=None):
         state = min(("PASS" if state == QUICK else state for state in ran), key=ORDER.index) if ran else nothing
         if state == "PASS" and (missing or QUICK in ran):
             state = "NO RESULT"
-        rows.append({"check": check, "state": state, "systems": states, "missing": missing,
+        aside = [{"system": system, "result": place, "reason": why} for name, system, place, why in unknown
+                 if name == check and states[system] == "PASS"]
+        rows.append({"check": check, "state": state, "systems": states, "missing": missing, "set_aside": aside,
                      "closed": state == "PASS" and on_main and runner and ours[check]})
     closed = sorted(row["check"] for row in rows if row["closed"])
     every = sum(row["state"] == "PASS" for row in rows)
@@ -239,6 +250,7 @@ def main(argv=None):
         gaps = [f"{system}: not run" for system in row["missing"]] if len(row["missing"]) < len(SYSTEMS) else []
         gaps += [f"{system}: {reasons[row['check'], system]}"
                  for system, state in row["systems"].items() if state == QUICK]
+        gaps += [f"{one['system']}: {one['result']} set aside, {one['reason']}" for one in row["set_aside"]]
         lines.append((f"{row['check']:<10} {word:<16}" + "".join(f"{state:<15}" for state in row["systems"].values())
                       + "; ".join(gaps)).rstrip())
     lines.append(f"{len(closed)} of {len(rows)} checks are closed. {every} pass on {', '.join(SYSTEMS.values())}. "
@@ -252,8 +264,6 @@ def main(argv=None):
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")
-    lines += [f"{check} on {system}: {name} found nothing out; another run passed." for check, system, name in unknown
-              if seen[check][system] == "PASS"]
     lines += [f"{check}: {what}." for check, (_, what) in run.HALVES.items() if any(
         row["check"] == check and row["ran"] for result in results for row in result["rows"])]
     lines.append(run.WITHOUT_ROW)
