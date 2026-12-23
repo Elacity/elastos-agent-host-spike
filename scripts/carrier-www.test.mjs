@@ -94,7 +94,7 @@ test("Web access stays hidden for a non-admin and explains storage failures on r
 test("Inbox renders the host refusal as information and Open System focuses the www switch", async () => {
   const nodes = new Map(), messages = [];
   const element = tag => ({
-    tagName: tag.toUpperCase(), children: [], classList: { add() {}, remove() {}, toggle() {} },
+    tagName: tag.toUpperCase(), children: [], dataset: {}, classList: { add() {}, remove() {}, toggle() {} },
     setAttribute() {}, addEventListener(type, fn) { this[type] = fn; },
     replaceChildren(...items) { this.children = items; },
     append(...items) { this.children.push(...items); }, appendChild(item) { this.append(item); },

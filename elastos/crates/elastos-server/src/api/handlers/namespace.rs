@@ -728,7 +728,10 @@ mod tests {
                 let mut headers = HeaderMap::new();
                 headers.insert(
                     "X-Capability-Token",
-                    token.to_base64().unwrap().parse().unwrap(),
+                    crate::app_grant_id::id_for_app(&token)
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
                 );
                 enforce_capability(&state, &session, &headers, path, Action::Read)
                     .await

@@ -999,8 +999,17 @@ fn shutdown_waits_for_a_detached_unlock_before_the_final_lock() {
         let (release, held) = tokio::sync::oneshot::channel();
         let blocker = tokio::task::spawn_blocking(move || held.blocking_recv().unwrap());
         {
+            // Other changes use both key derivation slots, so this one waits.
+            let slots = crate::wallet_key_custody::KDF.acquire_many(2).await;
             let mut request = Box::pin(app.oneshot(request));
             assert!(futures_util::poll!(&mut request).is_pending());
+            assert_eq!(tasks.active(), 0);
+            drop(slots);
+            // The request goes away once its change is accepted, and no sooner.
+            while tasks.active() == 0 {
+                assert!(futures_util::poll!(&mut request).is_pending());
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         }
         let mut shutdown = Box::pin(tasks.lock_on_shutdown(dir, None));
         let finished_early = futures_util::poll!(&mut shutdown).is_ready();
@@ -1622,6 +1631,8 @@ async fn a_locked_home_gives_an_attached_program_no_grant_and_no_file() {
     }
     let list = ask("GET", "/api/capability/list", json!(null)).await;
     assert_eq!(list, StatusCode::OK);
+    let taken_back = ask("DELETE", "/api/capability/request", json!(null)).await;
+    assert_eq!(taken_back, StatusCode::NO_CONTENT);
 }
 
 /// What a person had open is kept in memory for its page. A lock empties that,

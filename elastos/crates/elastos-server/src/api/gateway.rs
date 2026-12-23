@@ -2813,25 +2813,101 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     fs::write(app.join("capsule.json"), m.to_string())?;
     let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
     fs::write(app.join("app.component.wasm"), wat::parse_str(wat)?)?;
-    let publish = || {
+    let publish = |app: &FsPath| {
         let holder = crate::carrier::public_key_to_did(&first.endpoint.id())?;
-        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(a, holder, &app)
+        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(a, holder, app)
     };
-    let refused = publish().err().unwrap().to_string();
+    let refused = publish(&app).err().unwrap().to_string();
     assert_eq!(refused, crate::app_install::NEEDS_HELPER);
+    assert!(!app.join("record.json").exists());
     assert!(!a.join("marketplace-published-capsules.json").exists());
     // A publisher's Home without this rule offers it all the same.
-    let with_helper = crate::stage_cmd::bundle_cid(&app)?;
     let key = crate::publisher_key::open_publisher_key(a)?;
+    let signed = crate::publisher_key::sign_bundle(a, &app, None)?;
+    let with_helper = signed.cid;
     let slots = a.join("marketplace-published");
     fs::create_dir_all(slots.join(&with_helper))?;
-    for file in ["capsule.json", "app.component.wasm"] {
+    for file in ["capsule.json", "app.component.wasm", "record.json"] {
         fs::copy(app.join(file), slots.join(&with_helper).join(file))?;
     }
     let seal = slots.join(format!("{with_helper}.sig.json"));
-    crate::publisher_key::sign_bundle(a, &app, Some(&seal))?;
+    fs::copy(signed.signature_file, &seal)?;
     fs::write(app.join("capsule.json"), plain)?;
-    let published = json!(publish()?);
+    // A developer publishes what the build made, or an app that they signed
+    // before. Both are the same offer, and the folder stays as it is.
+    fs::remove_file(app.join("record.json"))?;
+    // A publish that was killed left its private copy here.
+    let left = slots.join(".publish-killed/app");
+    fs::create_dir_all(&left)?;
+    fs::copy(
+        app.join("app.component.wasm"),
+        left.join("app.component.wasm"),
+    )?;
+    // Two at once do not take each other's copy away.
+    let (unsigned, twin) = std::thread::scope(|both| {
+        let twin = both.spawn(|| publish(&app));
+        (publish(&app), twin.join().unwrap())
+    });
+    let unsigned = unsigned?;
+    assert_eq!(unsigned.bundle_cid(), twin?.bundle_cid());
+    assert!(!app.join("record.json").exists());
+    let sealed = crate::publisher_key::sign_bundle(a, &app, None)?;
+    assert_eq!(unsigned.bundle_cid(), sealed.cid);
+    let published = json!(publish(&app)?);
+    assert_eq!(published["payload"]["bundle_cid"], sealed.cid);
+    // Another app under the same version is refused, and its folder stays too.
+    let changed = drafts.join("changed");
+    fs::create_dir_all(&changed)?;
+    fs::copy(
+        app.join("app.component.wasm"),
+        changed.join("app.component.wasm"),
+    )?;
+    let mut other: Value = serde_json::from_slice(&fs::read(app.join("capsule.json"))?)?;
+    other["description"] = json!("Changed under the same version");
+    fs::write(changed.join("capsule.json"), other.to_string())?;
+    let stored = || -> anyhow::Result<_> {
+        let names = fs::read_dir(&slots)?.map(|entry| Ok(entry?.file_name()));
+        let mut names: Vec<_> = names.collect::<anyhow::Result<_>>()?;
+        names.sort_unstable();
+        let offers = fs::read(a.join("marketplace-published-capsules.json"))?;
+        Ok((names, offers))
+    };
+    let before = stored()?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert_eq!(refused, "Publish a newer app version");
+    assert!(!changed.join("record.json").exists());
+    // Home neither keeps nor offers what it refused. A name that some computers
+    // cannot store is refused before the catalog has the app.
+    assert_eq!(stored()?, before);
+    other["version"] = json!("0.2.0");
+    fs::write(changed.join("capsule.json"), other.to_string())?;
+    fs::write(changed.join("a:b"), b"x")?;
+    let catalog =
+        || fs::read(elastos_common::localhost::publisher_root_path(a).join("app-catalog.json"));
+    let listed_before = catalog()?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert_eq!(refused, "published bundle path is not allowed");
+    assert_eq!(stored()?, before);
+    assert_eq!(catalog()?, listed_before);
+    fs::remove_file(changed.join("a:b"))?;
+    // A link is refused, and so is an app that another publisher has signed.
+    // Its record stays as it is.
+    std::os::unix::fs::symlink("capsule.json", changed.join("link"))?;
+    assert!(publish(&changed).is_err());
+    fs::remove_file(changed.join("link"))?;
+    crate::publisher_key::sign_bundle(b, &changed, None)?;
+    let theirs = fs::read(changed.join("record.json"))?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert!(
+        refused.starts_with("bundle_record_creator_mismatch"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(changed.join("record.json"))?, theirs);
+    // Neither an offer nor a refusal leaves a private copy behind.
+    for left in fs::read_dir(&slots)? {
+        let left = left?.file_name().into_string().unwrap();
+        assert!(!left.starts_with('.'), "{left}");
+    }
     crate::carrier::record_published_bundle(a, &with_helper)?;
     let cid = crate::stage_cmd::bundle_cid(&app)?;
     assert!(fs::read_to_string(a.join("marketplace-published-capsules.json"))?.contains(&cid));
@@ -2852,7 +2928,16 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
             break;
         }
     }
-    assert_eq!(rows[0]["announcement"], published);
+    // The publisher's Home repeats its offer now and then, signed again with the
+    // time of that moment. Everything else in it stays as published.
+    let mut offered = rows[0]["announcement"].clone();
+    crate::marketplace_capsule_discovery::verify_capsule_announcement(&serde_json::from_value(
+        offered.clone(),
+    )?)?;
+    let first_time = &published["payload"]["published_at"];
+    assert!(offered["payload"]["published_at"].as_u64() >= first_time.as_u64());
+    offered["payload"]["published_at"] = first_time.clone();
+    assert_eq!(offered["payload"], published["payload"]);
     assert_eq!(rows[0]["trust_state"], "untrusted");
     assert_eq!(rows[0]["human_asks"], "Read all of the acme-notes service.");
     let refusal = call(&buyer, "/install", published.clone(), 409).await?;
@@ -2880,7 +2965,11 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let seal: Value = serde_json::from_slice(&fs::read(&seal)?)?;
     helped["payload"]["detached_signature"] = seal["signature"].clone();
     let refused = call(&buyer, "/install", signed(helped)?, 400).await?;
-    assert_eq!(refused["message"], crate::app_install::NEEDS_HELPER);
+    assert_eq!(
+        refused["message"],
+        crate::app_install::NEEDS_HELPER,
+        "{refused}"
+    );
     // The publisher answers that this one is not offered any more.
     let mut ended = published.clone();
     ended["payload"]["bundle_cid"] = json!(pin);
@@ -2916,9 +3005,10 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
         fs::create_dir_all(&odd)?;
         fs::copy(app.join("capsule.json"), odd.join("capsule.json"))?;
         fs::write(odd.join("app.component.wasm"), bytes)?;
-        let odd_cid = crate::stage_cmd::bundle_cid(&odd)?;
+        let signed_odd = crate::publisher_key::sign_bundle(a, &odd, None)?;
+        let odd_cid = signed_odd.cid;
         let seal = slots.join(format!("{odd_cid}.sig.json"));
-        crate::publisher_key::sign_bundle(a, &odd, Some(&seal))?;
+        fs::copy(signed_odd.signature_file, &seal)?;
         fs::rename(&odd, slots.join(&odd_cid))?;
         crate::carrier::record_published_bundle(a, &odd_cid)?;
         let mut offer = published.clone();

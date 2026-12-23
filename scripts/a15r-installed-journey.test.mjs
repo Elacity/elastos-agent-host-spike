@@ -587,6 +587,16 @@ test("full mode notice names the missing agents-in-gateway route", () => {
   const detected = agentsInGatewayChange(gateway, launch, homeRuntime);
   assert.equal(detected.ok, true, detected.reason);
   assert.equal(detected.route, "/api/apps/system/agents/launch");
+  // A `/*` in quotes opens no comment, and what a comment names is no call.
+  const quoted = (route) => agentsInGatewayChange(
+    `ask("elastos://notes/*"); one('"'); two(r#"a " /* b"#); ${route}\nsay("https://a.example"); dispatch_approved_agent_plan() // */`,
+    "agent_plane::ensure_running(); launch_runtime_agent();",
+    "async fn launch_runtime_agent() { agent_plane::live_coords(data) }",
+  );
+  const real = 'route("/api/apps/system/agents/launch", post(agents_launch));';
+  assert.equal(quoted(real).ok, true, quoted(real).reason);
+  assert.equal(quoted(`/* ${real} */`).reason, "the launch route is not registered");
+  assert.equal(quoted(`// ${real}`).reason, "the launch route is not registered");
   const child = agentsInGatewayChange(
     'route("/api/apps/system/agents/launch", post(agents_launch))',
     "launch_runtime_agent();",

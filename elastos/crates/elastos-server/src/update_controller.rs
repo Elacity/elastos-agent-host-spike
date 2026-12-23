@@ -1217,6 +1217,13 @@ struct HomeRestart {
     /// binary treats that signal as an external stop and arms a 15 s kill.
     #[cfg(unix)]
     repair_drain: Option<tokio::sync::watch::Sender<bool>>,
+    /// The Home whose update is not over yet, and until when it may plan a
+    /// second start. A planned one keeps the update open past that time.
+    #[cfg(unix)]
+    unsettled: Option<(PathBuf, tokio::time::Instant)>,
+    /// The Home whose repair ended too late for a second start.
+    #[cfg(unix)]
+    repaired_late: Option<PathBuf>,
 }
 
 static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
@@ -1227,6 +1234,10 @@ static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
         restart: None,
         #[cfg(unix)]
         repair_drain: None,
+        #[cfg(unix)]
+        unsettled: None,
+        #[cfg(unix)]
+        repaired_late: None,
     });
 
 fn home_restart() -> std::sync::MutexGuard<'static, HomeRestart> {
@@ -1266,6 +1277,40 @@ pub(crate) fn signed_archive_repair_pending(data: &Path) -> bool {
         .boot
         .as_ref()
         .is_some_and(|boot| boot.data == data)
+}
+
+/// True while this updated Home may still start a second time.
+///
+/// System reloads its window as soon as it reads the new version. A reload
+/// between the two starts finds no Home and leaves a browser error page, where
+/// no script can try again. Unlike [`signed_archive_repair_pending`], this
+/// stays true after the repair until the process is replaced.
+#[cfg(unix)]
+pub(crate) fn home_update_unsettled(data: &Path) -> bool {
+    let Ok(data) = fs::canonicalize(data) else {
+        return false;
+    };
+    let state = home_restart();
+    state.unsettled.as_ref().is_some_and(|(home, until)| {
+        *home == data && (state.restart.is_some() || tokio::time::Instant::now() < *until)
+    })
+}
+
+#[cfg(unix)]
+const HOME_REPAIRED_LATE: &str =
+    "Home repaired its apps late. Stop Home and start it again to use them.";
+
+/// What System says until this Home is started again after a late repair.
+#[cfg(unix)]
+pub(crate) fn home_start_needed(data: &Path) -> Option<&'static str> {
+    let data = fs::canonicalize(data).ok()?;
+    (home_restart().repaired_late.as_ref() == Some(&data)).then_some(HOME_REPAIRED_LATE)
+}
+
+/// Only Unix plans a second start.
+#[cfg(not(unix))]
+pub(crate) fn home_start_needed(_data: &Path) -> Option<&'static str> {
+    None
 }
 
 /// Preparation, admission and repair share the boot's gate even after the
@@ -1330,6 +1375,18 @@ pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
         cutover: Arc::default(),
         native_refused: false,
     });
+}
+
+/// Set or end the answer of [`home_update_unsettled`] in a test's own process.
+#[cfg(all(test, unix))]
+pub(crate) fn set_home_update_unsettled_for_test(data: Option<&Path>) {
+    let until = tokio::time::Instant::now() + signed_archive_repair_budget();
+    home_restart().unsettled = data.map(|data| (fs::canonicalize(data).unwrap(), until));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_home_repaired_late_for_test(data: &Path) {
+    home_restart().repaired_late = Some(fs::canonicalize(data).unwrap());
 }
 
 #[cfg(all(test, unix))]
@@ -1445,12 +1502,24 @@ fn schedule_signed_archive_repair_after_cutover(
         cutover: Arc::default(),
         native_refused: false,
     });
+    #[cfg(unix)]
+    {
+        // A second start is planned within the repair's budget or not in this
+        // run: a later one would outlast the wait of an open System window.
+        let until = tokio::time::Instant::now() + signed_archive_repair_budget();
+        home_restart().unsettled = Some((data.clone(), until));
+    }
     tokio::spawn(async move {
-        if let Err(error) =
-            repair_signed_archives_when_journal_clears(&data, &binary, &source).await
-        {
-            home_restart().boot.take_if(|boot| boot.data == data);
+        let repaired = repair_signed_archives_when_journal_clears(&data, &binary, &source).await;
+        let mut state = home_restart();
+        if let Err(error) = repaired {
+            state.boot.take_if(|boot| boot.data == data);
             eprintln!("Home could not repair signed archives after the update: {error:#}");
+        }
+        // Without a second start, this Home is the updated one.
+        #[cfg(unix)]
+        if state.restart.is_none() {
+            state.unsettled = None;
         }
     });
 }
@@ -1524,6 +1593,18 @@ fn request_home_restart_after_archive_repair(
         let mut slot = home_restart();
         #[cfg(unix)]
         if matches!(slot.signal, RestartSignal::Stopping | RestartSignal::Sent) {
+            return Ok(());
+        }
+        // System was told that the update is over, so its window may be loading.
+        // The apps on disk are whole; the next start of Home admits them.
+        #[cfg(unix)]
+        if slot
+            .unsettled
+            .as_ref()
+            .is_some_and(|(_, until)| tokio::time::Instant::now() >= *until)
+        {
+            slot.repaired_late = Some(data.to_path_buf());
+            eprintln!("{HOME_REPAIRED_LATE}");
             return Ok(());
         }
         slot.restart = Some(SignedArchiveRepairRestart {

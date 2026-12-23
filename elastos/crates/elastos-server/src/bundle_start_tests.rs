@@ -292,13 +292,11 @@ impl RealBridge {
         crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
             .await
             .expect("test provider claim");
+        // A Home without its folder counts as locked.
+        let data = dir.path().join("runtime-data");
+        fs::create_dir(&data).unwrap();
         runtime
-            .set_provider_registry(
-                registry,
-                capabilities.clone(),
-                pending.clone(),
-                dir.path().join("runtime-data"),
-            )
+            .set_provider_registry(registry, capabilities.clone(), pending.clone(), data)
             .await;
         let keys: Vec<String> = keys
             .iter()
@@ -16564,9 +16562,13 @@ async fn catalog_refresh_refuses_a_base_key_home_has_not_approved() -> anyhow::R
         );
         assert!(!approved, "the base key is not a Home-approved publisher");
     }
-    let cid = stage_notes(&home, signing, "0.1.0", &["read"]).await;
-    let catalog = publish_catalog_app(remote.path(), &home.dir.path().join("source/0.1.0"))?;
+    let unsigned = stage_notes(&home, signing, "0.1.0", &["read"]).await;
+    let folder = home.dir.path().join("source/0.1.0");
+    let catalog = publish_catalog_app(remote.path(), &folder)?;
     assert_eq!(catalog.publisher_did, publisher.did());
+    // Publishing puts the publisher's record into the app.
+    let cid = home.stage(&folder, signing).await;
+    assert_ne!(cid, unsigned);
     assert_eq!(catalog.entries[0].bundle_cid, cid);
     let bytes = fs::read(
         elastos_common::localhost::publisher_root_path(remote.path()).join("app-catalog.json"),
@@ -16603,8 +16605,11 @@ async fn catalog_refresh_cannot_approve_wider_app_permissions() -> anyhow::Resul
     write_approved_publishers_config(&data, &[key]);
     let router = notes_gateway(&data, &old).await?;
     catalog_source(&data, publisher.did())?;
-    let wide = stage_notes(&home, key, "0.2.0", &["read", "write"]).await;
-    crate::app_catalog::publish_catalog_app(remote.path(), &home.dir.path().join("source/0.2.0"))?;
+    stage_notes(&home, key, "0.2.0", &["read", "write"]).await;
+    let folder = home.dir.path().join("source/0.2.0");
+    // Publishing puts the publisher's record into the app.
+    let published = crate::app_catalog::publish_catalog_app(remote.path(), &folder)?;
+    let wide = published.entries[0].bundle_cid.clone();
     let refresh = |body| {
         CATALOG_LOOPBACK.scope(
             remote.path().to_owned(),

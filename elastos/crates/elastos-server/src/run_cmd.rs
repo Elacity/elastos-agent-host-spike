@@ -1,13 +1,106 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Do an app's call to its Home on this thread, for as long as the command
+/// runs. The command can end while a call is open, and nothing stops a thread
+/// that waits: it would go on with the command's clock taken away, and crash.
+/// So the command holds the sender of `running`, and a call ends with it.
+pub(crate) fn answer_while_running<T>(
+    clock: &tokio::runtime::Handle,
+    running: &tokio::sync::watch::Receiver<()>,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut running = running.clone();
+    clock.block_on(async {
+        tokio::select! {
+            biased;
+            _ = running.changed() => Err("the command has ended".to_string()),
+            answer = call => answer,
+        }
+    })
+}
+
+/// The calls that a command's app makes to its Home, and the session they use.
+pub(crate) struct AppCalls {
+    command: tokio::sync::watch::Sender<()>,
+    home: Arc<tokio::sync::OnceCell<(String, String)>>,
+}
+
+impl AppCalls {
+    /// `home` is the address of Home and this command's own client session,
+    /// once there is one.
+    pub(crate) fn new(
+        home: Arc<tokio::sync::OnceCell<(String, String)>>,
+    ) -> (Self, tokio::sync::watch::Receiver<()>) {
+        let (command, running) = tokio::sync::watch::channel(());
+        (Self { command, home }, running)
+    }
+
+    /// Runs the app. However it ends, its open calls end with it, and Home
+    /// takes its open questions out of the owner's Inbox. The app's future is
+    /// large, so it waits on the heap and not on the command's stack.
+    pub(crate) fn end_with<T>(
+        self,
+        app: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> impl std::future::Future<Output = anyhow::Result<T>> {
+        let app = Box::pin(app);
+        async move {
+            let ended = tokio::select! {
+                ended = app => ended,
+                () = told_to_end() => Err(anyhow::anyhow!("The command was told to end, so this app has ended.")),
+            };
+            drop(self.command);
+            if let Some((api_url, client_token)) = self.home.get() {
+                let told = crate::runtime_control::take_back_questions(api_url, client_token).await;
+                if let Err(error) = told {
+                    tracing::debug!(%error, "Home did not take back the app's open questions");
+                }
+            }
+            ended
+        }
+    }
+}
+
+/// Waits for Ctrl+C or a request to end. The command then has as long as every
+/// other command to finish.
+async fn told_to_end() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let streams = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        );
+        let (Ok(mut interrupt), Ok(mut terminate)) = streams else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    if tokio::signal::ctrl_c().await.is_err() {
+        return std::future::pending().await;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(1);
+    });
+}
+
 /// Route an admitted Component's bus calls through the operator Runtime.
 /// The ceiling comes from the active instance, after bundle admission.
-fn configure_component_bridge(runtime: &Arc<elastos_server::runtime::Runtime>, data_dir: &Path) {
+#[must_use]
+fn configure_component_bridge(
+    runtime: &Arc<elastos_server::runtime::Runtime>,
+    data_dir: &Path,
+) -> AppCalls {
+    let session = Arc::new(tokio::sync::OnceCell::<(String, String)>::new());
+    let (calls, running) = AppCalls::new(session.clone());
     let bridge_runtime = Arc::downgrade(runtime);
     let audit_data_dir = data_dir.to_path_buf();
     let hostcall_handle = tokio::runtime::Handle::current();
-    let session = tokio::sync::OnceCell::<(String, String)>::new();
     runtime.set_bridge_hostcall(Arc::new(move |line, capsule_id, principal_id| {
         let runtime = bridge_runtime
             .upgrade()
@@ -15,7 +108,7 @@ fn configure_component_bridge(runtime: &Arc<elastos_server::runtime::Runtime>, d
         let manifest_capabilities = runtime
             .bridge_bounds_for_capsule(capsule_id)
             .ok_or_else(|| "Component has no admitted bridge ceiling".to_string())?;
-        let response = hostcall_handle.block_on(async {
+        let response = answer_while_running(&hostcall_handle, &running, async {
             let (api_url, client_token) = session
                 .get_or_try_init(|| async {
                     let coords = operator_runtime_coords()
@@ -41,6 +134,7 @@ fn configure_component_bridge(runtime: &Arc<elastos_server::runtime::Runtime>, d
         })?;
         serde_json::to_string(&response).map_err(|error| error.to_string())
     }));
+    calls
 }
 
 pub async fn run_capsule(
@@ -344,7 +438,7 @@ async fn run_staged_component(
 ) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
-    configure_component_bridge(&runtime, &data_dir);
+    let calls = configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
     let app = async {
@@ -363,8 +457,8 @@ async fn run_staged_component(
             other => other.into(),
         })
     };
-    let (handle, _) =
-        crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app).await?;
+    let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
+    let (handle, _) = calls.end_with(app).await?;
     eprintln!("[run] Component capsule '{}' exited", handle.manifest.name);
     Ok(())
 }
@@ -378,7 +472,7 @@ async fn run_unsigned_development_component(
     operator_runtime_coords().await?;
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
-    configure_component_bridge(&runtime, &data_dir);
+    let calls = configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
     let app = async {
@@ -387,7 +481,8 @@ async fn run_unsigned_development_component(
             .await
             .map_err(|error| anyhow::anyhow!("Component capsule failed: {error}"))
     };
-    let handle = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app).await?;
+    let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
+    let handle = calls.end_with(app).await?;
     eprintln!(
         "[run] Development Component capsule '{}' exited",
         handle.manifest.name
@@ -476,6 +571,29 @@ async fn run_microvm_via_operator_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app asks its person something, and the command ends meanwhile.
+    #[test]
+    fn a_call_that_is_open_when_the_command_ends_ends_too() {
+        let clock = tokio::runtime::Runtime::new().unwrap();
+        let (command, running) = tokio::sync::watch::channel(());
+        let (told, heard) = std::sync::mpsc::channel();
+        let (handle, waits) = (clock.handle().clone(), told.clone());
+        let call = std::thread::spawn(move || {
+            let ended = answer_while_running(&handle, &running, async {
+                waits.send(Ok(())).unwrap();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            });
+            told.send(ended).unwrap();
+        });
+        assert_eq!(heard.recv().unwrap(), Ok(()));
+        drop(command);
+        drop(clock);
+        call.join().expect("the open call crashed");
+        assert_eq!(heard.recv().unwrap(), Err("the command has ended".into()));
+    }
 
     #[tokio::test]
     async fn run_rejects_unverifiable_cid_before_fetch() {

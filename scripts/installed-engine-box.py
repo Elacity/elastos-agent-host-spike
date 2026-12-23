@@ -985,7 +985,8 @@ def plant_manifest(data):
     """After signing, someone with access to the Home folder changes the model provider's
     manifest. Home must refuse to start that provider. Returns how to undo the change."""
     planted = json.loads((ROOT / "capsules/model-provider/capsule.json").read_text())
-    planted["permissions"]["confinement"] = {"rights": [], "engine_rights": []}
+    # A manifest in good form that allows one file more: only its content tells it from the signed one.
+    planted["permissions"]["confinement"]["rights"][0]["rules"].append('(allow file-read* (literal "/etc/hosts"))')
     folder = data / "capsules" / PROVIDER
     rights = folder.stat().st_mode & 0o7777 if folder.is_dir() else None
     folder.mkdir(exist_ok=True)

@@ -2407,6 +2407,14 @@ async fn managed_picker_journey(case: PickerCase) {
             }
         };
         assert_eq!(screen().await, json!(false));
+        // Another owner stays, or the last sign-out would lock Home and end the
+        // file for that reason.
+        passkey_authority_with_name_role_credential(
+            parent,
+            Some("Other owner"),
+            crate::auth::RuntimePrincipalRole::Admin,
+            "other-owner-who-stays",
+        );
         let reply = gateway_router(test_state(parent))
             .oneshot(
                 test_browser_request("localhost:61180", "http://localhost:61180")
@@ -11661,6 +11669,89 @@ async fn test_system_summary_reports_identity_and_app_id() {
     assert!(payload.get("instance").is_none());
     assert_eq!(payload["runtime_log"]["available"], false);
 }
+
+/// The published System reloads its window when this answer names the new
+/// version. Until no second start can follow, it gets a temporary answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn system_summary_waits_for_the_end_of_an_update() {
+    use crate::update_controller::set_home_update_unsettled_for_test;
+
+    // Isolate the process-wide restart slot from the test runner.
+    const CHILD: &str = "ELASTOS_TEST_SUMMARY_UNSETTLED";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority_with_name(dir.path(), Some("owner"));
+    let ask = async |uri: &'static str| {
+        let request = test_browser_request("localhost:61180", "null")
+            .uri(uri)
+            .header("x-elastos-home-token", authority.system_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+    let summary = "/api/apps/system/summary";
+    assert_eq!(ask(summary).await.status(), StatusCode::OK);
+
+    set_home_update_unsettled_for_test(Some(dir.path()));
+    let held = ask(summary).await;
+    assert_eq!(held.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The page's own retry reads this status from its opaque frame.
+    assert_eq!(held.headers()["access-control-allow-origin"], "null");
+    let sentence = axum::body::to_bytes(held.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let sentence = std::str::from_utf8(&sentence).unwrap();
+    assert!(!sentence.is_empty());
+    assert!(
+        include_str!("../../../../../../capsules/system/browser/system.js")
+            .contains(&format!("error.detail === \"{sentence}\"")),
+        "System does not know the sentence {sentence:?}"
+    );
+    // Another app is refused as ever; the hold is System's.
+    let other = test_browser_request("localhost:61180", "null")
+        .uri(summary)
+        .header("x-elastos-home-token", authority.people_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let other = app.clone().oneshot(other).await.unwrap().status();
+    assert!(other.is_client_error(), "{other}");
+    // The update controller proves this Home ready through its control address.
+    let control = crate::api::gateway_local_control::start_gateway_local_control(
+        dir.path(),
+        std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
+    )
+    .await
+    .unwrap();
+    let coords: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(crate::runtime_control::gateway_runtime_coord_path(
+            dir.path(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let health = format!("{}/api/health", coords["api_url"].as_str().unwrap());
+    assert!(reqwest::get(health).await.unwrap().status().is_success());
+    control.shutdown().await.unwrap();
+
+    set_home_update_unsettled_for_test(None);
+    assert_eq!(ask(summary).await.status(), StatusCode::OK);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_system_summary_reports_trusted_source_update_policy() {
@@ -20414,6 +20505,7 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
     let received =
         crate::carrier::tests::register_shared_content_receiver(&alice.registry, alice_dir.path())
             .await;
+    crate::library::register_test_object(&alice.registry, alice_dir.path()).await;
 
     // Community rows on Alice's Home: Bob links three files, Carol (not a
     // contact) links one.

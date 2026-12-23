@@ -8766,6 +8766,16 @@ pub(super) async fn system_summary(
             Ok(authority) => authority,
             Err(err) => return system_error_response(err),
         };
+    // System keeps asking on this answer. It reloads on the new version, and a
+    // reload must not meet Home's second start. system.js knows this sentence.
+    #[cfg(unix)]
+    if crate::update_controller::home_update_unsettled(&state.data_dir) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Home is finishing the update.",
+        )
+            .into_response();
+    }
     let context = authority.home_launch_context();
 
     let host_log_allowed = acts_for_host(&state.data_dir, context.proof_binding_id());

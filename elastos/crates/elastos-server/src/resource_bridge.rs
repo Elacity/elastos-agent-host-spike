@@ -5727,6 +5727,9 @@ pub(crate) async fn handle_component_resource_request_with_launch(
     handle_request_with_launch(line, &Some(ctx), component).await
 }
 
+/// What an app hears when its visitor has no such files.
+pub(crate) const VISITORS_FILES_ONLY: &str = "Guests can use only local scratch files.";
+
 /// Handle a single request from the guest capsule.
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
     handle_request_with_launch(line, ctx, None).await
@@ -5913,6 +5916,16 @@ async fn handle_request_with_launch(
                         "id": id,
                         "response": resource_error_response("principal_context_required", &message),
                     }));
+                }
+                // A visitor keeps files only in the storage of the visit. Nobody
+                // can give them others, so nobody is asked.
+                let visits = ctx.stop.as_ref().is_some_and(|stop| stop.guest.is_some());
+                if visits
+                    && rooted_localhost_uri(resource).is_some_and(|file| {
+                        file != "localhost://Local" && !file.starts_with("localhost://Local/")
+                    })
+                {
+                    return Ok(bridge_error_envelope(id, "denied", VISITORS_FILES_ONLY));
                 }
                 let agents = ctx.principal_id.as_deref();
                 if let Some(reason) =
@@ -7655,11 +7668,14 @@ pub(crate) mod tests {
         {
             let missing = dir.join("missing Home");
             let _missing = crate::api::gateway::set_test_home_launch_auth_data_dir(&missing);
+            // Without its folder nobody can tell that this Home is open.
+            assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "home_locked");
+            assert!(!missing.exists());
+            std::fs::create_dir(&missing).unwrap();
             assert_eq!(
                 ask(&ctx, vec![7; 16]).await.unwrap_err(),
                 "access_unavailable"
             );
-            assert!(!missing.exists());
         }
         flip.await;
         assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "access_denied");
@@ -11210,6 +11226,50 @@ pub(crate) mod tests {
         served.abort();
     }
 
+    /// A command that ends takes back what its own app still asks, and nothing
+    /// of another one. The owner can then not say yes to an app that is gone.
+    #[tokio::test]
+    async fn a_program_that_ends_takes_back_only_its_own_open_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::api::server::tests::server_config(&dir).await;
+        config.attach_secret = Some("attach-fixture".into());
+        let pending = config.pending_store.clone();
+        let router = crate::api::server::build_router(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let attach = client.post(format!("{url}/api/auth/attach"));
+            let secret = serde_json::json!({"secret": "attach-fixture", "scope": "client"});
+            let attached = attach.json(&secret).send().await.unwrap();
+            let attached: serde_json::Value = attached.json().await.unwrap();
+            let session = attached["token"].as_str().unwrap().to_string();
+            let answer = client
+                .post(format!("{url}/api/capability/request"))
+                .bearer_auth(&session)
+                .json(&serde_json::json!({
+                    "resource": "localhost://Local/a.md", "action": "read", "reason": "x"
+                }))
+                .send()
+                .await
+                .unwrap();
+            let answer: serde_json::Value = answer.json().await.unwrap();
+            asked.push((session, answer["request_id"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(pending.list_pending().await.len(), 2);
+        crate::runtime_control::take_back_questions(&url, &asked[0].0)
+            .await
+            .unwrap();
+        let open = pending.list_pending().await;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id.as_str(), asked[1].1);
+        let gone = pending.get_request(&asked[0].1).await.unwrap();
+        assert!(gone.is_denied(), "{:?}", gone.status);
+        served.abort();
+    }
+
     #[tokio::test]
     async fn handle_remote_request_rejects_non_loopback_api_url() {
         let err = handle_remote_request(
@@ -11356,10 +11416,12 @@ pub(crate) mod tests {
             (name, "write", person.clone(), exact),
         ];
         let odd = crate::principal_did::odd_spellings();
-        asked.extend(
-            odd.into_iter()
-                .map(|odd| (odd, "read", person.clone(), exact)),
-        );
+        asked.extend(odd.into_iter().map(|odd| {
+            // A name that no app may write at all is refused as such.
+            let spelled = elastos_common::localhost::canonical_resource_name(&odd);
+            let reason = spelled.err().unwrap_or(exact);
+            (odd, "read", person.clone(), reason)
+        }));
         for (resource, action, did, reason) in asked {
             let mut bridge = bridge_context();
             bridge.principal_did = did;
@@ -11402,8 +11464,13 @@ pub(crate) mod tests {
                 .unwrap();
             let why = answer["response"]["message"].as_str().unwrap_or_default();
             // A star over everything also covers people's folders.
-            let refused = why == "an agent knows its own identity and cannot ask for the person's"
-                || why.contains("localhost user area root");
+            let spelled = elastos_common::localhost::canonical_resource_name(&resource);
+            let own = match crate::principal_did::is_the_question(&resource) {
+                true => "an agent knows its own identity and cannot ask for the person's",
+                false => "an agent cannot ask for what is only about a person",
+            };
+            let refused =
+                why == spelled.err().unwrap_or(own) || why.contains("localhost user area root");
             assert!(refused, "{resource}: {answer}");
             assert!(pending.list_requests().await.is_empty(), "{resource}");
         }

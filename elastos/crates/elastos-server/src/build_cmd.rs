@@ -1190,9 +1190,16 @@ mod tests {
         }
     }
 
-    fn build_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    /// A build reads PATH and HOME, which belong to the whole test program. So
+    /// builds take turns, also with the tests that set another HOME.
+    fn build_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        loop {
+            // Some builds run inside an async test, which may not block here.
+            if let Ok(guard) = crate::home_cmd::tests::HOME_CMD_ENV_LOCK.try_lock() {
+                return guard;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     fn generated() -> (tempfile::TempDir, PathBuf) {
@@ -1926,9 +1933,9 @@ exit 1
         fs::rename(&out, root.join("first")).unwrap();
         // An offline build signs the app's parts into it and scans them too.
         let part = project.join("modules/helper.wasm");
-        let bytes = b"\0asm\x01\0\0\0";
+        let bytes = real_part("helper");
         fs::create_dir(project.join("modules")).unwrap();
-        fs::write(&part, bytes).unwrap();
+        fs::write(&part, &bytes).unwrap();
         let seed = [7; 32];
         fs::write(root.join(KEY), seed).unwrap();
         let result = invoke(&image);
@@ -1943,7 +1950,7 @@ exit 1
         fs::rename(&out, root.join("second")).unwrap();
         // The build scans for the folder's real path. On a Mac /var is a link.
         let real = project.canonicalize().unwrap();
-        fs::write(&part, real.to_str().unwrap()).unwrap();
+        fs::write(&part, real_part(real.to_str().unwrap())).unwrap();
         refuse(&image, "module helper contains an unremapped host path");
         fs::remove_dir_all(project.join("modules")).unwrap();
         fs::remove_file(root.join(KEY)).unwrap();

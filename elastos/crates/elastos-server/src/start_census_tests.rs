@@ -1152,6 +1152,27 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "builds the provider for check_admitted_app",
     ),
     (
+        "elastos-server/src/build_cmd.rs",
+        "publish",
+        "prepare",
+        1,
+        "no compiler: writes the list of the built files",
+    ),
+    (
+        "elastos-server/src/build_list.rs",
+        "save",
+        "prepare",
+        1,
+        "no compiler: writes the list of the built files",
+    ),
+    (
+        "elastos-server/src/dev_host.rs",
+        "start",
+        "prepare",
+        1,
+        "stage_bundle: the publisher's signature; then the gate of the start by CID",
+    ),
+    (
         "elastos-server/src/dev_host.rs",
         "preview_workers",
         "app_provider",

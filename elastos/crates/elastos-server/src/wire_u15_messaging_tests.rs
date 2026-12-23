@@ -505,7 +505,8 @@ mod live_two_homes {
       (case "message" (list u8)) (case "grant-revoked" $grant-id)
       (case "opened") (case "closed") (case "pressed" string) (case "text-submitted" (tuple string string))
       (case "tab-selected" string) (case "confirmed" string)
-      (case "toggle-changed" (tuple string bool)) (case "select-changed" (tuple string string))))
+      (case "toggle-changed" (tuple string bool)) (case "select-changed" (tuple string string))
+      (case "cancelled" string) (case "file-picked" (tuple string string))))
     (export "event" (type (eq $event)))))
   (alias export $types "grant" (type $grant))
   (alias export $types "bus-error" (type $error))
@@ -583,10 +584,18 @@ mod live_two_homes {
     (export "tab" (type $tab (eq $tab-record)))
     (type $confirmation-record (record (field "opener" $button) (field "prompt" $spans)))
     (export "confirmation" (type $confirmation (eq $confirmation-record)))
+    (type $table-record (record (field "headers" (list string)) (field "rows" (list (list string)))))
+    (export "table" (type $table (eq $table-record)))
+    (type $card-record (record (field "title" string) (field "body" string)))
+    (export "card" (type $card (eq $card-record)))
+    (type $badge-record (record (field "label" string) (field "state" string)))
+    (export "status-badge" (type $badge (eq $badge-record)))
     (type $block-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
       (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button) (case "composer" $button)
-      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)))
+      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)
+      (case "table" $table) (case "card" $card) (case "status-badge" $badge)
+      (case "file-picker-intent" $button) (case "media-surface" $image)))
     (export "block" (type $block (eq $block-record)))
     (type $document (list $block))
     (export "bus-error" (type $ui-error (eq $error)))
@@ -810,7 +819,8 @@ mod live_two_homes {
       (case "message" (list u8)) (case "grant-revoked" $grant-id)
       (case "opened") (case "closed") (case "pressed" string) (case "text-submitted" (tuple string string))
       (case "tab-selected" string) (case "confirmed" string)
-      (case "toggle-changed" (tuple string bool)) (case "select-changed" (tuple string string))))
+      (case "toggle-changed" (tuple string bool)) (case "select-changed" (tuple string string))
+      (case "cancelled" string) (case "file-picked" (tuple string string))))
     (export "event" (type (eq $event)))))
   (alias export $types "grant" (type $grant))
   (alias export $types "bus-error" (type $error))
@@ -888,10 +898,18 @@ mod live_two_homes {
     (export "tab" (type $tab (eq $tab-record)))
     (type $confirmation-record (record (field "opener" $button) (field "prompt" $spans)))
     (export "confirmation" (type $confirmation (eq $confirmation-record)))
+    (type $table-record (record (field "headers" (list string)) (field "rows" (list (list string)))))
+    (export "table" (type $table (eq $table-record)))
+    (type $card-record (record (field "title" string) (field "body" string)))
+    (export "card" (type $card (eq $card-record)))
+    (type $badge-record (record (field "label" string) (field "state" string)))
+    (export "status-badge" (type $badge (eq $badge-record)))
     (type $block-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
       (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button) (case "composer" $button)
-      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)))
+      (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)
+      (case "table" $table) (case "card" $card) (case "status-badge" $badge)
+      (case "file-picker-intent" $button) (case "media-surface" $image)))
     (export "block" (type $block (eq $block-record)))
     (type $document (list $block))
     (export "bus-error" (type $ui-error (eq $error)))
@@ -1138,6 +1156,23 @@ mod live_two_homes {
         (xdg, data)
     }
 
+    /// A Home that has started again is locked until its owner types the phrase.
+    fn unlock_as_its_owner(elastos: &Path, home: &Path, xdg_dir: &Path) {
+        use std::io::Write;
+        let mut child = Command::new(elastos)
+            .args(["security", "unlock"])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "test Home passphrase").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
     async fn spawn_live_home(home: HomeFolder, programs: &Programs, apps: &[&str]) -> LiveHome {
         let HomeFolder {
             root,
@@ -1241,6 +1276,8 @@ mod live_two_homes {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
+        unlock_as_its_owner(&elastos, root.path(), &xdg_dir);
 
         let shell_resp: Value = client
             .post(format!("{}/api/auth/attach", coords.api_url))

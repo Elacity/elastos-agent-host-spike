@@ -81,6 +81,17 @@ class NoResult(Exception):
     """The test could not find out: a wait ran out, or the test itself broke. Never a verdict on the product."""
 
 
+class Outside(NoResult):
+    """No result for a reason that lies outside Home, one of a short list. Only such a run may be set aside when another
+    run of the same commit on the same system passes. Whatever may be Home's own doing is an ordinary NoResult: a wait
+    that ran out, a hang, a crash, a program that was left running."""
+    KINDS = ("port", "service", "tool")  # run.OUTSIDE says what each one means
+
+    def __init__(self, kind, why):
+        assert kind in self.KINDS, kind
+        super().__init__(f"[{kind}] {why}")
+
+
 class Case:
     """Collects one result for each check of a path and prints the lines the runner reads."""
 
@@ -116,6 +127,8 @@ class Case:
             self.say(check, "NOT CONNECTED", why)
         except AssertionError as wrong:
             self.say(check, "FAIL", wrong)
+        except Outside as why:
+            self.say(check, "NO RESULT", why)  # its first word names the kind, which the runner reads
         except Exception as error:  # noqa: BLE001 - a broken test or a wait that ran out still gets its row
             self.say(check, "NO RESULT", f"{type(error).__name__}: {error}")
         finally:
@@ -163,7 +176,11 @@ def table_of_processes():
 def port_is_free(port):
     """Whether Home could listen on this port: the same question the program asks before it starts."""
     for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-        with contextlib.closing(socket.socket(family)) as probe:
+        try:
+            made = socket.socket(family)
+        except OSError:
+            continue  # this machine has no such addresses, so nobody listens on one
+        with contextlib.closing(made) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((address, port))
@@ -227,7 +244,7 @@ class Home:
         self.token = self.system_token = ""
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
-        self.log, self.way, self.opener = folder / "home.log", None, None
+        self.log, self.way, self.opener, self.told = folder / "home.log", None, None, set()
         HOMES.append(self)
 
     # -- install ----------------------------------------------------------------------------------
@@ -352,6 +369,7 @@ class Home:
     # -- commands ---------------------------------------------------------------------------------
     def command(self, *args, stdin=b"", timeout=LIMIT, cwd=None):
         """Run the installed `elastos`: (exit code, output, errors)."""
+        self.tell()
         program = self.installed()
         done = subprocess.run([str(self.elastos), *map(str, args)], input=stdin, capture_output=True,
                               env=self.env, cwd=cwd or self.folder, timeout=timeout)
@@ -393,8 +411,13 @@ class Home:
             if not self.until(lambda: port_is_free(self.port), LIMIT):
                 rows = table_of_processes()
                 names = [rows.get(pid, (0, "a program of another user"))[1] for pid in listeners(self.port)]
-                raise NoResult(f"a person's start needs port {self.port}, and it is not free: "
-                               f"{names or 'nobody says who has it'}")
+                why = (f"a person's start needs port {self.port}, and it is not free: "
+                       f"{names or 'nobody says who has it'}")
+                # A Home of an earlier test that did not end is Home's own fault, and nobody may set that aside.
+                a_home = ("home --browser", "__update-controller", "elastos-v3-acceptance")
+                if not names or any(mark in name for name in names for mark in a_home):
+                    raise NoResult(why)
+                raise Outside("port", why)
         else:
             with contextlib.closing(socket.socket()) as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -408,39 +431,67 @@ class Home:
                                             start_new_session=True)
         with (Path(os.environ["V3_WORK"]) / "sessions").open("a") as sessions:  # what the runner must stop
             sessions.write(f"{self.process.pid}\n")
-        deadline = time.monotonic() + LIMIT
+        deadline, why = time.monotonic() + LIMIT, ""
         while time.monotonic() < deadline:
-            assert self.process.poll() is None, f"Home stopped while starting: {self.last_log()}"
+            if self.process.poll() is not None:
+                words = self.last_log()
+                # The gateway's words and the update controller's words; somebody was faster.
+                if f"another program is using port {self.port}" in words or f"Port {self.port} is in use" in words:
+                    raise NoResult(words)
+                raise AssertionError(f"Home stopped while starting: {words}")
             with contextlib.suppress(OSError):
-                if self.get("/healthz").status == 200:
-                    if way == "home":
-                        self.checked()
-                    if self.opener:
-                        self.open_keys()
-                    return self
+                if self.healthy():
+                    why = self.stranger() if way == "home" else ""
+                    if not why:
+                        self.record(self.running, "start")
+                        if way == "home":  # Home writes there; home.log has the update controller's words
+                            self.log = self.data / "update-controller/runtime.log"
+                        if self.opener:
+                            self.open_keys()
+                        return self
             time.sleep(0.2)
-        raise NoResult(f"Home did not answer in {LIMIT} s: {self.last_log()}")
+        raise NoResult(f"Home did not answer in {LIMIT} s: {why or self.last_log()}")
+
+    def healthy(self):
+        """Whether something answers at this Home's address. Only a question: start() judges when Home has ended, and
+        a program that never answers may not hold the start up."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(self.origin + "/healthz", timeout=5) as answer:
+            return answer.status == 200
 
     def started_as(self, way, why=""):
         """Tell the runner how this Home was started. It writes that into the result."""
-        self.way = way
+        self.way, self.told = way, {CURRENT[0]}
         with (Path(os.environ["V3_WORK"]) / "starts").open("a") as starts:
             starts.write(f"{CURRENT[0]}\t{way}\t{self.folder.name}\t{why}\n")
 
-    def checked(self):
-        """The Home that answers is this one, and the update controller runs it from its private copy."""
-        host = self.host
-        if host == self.process.pid:
-            raise NoResult("Home did not go through the update controller, so this is not how a person's Home runs")
-        holders = listeners(self.port)
-        if host not in holders or holders - {host} - {pid for pid, _ in self.children()}:
-            raise NoResult(f"port {self.port} is not held by this Home alone, so nobody can tell which one answered")
-        self.log = self.data / "update-controller/runtime.log"  # Home writes there; home.log has the controller's words
-        return self
+    def tell(self):
+        """A check uses this Home while it runs. Tell how it was started, also when another check started it. What
+        happens outside the checks, such as the stop at the end, says nothing about one of them."""
+        if self.process and self.way is None:
+            self.started_as("own", "the test started this Home itself, so nobody can say how")
+        elif self.process and CURRENT[0] not in self.told | {"-"}:
+            self.told.add(CURRENT[0])
+            with (Path(os.environ["V3_WORK"]) / "starts").open("a") as starts:
+                starts.write(f"{CURRENT[0]}\t{self.way}\t{self.folder.name}\tused, started before\n")
+
+    def stranger(self):
+        """Why the Home that answers may be another one than this, which the update controller runs. "" when it is not."""
+        try:
+            host = self.host
+        except NoResult as why:
+            return str(why)
+        rows, holders = table_of_processes(), listeners(self.port)
+        others = holders - {host} - {pid for pid, _ in self.children()}
+        if host in holders and not others:
+            return ""
+        names = [rows.get(pid, (0, "a program of another user"))[1] for pid in others]
+        return f"port {self.port}: this Home {'has' if host in holders else 'does not have'} it, others: {names}"
 
     @property
     def host(self):
         """The process that is Home. After a person's start home.process is the update controller that runs it."""
+        self.tell()
         if self.way != "home":
             return self.process.pid
         found = [pid for pid, (parent, command) in table_of_processes().items()
@@ -458,6 +509,7 @@ class Home:
 
     def children(self):
         """Every process this Home started: [(pid, command)]. Not Home itself, nor its update controller."""
+        self.tell()
         rows = table_of_processes()
         found = [self.process.pid] if self.process else []
         for pid in found:
@@ -467,8 +519,15 @@ class Home:
             itself += [pid for pid in found[1:]
                        if rows[pid][0] == itself[0] and rows[pid][1].endswith(" home --browser")]
         mine = str(self.data)
+
+        def of_its_session(pid):
+            # A helper whose Home has ended has another parent, and one that runs from a private copy does not name Home's folder.
+            try:
+                return bool(self.process) and os.getsid(pid) == self.process.pid
+            except OSError:
+                return False  # it has ended, or it is another user's
         return [(pid, rows[pid][1]) for pid in rows if pid not in itself and pid != os.getpid() and
-                (pid in found or mine in rows[pid][1])]
+                (pid in found or mine in rows[pid][1] or of_its_session(pid))]
 
     def stop(self):
         if not self.process:
@@ -492,8 +551,7 @@ class Home:
 
     # -- HTTP as Home's page sends it -------------------------------------------------------------
     def send(self, path, body=None, token=None, page="/home/", headers=None):
-        if self.process and self.way is None:
-            self.started_as("own")  # the test started this Home itself, so nobody can say how
+        self.tell()
         sent = {"Origin": self.origin, "Referer": self.origin + page, "Sec-Fetch-Site": "same-origin"}
         if token is None:
             token = self.token
@@ -555,14 +613,22 @@ class Home:
             "ceremony_id": begin["ceremony_id"], "intent": intent,
             "response": self.passkey.create(begin["options"]["publicKey"], self.origin)})
         self.token, self.system_token, self.principal = done["home_token"], done["system_token"], done["principal_id"]
-        keys = self.get("/api/auth/home/lock-status") if passphrase else None
-        if keys and keys.status == 200 and keys.json["kek_backend"] == "none":
-            self.ok("/api/auth/home/wrap-keys", {"passphrase": PASSPHRASE})  # this leaves Home locked
-            self.opener = self.token, self.jar
-            self.open_keys()
-            done.update(self.ok("/api/auth/sessions/refresh", {}))  # the page loads again and does this
-            self.token, self.system_token = done["home_token"], done["system_token"]
-            self.opener = self.token, self.jar
+        if passphrase:
+            done.update(self.set_passphrase())
+        return done
+
+    def set_passphrase(self):
+        """The owner ends the setup of a new Home with a passphrase. Home's page asks for it after the first passkey,
+        and before it brings back a Recovery Kit. Returns the refreshed sign-in, or {} when Home has its keys already."""
+        keys = self.get("/api/auth/home/lock-status")
+        if keys.status != 200 or keys.json["kek_backend"] != "none":
+            return {}
+        self.ok("/api/auth/home/wrap-keys", {"passphrase": PASSPHRASE})  # this leaves Home locked
+        self.opener = self.token, self.jar
+        self.open_keys()
+        done = self.ok("/api/auth/sessions/refresh", {})  # the page loads again and does this
+        self.token, self.system_token = done["home_token"], done["system_token"]
+        self.opener = self.token, self.jar
         return done
 
     def open_keys(self):
@@ -660,6 +726,7 @@ class Home:
 
     def run_approved(self, sentence, *args):
         """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey."""
+        self.tell()
         program, base, deadline = self.installed(), "/api/home/cli-mint/", time.monotonic() + LIMIT
         waiting = subprocess.Popen([str(self.elastos), *map(str, args)], stdout=subprocess.PIPE, text=True,
                                    stderr=subprocess.PIPE, env=self.env, cwd=self.folder)

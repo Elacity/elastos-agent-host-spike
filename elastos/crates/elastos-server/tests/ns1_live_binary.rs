@@ -231,7 +231,22 @@ async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
     );
     assert_eq!(serde_json::from_str::<Value>(&txt).unwrap()["status"], "ok");
 
-    for wildcard in ["localhost://*", "elastos://*"] {
+    // Everything at once is no request: it would hold rights that are only
+    // about the person.
+    for everything in ["localhost://*", "elastos://*"] {
+        let answer: Value = client
+            .post(format!("{api}/api/capability/request"))
+            .bearer_auth(&capsule)
+            .json(&json!({"resource": everything, "action": "read", "reason": "ns1"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer["status"], "denied", "{everything}: {answer}");
+    }
+    for wildcard in ["localhost://Local/*", "elastos://content/*"] {
         let broad = grant(&client, &api, &capsule, &shell, wildcard).await;
         let denied = client
             .post(format!("{api}/api/provider/inspect/capsules"))

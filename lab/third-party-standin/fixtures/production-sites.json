@@ -123,6 +123,12 @@
       },
       {
         "count": 1,
+        "file": "elastos/crates/elastos-server/src/api/gateway_guest_saves.rs",
+        "function": "open_to_guests",
+        "label": "provider_operation_action"
+      },
+      {
+        "count": 1,
         "file": "elastos/crates/elastos-server/src/api/handlers/provider.rs",
         "function": "provider_proxy",
         "label": "provider_operation_action"
@@ -150,7 +156,7 @@
       "Admin": 1,
       "Delete": 1,
       "Execute": 1,
-      "Message": 1,
+      "Message": 2,
       "Read": 11,
       "Write": 9
     }
@@ -301,7 +307,7 @@
     {
       "count": 2,
       "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
-      "function": "admit_bundle_manifest",
+      "function": "admit_bundle_manifest_in",
       "label": ".provides"
     },
     {
@@ -587,18 +593,6 @@
       "file": "elastos/crates/elastos-server/src/public_ipfs_store.rs",
       "function": "start",
       "label": "register_runtime_provider_target"
-    },
-    {
-      "count": 1,
-      "file": "elastos/crates/elastos-server/src/resource_bridge.rs",
-      "function": "model_bus",
-      "label": "register_sub_provider"
-    },
-    {
-      "count": 1,
-      "file": "elastos/crates/elastos-server/src/server_infra.rs",
-      "function": "ensure_started_against",
-      "label": "register_sub_provider"
     },
     {
       "count": 1,

@@ -1052,14 +1052,8 @@ mod tests {
     /// The journey guest under the names of the pinned packages. The pinned
     /// UI has no table, card or status badge.
     fn pinned_journey(wat: &str) -> String {
-        let start = wat.find("    (type $table-record").unwrap();
-        let end = wat.find("    (type $block-record").unwrap();
-        let extra = r#"
-      (case "table" $table) (case "card" $card) (case "status-badge" $badge)"#;
-        assert!(wat.contains(extra));
-        format!("{}{}", &wat[..start], &wat[end..])
-            .replace(extra, "")
-            .replace("elastos:bus/ui@2.0.0", "elastos:ui/ui@0.2.0")
+        // The pinned packages say the same as the bus until 3.0 is released.
+        wat.replace("elastos:bus/ui@2.0.0", "elastos:ui/ui@0.2.0")
             .replace("elastos:bus/", "elastos:core/")
             .replace("@2.0.0", "@0.1.0")
     }

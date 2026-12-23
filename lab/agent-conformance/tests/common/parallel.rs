@@ -118,10 +118,8 @@ fn assert_results(completions: &[Completion], runaway: bool, require_reason: boo
                 "Runtime must report a failure, not a signal"
             );
             assert!(
-                stderr.contains("Component capsule failed:")
-                    && stderr.contains("Component lifecycle run failed:")
-                    && stderr.contains("error while executing at wasm backtrace:"),
-                "Runtime must report a lifecycle trap, not admission or attach failure"
+                stderr.contains("Component capsule failed: Compute error: worker execution limit"),
+                "Runtime must report the execution limit, not admission or attach failure"
             );
             if require_reason {
                 assert!(reason, "Runtime must expose the fuel exhaustion reason");

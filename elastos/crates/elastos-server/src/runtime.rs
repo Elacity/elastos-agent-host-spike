@@ -13624,26 +13624,19 @@ pub(crate) mod tests {
         // The model path is not available in this journey: the fixture denies
         // the guest's model asks, so the guest falls back to its fixed
         // planner and still submits the plan it asked to submit.
-        let pending_store = fx.pending_store.clone();
-        let deny_model_asks = tokio::spawn(async move {
-            for _ in 0..500 {
-                if let Some(pending) = pending_store
-                    .list_pending()
-                    .await
-                    .into_iter()
-                    .find(|pending| pending.resource.as_str().starts_with("elastos://model/"))
-                {
-                    pending_store
-                        .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
-                        .await
-                        .unwrap();
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            panic!("the guest did not ask for a model grant");
-        });
-        deny_model_asks.await.unwrap();
+        let pending = next_pending(&fx.pending_store, &mut launch).await;
+        assert_eq!(
+            (pending.resource.as_str(), pending.action),
+            (
+                "localhost://model/offers",
+                elastos_runtime::capability::Action::Read
+            ),
+            "the guest asks for the models next"
+        );
+        fx.pending_store
+            .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
+            .await
+            .unwrap();
         // The guest now waits for the owner's decision on its plan. The owner
         // refuses it, which needs no passkey and has no document effect.
         let request_id = agent_host_plan_request(&fx).await;
@@ -13664,7 +13657,7 @@ pub(crate) mod tests {
                 (journal.clone(), elastos_runtime::capability::Action::Write),
                 (journal.clone(), elastos_runtime::capability::Action::Read),
                 (
-                    "elastos://inspect/submit_agent_plan".to_string(),
+                    "localhost://inspect/submit_agent_plan".to_string(),
                     elastos_runtime::capability::Action::Write,
                 ),
             ]
@@ -13906,12 +13899,15 @@ pub(crate) mod tests {
         crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
             .await
             .expect("test provider claim");
+        // A Home without its folder counts as locked.
+        let runtime_data = temp_dir.path().join("runtime-data");
+        std::fs::create_dir(&runtime_data).unwrap();
         runtime
             .set_provider_registry(
                 registry,
                 capability_manager.clone(),
                 pending_store.clone(),
-                temp_dir.path().join("runtime-data"),
+                runtime_data,
             )
             .await;
 
@@ -14390,12 +14386,15 @@ pub(crate) mod tests {
         crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
             .await
             .expect("test provider claim");
+        // A Home without its folder counts as locked.
+        let runtime_data = temp_dir.path().join("runtime-data");
+        std::fs::create_dir(&runtime_data).unwrap();
         runtime
             .set_provider_registry(
                 registry,
                 capability_manager.clone(),
                 pending_store.clone(),
-                temp_dir.path().join("runtime-data"),
+                runtime_data,
             )
             .await;
 
@@ -15003,7 +15002,7 @@ pub(crate) mod tests {
             let folder = temp.path().join(name);
             std::fs::create_dir_all(&folder).unwrap();
             let mut manifest: CapsuleManifest =
-                serde_json::from_str(&component_manifest_json("agent-host")).unwrap();
+                serde_json::from_str(&component_manifest_json(name)).unwrap();
             manifest.description = Some(name.to_string());
             manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
             manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
@@ -15063,7 +15062,8 @@ pub(crate) mod tests {
             }
             assert_ne!(handles[0].id, handles[1].id);
             for handle in &handles {
-                wait_v2_status(&runtime, handle.id.as_str(), true).await;
+                let row = wait_v2_status(&runtime, handle.id.as_str(), true).await;
+                assert!(row.ended_at.is_none(), "{row:?}");
             }
             for handle in &handles {
                 runtime
@@ -15150,6 +15150,7 @@ pub(crate) mod tests {
             let mut manifest: CapsuleManifest =
                 serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap())
                     .unwrap();
+            manifest.name = "agent-host".into();
             manifest.agent = Some(elastos_common::AgentDeclaration {
                 kind: elastos_common::AgentKind::Agent,
             });

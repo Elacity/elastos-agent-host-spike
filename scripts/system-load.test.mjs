@@ -100,3 +100,93 @@ test("cutover retries stay short enough to reload after a stuck child import", (
   assert.match(page, /location\.reload\(\)/);
   assert.match(page, /window\.name/);
 });
+
+// The page's own script, run as the browser runs it, against a Home that is down or restarting.
+async function runPageRetry(answers, { token = "signed", files = false } = {}) {
+  const source = page.match(/<script type="module" data-system-cutover-retry>\n([\s\S]*?)<\/script>/)[1];
+  assert.equal(source.split("await import(").length, 2);
+  const run = Object.getPrototypeOf(async () => {}).constructor(
+    "window", "document", "location", "history", "fetch", "importModule", "setTimeout", "Date", "console",
+    source.replace("await import(", "await importModule("),
+  );
+  const events = [];
+  const node = { hidden: true, textContent: "" };
+  let now = 0;
+  await run(
+    { name: "" },
+    { querySelector: () => node },
+    { href: "http://localhost/apps/system/", hash: token && `#home_token=${token}`,
+      reload: () => events.push("reload") },
+    { replaceState() {} },
+    async (url, options) => {
+      if (url.startsWith("./system-load.mjs")) {
+        if (!files) throw new TypeError("Failed to fetch");
+        return { ok: true };
+      }
+      const answer = answers.length > 1 ? answers.shift() : answers[0];
+      events.push(answer);
+      assert.equal(url, "/api/apps/system/summary");
+      assert.equal(options.headers["x-elastos-home-token"], "signed");
+      if (answer === "down") throw new TypeError("Failed to fetch");
+      return { status: answer };
+    },
+    async () => { throw new TypeError("Failed to fetch dynamically imported module"); },
+    (resume, delay) => { now += delay; resume(); },
+    { now: () => now },
+    { error() {} },
+  );
+  return { events, node, waited: now };
+}
+
+test("the page reloads itself only when Home answers again", async () => {
+  const { events, node } = await runPageRetry([503, "down", 502, "down", 200]);
+  assert.deepEqual(events, [503, "down", 502, "down", 200, "reload"]);
+  assert.equal(node.hidden, true);
+});
+
+test("a Home that does not come back leaves a message, not a browser error page", async () => {
+  const { events, node, waited } = await runPageRetry(["down"]);
+  assert.equal(events.includes("reload"), false);
+  assert.equal(waited >= 300_000 && waited < 310_000, true);
+  assert.equal(node.hidden, false);
+  assert.match(node.textContent, /Reload Home to try again/);
+});
+
+test("a window without a usable token shows the message at once", async () => {
+  const refused = await runPageRetry(["down"], { files: true });
+  assert.equal(refused.events.includes("reload"), false);
+  assert.equal(refused.waited < 10_000, true, `waited ${refused.waited} ms`);
+  assert.equal(refused.node.hidden, false);
+  const missing = await runPageRetry(["down"], { token: "" });
+  assert.deepEqual(missing.events, []);
+  assert.equal(missing.node.hidden, false);
+});
+
+test("System opened during an update asks as long as an open window does, then stops", async () => {
+  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const wait = system.slice(system.indexOf("function homeEndsUpdate("), system.indexOf("function runtimeUpdatePollLimit("));
+  const run = (answer) => {
+    const held = Object.assign(new Error("held"), { status: 503, detail: "Home is finishing the update." });
+    const seen = { asks: 0, waited: 0, reloads: 0, notice: { hidden: true } };
+    const start = new Function("RUNTIME_UPDATE_RESTART_POLLS", "window", "errorNode", "shellHeaders", "fetch",
+      "fetchRuntimeUpdateJson", "reloadForRuntimeUpdate",
+      `let runtimeUpdateActive = true; ${wait}; return (error) => reloadWhenUpdateEnds(error).finally(() => {
+        if (runtimeUpdateActive) throw new Error("System still polls"); });`)(
+      150, { setTimeout: (resume, delay) => { seen.waited += delay; queueMicrotask(resume); } }, seen.notice, () => ({}),
+      async () => { throw new TypeError("Failed to fetch"); },
+      async () => {
+        seen.asks += 1;
+        // Ends a wait that has no limit, so that the count below names the fault.
+        if (seen.asks > 1_000) throw Object.assign(held, { status: 499 });
+        return answer(seen.asks, held);
+      },
+      () => { seen.reloads += 1; });
+    return { seen, held, ended: start(held) };
+  };
+  const stuck = run((_ask, held) => { throw held; });
+  await assert.rejects(stuck.ended, (error) => error === stuck.held);
+  assert.deepEqual([stuck.seen.asks, stuck.seen.waited, stuck.seen.reloads], [150, 300_000, 0]);
+  const late = run((ask, held) => { if (ask < 150) throw held; return {}; });
+  await Promise.race([late.ended, new Promise((resolve) => { setTimeout(resolve, 200); })]);
+  assert.deepEqual([late.seen.asks, late.seen.reloads], [150, 1]);
+});

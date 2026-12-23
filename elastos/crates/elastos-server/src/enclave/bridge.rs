@@ -226,7 +226,7 @@ impl Guest {
             .strip_prefix("localhost://Local/")
             .or_else(|| (uri == "localhost://Local").then_some(""))
         else {
-            return error("denied", "Guests can use only local scratch files.");
+            return error("denied", crate::resource_bridge::VISITORS_FILES_ONLY);
         };
         let path = EnclaveRelPath::parse(name);
         if name.contains(['?', '#']) || (path.is_err() && !(op == "list" && name.is_empty())) {
@@ -798,6 +798,58 @@ pub(crate) mod tests {
                         rt.block_on(handle_component_resource_request(&line, ctx.clone()))?;
                     let same = reply["response"]["message"] == refusal["message"];
                     assert_eq!(same, refused, "{scheme}/{op}: {reply}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Nobody can allow a visitor files that a visit does not have. The app
+    /// hears so at once, and no question stays open for half a minute.
+    #[test]
+    fn a_visitors_app_is_refused_at_once_for_files_outside_the_visit() -> anyhow::Result<()> {
+        use crate::resource_bridge::{
+            handle_component_resource_request, tests::plan_wait_bridge_for_test,
+            ActivationStopFlag, VISITORS_FILES_ONLY,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        with_guest(|home| {
+            for (file, visits, asks) in [
+                ("localhost://Public/a.txt", true, false),
+                ("localhost://Local/a.txt", true, true),
+                ("localhost://Public/a.txt", false, true),
+            ] {
+                let mut ctx = plan_wait_bridge_for_test(home, "person:local:visitor", "a", "s");
+                ctx.manifest_capabilities
+                    .push(elastos_common::AuthorityBound {
+                        resource: file.into(),
+                        actions: None,
+                    });
+                ctx.stop = Some(Arc::new(ActivationStopFlag {
+                    guest: current().filter(|_| visits),
+                    ..Default::default()
+                }));
+                let store = ctx.pending_store.clone();
+                let asked = async {
+                    while store.list_pending().await.is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                let line = json!({"id":1,"request":{"type":"request_capability",
+                    "resource":file,"action":"read"}})
+                .to_string();
+                let reply = rt.block_on(async {
+                    tokio::select! {
+                        reply = handle_component_resource_request(&line, ctx) => reply.map(Some),
+                        () = asked => Ok(None),
+                    }
+                })?;
+                assert_eq!(reply.is_none(), asks, "{file} {visits}: {reply:?}");
+                if let Some(reply) = reply {
+                    assert_eq!(reply["response"]["code"], "denied", "{reply}");
+                    assert_eq!(reply["response"]["message"], VISITORS_FILES_ONLY);
                 }
             }
             Ok(())

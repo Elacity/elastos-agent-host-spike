@@ -567,6 +567,9 @@ def person_half(case, home, done, bundle, look):
          (signed_in.get("principal_did"), in_token(other.token).get("principal_did")), (None, None))
     _, _, told, _ = open_probe(other, bundle, "no-profile", None)
     look("and an app is not given another one in its place", told["identity"], "none", of_identity=True)
+    # Home's page asks for the passphrase before it brings a Recovery Kit back.
+    assert other.set_passphrase(), "the other Home had its keys already"
+    look("the passphrase alone gives them no identity either", in_token(other.token).get("principal_did"), None)
     system = other.open_app("system")
     here = other.app("/api/auth/recovery/status", token=system)
     assert here.status == 200, f"System does not say who recovers here: {here}"

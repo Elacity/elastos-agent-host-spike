@@ -1347,7 +1347,8 @@ mod tests {
                 );
                 headers.insert(
                     "X-Capability-Token",
-                    HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+                    HeaderValue::from_str(&crate::app_grant_id::id_for_app(&token).unwrap())
+                        .unwrap(),
                 );
             }
             let answer = provider_proxy(
@@ -1504,7 +1505,10 @@ mod tests {
                     .method("POST")
                     .uri("/api/provider/did/sign_chat_message")
                     .header(AUTHORIZATION, format!("Bearer {}", session.token))
-                    .header("X-Capability-Token", token.to_base64().unwrap());
+                    .header(
+                        "X-Capability-Token",
+                        crate::app_grant_id::id_for_app(&token).unwrap(),
+                    );
                 if passed_on {
                     request = request.header("X-Elastos-Capsule-Id", "an-app");
                 }

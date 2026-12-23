@@ -2192,6 +2192,9 @@ async fn ns1_agent_owner_approves_service_requests_in_inbox() {
     let home = Home::open();
     let dir = home._temp.path().join("probe");
     let agent = home.create_agent("Notes", &sign_probe(&dir));
+    // The request of a running agent names it, as every real one does.
+    let asks_as = crate::agents::agent_did_for_principal(&home.data, &agent).unwrap();
+    assert!(asks_as.is_some());
     let gateway = Gateway::start(&home.data).await;
     let session = home.launch(&agent, &dir).await;
     let token = inbox_token(&home.data, &home.owner, &home.proof);
@@ -2204,8 +2207,9 @@ async fn ns1_agent_owner_approves_service_requests_in_inbox() {
         ("localhost://did/get_did", Action::Execute),
     ] {
         let req = store
-            .create_request_with_reason(
+            .create_request_with_context(
                 elastos_runtime::session::SessionId::from_string(&session),
+                asks_as.clone(),
                 ResourceId::new(resource),
                 action,
                 "check service".into(),
@@ -2226,8 +2230,9 @@ async fn ns1_agent_owner_approves_service_requests_in_inbox() {
         assert!(usable_grant(&home.data, req.id.as_str()).await);
     }
     let refused = store
-        .create_request_with_reason(
+        .create_request_with_context(
             elastos_runtime::session::SessionId::from_string(&session),
+            asks_as.clone(),
             ResourceId::new("localhost://wallet/accounts"),
             Action::Read,
             "check refusal".into(),
@@ -2534,7 +2539,11 @@ fn passkey_system_token(home: &Home) -> String {
         proof_binding_id: proof,
         issued_at: now,
         expires_at: now + 3600,
-        apps: vec![crate::api::gateway::SYSTEM_CAPSULE_ID.to_string()],
+        // As at a real sign-in: a session without Home keeps no Home open.
+        apps: vec![
+            HOME_CAPSULE_ID.to_string(),
+            crate::api::gateway::SYSTEM_CAPSULE_ID.to_string(),
+        ],
     };
     crate::auth::store_session_grant(&home.data, session.clone()).unwrap();
     crate::api::gateway::issue_home_launch_token_for_auth_grant(

@@ -31,13 +31,13 @@ impl LibraryObjectStore for ExplicitStore {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>> {
-        let access = authority.content_access(None)?;
+        authority.content_access(None)?;
         ObjectStore {
             data_dir,
             path,
             expected: PrincipalRootObjectExpectation {
-                principal_id: access.authority().principal_id(),
-                localhost_root: access.authority().root(),
+                principal_id: authority.principal_id(),
+                localhost_root: authority.root(),
                 object_uri: uri,
                 data_key_id: None,
             },
@@ -54,13 +54,13 @@ impl LibraryObjectStore for ExplicitStore {
         bytes: &[u8],
         create_only: bool,
     ) -> anyhow::Result<()> {
-        let access = authority.content_access(None)?;
+        authority.content_access(None)?;
         let store = ObjectStore {
             data_dir,
             path,
             expected: PrincipalRootObjectExpectation {
-                principal_id: access.authority().principal_id(),
-                localhost_root: access.authority().root(),
+                principal_id: authority.principal_id(),
+                localhost_root: authority.root(),
                 object_uri: uri,
                 data_key_id: None,
             },
@@ -85,13 +85,13 @@ impl LibraryObjectStore for ExplicitStore {
         path: &Path,
         data_key_id: Option<&str>,
     ) -> anyhow::Result<u64> {
-        let access = authority.content_access(None)?;
+        authority.content_access(None)?;
         ObjectStore {
             data_dir,
             path,
             expected: PrincipalRootObjectExpectation {
-                principal_id: access.authority().principal_id(),
-                localhost_root: access.authority().root(),
+                principal_id: authority.principal_id(),
+                localhost_root: authority.root(),
                 object_uri: uri,
                 data_key_id,
             },
@@ -181,6 +181,10 @@ fn run(data_dir: &Path, context: &LibraryContext<'_>, mut request: Value) -> Val
     request["principal_id"] = json!(context.principal_id());
     handle_library_request_in_context(data_dir, context, serde_json::from_value(request).unwrap())
         .unwrap()
+}
+
+fn is_protected(authority: &crate::object_authority::ObjectAuthorityV1) -> bool {
+    authority.access_kind() == crate::object_authority::AuthorityAccess::Protected
 }
 
 #[test]
@@ -511,7 +515,7 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
         json!({"mode":"stored_unprotected"}),
     ))
     .unwrap();
-    assert!(!crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    assert!(!is_protected(&context.authority));
     let revision = format!("rev:{}", hex::encode(Sha256::digest(b"plain bytes")));
     let list = run(dir.path(), &context, json!({"op":"list", "uri":documents}));
     assert_eq!(list["objects"][0]["uri"], uri);
@@ -636,7 +640,7 @@ fn row_e_metadata_authority_refuses_content_io() {
         json!({"mode":"metadata"}),
     ))
     .unwrap();
-    assert!(!crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    assert!(!is_protected(&context.authority));
     let before = snapshot(dir.path());
     for (target_uri, target_path) in [(&uri, &path), (&new_uri, &new_path)] {
         for error in content_errors(dir.path(), &context, target_uri, target_path) {
@@ -679,7 +683,7 @@ fn row_f_protected_authority_fails_closed() {
         json!({"mode":"protected", "data_key_id":format!("pdek:{}", "0a".repeat(16))}),
     ))
     .unwrap();
-    assert!(crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    assert!(is_protected(&context.authority));
     let before = snapshot(dir.path());
     for (target_uri, target_path) in [(&uri, &path), (&new_uri, &new_path)] {
         for error in content_errors(dir.path(), &context, target_uri, target_path) {

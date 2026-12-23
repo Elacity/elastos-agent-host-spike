@@ -222,6 +222,25 @@ pub async fn request_capability(
     }))
 }
 
+/// DELETE /api/capability/request
+///
+/// The program behind this session ends, so nobody waits for its open
+/// questions any more. They leave the owner's Inbox as refused. Answered ones
+/// stay as they are. A locked Home does this too: it gives nothing away.
+pub async fn take_back_requests(
+    State(state): State<CapabilityState>,
+    Extension(session): Extension<Session>,
+) -> StatusCode {
+    let store = &state.pending_store;
+    for request in store.list_session_pending(session.id.as_str()).await {
+        // One that the owner answers at this moment is settled already.
+        let _ = store
+            .deny_request_by(request.id.as_str(), "the app has ended", Settler::Runtime)
+            .await;
+    }
+    StatusCode::NO_CONTENT
+}
+
 // === Request Status ===
 
 #[derive(Debug, Serialize)]
@@ -1205,7 +1224,12 @@ mod tests {
         asked.extend(
             crate::principal_did::odd_spellings()
                 .into_iter()
-                .map(|odd| (odd, "read", exact)),
+                .map(|odd| {
+                    // A name that no app may write at all is refused as such.
+                    let spelled = elastos_common::localhost::canonical_resource_name(&odd);
+                    let reason = spelled.err().unwrap_or(exact);
+                    (odd, "read", reason)
+                }),
         );
         for (resource, action, reason) in asked {
             let state = test_state();
@@ -2794,7 +2818,10 @@ mod tests {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(
                 "X-Capability-Token",
-                token.to_base64().unwrap().parse().unwrap(),
+                crate::app_grant_id::id_for_app(&token)
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
             );
             let err = handle_get_root(
                 State(state.clone()),

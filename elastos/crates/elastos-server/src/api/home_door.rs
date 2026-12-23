@@ -1135,6 +1135,12 @@ mod tests {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/home_door.rs");
         let source = std::fs::read_to_string(file).unwrap();
         let (product, _) = source.split_once("\nmod tests {").unwrap();
+        // The names of its rights stand beside the question whom they ask.
+        let rights = include_str!("../principal_did.rs");
+        let rights = rights
+            .lines()
+            .filter(|line| line.starts_with("pub(crate) const MESSAGING_"));
+        let product = [product].into_iter().chain(rights).collect::<String>();
         let mut names: Vec<&str> = (product.split("\"elastos://").skip(1))
             .map(|rest| rest.split('"').next().unwrap())
             .collect();

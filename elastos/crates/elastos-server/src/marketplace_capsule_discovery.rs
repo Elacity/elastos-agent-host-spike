@@ -13,6 +13,14 @@ pub struct CapsuleAnnouncementV1 {
     pub(crate) payload: Listing,
     pub(crate) signature: String,
 }
+impl CapsuleAnnouncementV1 {
+    pub fn bundle_cid(&self) -> &str {
+        &self.payload.bundle_cid
+    }
+    pub fn publisher_did(&self) -> &str {
+        &self.payload.publisher_did
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Listing {

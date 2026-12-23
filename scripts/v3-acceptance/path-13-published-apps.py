@@ -7,7 +7,7 @@ import subprocess
 import v3home
 from notes_app import APP, SAVE, SHOW, build
 from two_homes import fixed_home, join_homes, publish
-from v3home import Case, NoResult, NotConnected, one_line
+from v3home import Case, NoResult, NotConnected, Outside, one_line
 
 LIST = "/api/apps/marketplace/capsules"
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "marketplace")))
@@ -63,11 +63,11 @@ def click_through(home, offer):
     """The same journey in a real browser: every step is a click on the page of this person's installed Home. It needs
     `node` and, in ELASTOS_PLAYWRIGHT_MODULE, a browser library. Without them there is no result, never a pass."""
     if not os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"):
-        raise NoResult("no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
+        raise Outside("tool", "no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
     real = os.environ.get("V3_REAL_HOME", os.path.expanduser("~"))
     node = shutil.which("node") or os.path.join(real, ".local/bin/node")
     if not os.path.isfile(node):
-        raise NoResult("no node here, so nobody clicked through the page")
+        raise Outside("tool", "no node here, so nobody clicked through the page")
     done = subprocess.run(
         [node, os.path.join(v3home.ROOT, "scripts/marketplace-installed-home-browser.mjs"), home.origin,
          json.dumps({"name": APP, "key": offer["publisher_fingerprint"], "shown": "Your note is saved."})],
@@ -131,7 +131,17 @@ with Case("CC-3") as case:
         clicked = click_through(carol, offer)
 
         # 5. Alice publishes a new version. Bob's Home gets it with a refresh, and nobody tells it where to look.
-        two = publish(alice, build(alice, project, "0.2.0", SHOW))
+        # She has not signed it before. Her Home signs a copy, says so, and leaves her folder as the build made it.
+        second = build(alice, project, "0.2.0", SHOW)
+        made = sorted(path.relative_to(second) for path in second.rglob("*"))
+        assert not (second / "record.json").exists(), "the build already signed the app"
+        two = publish(alice, second)
+        code, _, told = alice.command("publish", second, "--bundle", "--key", alice.data / "publisher/signing.key")
+        told = told if isinstance(told, str) else told.decode()
+        assert code == 0 and two["bundle_cid"] in told and offer["publisher_did"] in told \
+            and "Your folder is unchanged." in told, \
+            f"publishing the same app again does not name the app and its signer: {told}"
+        assert sorted(path.relative_to(second) for path in second.rglob("*")) == made, "publishing changed her folder"
         bob.run("catalog", "refresh", "--publisher", offer["publisher_did"])
         assert installed(bob) == [(two["bundle_cid"], "0.2.0")], f"the update did not land: {installed(bob)}"
         app = bob.open_from_launcher(APP, two["bundle_cid"])
