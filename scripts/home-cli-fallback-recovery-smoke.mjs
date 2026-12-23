@@ -206,7 +206,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (url === "/api/apps/home-cli/terminal/sessions") {
     terminalStartCount += 1;
     if (terminalHomeHasPassphrase) {
-      return failedResponse(409, "This Home has a passphrase, so its terminal does not start.");
+      return failedResponse(terminalHomeHasPassphrase, "This Home has a passphrase, so its terminal does not start.");
     }
     if (terminalPolicyRefused) {
       return failedResponse(403, "Web terminal requires host developer mode and closed guest registration.");
@@ -437,17 +437,20 @@ assert(
   parentMessages,
 );
 
-terminalHomeHasPassphrase = true;
-for (const listener of fallbackRefresh.listeners.get("click") || []) {
-  listener();
+// 403 while developer mode is off, which is how a Home starts, and 409 while it is on.
+for (const status of [403, 409]) {
+  terminalHomeHasPassphrase = status;
+  for (const listener of fallbackRefresh.listeners.get("click") || []) {
+    listener();
+  }
+  await waitFor(
+    () => output.textContent.includes("This Home has a passphrase, so its terminal does not start."),
+    "home-cli did not say that a Home with a passphrase has no terminal",
+    () => ({ output: output.textContent, requests }),
+  );
+  assert(!output.textContent.includes("developer mode"), "home-cli sent a person to a setting that does not help");
+  assert(fallbackRefresh.hidden === true, "home-cli offered a refresh that cannot help");
 }
-await waitFor(
-  () => output.textContent.includes("This Home has a passphrase, so its terminal does not start."),
-  "home-cli did not say that a Home with a passphrase has no terminal",
-  () => ({ output: output.textContent, requests }),
-);
-assert(!output.textContent.includes("developer mode"), "home-cli sent a person to a setting that does not help");
-assert(fallbackRefresh.hidden === true, "home-cli offered a refresh that cannot help");
 terminalHomeHasPassphrase = false;
 
 terminalPolicyRefused = true;

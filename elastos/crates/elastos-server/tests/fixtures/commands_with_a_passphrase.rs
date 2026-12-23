@@ -12,20 +12,25 @@ enum Expect {
 }
 use Expect::{AsAlways, Refused, RefusedOnceRead, WhileHomeIsOpen};
 
-/// Every command, at least once. `APP`, `DATA`, `APP-CID` and `PROVIDER-CID`
-/// stand for things that the test makes.
+/// The commands that can start something, with each of their flags, and one of
+/// every other group. `APP`, `DATA`, `APP-CID` and `PROVIDER-CID` stand for
+/// things that the test makes.
 const COMMANDS: &[(Expect, &[&str])] = &[
     (Refused, &[]),
     (Refused, &["home"]),
     (AsAlways, &["home", "--browser"]),
+    (AsAlways, &["home", "--browser", "--no-open"]),
     (AsAlways, &["home", "--status"]),
     (AsAlways, &["home", "--json"]),
     (AsAlways, &["home", "--cli-launch-token"]),
     (Refused, &["chat"]),
     (Refused, &["chat", "--nick", "me"]),
+    (Refused, &["chat", "--connect", "ticket"]),
     (Refused, &["capsule", "app", "--interactive"]),
     (Refused, &["capsule", "app", "--lifecycle", "Interactive"]),
     (WhileHomeIsOpen, &["capsule", "app"]),
+    (WhileHomeIsOpen, &["capsule", "app", "--config", "{}"]),
+    (WhileHomeIsOpen, &["capsule", "app", "--lifecycle", "daemon"]),
     (AsAlways, &["capsule", "init", "app"]),
     (AsAlways, &["capsule", "renew"]),
     (AsAlways, &["capsule", "build"]),
@@ -34,13 +39,23 @@ const COMMANDS: &[(Expect, &[&str])] = &[
     (AsAlways, &["capsule", "install", "cid"]),
     (AsAlways, &["capsule", "remove", "app"]),
     (AsAlways, &["serve"]),
+    (AsAlways, &["serve", "--addr", "127.0.0.1:0"]),
+    (AsAlways, &["serve", "--storage-path", "storage"]),
     (Refused, &["serve", "--capsule", "APP"]),
     (Refused, &["serve", "--capsule", "DATA"]),
     (Refused, &["serve", "--cid", "APP-CID"]),
     (Refused, &["open", "elastos://APP-CID"]),
+    (Refused, &["open", "elastos://APP-CID", "--browser"]),
+    (Refused, &["open", "elastos://APP-CID", "--port", "0"]),
     (AsAlways, &["open", "localhost://MyWebSite"]),
     (WhileHomeIsOpen, &["run", "APP"]),
     (WhileHomeIsOpen, &["run", "--bundle", "APP-CID"]),
+    (WhileHomeIsOpen, &["run", "--dev-unsigned-component", "APP"]),
+    (Refused, &["run", "--cid", "APP-CID"]),
+    (Refused, &["run", "ipfs-provider"]),
+    (Refused, &["run", "bin/ipfs-provider"]),
+    (Refused, &["run", "ipfs-provider", "--with", "custody-provider"]),
+    (Refused, &["run", "ipfs-provider", "--carrier-addr", "127.0.0.1:0"]),
     (RefusedOnceRead, &["run", "DATA"]),
     (RefusedOnceRead, &["run", "--bundle", "PROVIDER-CID"]),
     (AsAlways, &["inbox"]),

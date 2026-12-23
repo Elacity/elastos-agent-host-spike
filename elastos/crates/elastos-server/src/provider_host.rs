@@ -328,6 +328,11 @@ fn resolve_provider(data_dir: &Path, name_or_path: &str) -> anyhow::Result<Hoste
     }
 }
 
+/// Whether this name or path is one of the providers that can be hosted.
+pub(crate) fn names_a_provider(name_or_path: &str) -> bool {
+    ProviderPlane::from_provider_name(provider_name_of(name_or_path)).is_some()
+}
+
 fn looks_like_path(value: &str) -> bool {
     value.contains(std::path::MAIN_SEPARATOR)
 }

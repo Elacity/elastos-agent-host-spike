@@ -28,8 +28,8 @@ it when it starts. A command must not silently start a competing host.
 
 | Command | Class | Actual behavior |
 | --- | --- | --- |
-| `elastos`, `elastos home` | Managed user lane | Opens Home. `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. |
-| `elastos home`, `elastos chat`, `elastos capsule` with `--interactive` or `--lifecycle interactive`, `elastos serve` with `--capsule` or `--cid`, `elastos open` of shared content, `elastos run` of a data folder or a provider, on a Home with a passphrase | Refused | Only Home itself takes the passphrase, so these commands start nothing, whether Home is stopped, locked or open. They say to open Home with `elastos home --browser`. Beside a Home of `elastos serve` they say to stop that one first. |
+| `elastos`, `elastos home` | Managed user lane | Opens Home, only on a Home without a passphrase (see the next row). `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. |
+| `elastos home`, `elastos chat`, `elastos capsule` with `--interactive` or `--lifecycle interactive`, `elastos serve` with `--capsule` or `--cid`, `elastos open` of shared content, `elastos run` with `--cid`, of a data folder or of a provider, on a Home with a passphrase | Refused | Only Home itself takes the passphrase, so these commands start nothing, whether Home is stopped, locked or open. They say to open Home with `elastos home --browser`, or, when it already runs, where its page is. Beside a Home of `elastos serve` they say to stop that one first. An app that this Home already has runs with `elastos run --bundle <cid>`. The rows below for these commands are about a Home without a passphrase. |
 | `elastos home --browser [--no-open]` | Service | Starts the local browser Home in the foreground. `--no-open` keeps the default browser closed; the installed controller retains this choice for update and restart recovery. The starter stays open while Home runs. See [app-window startup](INSTALL.md#install-from-the-publisher) for readiness and Undo. |
 | `elastos security status`, `lock`, `unlock`, `wrap-keys` | Managed user lane | Uses the running Home gateway. Start Home and sign in as an owner. For each change, match the request code in Home and approve it with your passkey. Enter the passphrase in the terminal for `wrap-keys` and `unlock`. |
 | `elastos home --status`, `elastos home --json` | Self-contained | Reads runtime coordinates to see whether a runtime is live, and prints that Home-state probe. A coordinate file that fails the live check is removed. It does not start Home. |
@@ -125,9 +125,10 @@ start request creates no host process. The next request uses the current
 setting. Runtime checks existing web terminal sessions each second and closes
 them when the policy refuses access. It also checks the policy before each
 input message. Home CLI shows a refusal with host operator guidance and a
-Return to Desktop button. The host CLI `elastos home` remains available.
-On a Home with a passphrase neither of them starts (see the table above), and
-the web terminal says so. A terminal program that the host set does start.
+Return to Desktop button. On a Home without a passphrase the host CLI
+`elastos home` remains available. On a Home with a passphrase neither of them
+starts (see the table above), and the web terminal says so, whatever the
+developer mode is. A terminal program that the host set does start.
 
 The host operator sets accepted public gateway authorities with
 `elastos config set gateway_allowed_hosts '["home.example.com"]'`, then restarts

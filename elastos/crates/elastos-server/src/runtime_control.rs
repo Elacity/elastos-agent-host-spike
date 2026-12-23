@@ -1314,8 +1314,10 @@ const HOME_LOCKED_NOW: &str = "Home is locked, so this app has ended. Open Home 
 const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start Home and unlock it. Then run this command again.";
 const HOME_SILENT: &str = "Home did not say whether it is open, so it starts no app. Run this command again in a moment. If this goes on, restart Home.";
 const HOME_SILENT_NOW: &str = "Home did not say whether it is open, so this app has ended. Run this command again in a moment. If this goes on, restart Home.";
-const HOME_HAS_A_PASSPHRASE: &str = "This Home has a passphrase, so this command starts nothing there. Open Home with `elastos home --browser` and use its pages.";
-const SERVED_HOME_HAS_A_PASSPHRASE: &str = "This Home has a passphrase, so this command starts nothing there. Home runs without its pages now. Stop `elastos serve`, then open Home with `elastos home --browser`.";
+const HOME_HAS_A_PASSPHRASE: &str =
+    "This Home has a passphrase, so this command starts nothing there.";
+const START_ITS_PAGES: &str = "Open Home with `elastos home --browser` and use its pages.";
+const SERVED_WITHOUT_PAGES: &str = "Home runs without its pages now. Stop `elastos serve`, then open Home with `elastos home --browser`.";
 const ASK_HOME_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A command starts an app in its own process, where Home's keys are never
@@ -1346,13 +1348,18 @@ pub async fn refuse_with_a_passphrase(data_dir: &Path) -> anyhow::Result<()> {
     if !only_home_knows_whether_it_is_open(&home).await {
         return Ok(());
     }
-    let without_pages = running_home(&home)
-        .await
-        .is_some_and(|home| home.is_operator_runtime());
-    anyhow::bail!(match without_pages {
-        true => SERVED_HOME_HAS_A_PASSPHRASE,
-        false => HOME_HAS_A_PASSPHRASE,
-    })
+    let way_on = match running_home(&home).await {
+        None => START_ITS_PAGES.to_string(),
+        Some(home) if home.is_operator_runtime() => SERVED_WITHOUT_PAGES.to_string(),
+        Some(home) => {
+            let page = match home.home_url.as_str() {
+                "" => "it",
+                url => url,
+            };
+            format!("Home already runs. Open {page} in your browser and use its pages.")
+        }
+    };
+    anyhow::bail!("{HOME_HAS_A_PASSPHRASE} {way_on}")
 }
 
 /// Runs an app of the command line only if Home is open now, and for as long as

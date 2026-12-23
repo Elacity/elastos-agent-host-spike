@@ -530,6 +530,7 @@ mod with_a_passphrase {
     #[test]
     fn each_command_keeps_to_the_table() {
         use super::*;
+        use std::os::unix::fs::PermissionsExt;
         let key = SigningKey::from_bytes(&[94; 32]);
         let (home, data_dir) = trusted_home(&key);
         let bundle = bundle_named(home.path(), "app", &manifest_named("app", None));
@@ -561,10 +562,12 @@ mod with_a_passphrase {
             assert!(text(&output).contains(says), "{row:?} {}", text(&output));
         };
         let apps = |row: &[String]| row[0] == "run";
+        // A signed release runs no unsigned app, whatever Home says.
+        let unsigned = |row: &[String]| row.iter().any(|word| word == "--dev-unsigned-component");
         // Without a passphrase nothing is asked, and no Home has to run.
         for (_, row) in rows
             .iter()
-            .filter(|(e, r)| *e == WhileHomeIsOpen && apps(r))
+            .filter(|(e, r)| *e == WhileHomeIsOpen && apps(r) && !unsigned(r))
         {
             says(row, true, "");
         }
@@ -580,7 +583,7 @@ mod with_a_passphrase {
         let starts = |ran: bool, why: &str| {
             for (_, row) in rows.iter().filter(|(e, _)| *e == WhileHomeIsOpen) {
                 // An installed Home runs only the apps of its release as capsules.
-                if !ran || apps(row) {
+                if !ran || (apps(row) && !unsigned(row)) {
                     says(row, ran, why);
                 }
             }
@@ -609,6 +612,25 @@ mod with_a_passphrase {
         home_that_answers(&data_dir, &bundle, Some(true));
         refused(stop_first);
         starts(true, "");
+        // Running with its pages: the way on is the page, not a second start.
+        let served = data_dir.join("runtime-coords.json");
+        for (url, page) in [
+            ("http://localhost:1/home/", "http://localhost:1/home/"),
+            ("", "it"),
+        ] {
+            home_that_answers(&data_dir, &bundle, Some(true));
+            let mut coords: serde_json::Value =
+                serde_json::from_slice(&fs::read(&served).unwrap()).unwrap();
+            coords["runtime_kind"] = "gateway".into();
+            coords["home_url"] = url.into();
+            fs::remove_file(&served).unwrap();
+            let with_pages = data_dir.join("gateway-runtime-coords.json");
+            fs::write(&with_pages, coords.to_string()).unwrap();
+            fs::set_permissions(&with_pages, fs::Permissions::from_mode(0o600)).unwrap();
+            refused(&format!(
+                "Home already runs. Open {page} in your browser and use its pages."
+            ));
+        }
     }
 
     /// A provider in this Home's store. Its record is read before its signature.

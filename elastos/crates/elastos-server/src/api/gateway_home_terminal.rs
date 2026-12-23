@@ -99,7 +99,11 @@ pub(super) async fn home_cli_terminal_access(
         .starts_with("/api/apps/home-cli/terminal/")
     {
         if !home_terminal_policy_allows(&data_dir) {
-            return home_terminal_policy_refusal();
+            // Another setting would not help here, so the person reads the real reason.
+            return match home_terminal_needs_no_passphrase(&data_dir).await {
+                true => home_terminal_policy_refusal(),
+                false => (StatusCode::FORBIDDEN, HOME_HAS_A_PASSPHRASE).into_response(),
+            };
         }
         // `elastos home` runs as the host user, so a guest's token reaches no
         // terminal route, the contract and preflight included (#405).
@@ -114,6 +118,21 @@ pub(super) async fn home_cli_terminal_access(
         }
     }
     next.run(request).await
+}
+
+const HOME_HAS_A_PASSPHRASE: &str = "This Home has a passphrase, so its terminal does not start.";
+
+/// Home's own terminal is `elastos home`, which starts nothing on a Home with a
+/// passphrase. A terminal program that the host set is not Home.
+async fn home_terminal_needs_no_passphrase(data_dir: &FsPath) -> bool {
+    #[cfg(unix)]
+    if !home_terminal_command().is_ok_and(|command| command.os_shell) {
+        let dir = data_dir.to_path_buf();
+        let has = move || crate::home_key_custody::has_passphrase(&dir);
+        return !tokio::task::spawn_blocking(has).await.unwrap_or(true);
+    }
+    let _ = data_dir;
+    true
 }
 
 fn home_terminal_policy_refusal() -> Response {
@@ -550,11 +569,9 @@ pub(super) async fn home_cli_terminal_start(
         Err(HomeTerminalStartError::PolicyRefused) => home_terminal_policy_refusal(),
         Err(HomeTerminalStartError::GuestRefused) => home_terminal_guest_refusal(),
         #[cfg(unix)]
-        Err(HomeTerminalStartError::HomeHasPassphrase) => (
-            StatusCode::CONFLICT,
-            "This Home has a passphrase, so its terminal does not start.",
-        )
-            .into_response(),
+        Err(HomeTerminalStartError::HomeHasPassphrase) => {
+            (StatusCode::CONFLICT, HOME_HAS_A_PASSPHRASE).into_response()
+        }
         Err(HomeTerminalStartError::Capacity(err)) => home_terminal_capacity_response(err),
         #[cfg(unix)]
         Err(HomeTerminalStartError::ExecutableRefused(error)) => {
@@ -844,7 +861,7 @@ async fn start_home_terminal_session(
     close_home_terminal_cleanup_targets(cleanup).await;
 
     let command_spec = home_terminal_command()?;
-    if !command_spec.os_shell && crate::home_key_custody::has_passphrase(data_dir) {
+    if !home_terminal_needs_no_passphrase(data_dir).await {
         return Err(HomeTerminalStartError::HomeHasPassphrase);
     }
     let pty = open_home_terminal_pty(size)?;
@@ -3326,10 +3343,12 @@ mod tests {
         let _program = EnvRestore::set(HOME_TERMINAL_PROGRAM_ENV, "/bin/sh".to_string());
         std::env::remove_var(HOME_TERMINAL_PROGRAM_ENV);
         assert!(!refused(start().await), "a Home without a passphrase");
-        let auth = home.path().join("ElastOS/System/Auth");
-        std::fs::create_dir_all(&auth).unwrap();
-        std::fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
-        assert!(refused(start().await));
+        // Home is open, which is when a person opens this page. A locked one refuses too.
+        crate::auth::archive_custody::unlock_fixture(home.path());
+        assert!(!crate::home_key_custody::apps_locked(home.path()));
+        assert!(refused(start().await), "an open Home with a passphrase");
+        crate::HomeKeyVault::lock(home.path());
+        assert!(refused(start().await), "a locked Home");
         std::env::set_var(HOME_TERMINAL_PROGRAM_ENV, "/bin/sh");
         assert!(!refused(start().await), "a program of the host");
     }

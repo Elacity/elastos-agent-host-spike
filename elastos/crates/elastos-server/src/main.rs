@@ -1645,8 +1645,15 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
         Commands::Serve { capsule, cid, .. } => refused_if(capsule.is_some() || cid.is_some()),
         // The pages of a person's own website are plain files.
         Commands::Open { uri, .. } => refused_if(site_cmd::parse_public_site_uri(uri).is_none()),
-        // A data folder and a provider are refused once `elastos run` has read what it got.
-        Commands::Run { .. } => WhileHomeIsOpen,
+        // For `--cid` this process would start the provider that gets the app.
+        // A data folder and a stored provider are refused once `elastos run` has read what it got.
+        Commands::Run { path, cid, .. } => {
+            let provider = path.as_deref().is_some_and(run_cmd::names_a_provider);
+            match cid.is_some() || provider {
+                true => Refused,
+                false => WhileHomeIsOpen,
+            }
+        }
         Commands::Capsule {
             command: None,
             lifecycle,
@@ -3225,21 +3232,150 @@ mod tests {
         use clap::{CommandFactory, Parser};
         include!("../tests/fixtures/commands_with_a_passphrase.rs");
 
-        /// The table of the test that runs the program names each command, and
-        /// the program's own table says the same about each row.
+        /// Commands without a row. The program gives each of their groups one rule.
+        const STARTS_NOTHING: &[&str] = &[
+            "catalog revoke",
+            "catalog refresh",
+            "content repair-worker",
+            "content status",
+            "tls regen",
+            "config set",
+            "collaboration-config generate-initial",
+            "collaboration-config generate-revision",
+            "collaboration-config verify",
+            "collaboration-config export-local-bootstrap-receipt",
+            "protected-content-config provision-custody-node",
+            "protected-content-config export-node-card",
+            "protected-content-config generate-custody-composition",
+            "protected-content-config verify-custody-composition",
+            "protected-content-config show-runtime-issuer",
+            "protected-content-config generate-chain-config",
+            "identity arm-owner",
+            "identity arm-owner-recovery",
+            "identity nickname get",
+            "identity nickname set",
+            "security status",
+            "security lock",
+            "security wrap-keys",
+            "security verify-audit",
+            "security sign-review",
+            "keys generate",
+            "keys node-id",
+            "shares history",
+            "shares delete-local",
+            "shares archive",
+            "shares unarchive",
+            "shares revoke",
+            "shares set-did",
+            "shares head",
+            "site stage",
+            "site publish",
+            "site releases",
+            "site channels",
+            "site history",
+            "site activate",
+            "site rollback",
+            "site bind-domain",
+            "site promote",
+            "site serve",
+            "webspace adapters",
+            "webspace register-adapter",
+            "webspace unregister-adapter",
+            "webspace check-adapter",
+            "webspace health",
+            "webspace mount",
+            "webspace unmount",
+            "webspace index",
+            "webspace refresh",
+            "webspace list",
+            "webspace resolve",
+            "webspace head",
+            "webspace cache-status",
+            "webspace cache",
+            "webspace sync-status",
+            "webspace sync",
+            "webspace fork",
+            "room pending",
+            "room approve",
+            "room deny",
+            "room open",
+            "room reset",
+            "node peer add",
+            "node peer list",
+            "node peer remove",
+            "node room show",
+            "node room pending",
+            "node room approve",
+            "node room deny",
+            "node room open",
+            "node status",
+            "node update",
+            "source add",
+            "source list",
+            "source show",
+            "source switch-channel",
+            "source verify",
+        ];
+
+        /// Every command of the parser that a person can run, by its full
+        /// name, with its flags.
+        fn walk<'a>(
+            command: &'a clap::Command,
+            name: Vec<&'a str>,
+            found: &mut Vec<(Vec<&'a str>, Vec<&'a str>)>,
+        ) {
+            if !command.has_subcommands() || !command.is_subcommand_required_set() {
+                let flags = command.get_arguments().filter_map(|arg| arg.get_long());
+                found.push((name.clone(), flags.collect()));
+            }
+            for next in command.get_subcommands() {
+                walk(next, [&name[..], &[next.get_name()]].concat(), found);
+            }
+        }
+
+        /// The full name of the command that a row runs.
+        fn name_of<'a>(cli: &clap::Command, row: &[&'a str]) -> Vec<&'a str> {
+            let mut command = cli;
+            let known = row.iter().map_while(|word| {
+                command = command.find_subcommand(word)?;
+                Some(*word)
+            });
+            known.collect()
+        }
+
+        /// The parser has no command without a row or a place on the list, and
+        /// a command that can start something has a row for each of its flags.
+        /// The program's own table says the same about each row.
         #[test]
         fn every_command_has_its_rule() {
             use super::super::{Cli, Commands, WithAPassphrase};
             let cli = Cli::command();
-            let named = |words: &[&str]| COMMANDS.iter().any(|(_, row)| row.starts_with(words));
-            for command in cli.get_subcommands() {
-                let name = command.get_name();
-                assert!(named(&[name]), "`elastos {name}` has no row");
+            let (mut found, mut wrong) = (Vec::new(), Vec::new());
+            walk(&cli, Vec::new(), &mut found);
+            for (name, flags) in &found {
+                let rows = COMMANDS.iter().filter(|row| name_of(&cli, row.1) == *name);
+                let rows: Vec<_> = rows.collect();
+                let line = name.join(" ");
+                if STARTS_NOTHING.contains(&line.as_str()) != rows.is_empty() {
+                    wrong.push(format!(
+                        "`elastos {line}` needs a row or a place on the list"
+                    ));
+                }
+                if rows.iter().all(|(expect, _)| *expect == AsAlways) {
+                    continue;
+                }
+                for flag in flags.iter().map(|flag| format!("--{flag}")) {
+                    if !rows.iter().any(|(_, row)| row.contains(&flag.as_str())) {
+                        wrong.push(format!("`elastos {line} {flag}` has no row"));
+                    }
+                }
             }
-            for command in cli.find_subcommand("capsule").unwrap().get_subcommands() {
-                let name = command.get_name();
-                assert!(named(&["capsule", name]), "`capsule {name}` has no row");
+            for line in STARTS_NOTHING {
+                if !found.iter().any(|(name, _)| name.join(" ") == *line) {
+                    wrong.push(format!("`elastos {line}` is no command"));
+                }
             }
+            assert!(wrong.is_empty(), "{wrong:#?}");
             for (expect, row) in COMMANDS {
                 let line = std::iter::once(&"elastos").chain(row.iter());
                 let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{row:?} {e}"));

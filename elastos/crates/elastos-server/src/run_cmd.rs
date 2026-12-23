@@ -66,7 +66,6 @@ pub async fn run_capsule(
                 capsule_args.join(" ")
             );
         }
-        crate::runtime_control::refuse_with_a_passphrase(&crate::default_data_dir()).await?;
         return crate::provider_host::run(plan).await;
     }
     if !with.is_empty() || carrier_addr.is_some() {
@@ -234,6 +233,12 @@ pub async fn run_bundle(cid: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `elastos run` would host this target as a native provider.
+pub fn names_a_provider(target: &Path) -> bool {
+    let name = target.to_str();
+    !target.is_dir() && name.is_some_and(crate::provider_host::names_a_provider)
 }
 
 /// Decide whether this `elastos run` invocation hosts a native provider.

@@ -4997,6 +4997,39 @@ async fn assert_terminal_routes_refused(app: &axum::Router, token: &str) {
         }
     }
 }
+
+/// Developer mode is off in a normal Home, and turning it on would not start
+/// this terminal. So the page names the passphrase in both cases.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_home_terminal_names_the_passphrase_whatever_developer_mode_is() {
+    let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    let _program = EnvRestore::set("ELASTOS_HOME_CLI_TERMINAL_PROGRAM", String::new());
+    std::env::remove_var("ELASTOS_HOME_CLI_TERMINAL_PROGRAM");
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), HOME_CLI_CAPSULE_ID_FOR_TEST, &owner);
+    let app = gateway_router(test_state(dir.path()));
+    crate::auth::archive_custody::unlock_fixture(dir.path());
+    for (developer_mode, status) in [(false, StatusCode::FORBIDDEN), (true, StatusCode::CONFLICT)] {
+        let config = format!("developer_mode = {developer_mode}\n");
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri("/api/apps/home-cli/terminal/sessions")
+            .header("x-elastos-home-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        let refused = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(refused.status(), status);
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX).await;
+        assert_eq!(
+            String::from_utf8_lossy(&body.unwrap()),
+            "This Home has a passphrase, so its terminal does not start."
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_home_cli_terminal_defaults_off_and_malformed_settings_fail_closed() {
