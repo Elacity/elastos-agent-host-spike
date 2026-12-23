@@ -1146,12 +1146,11 @@ mod live_two_homes {
             identity,
             carrier_addr,
         } = home;
-        install_localhost_provider_release(
-            &data_dir,
-            &programs.elastos,
-            &programs.localhost_provider,
-            apps,
-        );
+        // Cargo links a finished program twice, and an installed one has one link.
+        let elastos = root.path().join("elastos");
+        let program = std::fs::read(&programs.elastos).unwrap();
+        crate::test_support::write_from_child(&elastos, &program, 0o755);
+        install_localhost_provider_release(&data_dir, &elastos, &programs.localhost_provider, apps);
         std::fs::write(
             data_dir.join("config.toml"),
             format!("dev_mode = true\ncarrier_bind_addr = \"{carrier_addr}\"\n"),
@@ -1185,7 +1184,7 @@ mod live_two_homes {
         let log_path = root.path().join("serve.log");
         let log_file = std::fs::File::create(&log_path).unwrap();
         let log_err = log_file.try_clone().unwrap();
-        let child = Command::new(&programs.elastos)
+        let child = Command::new(&elastos)
             .args(["serve", "--addr", &api_addr.to_string()])
             .env("HOME", root.path())
             .env("XDG_DATA_HOME", &xdg_dir)
