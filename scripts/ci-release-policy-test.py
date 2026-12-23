@@ -1759,6 +1759,13 @@ class ReleasePolicyTests(unittest.TestCase):
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lint") if step.startswith("name: ")]
         self.assertEqual(order[order.index(cap):order.index(cap) + 5],
                          [cap, "cargo clippy", "unsupported operating system arm", report, remove])
+        # The run at dd70aff67 lost it in lab-standin, whose scaffold journey compiles the lib-test.
+        for name in (cap, report, remove):
+            self.assertEqual(named("lab-standin", name), named("musl-check-linux", name), name)
+        self.assertIn("        run: |\n" + join, named("lab-standin", "generated Bus v2 scaffold journey"))
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lab-standin") if step.startswith("name: ")]
+        self.assertLess(order.index(cap), order.index("generated Bus v2 scaffold journey"))
+        self.assertEqual(order[-2:], [report, remove])
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
