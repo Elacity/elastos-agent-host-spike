@@ -52,6 +52,7 @@ struct ClosureExtras<'a> {
     archive_tool: Option<&'a [u8]>,
     archive_cids: &'a [(&'a str, &'a str)],
     bin_only_provider: bool,
+    storage_provider: bool,
     home_profile: bool,
 }
 
@@ -141,6 +142,11 @@ fn signed_closure_with_paths(
         external.insert("did-provider".into(), external["kubo"].clone());
         external["did-provider"]["platforms"][detect_platform()]["install_path"] =
             "bin/did-provider".into();
+    }
+    if extras.storage_provider {
+        external.insert("ipfs-provider".into(), external["kubo"].clone());
+        external["ipfs-provider"]["platforms"][detect_platform()]["install_path"] =
+            "bin/ipfs-provider".into();
     }
     if let Some(archive) = extras.archive_tool {
         let cid = catalog_head_cid(archive).unwrap();
@@ -6240,6 +6246,40 @@ async fn bin_only_provider_metadata_is_left_out_of_release_closure_checks() {
         .await
         .unwrap();
     assert_eq!(tree_snapshot(&folder), before);
+}
+
+/// The repair before a start, of an installation that has `ipfs-provider` and
+/// no Home pages and took kubo from elsewhere until now. It goes on without the
+/// signed kubo when that cannot be had, and brings it as soon as it can.
+#[tokio::test]
+async fn a_storage_home_opens_when_its_repair_cannot_fetch_kubo() {
+    let extras = ClosureExtras {
+        storage_provider: true,
+        ..ClosureExtras::default()
+    };
+    let (home, _, served) = signed_closure_with_paths(&[], &[], &[], None, &[], &[], extras);
+    let tool = b"fixture external kubo tool";
+    fs::create_dir_all(home.data.join("bin")).unwrap();
+    fs::write(home.data.join("bin/ipfs-provider"), tool).unwrap();
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let kubo = home.data.join("bin/kubo");
+    let mut without = served.clone();
+    without.remove(&catalog_head_cid(tool).unwrap()).unwrap();
+    let offline = HashMap::from([("offline".to_string(), Vec::new())]);
+    for (files, arrives) in [(offline, false), (without, false), (served, true)] {
+        let repair = repair_installed_support(
+            &home.data,
+            Path::new(&source.install_path),
+            &source,
+            false,
+            CatalogueRepair::Optional,
+            FirstPartyCarrierContext::Setup,
+        );
+        transport::FILES.scope(files, repair).await.unwrap();
+        assert_eq!(kubo.exists(), arrives);
+        assert_eq!(fs::read(home.data.join("bin/ipfs-provider")).unwrap(), tool);
+    }
+    assert_eq!(fs::read(kubo).unwrap(), tool);
 }
 
 #[tokio::test]

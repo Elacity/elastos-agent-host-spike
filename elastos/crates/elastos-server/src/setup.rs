@@ -5317,15 +5317,18 @@ async fn refresh_support(
     // On Unix the refresh judges the kept roots and staged capsule metadata
     // before the first write. A refusal leaves the data directory unchanged.
     #[cfg(unix)]
-    verify_kept_closures_before_refresh(
+    let without_storage = verify_kept_closures_before_refresh(
         data_dir,
         new_manifest,
         platform,
         &plan,
         records,
+        home,
         carrier_context,
     )
     .await?;
+    #[cfg(not(unix))]
+    let without_storage = false;
     for item in &plan {
         let SupportUpdate {
             name,
@@ -5333,6 +5336,9 @@ async fn refresh_support(
             info,
             ..
         } = *item;
+        if without_storage && name == STORAGE_ENGINE {
+            continue;
+        }
         if item.artifact {
             // Development strategies stay with setup; an artifact that cannot be
             // placed here leaves its metadata unchanged as well.
@@ -5679,10 +5685,15 @@ pub(crate) async fn verify_rollback_support(
     let plan = plan_update_support(data_dir, &old, new, platform, true, records)?;
     refuse_unwritable_plan(&plan, platform)?;
     admit_planned_records(&plan, platform, records)?;
-    verify_kept_closures_before_refresh(data_dir, new, platform, &plan, records, context).await
+    verify_kept_closures_before_refresh(data_dir, new, platform, &plan, records, true, context)
+        .await
+        .map(|_| ())
 }
 
-/// Judge kept roots against the staged support before the first write.
+/// Judge kept roots against the staged support before the first write. `true`
+/// when the storage program could not be had and an installation without a Home
+/// document goes on without it. It did without the signed kubo until now, so
+/// everything but its storage still works.
 #[cfg(unix)]
 async fn verify_kept_closures_before_refresh(
     data_dir: &Path,
@@ -5690,8 +5701,10 @@ async fn verify_kept_closures_before_refresh(
     platform: &str,
     plan: &[SupportUpdate<'_>],
     records: &crate::capsule_record::UpdateRecords,
+    home: bool,
     context: FirstPartyCarrierContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let mut without_storage = false;
     if records.next.pins.is_none() {
         return Err(crate::capsule_record::UpdateRequired.into());
     }
@@ -5718,7 +5731,18 @@ async fn verify_kept_closures_before_refresh(
                 atomic_copy_file(source, &dest)?;
             } else {
                 let row = records.next.row(name, info)?;
-                stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
+                let staged =
+                    stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context)
+                        .await
+                        .map_err(|error| storage_engine_advice(name, error));
+                match staged {
+                    Err(advice) if name == STORAGE_ENGINE && !home => {
+                        eprintln!("  {advice:#}");
+                        without_storage = true;
+                        continue;
+                    }
+                    staged => staged?,
+                }
                 write_cache_metadata(new, Some(info), platform, name, &dest)?;
                 judge_staged_capsule(data_dir, stage.path(), name, &row, install_path, records)
                     .await?;
@@ -5745,7 +5769,8 @@ async fn verify_kept_closures_before_refresh(
         .filter(|item| item.artifact)
         .map(|item| item.name.to_string())
         .collect();
-    verify_kept_release_closures(data_dir, stage.path(), new, &artifacts, records).await
+    verify_kept_release_closures(data_dir, stage.path(), new, &artifacts, records).await?;
+    Ok(without_storage)
 }
 
 /// One admitted row fetched over Carrier and written under `stage` as the
