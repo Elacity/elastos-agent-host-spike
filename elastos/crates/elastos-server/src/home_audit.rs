@@ -5,7 +5,7 @@ use std::path::Path;
 
 use elastos_runtime::auth::RuntimeAuditEventV1;
 
-pub use crate::auth::reads::{check_home_audit, HomeAuditRecord};
+pub use crate::auth::reads::{check_home_audit, not_intact, HomeAuditRecord};
 
 /// The longest reason an operator can give for a rotation, in bytes.
 pub const REASON_LIMIT: usize = 512;

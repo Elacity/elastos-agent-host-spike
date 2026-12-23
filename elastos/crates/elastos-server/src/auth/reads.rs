@@ -7,7 +7,9 @@ use anyhow::anyhow;
 use super::*;
 
 mod audit_check;
-pub use audit_check::{check_home_audit, HomeAuditRecord};
+#[cfg(unix)]
+pub(crate) use audit_check::start_refusal;
+pub use audit_check::{check_home_audit, not_intact, HomeAuditRecord};
 pub(crate) use audit_check::{has_saved_state, saved_record};
 
 // The synchronous raw handler runs on one thread. Count attempted lookups

@@ -142,7 +142,7 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
 fn run_verify_home_audit() -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     let record = elastos_server::home_audit::check_home_audit(&dir)
-        .map_err(|error| anyhow::anyhow!("This Home's audit record is not intact. {error}"))?;
+        .map_err(|error| anyhow::anyhow!(elastos_server::home_audit::not_intact(&error)))?;
     println!(
         "This Home's audit record is intact: no kept record was changed, removed or reordered.\n\
          \x20 Records:      {} to {}\n\
