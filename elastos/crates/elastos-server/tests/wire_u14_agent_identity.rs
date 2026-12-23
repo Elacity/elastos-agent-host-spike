@@ -730,7 +730,11 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     let home_token = launch_token("home", "launch:abcdef0123456789abcdef0123456789");
     let system_token = launch_token("system", "launch:0123456789abcdef0123456789abcdef");
 
-    let runtime_bin = PathBuf::from(env!("CARGO_BIN_EXE_elastos"));
+    // An installed program has one name. On Linux, cargo gives its own two.
+    let runtime_bin = home_root.join("program/elastos");
+    std::fs::create_dir(runtime_bin.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_elastos"), &runtime_bin).unwrap();
+    std::fs::set_permissions(&runtime_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     install_signed_agent_host_release(&data_dir, &runtime_bin);
 
     let mut cmd = Command::new(&runtime_bin);
