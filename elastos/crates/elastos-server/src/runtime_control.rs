@@ -1309,9 +1309,9 @@ pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<S
 }
 
 const UNLOCK_FIRST: &str = "Home is locked, so it starts no app. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
-const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home` and unlock it. Then run this command again.";
+const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home --browser` and unlock it. Then run this command again.";
 const HOME_LOCKED_NOW: &str = "Home is locked, so this app has ended. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
-const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start it with `elastos home` and unlock it. Then run this command again.";
+const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start it with `elastos home --browser` and unlock it. Then run this command again.";
 const HOME_SILENT: &str = "Home did not say whether it is open, so it starts no app. Run this command again in a moment. If this goes on, restart Home.";
 const HOME_SILENT_NOW: &str = "Home did not say whether it is open, so this app has ended. Run this command again in a moment. If this goes on, restart Home.";
 /// Why a command that needs this Home for itself starts nothing there.
@@ -1319,7 +1319,7 @@ pub const NO_DATA_FOLDER: &str = "`elastos run` opens no data folder on a Home w
 pub const SERVE_NO_APP: &str = "`elastos serve` starts no app on a Home with a passphrase. Unlock the running Home and use `elastos run`.";
 const ASK_HOME_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `elastos run` starts an app in its own process, where Home's keys are never
+/// A command starts an app in its own process, where Home's keys are never
 /// open. So it asks the running Home before the start. A Home without a
 /// passphrase has no lock to ask about.
 pub async fn refuse_start_while_home_is_locked(data_dir: &Path) -> anyhow::Result<()> {
@@ -1347,14 +1347,15 @@ pub async fn refuse_with_a_passphrase(data_dir: &Path, why: &'static str) -> any
     Ok(())
 }
 
-/// Runs an app of the command line only for as long as Home stays open. A
-/// Home lock does not reach this process, so this asks Home every few seconds
+/// Runs an app of the command line only if Home is open now, and for as long as
+/// it stays open. A Home lock does not reach this process, so this asks Home every few seconds
 /// and ends the app when Home is locked or gone.
 pub async fn while_home_stays_open<T>(
     data_dir: &Path,
     runtime: &crate::runtime::Runtime,
     app: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
+    refuse_start_while_home_is_locked(data_dir).await?;
     tokio::pin!(app);
     let ended = tokio::select! {
         done = &mut app => return done,
@@ -1412,10 +1413,13 @@ async fn only_home_knows_whether_it_is_open(home: &Path) -> bool {
     tokio::task::spawn_blocking(locked).await.unwrap_or(true)
 }
 
-async fn running_home(home: &Path) -> Option<RuntimeCoords> {
+/// The Home that a command asks, the same one for all of them: the one with
+/// pages, or the one that runs without. Only these two take a passphrase. The
+/// Runtime that `ensure_runtime_for_home` starts is no Home: it gets its key
+/// from one, so on a Home with a passphrase no command starts it alone.
+pub async fn running_home(home: &Path) -> Option<RuntimeCoords> {
     match read_attachable_runtime_coords(home, AttachableRuntimeKind::Gateway).await {
         Some(coords) => Some(coords),
-        // A Home that runs without its pages.
         None => read_attachable_runtime_coords(home, AttachableRuntimeKind::Operator).await,
     }
 }

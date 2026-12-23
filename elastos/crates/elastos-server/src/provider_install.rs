@@ -2145,7 +2145,6 @@ pub async fn begin_stored_bundle(
     runtime: &Runtime,
 ) -> anyhow::Result<StoredBundleStart> {
     if !stored_bundle_is_provider(data_dir, cid) {
-        crate::runtime_control::refuse_start_while_home_is_locked(data_dir).await?;
         let app = async {
             Ok(runtime
                 .run_by_bundle(data_dir, cid, Vec::new(), None)

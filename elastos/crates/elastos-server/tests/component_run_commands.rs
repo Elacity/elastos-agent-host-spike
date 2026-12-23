@@ -464,15 +464,19 @@ fn live_operator_coords(data_dir: &Path) {
 #[cfg(unix)]
 type Says = std::sync::Arc<std::sync::Mutex<Option<bool>>>;
 
-/// A running Home that answers whether it is open. The switch changes the
-/// answer later.
+/// A running Home that answers whether it is open, and where `app` is. The
+/// switch changes the answer later.
 #[cfg(unix)]
-fn home_that_answers(data_dir: &Path, open: Option<bool>) -> Says {
+fn home_that_answers(data_dir: &Path, app: &Path, open: Option<bool>) -> Says {
     use std::io::{BufRead, BufReader, Read};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let home_is_open = Says::new(open.into());
     let switch = home_is_open.clone();
+    let name = app.file_name().unwrap().to_str().unwrap();
+    let locks_early = name == "late";
+    let mut said = serde_json::json!({"token": "shell", "status": "ok", "path": app,
+        "capsules": [name], "externals": []});
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut request = BufReader::new(stream);
@@ -482,6 +486,9 @@ fn home_that_answers(data_dir: &Path, open: Option<bool>) -> Says {
                     length = value.trim().parse().unwrap();
                 }
                 asked |= line.contains("/api/security/status");
+                if line.contains("/api/supervisor/ensure-capsule") && locks_early {
+                    *home_is_open.lock().unwrap() = Some(false);
+                }
                 line.clear();
             }
             let _ = request.read_exact(&mut vec![0; length]);
@@ -490,7 +497,8 @@ fn home_that_answers(data_dir: &Path, open: Option<bool>) -> Says {
                 true => "500 Internal Server Error",
                 false => "200 OK",
             };
-            let answer = serde_json::json!({"token": "shell", "open": open}).to_string();
+            said["open"] = serde_json::json!(open);
+            let answer = said.to_string();
             let _ = write!(
                 request.get_mut(),
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
@@ -523,29 +531,65 @@ fn a_locked_home_starts_no_app_from_the_command_line() {
     let staged = stage_signed(home.path(), &bundle, &key);
     let cid = staged["cid"].as_str().unwrap();
     let folder = bundle.to_str().unwrap();
-    let forms: [&[&str]; 2] = [&["run", "--bundle", cid], &["run", folder]];
-    let both = |starts: bool, says: &str| {
+    let capsule = ["capsule", "locked", "--interactive"];
+    let forms: [&[&str]; 3] = [&["run", "--bundle", cid], &["run", folder], &capsule];
+    let refused = |says: &str| {
         for form in forms {
             let run = command(home.path(), form);
-            assert_eq!(run.status.success(), starts, "{form:?} {}", text(&run));
+            assert!(!run.status.success(), "{form:?} {}", text(&run));
             assert!(text(&run).contains(says), "{form:?} {}", text(&run));
         }
     };
     // Without a passphrase nothing is asked, and no Home has to run.
-    both(true, "locked");
+    for form in &forms[..2] {
+        let run = command(home.path(), form);
+        assert!(run.status.success(), "{form:?} {}", text(&run));
+    }
 
     give_it_a_passphrase(&data_dir);
-    both(false, "Start it with `elastos home` and unlock it.");
-    home_that_answers(&data_dir, Some(false));
-    both(false, "or run `elastos security unlock`.");
+    let start_home = "Start it with `elastos home --browser` and unlock it.";
+    refused(start_home);
+    // These would start a Runtime for apps that nobody could unlock.
+    for form in ["home", "chat"] {
+        let refused = command(home.path(), &[form]);
+        assert!(!refused.status.success(), "{form} {}", text(&refused));
+        assert!(
+            text(&refused).contains(start_home),
+            "{form} {}",
+            text(&refused)
+        );
+    }
+    assert!(!data_dir.join("home-runtime-coords.json").exists());
+    home_that_answers(&data_dir, &bundle, Some(false));
+    refused("or run `elastos security unlock`.");
     // A failure says nothing about a lock, so nobody is sent to unlock.
-    home_that_answers(&data_dir, None);
-    both(
-        false,
-        "Home did not say whether it is open, so it starts no",
-    );
-    home_that_answers(&data_dir, Some(true));
-    both(true, "locked");
+    home_that_answers(&data_dir, &bundle, None);
+    refused("Home did not say whether it is open, so it starts no");
+    home_that_answers(&data_dir, &bundle, Some(true));
+    // An installed Home runs only the apps of its release as capsules.
+    for form in &forms[..2] {
+        let run = command(home.path(), form);
+        assert!(run.status.success(), "{form:?} {}", text(&run));
+    }
+}
+
+/// The owner can lock Home while a command still gets its app. Then the app does
+/// not start, not even for the moment until Home is asked again.
+#[cfg(unix)]
+#[test]
+fn a_capsule_does_not_start_when_home_locks_while_it_is_fetched() {
+    let (home, data_dir) = development_home();
+    let bundle = bundle_named(home.path(), "late", &manifest_named("late", None));
+    let form = ["capsule", "late", "--interactive"];
+    home_that_answers(&data_dir, &bundle, Some(true));
+    let run = command(home.path(), &form);
+    assert!(run.status.success(), "{}", text(&run));
+
+    give_it_a_passphrase(&data_dir);
+    home_that_answers(&data_dir, &bundle, Some(true));
+    let run = command(home.path(), &form);
+    assert!(!run.status.success(), "{}", text(&run));
+    assert!(text(&run).contains("Home is locked"), "{}", text(&run));
 }
 
 /// Some commands take the place of the running Home, so nobody can unlock it for
@@ -592,18 +636,22 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
     let cid = staged["cid"].as_str().unwrap();
     give_it_a_passphrase(&data_dir);
 
-    let forms: [&[&str]; 2] = [
-        &["run", "--bundle", cid],
-        &["run", bundle.to_str().unwrap()],
+    let (other, other_data) = development_home();
+    give_it_a_passphrase(&other_data);
+    let folder = bundle.to_str().unwrap();
+    let forms: [(_, _, &[&str]); 3] = [
+        (&home, &data_dir, &["run", "--bundle", cid]),
+        (&home, &data_dir, &["run", folder]),
+        (&other, &other_data, &["capsule", "busy", "--interactive"]),
     ];
-    for form in forms {
+    for (home, data_dir, form) in forms {
         let silent = "Home did not say whether it is open, so this app has ended.";
         for (answer, says) in [
             (Some(Some(false)), "Home is locked, so this app has ended."),
             (Some(None), silent),
             (None, "Home does not run any more, so this app has ended."),
         ] {
-            let open = home_that_answers(&data_dir, Some(true));
+            let open = home_that_answers(data_dir, &bundle, Some(true));
             let mut app = Command::new(env!("CARGO_BIN_EXE_elastos"))
                 .args(form)
                 .env("HOME", home.path())
@@ -659,6 +707,19 @@ fn pinned_component_cli_refuses_unstaged_folder() {
         text(&result)
     );
     assert!(text(&result).contains("stage-bundle"), "{}", text(&result));
+}
+
+/// A Home that is no release: it runs any folder as a capsule.
+#[cfg(unix)]
+fn development_home() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    assert_isolated_home(home.path());
+    let made = command(home.path(), &["config", "set", "dev_mode", "true"]);
+    let made = String::from_utf8(made.stdout).unwrap();
+    let config = made.trim().strip_prefix("Set dev_mode in ").unwrap();
+    let data_dir = Path::new(config).parent().unwrap().to_path_buf();
+    install_worker(&data_dir, false);
+    (home, data_dir)
 }
 
 /// A Home that trusts `key`, and the data directory that Home's CLI uses.

@@ -645,6 +645,7 @@ pub(crate) async fn run(status: bool, json: bool, cli_launch_token: bool) -> any
 
     install_gateway_terminal_parent_watchdog();
     let data_dir = default_data_dir();
+    runtime_control::refuse_start_while_home_is_locked(&data_dir).await?;
     let _logging_guard = LoggingSuppressionGuard::enter();
     let _quiet_runtime_notices = ScopedEnvVar::set("ELASTOS_QUIET_RUNTIME_NOTICES", "1");
     let coords_override = data_dir.join("home-runtime-coords.json");

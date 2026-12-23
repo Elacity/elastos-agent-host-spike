@@ -256,6 +256,7 @@ pub async fn run_chat(nick: Option<String>, connect: Option<String>) -> anyhow::
     // background runtime with a chat-safe policy. Requires `elastos setup`
     // to have provisioned the first-party Home core first.
     let data_dir = default_data_dir();
+    crate::runtime_control::refuse_start_while_home_is_locked(&data_dir).await?;
     let connect = resolve_chat_bootstrap(connect, &data_dir).await?;
     let _logging_guard = LoggingSuppressionGuard::enter();
 

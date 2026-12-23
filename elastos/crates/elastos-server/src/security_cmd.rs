@@ -361,21 +361,15 @@ async fn run_home_lock_security(_: HomeLockCommand) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
-    use elastos_server::{
-        api::{gateway, home_lock_gateway::HomeLockStatus},
-        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
-    };
+    use elastos_server::api::{gateway, home_lock_gateway::HomeLockStatus};
     let dir = elastos_server::sources::default_data_dir();
-    let gateway = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway).await;
-    let Some(coords) = gateway else {
+    let coords = elastos_server::runtime_control::running_home(&dir)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
+    if !coords.is_gateway_runtime() {
         // A Home that runs without its pages has no passkey sign-in.
-        let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Operator)
-            .await
-            .ok_or_else(|| {
-                anyhow::anyhow!("Start Home first. This command needs a running Home.")
-            })?;
         return run_local_security(&coords, cmd).await;
-    };
+    }
     let (base, client) = home_client(&coords, std::time::Duration::from_secs(60))?;
     // Before the first passkey there is no owner to approve the command.
     if !matches!(cmd, HomeLockCommand::Status) && !home_has_owner(&client, &base).await {

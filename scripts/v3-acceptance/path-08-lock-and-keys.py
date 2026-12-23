@@ -489,6 +489,11 @@ with Case("SEC-NSU") as case:
             _, bundle = home.new_app()
             accepted, cid = home.install_app(bundle)
             assert accepted, f"the test app was refused: {cid}"
+            # An app that ends by itself, so `elastos run` can show that it ran.
+            short = home.folder / "asks-nothing/bundle"
+            shutil.copytree(ROOT / "elastos/tests/fixtures/components/asks-nothing/bundle", short)
+            accepted, short = home.install_app(short, "asks-nothing")
+            assert accepted, f"the short test app was refused: {short}"
             app = home.launch(cid).json["id"]
             # The request Home's own page sends for a press, and the screen that a person then sees.
             screen = home.frame(app, "Presses: 0")
@@ -515,7 +520,7 @@ with Case("SEC-NSU") as case:
             for route in PRESSES:
                 refused = home.post(route, press)
                 expect(f"a press refused while locked ({route})", refused.status == 423, f"it answered {refused.status}")
-            code, _, err = home.command("run", "--bundle", cid)
+            code, _, err = home.command("run", "--bundle", short)
             expect("elastos run refused while locked", code != 0 and "Home is locked" in err, said(err))
             code, out, err = approved_command(home, "security", "unlock", stdin=b"the wrong passphrase\n")
             expect("a wrong passphrase refused", code != 0)
@@ -530,13 +535,12 @@ with Case("SEC-NSU") as case:
                 old = home.post(route, press)
                 stopped = old.status == 409 and any(words in old.text for words in ("is not running", "has stopped"))
                 expect(f"a running app stopped by the lock ({route})", stopped, f"it answered {old}")
-            _, _, err = home.command("run", "--bundle", cid)
-            expect("elastos run is let through after the unlock", not any(
-                words in err for words in ("Home is locked", "has a passphrase")), said(err))
+            code, _, err = home.command("run", "--bundle", short)
+            expect("elastos run runs an app after the unlock", code == 0, said(err))
             again = home.launch(cid)
             expect("the app starts again after the unlock", again.status == 200, f"it answered {again.status}")
             home.stop()
-            code, _, err = home.command("run", "--bundle", cid)
+            code, _, err = home.command("run", "--bundle", short)
             expect("elastos run refused without a running Home", code != 0 and "has a passphrase" in err, said(err))
             home.start()
             state = home.get("/api/apps/home/state")

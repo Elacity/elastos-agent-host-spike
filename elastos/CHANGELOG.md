@@ -12,6 +12,8 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - When Home locks, all apps end, also those that run in the background. Home starts none until you unlock it.
 - A page of an app that is still open when Home locks shows nothing more from that app.
 - On a Home with a passphrase, `elastos serve` starts no app and `elastos run` opens no data folder.
+- `elastos home`, `elastos chat` and `elastos capsule` also need a Home that runs and is unlocked, if it has a passphrase. Start it with `elastos home --browser`.
+- `elastos capsule dev` shows a preview that has no files and no rights from Home, so it goes on while Home is locked.
 - Web pages opened with `elastos open` or `elastos serve` with a web folder stay available while Home is locked. They are plain files and can ask Home for nothing.
 - When an app waits for files of another person on this Home, its waiting card does not say who that is.
 - Inbox asks the owner of a folder when an app wants files from it, whoever opened the app. An app that asks for the folders of several people at once is refused.

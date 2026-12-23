@@ -202,6 +202,7 @@ pub async fn run_capsule(
 ) -> anyhow::Result<()> {
     let interactive_surface = interactive || lifecycle.trim().eq_ignore_ascii_case("interactive");
     let target_name = name.clone();
+    crate::runtime_control::refuse_start_while_home_is_locked(&default_data_dir()).await?;
     let coords = runtime_for_capsule(interactive_surface).await?;
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
 
