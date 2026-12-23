@@ -655,10 +655,28 @@ pub(super) fn system_update_failure(error: &anyhow::Error) -> Response {
             })),
         )
             .into_response();
+    } else if let Some(updater) = updater_from_before(error) {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({"error":updater})),
+        )
+            .into_response();
     } else {
         (StatusCode::CONFLICT, "The update could not start: the release was refused or verification failed. Select Update again.")
     };
     (status, Json(serde_json::json!({"error":message}))).into_response()
+}
+
+fn updater_from_before(error: &anyhow::Error) -> Option<String> {
+    #[cfg(unix)]
+    return error
+        .downcast_ref::<crate::update_controller::UpdaterFromBefore>()
+        .map(ToString::to_string);
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        None
+    }
 }
 
 async fn system_update_apply_inner(
@@ -670,6 +688,9 @@ async fn system_update_apply_inner(
     if let Some(source) = sources.default_source() {
         crate::update::installed_release_version(&source.installed_version)?;
     }
+    // Before the passkey approval is used up.
+    #[cfg(unix)]
+    crate::update_controller::require_updater_for_passphrase(&state.data_dir)?;
     let request = input.request()?;
     anyhow::ensure!(
         !crate::update_controller::release_refused(

@@ -160,16 +160,15 @@ fn browser_home_runtime(
 
 /// Until Home accepts an update it can still return to the older version, which
 /// opens only the key files it left. Keys move to their wrapped files after
-/// that. The guard keeps the next update out while they move.
+/// that. The guards keep the next update out while they move, also one that an
+/// owner has approved and the updater has not begun yet.
 ///
 /// The question is about the release this data belongs to, never about the file
 /// that runs now: a person's Home runs from a private copy of its program.
 /// `None` means that no release is installed here. Not being able to tell is a
 /// refusal.
 #[cfg(unix)]
-pub(crate) fn accepted_installation(
-    data: &Path,
-) -> Result<Option<crate::install_transaction::InstallationGuard>> {
+pub(crate) fn accepted_installation(data: &Path) -> Result<Option<AcceptedInstallation>> {
     let installed = || -> Result<Option<PathBuf>> {
         let retained = installed_writer_binary(data)?;
         let Some(binary) = crate::install_transaction::installed_binary(data, retained)? else {
@@ -183,10 +182,93 @@ pub(crate) fn accepted_installation(
     };
     match installed() {
         Ok(None) => Ok(None),
-        Ok(Some(binary)) => accepted_binary(&binary),
+        Ok(Some(binary)) => {
+            let owner = no_approved_update(data)?;
+            Ok(
+                accepted_binary(&binary)?.map(|installation| AcceptedInstallation {
+                    installation,
+                    _owner: owner,
+                }),
+            )
+        }
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "the installed program cannot be found");
             anyhow::bail!(UPDATE_UNCHECKED)
+        }
+    }
+}
+
+/// Held while keys move: nobody replaces the release or approves an update.
+#[cfg(unix)]
+pub(crate) struct AcceptedInstallation {
+    pub(crate) installation: crate::install_transaction::InstallationGuard,
+    _owner: Option<FileLock>,
+}
+
+/// An updater from before Home had a passphrase opens the owner's files with the
+/// open key, so that key stays until the approved update has ended.
+#[cfg(unix)]
+fn no_approved_update(data: &Path) -> Result<Option<FileLock>> {
+    if !path_present(&data.join(DIRECTORY))? {
+        return Ok(None);
+    }
+    let (_, owner) = owner_action_guard(data).map_err(|error| {
+        if error.is::<UpdateInProgress>() {
+            return anyhow::anyhow!(UPDATE_UNFINISHED);
+        }
+        tracing::warn!(error = %format!("{error:#}"), "the owner's update cannot be checked");
+        anyhow::anyhow!(UPDATE_UNCHECKED)
+    })?;
+    anyhow::ensure!(!has_queued_update(data)?, UPDATE_UNFINISHED);
+    Ok(Some(owner))
+}
+
+/// The updater beside Home stays the program that Home was started with. One
+/// from 2.0.2 or before knows no wrapped keys: it would make an open key of its
+/// own, fail, and leave that key in the owner's way.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct UpdaterFromBefore;
+
+#[cfg(unix)]
+impl std::fmt::Display for UpdaterFromBefore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Home has a passphrase now, and its updater still runs from before that. Stop Home and start it again, then select Update.")
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for UpdaterFromBefore {}
+
+/// Refuses to give an update to an updater that cannot open a Home with a
+/// passphrase, or that does not say what it is.
+#[cfg(unix)]
+pub(crate) fn require_updater_for_passphrase(data: &Path) -> Result<()> {
+    if !crate::wallet_key_custody::passphrase_set(data) {
+        return Ok(());
+    }
+    let knows = || -> Result<bool> {
+        let receipt: Receipt = read_private_json(&data.join(DIRECTORY).join(RECEIPT))?;
+        validate_retained_receipt(&receipt)?;
+        let started_with = semver::Version::parse(&receipt.trusted_source.installed_version)?;
+        if started_with
+            .cmp_precedence(&semver::Version::new(2, 0, 2))
+            .is_gt()
+        {
+            return Ok(true);
+        }
+        // The very program that Home runs knows what Home knows.
+        let source = installed_source(data)?;
+        let installed =
+            crate::installed_release::read_without_migration(data, &receipt.binary, &source)?;
+        Ok(installed.binary_sha256 == receipt.controller_sha256)
+    };
+    match knows() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(UpdaterFromBefore.into()),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "Home cannot tell which updater runs");
+            Err(UpdaterFromBefore.into())
         }
     }
 }
@@ -904,6 +986,9 @@ pub(crate) fn queue_owner_update(
     if receipt.queued {
         return Ok(());
     }
+    // Under this lock no passphrase can be set, so the answer holds.
+    #[cfg(unix)]
+    require_updater_for_passphrase(data_dir)?;
     queue_update(data_dir, request)?;
     receipt.queued = true;
     write_private(&path, &receipt)
@@ -2283,6 +2368,10 @@ impl Controller {
     }
 
     fn publish_apply_result(&self, result: &Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            // The page shows a plain sentence. The reason goes to the log.
+            eprintln!("The update did not finish: {error:#}");
+        }
         if result.is_ok() {
             if let Some(request) = self.request.as_ref() {
                 forget_refused_release(&self.directory, request)?;

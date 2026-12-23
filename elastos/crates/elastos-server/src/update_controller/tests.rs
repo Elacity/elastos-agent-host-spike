@@ -3437,6 +3437,110 @@ fn owner_update_queue_records_one_private_effect_and_retries_exactly() {
     }
 }
 
+/// A wrapped key beside the owner's sign-in records: this Home has a passphrase.
+#[cfg(unix)]
+fn set_fixture_passphrase(fixture: &PrivateFixture) {
+    let auth = fixture.data.join("ElastOS/System/Auth");
+    fs::create_dir_all(&auth).unwrap();
+    fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
+}
+
+/// 2.0.2's updater makes an open key when it finds none. So it gets no update of
+/// a Home with a passphrase, and the owner reads how to go on.
+#[cfg(unix)]
+#[test]
+fn an_updater_from_before_gets_no_update_of_a_home_with_a_passphrase() {
+    #[derive(Debug, PartialEq)]
+    enum Installed {
+        TheSame,
+        Another,
+        Unreadable,
+    }
+    for (passphrase, started_with, installed, queued) in [
+        (true, "2.0.2", Installed::Another, false),
+        (true, "2.0.1", Installed::Unreadable, false),
+        (true, "2.0.2", Installed::TheSame, true),
+        (true, "3.0.0", Installed::Another, true),
+        (false, "2.0.2", Installed::Another, true),
+    ] {
+        let case = format!("{passphrase} {started_with} {installed:?}");
+        let (fixture, request) = owner_queue_fixture();
+        let path = fixture.directory.join(RECEIPT);
+        let mut receipt: Receipt = read_private_json(&path).unwrap();
+        receipt.trusted_source.installed_version = started_with.into();
+        receipt.signed_controller_release = BASE64.encode(signed_release_for_version(
+            &receipt.controller_sha256,
+            started_with,
+        ));
+        write_private(&path, &receipt).unwrap();
+        if installed == Installed::Another {
+            fs::write(&fixture.binary, b"the Runtime after the update").unwrap();
+        }
+        if installed != Installed::Unreadable {
+            fixture.publish_installed_release();
+        }
+        if passphrase {
+            set_fixture_passphrase(&fixture);
+        }
+        let given = queue_owner_update(
+            &fixture.data,
+            request,
+            "passkey:step-up:fixture",
+            &owner_effect_sha(),
+        );
+        assert_eq!(given.is_ok(), queued, "{case}: {given:?}");
+        assert_eq!(has_queued_update(&fixture.data).unwrap(), queued, "{case}");
+        if let Err(error) = given {
+            assert!(error.is::<UpdaterFromBefore>(), "{case}: {error:#}");
+            assert!(error
+                .to_string()
+                .ends_with("Stop Home and start it again, then select Update."));
+        }
+    }
+}
+
+/// An updater that does not say what it is counts as one from before.
+#[cfg(unix)]
+#[test]
+fn an_unknown_updater_gets_no_update_of_a_home_with_a_passphrase() {
+    let (fixture, _) = owner_queue_fixture();
+    set_fixture_passphrase(&fixture);
+    fs::write(fixture.directory.join(RECEIPT), b"{no receipt").unwrap();
+    let error = require_updater_for_passphrase(&fixture.data).unwrap_err();
+    assert!(error.is::<UpdaterFromBefore>(), "{error:#}");
+}
+
+/// The other order: from the owner's approval until the update has ended no key
+/// moves, and while keys move no update is approved.
+#[cfg(unix)]
+#[test]
+fn an_approved_update_keeps_the_key_files_in_place() {
+    let (fixture, request) = owner_queue_fixture();
+    let accepted = || accepted_installation(&fixture.data);
+    let refused = || accepted().err().map(|error| error.to_string());
+    let moving = accepted().unwrap().expect("a release is installed");
+    let given = || {
+        queue_owner_update(
+            &fixture.data,
+            request.clone(),
+            "passkey:step-up:fixture",
+            &owner_effect_sha(),
+        )
+    };
+    assert!(given().unwrap_err().is::<UpdateInProgress>());
+    drop(moving);
+    given().unwrap();
+    assert_eq!(refused().as_deref(), Some(UPDATE_UNFINISHED), "queued");
+    fs::rename(
+        fixture.directory.join(REQUEST),
+        fixture.directory.join(ACTIVE_REQUEST),
+    )
+    .unwrap();
+    assert_eq!(refused().as_deref(), Some(UPDATE_UNFINISHED), "running");
+    fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
+    assert_eq!(refused(), None, "ended");
+}
+
 #[test]
 fn owner_update_recovery_requires_its_retained_effect_receipt() {
     let (fixture, request) = owner_queue_fixture();

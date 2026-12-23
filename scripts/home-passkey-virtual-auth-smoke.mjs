@@ -4740,6 +4740,21 @@ async function checkSystemUpdate(page, passkey) {
   const { state: updated, token: cutover } = await reconnected("updated", SYSTEM_UPDATE_NEW, 300,
     "Home lost the account after cutover");
   await checkData("cutover", cutover);
+  if (passphraseSet) {
+    // The published release's updater still runs beside this Home and cannot open one with a
+    // passphrase. Home keeps the update from it and says what to do. The person does that.
+    await reach("updater-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
+      "System did not offer an update after the owner set a passphrase");
+    await approve();
+    await reach("updater-from-before", (state) => state.shown && state.same_window && state.can_apply
+      && state.current_version === SYSTEM_UPDATE_NEW && state.installed_version === SYSTEM_UPDATE_NEW
+      && state.status.endsWith("Stop Home and start it again, then select Update."),
+    "System did not ask for a fresh start of Home");
+    await reopen("fresh-start", "Home did not reopen after its fresh start");
+    wasLocked("fresh-start");
+    await openDesktopAppWindow(page, "system");
+    shownFrame = null;
+  }
   const tampered = await reach("tampered-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
     "System did not offer the tampered fixture");
   await approve();

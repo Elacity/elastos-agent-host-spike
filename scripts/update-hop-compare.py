@@ -4505,6 +4505,12 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
                 "authenticated_health": ready["authenticated_health"], "preserved": True,
                 "v3_paths": v3_data()}
 
+    def fresh_start():
+        """Stop Home and start it again, as System asked the owner to."""
+        need(stop() == 0, "Home did not stop cleanly before its fresh start")
+        released()
+        restart("fresh-start", "fresh-home-start", "new")
+
     def undo(browser):
         """Refuse a plain downgrade, then Undo to the signed release with the same data
         and account. Check the signed and unsigned older releases while Home runs."""
@@ -4604,7 +4610,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         elif manifest["proof_kind"] == "real-runtime":
             need(callable(recover), "installed System journey requires pre-cutover recovery")
             proof["system"], browser = cli_home_system_journey(processes, manifest, home_path, publish, root,
-                                                               observe_data, recover_home, crashes)
+                                                               observe_data, recover_home, crashes, fresh_start=fresh_start)
             identities.extend((proof["system"]["published_system"]["host"], proof["system"]["host"]))
             # The System update replaced the installed release; shutdown must keep exactly that.
             expect(CLI_SYSTEM_PHASE)
@@ -4657,7 +4663,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     return proof
 
 
-def cli_home_system_journey(processes, manifest, home_path, publish, root, observe_data, recover, crashes, cli_only=False):
+def cli_home_system_journey(processes, manifest, home_path, publish, root, observe_data, recover, crashes, cli_only=False,
+                            fresh_start=None):
     """Through the real pages, the supported update path from the published release:
     create the first account and see Home up to date; the published release's System installs
     this source although its support changed and Home reconnects; this source's System
@@ -4770,10 +4777,28 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     need(did_provider_started, "the updated Home did not start the confined DID helper")
     new_warnings = sorted(set(warnings_after) - set(warnings_before) | set(cli_provider_warnings_text(new_log)))
     need(not new_warnings, "the updated Home added provider warnings: " + "; ".join(new_warnings))
+    # The owner has set a passphrase, and the updater beside Home is still the published
+    # release's. It would make an open key of its own. Home gives it nothing and names the way on.
+    controller, keys = home_path / CLI_DATA / "update-controller", home_path / CLI_DATA / "ElastOS/System/Auth"
+
+    def updater():
+        return cli_private_json(controller / "receipt.json")["controller_sha256"]
+
+    def only_wrapped():
+        return (keys / "recovery-archive.key.enc").is_file() and not (keys / "recovery-archive.key").exists()
+
+    need(updater() == binaries["old"]["sha256"] and only_wrapped(), "the published updater or the wrapped key is not in place")
+    publish("tampered-binary")
+    reached("updater-from-before", 330, "System gave a Home with a passphrase to the published updater, or did not say why not")
+    need(not any((controller / name).exists() for name in ("request.json", "active-request.json"))
+         and cli_private_json(status_path) == published and installed("new") and only_wrapped(),
+         "a refused updater still got the update, or the keys changed")
+    fresh_start()
+    need(updater() == binaries["new"]["sha256"] and only_wrapped(), "a fresh start of Home did not bring its own updater")
+    updater_from_before = {"update_kept_back": True, "keys_unchanged": True, "replaced_by_fresh_start": True}
     # This source's System refuses a tampered offer: the controller records the failure
     # while staging and the same Home process and generation keep running.
     home_before = {key: cli_private_json(coords_path)[key] for key in ("pid", "generation")}
-    publish("tampered-binary")
     reached("refused", 330, "System did not refuse the tampered fixture plainly")
     refusal = cli_private_json(status_path)
     need(refusal["phase"] == "failed", "the controller did not record the tampered release as refused")
@@ -4815,13 +4840,14 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
          and installed(CLI_SYSTEM_PHASE) and host is not None
          and cli_executable_matches(host["pid"], binary, binaries[CLI_SYSTEM_PHASE]), "controller did not restart Home on the next release")
     processes.observe_providers(host["pid"])
-    stages = ("up-to-date", "new-offer", "updated", "tampered-offer", "refused", "installer-offer", "installer-required",
+    stages = ("up-to-date", "new-offer", "updated", "updater-offer", "updater-from-before", "tampered-offer", "refused", "installer-offer", "installer-required",
               "next-offer", "next-updated", "post-update-item")
     stages += ("retry-offer",)
     return {"stages": {name: cli_json(output / (name + ".json")) for name in stages}, "host": host,
             "published_system": {"phase": published["phase"], "from": manifest["old"]["version"],
                                  "to": published["current_version"], "host": published_host},
             "installer_required": installer_required,
+            "updater_from_before": updater_from_before,
             "did_provider_started": did_provider_started,
             "provider_warnings": {"before": warnings_before, "after": warnings_after,
                                   "new": new_warnings}}, browser
@@ -5515,7 +5541,7 @@ def cli_good_result(result, target, next_version):
              *(start + case + end for case in seeds for start, end in (("seed-", ""), ("seed-version-", ""), ("seed-", "-identity"))),
              *(("ubuntu-install", "ubuntu-version", "ubuntu-identity", "ubuntu-update", "ubuntu-updated-version") if linux else ())}
     lock = {"addr": "offline", "pid": CLI_PID, "role": "principal-root-upgrade", "status": "released"}
-    commands = {*locks, *refused, *ends, "initial-home-start", "undo-home-start", "undo-rollback", "undo-version", "cold-restored",
+    commands = {*locks, *refused, *ends, "initial-home-start", "fresh-home-start", "undo-home-start", "undo-rollback", "undo-version", "cold-restored",
                 "home-system", "cli-crash-home", "cli-system", "cli-restored", "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage",
                 "v3-bundle-run", "v3-lock-status", "holder-identity", "holder-kubo-init", "cutover-version", "previous-did",
                 *(("ubuntu-home",) if linux else ())}
@@ -5584,12 +5610,16 @@ def cli_good_result(result, target, next_version):
             "system": {
                 "did_provider_started": True, "host": process,
                 "published_system": {"phase": "updated", "from": old, "to": target, "host": process},
+                "updater_from_before": {"update_kept_back": True, "keys_unchanged": True, "replaced_by_fresh_start": True},
                 "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True, "message": install},
                 "provider_warnings": {"before": CliEach(CLI_TEXT, 0), "new": [], "after": CliEach(cli_rule(
                     "a warning from before the update", lambda value: value in system["provider_warnings"]["before"]), 0)},
                 "stages": {
                     "up-to-date": stage(old, status="Home is up to date."), "new-offer": stage(old, target, "Fixture new"),
                     "retry-offer": stage(old, target, "Fixture new"), "updated": updated("updated", target),
+                    "updater-offer": stage(target, next_version, "Fixture tampered-binary"),
+                    "updater-from-before": stage(target, next_version, "Fixture tampered-binary", cli_rule(
+                        "the way to a fresh start", lambda value: value.endswith("Stop Home and start it again, then select Update.")), True),
                     "tampered-offer": stage(target, next_version, "Fixture tampered-binary"),
                     "refused": stage(target, next_version, "Fixture tampered-binary", cli_rule("a new message", lambda value:
                                      value.strip() and value != system["stages"]["tampered-offer"]["status"]), True),

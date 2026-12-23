@@ -2461,6 +2461,7 @@ class CliFixtureTests(unittest.TestCase):
         crashes = unittest.mock.Mock()
         def spawn(*args):
             for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "data-cutover",
+                         "updater-offer", "updater-from-before",
                          "refused", "installer-required", "tampered-offer", "installer-offer",
                          "next-offer", "next-updated"):
                 observer.write(stage / (name + ".json"), {})
@@ -2472,13 +2473,21 @@ class CliFixtureTests(unittest.TestCase):
             if release in ("cutover", "next"):
                 binary.write_bytes(b"new" if release == "cutover" else b"next")
                 runtime_log.write_text("did-provider capsule from fixture")
+        keys = directory / "ElastOS/System/Auth"
+        keys.mkdir(parents=True, exist_ok=True)
+        (keys / "recovery-archive.key.enc").write_text("{}")
+        updaters = [self.manifest["files"][self.manifest["publications"]["old"]["binary"]]["sha256"]]
+        def fresh_start():
+            updaters.append(self.manifest["files"][self.manifest["publications"]["new"]["binary"]]["sha256"])
         def record(path):
+            if path.name == "receipt.json":
+                return {"controller_sha256": updaters[-1]}
             if path.name != "status.json":
                 return {"pid": 45002, "generation": "same"}
             return next(records)
         first = {"phase": "updated", "current_version": self.manifest["new"]["version"], "host_pid": 45002}
         second = {"phase": "updated", "current_version": "3.0.1", "host_pid": 45002}
-        records = iter([dict(first, phase="restarting"), dict(first, current_version="old"), first, first,
+        records = iter([dict(first, phase="restarting"), dict(first, current_version="old"), first, first, first,
                         {"phase": "failed"}, {"phase": "failed", "message": observer.CLI_INSTALL_COMMAND},
                         first, second, second])
         ticks = []
@@ -2497,7 +2506,10 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_install_gateway"), patch.object(observer, "source_for_home", side_effect=lambda home:
                  {"installed_version": self.manifest[binary.read_text()]["version"]}):
             proof, _ = observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
-                                                        self.root, observe, lambda: None, crashes)
+                                                        self.root, observe, lambda: None, crashes, fresh_start=fresh_start)
+        self.assertEqual(len(updaters), 2)
+        self.assertEqual(proof["updater_from_before"],
+                         {"update_kept_back": True, "keys_unchanged": True, "replaced_by_fresh_start": True})
         crashes.assert_called_once_with(unittest.mock.ANY)
         manager.command.assert_called_once_with([str(binary), "--version"], unittest.mock.ANY, home, "cutover-version")
         manager.text.assert_called_once_with("cutover-version")
@@ -3811,7 +3823,7 @@ class CliFixtureTests(unittest.TestCase):
                 *(("staging-pending", "staging-offline") if staging == "offline" else ())]
         killed = ["rollback-home-start", "staging-restored", "cli-interrupt"]
         others = ["holder-kubo-init", "holder-identity", "holder-2", "holder-9", "cli-crash-home", "cli-system", "cli-restored", "previous-did",
-                  "initial-home-start", "home-system", "cold-restored", "cutover-version", "undo-rollback", "undo-version", "undo-home-start",
+                  "initial-home-start", "fresh-home-start", "home-system", "cold-restored", "cutover-version", "undo-rollback", "undo-version", "undo-home-start",
                   "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage", "v3-bundle-run", "v3-lock-status", *(("ubuntu-home",) if linux else ())]
         labels = list(dict.fromkeys((*locked, *ones, *killed, *others)))
         pids = {label: 1000 + index for index, label in enumerate(labels)}
@@ -3898,11 +3910,14 @@ class CliFixtureTests(unittest.TestCase):
             "system": {
                 "did_provider_started": True, "host": process(5003, controller), "provider_warnings": {"before": [warning], "after": [warning], "new": []},
                 "published_system": {"phase": "updated", "from": pinned, "to": new, "host": process(5002, controller)},
+                "updater_from_before": {"update_kept_back": True, "keys_unchanged": True, "replaced_by_fresh_start": True},
                 "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True, "message": installer},
                 "stages": {
                     "up-to-date": stage(pinned, status="Home is up to date."), "new-offer": stage(pinned, new, "Fixture new"),
                     "retry-offer": stage(pinned, new, "Fixture new", "The previous Runtime is ready. Check the update and approve it again."),
                     "updated": stage(new, status=f"Updated to {new}. Reload Home to finish."),
+                    "updater-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
+                    "updater-from-before": stage(new, following, "Fixture tampered-binary", "Home has a passphrase now, and its updater still runs from before that. Stop Home and start it again, then select Update.", True),
                     "tampered-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
                     "refused": stage(new, following, "Fixture tampered-binary", mismatch, True),
                     "installer-offer": stage(new, following, "Fixture unknown-kind", mismatch, True),
@@ -3975,7 +3990,7 @@ class CliFixtureTests(unittest.TestCase):
 
     # All that may differ between good runs without the checker seeing it. These texts only have
     # to say something, and Home itself may restore these two windows.
-    FREE_LEAVES = {("system", "stages", stage, "status") for stage in ("new-offer", "retry-offer", "tampered-offer", "refused", "installer-offer", "next-offer")} | {
+    FREE_LEAVES = {("system", "stages", stage, "status") for stage in ("new-offer", "retry-offer", "updater-offer", "tampered-offer", "refused", "installer-offer", "next-offer")} | {
         ("system", "stages", stage, "same_window") for stage in ("updated", "next-updated")}
     # These lists are as long as the run or the release makes them; each row is still checked.
     FREE_ROWS = {("cleanup.ended", "[]"), ("cleanup.ended.0", "left out"),
@@ -4785,6 +4800,8 @@ function journeyStates() {
     offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
     offer("next"), updated("3.0.1"), offer("next")];
 }
+// Home keeps the update from the published updater once it has a passphrase.
+const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
 let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
 const readSystemUpdateState = () => {
@@ -4900,7 +4917,7 @@ const failures = {wallet_changed: /^Home changed the wallet account at rollback$
   wallet_closed: /^Home did not show its one wallet account at rollback$/,
   wallet_second: /^Home did not show its one wallet account at rollback$/,
   wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
-  stays_open: /^Home did not refuse its apps before the owner unlocked it at undo$/,
+  stays_open: /^Home did not refuse its apps before the owner unlocked it at fresh-start$/,
   summary_open: /^Home did not refuse its apps before the owner unlocked it at cutover$/,
   request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
   id: registration, pending: registration, claim: delivery, delivery, grant: delivery,
@@ -4919,14 +4936,15 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   states = journeyStates();
   if (!retry) states.splice(2, 1);
+  else states.splice(4, 0, ...updaterStates());
   delete files["updated.json"];
   const run = checkSystemUpdate(page, passkey);
   if (corrupt) await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
   else {
     await run;
     check.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
-    // The passphrase, the next update, Undo and the crash each leave Home locked. It gives nothing first.
-    check.deepEqual([unlocks, refusals, later > 0], retry ? [4, 4, true] : [0, 0, true]);
+    // The passphrase, the fresh start, the next update, Undo and the crash each leave Home locked. It gives nothing first.
+    check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
     check.equal(wallets, retry ? 12 : 8);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     if (retry) console.log(JSON.stringify(rows));
@@ -5008,7 +5026,7 @@ for (const mode of ["cli", "system"]) {
   [reads, writes, rows, appearance, doc, recoveryExports, corrupt] = [0, 0, {}, null, null, 0, null];
   const first = offer("new", "2.0.2", "3.0.0");
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first),
-    updated("3.0.0"), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),
+    updated("3.0.0"), ...updaterStates(), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),
     {...kept, status:"install"}, offer("next"), updated("3.0.1"), offer("next")];
   await checkSystemUpdate(page, passkey);
   check.deepEqual(Object.keys(rows), mode === "cli" ? ["before", "cli"]
@@ -5016,7 +5034,7 @@ for (const mode of ["cli", "system"]) {
   check.equal(writes, 1);
   check.deepEqual([...new Set(markers)], mode === "cli" ? ["restart-cli.json"] :
     ["restart-rollback.json", "staging-ready.json", "restart-staging.json", "automatic-ready.json",
-      "restart-automatic.json", "cold-ready.json", "restart-cold.json", "retry-ready.json", "restart-undo.json", "restart-crash.json"]);
+      "restart-automatic.json", "cold-ready.json", "restart-cold.json", "retry-ready.json", "restart-fresh-start.json", "restart-undo.json", "restart-crash.json"]);
 }
 """
         result = subprocess.run(["node", "--input-type=module"], input=smoke_assert + functions + script,

@@ -4723,6 +4723,8 @@ async function onRuntimeUpdateApply() {
           ? "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again."
         : error.status === 423
           ? "Another update was started on this Home. Wait for it to finish, then check the update again."
+        : error.status === 412
+          ? "Home has a passphrase now, and its updater still runs from before that. Stop Home and start it again, then select Update."
         : error.status === 410
           ? "This approval is no longer valid. Check for the update again and approve it once more."
         : error.status === 401 || error.status === 403

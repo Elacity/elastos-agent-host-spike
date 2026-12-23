@@ -554,7 +554,8 @@ fn change_keys(
         // The wallet key moves once the wallet confirms it, so open Home for
         // that and close it again. The passphrase is set if this fails, and the
         // owner sees why and unlocks with it.
-        wallet::open_home_wallet(dir, registry, key, accepted.as_ref(), || {
+        let held = accepted.as_ref().map(|accepted| &accepted.installation);
+        wallet::open_home_wallet(dir, registry, key, held, || {
             anyhow::ensure!(!cancelled(), CHECK_FAILED);
             let owner = owner_session(dir, headers, true).map_err(|_| anyhow!(OWNER_REQUIRED))?;
             Ok((owner.principal_id().to_owned(), owner.session_id))

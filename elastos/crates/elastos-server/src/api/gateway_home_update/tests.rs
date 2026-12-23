@@ -1548,6 +1548,12 @@ async fn system_update_failures_explain_the_cause_without_private_error_details(
             "approve it once more",
         ),
         (
+            anyhow::Error::from(crate::update_controller::UpdaterFromBefore)
+                .context("private receipt detail"),
+            StatusCode::PRECONDITION_FAILED,
+            "Stop Home and start it again, then select Update.",
+        ),
+        (
             anyhow::Error::from(std::io::Error::other("private lock failure"))
                 .context("Home could not lock the owner action."),
             StatusCode::CONFLICT,
