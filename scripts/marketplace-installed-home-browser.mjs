@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// A person in a real browser on their installed Home: create the passkey, find
-// the app in Marketplace, install it, approve its publisher, open it, answer its
+// A person in a real browser on their installed Home: create the passkey, set the
+// Home passphrase, find the app in Marketplace, install it, approve its publisher, open it, answer its
 // question in Inbox, and remove it. Every step is a click a person makes. Path
 // 13 of scripts/v3-acceptance runs this.
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, about] = process.argv.slice(2);
@@ -36,6 +37,8 @@ try {
   await page.locator("#home-unlock-primary").click();
   await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
+  step = "set the Home passphrase";
+  await openInstalledHomeKeys(page);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();

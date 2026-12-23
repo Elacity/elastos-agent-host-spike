@@ -97,6 +97,11 @@ def sign(home, bundle):
     return json.loads(home.run("sign-bundle", bundle, "--out", seal).splitlines()[-1]), seal
 
 
+def copy_to_sign(bundle, folder):
+    """A signed bundle holds its publisher's signed record. Another publisher signs a copy without it."""
+    shutil.copytree(bundle, folder, ignore=shutil.ignore_patterns("record.json"))
+
+
 def fingerprint(did):
     """The short form of a publisher's key, worked out from the publisher's identity and not asked from Home."""
     number = 0
@@ -207,7 +212,7 @@ with Case("CC-4") as case:
         assert found.startswith("0.2.0 read ok") and "first note" in found, f"the note did not come back: {found}"
         stranger = case.home("stranger").install()
         twin = publisher.folder / "twin"
-        shutil.copytree(bundle, twin)
+        copy_to_sign(bundle, twin)
         edit_manifest(twin, version="0.9.0")
         signed, seal = sign(stranger, twin)
         home.trust_publisher(signed, APP)
@@ -221,7 +226,7 @@ with Case("CC-4") as case:
         assert seen.startswith("0.2.0 call refused") and "failed to read" in seen, \
             f"another publisher's app did not find its own empty folder: {seen}"
         nosy = publisher.folder / "nosy"
-        shutil.copytree(other_bundle, nosy)
+        copy_to_sign(other_bundle, nosy)
         edit_manifest(nosy, name="nosy-demo", asks=[{"resource": NOTE, "actions": ["read"]}])
         signed, seal = sign(stranger, nosy)
         accepted, cid = home.stage(nosy, seal)

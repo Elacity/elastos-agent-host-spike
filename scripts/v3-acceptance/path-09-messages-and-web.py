@@ -1022,7 +1022,7 @@ def message_app(home, name="people-chat"):
 def variant(bundle, name, component=None, **manifest):
     """The same built app under another name, with another manifest or program file."""
     folder = bundle.parent.parent.parent / name / "bundle"
-    shutil.copytree(bundle, folder)
+    shutil.copytree(bundle, folder, ignore=shutil.ignore_patterns("record.json"))
     edit_manifest(folder, name=name, **manifest)
     if component is not None:
         program = folder / json.loads((folder / "capsule.json").read_text())["entrypoint"]
@@ -1036,6 +1036,10 @@ def program_of(bundle):
 
 
 def install(home, bundle, name="people-chat"):
+    """Each Home signs with its own publisher's key, so it signs a copy without the record of another publisher."""
+    folder = home.folder / "to-sign" / name / "bundle"
+    shutil.copytree(bundle, folder, ignore=shutil.ignore_patterns("record.json"))
+    bundle = folder
     accepted, cid = home.install_app(bundle, name)
     assert accepted, f"the app is refused at install: {cid}"
     return cid
