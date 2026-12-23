@@ -155,6 +155,11 @@ mod live_two_homes {
             return candidate;
         }
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        // Tests run from the shared build folder. Finished programs are here.
+        let finished = repo.join("elastos/target/debug").join(name);
+        if finished.is_file() {
+            return finished;
+        }
         if name == "localhost-provider" {
             let fenced = repo.join("target/fence-localhost-provider/debug/localhost-provider");
             if fenced.is_file() {
