@@ -37,7 +37,10 @@ import http.server, os, signal, socket, subprocess, sys
 from pathlib import Path
 words = sys.argv[1:]
 if Path("ends").exists(): sys.exit("Error: it does not want to")
-if Path("taken").exists(): sys.exit("Error: Home cannot start because another program is using port " + Path("port").read_text() + ";")
+if Path("taken").exists():
+    port = Path("port").read_text()
+    sys.exit(f"Error: Port {port} is in use, perhaps by another Home on this computer." if words[0] == "home"
+             else f"Error: Home cannot start because another program is using port {port};")
 if words == ["home", "--browser", "--no-open"] and not Path("alone").exists():
     child = subprocess.Popen([sys.executable, __file__, "home", "--browser"], preexec_fn=lambda: os.setpgid(0, 0))
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())

@@ -412,8 +412,9 @@ class Home:
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 words = self.last_log()
-                if f"another program is using port {self.port}" in words:
-                    raise NoResult(words)  # somebody was faster
+                # The gateway's words and the update controller's words; somebody was faster.
+                if f"another program is using port {self.port}" in words or f"Port {self.port} is in use" in words:
+                    raise NoResult(words)
                 raise AssertionError(f"Home stopped while starting: {words}")
             with contextlib.suppress(OSError):
                 if self.healthy():
