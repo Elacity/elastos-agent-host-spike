@@ -1352,13 +1352,27 @@ fn a_home_without_pages_locks_from_the_command_line() -> Result<()> {
         ensure!(status["locked"] == locked, "{action}: {text}");
         Ok(())
     };
+    // `elastos run` asks this Home before it looks for the app.
+    let run_says = |says: &str| -> Result<()> {
+        let output = Command::new(env!("CARGO_BIN_EXE_elastos"))
+            .args(["run", "--bundle"])
+            .arg("bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &home)
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stderr);
+        ensure!(!output.status.success() && text.contains(says), "{text}");
+        Ok(())
+    };
     let ready = "Attach commands";
     let mut runtime = Gateway::run(&home, &dir, "serve", ready)?;
     let first = (|| {
         expect("wrap-keys", Some(PHRASE), false)?;
         assert_keys_wrapped(&dir)?;
+        run_says("bundle_missing")?;
         expect("lock", None, true)?;
         expect("status", None, true)?;
+        run_says("run `elastos security unlock`")?;
         let refused = security(&home, "unlock", Some("not the Home phrase"))?;
         ensure!(!refused.status.success(), "a wrong passphrase opened Home");
         expect("unlock", Some(PHRASE), false)
@@ -1367,6 +1381,7 @@ fn a_home_without_pages_locks_from_the_command_line() -> Result<()> {
         bail!("{error:#}\n{}", runtime.log());
     }
     runtime.stop()?;
+    run_says("Start it with `elastos home`")?;
     runtime = Gateway::run(&home, &dir, "serve", ready)?;
     let second = (|| {
         expect("status", None, true)?;

@@ -2136,7 +2136,8 @@ pub(crate) fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bo
     value.get("runtime_abi").and_then(|abi| abi.as_str()) == Some("elastos.carrier-library/v1")
 }
 
-/// Start a stored bundle. Non-providers take the existing one-walk path.
+/// Start a stored bundle. Non-providers take the existing one-walk path, and
+/// a locked Home starts none.
 /// Providers take the host lock first, then the approved confined start.
 pub async fn begin_stored_bundle(
     data_dir: &Path,
@@ -2144,6 +2145,7 @@ pub async fn begin_stored_bundle(
     runtime: &Runtime,
 ) -> anyhow::Result<StoredBundleStart> {
     if !stored_bundle_is_provider(data_dir, cid) {
+        crate::runtime_control::refuse_start_while_home_is_locked(data_dir).await?;
         let (handle, accepted) = runtime
             .run_by_bundle(data_dir, cid, Vec::new(), None)
             .await?;

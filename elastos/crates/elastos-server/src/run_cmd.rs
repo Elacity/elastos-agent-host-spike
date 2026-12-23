@@ -80,6 +80,8 @@ pub async fn run_capsule(
         .map(crate::requested_bundle_cid)
         .transpose()?;
     let capsule_dir = resolve_capsule_dir(path, cid).await?;
+    // After the fetch, which can take long, and before anything starts.
+    crate::runtime_control::refuse_start_while_home_is_locked(&crate::default_data_dir()).await?;
     // A pinned Component manifest has keys the legacy manifest reader does
     // not know. Select this path by its type and ABI; staged admission reads
     // and verifies the complete manifest before anything runs.

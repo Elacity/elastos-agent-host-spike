@@ -1308,6 +1308,45 @@ pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<S
     call_attach(&client, &api_base, &coords.attach_secret, "shell").await
 }
 
+const UNLOCK_FIRST: &str = "Home is locked, so it starts no app. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
+const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home` and unlock it. Then run this command again.";
+
+/// `elastos run` starts an app in its own process, where Home's keys are never
+/// open. So it asks the running Home before the start. A Home without a
+/// passphrase has no lock to ask about.
+pub async fn refuse_start_while_home_is_locked(data_dir: &Path) -> anyhow::Result<()> {
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    let keys = home.clone();
+    let locked = tokio::task::spawn_blocking(move || crate::shared_files::home_is_locked(&keys));
+    if !locked.await.unwrap_or(true) {
+        return Ok(());
+    }
+    let coords = match read_attachable_runtime_coords(&home, AttachableRuntimeKind::Gateway).await {
+        Some(coords) => Some(coords),
+        // A Home that runs without its pages.
+        None => read_attachable_runtime_coords(&home, AttachableRuntimeKind::Operator).await,
+    };
+    let coords = coords.ok_or_else(|| anyhow::anyhow!(START_HOME_FIRST))?;
+    let open = home_says_it_is_open(&coords)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "Home did not say whether it is open"));
+    anyhow::ensure!(open.unwrap_or(false), UNLOCK_FIRST);
+    Ok(())
+}
+
+async fn home_says_it_is_open(coords: &RuntimeCoords) -> anyhow::Result<bool> {
+    let token = attach_shell_to_runtime(coords).await?;
+    let state = attach_http_client()?
+        .post(require_attach_target(coords)?.join("/api/security/status")?)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    Ok(state["open"] == true)
+}
+
 /// Exchange the attach secret for short-lived session tokens.
 ///
 /// Calls `/api/auth/attach` twice — once for shell scope, once for client scope.

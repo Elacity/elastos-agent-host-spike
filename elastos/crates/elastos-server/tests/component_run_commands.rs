@@ -449,6 +449,69 @@ fn live_operator_coords(data_dir: &Path) {
     fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
 }
 
+/// A running Home that answers whether it is open.
+#[cfg(unix)]
+fn home_that_answers(data_dir: &Path, open: bool) {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let answer = serde_json::json!({"token": "shell", "open": open}).to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut request = BufReader::new(stream);
+            let (mut line, mut length) = (String::new(), 0);
+            while request.read_line(&mut line).is_ok_and(|read| read > 2) {
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let _ = request.read_exact(&mut vec![0; length]);
+            let _ = write!(
+                request.get_mut(),
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    let coords = serde_json::json!({"api_url": api_url, "attach_secret": "component-run-row",
+        "pid": std::process::id(), "runtime_kind": "operator"});
+    fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
+}
+
+/// Only the running Home knows whether it is open. A Home with a passphrase
+/// that is locked, or does not run, starts no app from the command line.
+#[cfg(unix)]
+#[test]
+fn a_locked_home_starts_no_app_from_the_command_line() {
+    let key = SigningKey::from_bytes(&[94; 32]);
+    let (home, data_dir) = trusted_home(&key);
+    let bundle = bundle_named(home.path(), "locked", &manifest_named("locked", None));
+    let staged = stage_signed(home.path(), &bundle, &key);
+    let cid = staged["cid"].as_str().unwrap();
+    let folder = bundle.to_str().unwrap();
+    let forms: [&[&str]; 2] = [&["run", "--bundle", cid], &["run", folder]];
+    let both = |starts: bool, says: &str| {
+        for form in forms {
+            let run = command(home.path(), form);
+            assert_eq!(run.status.success(), starts, "{form:?} {}", text(&run));
+            assert!(text(&run).contains(says), "{form:?} {}", text(&run));
+        }
+    };
+    // Without a passphrase nothing is asked, and no Home has to run.
+    both(true, "locked");
+
+    // A wrapped key that this process cannot open: this Home has a passphrase.
+    let auth = data_dir.join("ElastOS/System/Auth");
+    fs::create_dir_all(&auth).unwrap();
+    fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
+    both(false, "Start it with `elastos home` and unlock it.");
+    home_that_answers(&data_dir, false);
+    both(false, "or run `elastos security unlock`.");
+    home_that_answers(&data_dir, true);
+    both(true, "locked");
+}
+
 #[test]
 fn pinned_component_cli_refuses_unstaged_folder() {
     let home = tempfile::tempdir().unwrap();
