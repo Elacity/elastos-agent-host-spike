@@ -5457,7 +5457,9 @@ def cli_ties(result):
         ("the CLI Home before and after its crash", ["crash_rollback.cli.snapshot_sha256", "crash_rollback.cli.restored_sha256"]),
         *(("the process of " + label, [record + ".pid", own + label + ".pid"]) for record, label in replies.items()),
         ("the first controller", ["~.controller.pid", "~.controller.group", "~.host.parent", own + "initial-home-start.pid"]),
-        ("the controller of both upgrades", ["~.system.published_system.host.parent", "~.system.host.parent", own + "cold-restored.pid"]),
+        # The fresh start brings the updater of the installed release, and that one does the next update.
+        ("the published release's updater", ["~.system.published_system.host.parent", own + "cold-restored.pid"]),
+        ("the updater after the fresh start", ["~.system.host.parent", own + "fresh-home-start.pid"]),
         *(("the group of " + host, [host + ".pid", host + ".group"]) for host in hosts),
         *(("the lock of the installed " + home, locks(labels)) for home, labels in installed.items()),
         *(("the lock of " + label, [own + label + ".pid", *locks(labels)]) for label, labels in updated.items())]
@@ -5467,7 +5469,7 @@ def cli_ties(result):
         ("the three programs", ["build.old.sha256", "build.new.sha256", "build." + CLI_SYSTEM_PHASE + ".sha256"]),
         ("the two sources", ["source", "old.source"]),
         ("the releases that Undo was given", ["~.undo.head_cid", "~.undo.refused_pre_records.head_cid", "~.undo.refused_unsigned_rollback.head_cid"]),
-        ("the processes of Home", ["~.controller.pid", own + "cold-restored.pid", *(host + ".pid" for host in hosts)]),
+        ("the processes of Home", ["~.controller.pid", own + "cold-restored.pid", own + "fresh-home-start.pid", *(host + ".pid" for host in hosts)]),
         ("the start times of Home", ["~.controller.start", *(host + ".start" for host in hosts)]),
         ("the starts of Home", ["~.generation", "~.undo.readiness.generation",
                                 *(["paths.m2-discovery.checks." + CLI_UBUNTU_CASE + ".home.generation"] if linux else [])]),

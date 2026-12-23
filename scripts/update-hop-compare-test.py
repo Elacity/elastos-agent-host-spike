@@ -3908,7 +3908,7 @@ class CliFixtureTests(unittest.TestCase):
                 "workers": {"did_provider_started": True, "component_worker_installed": True, "component_worker_ready": True},
                 "app_kit": {"signed_app_ended": "ok", "library_document_stages": ["before", "cutover", "next", "rollback", "undo"]}},
             "system": {
-                "did_provider_started": True, "host": process(5003, controller), "provider_warnings": {"before": [warning], "after": [warning], "new": []},
+                "did_provider_started": True, "host": process(5003, pids["fresh-home-start"]), "provider_warnings": {"before": [warning], "after": [warning], "new": []},
                 "published_system": {"phase": "updated", "from": pinned, "to": new, "host": process(5002, controller)},
                 "updater_from_before": {"update_kept_back": True, "keys_unchanged": True, "replaced_by_fresh_start": True},
                 "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True, "message": installer},
