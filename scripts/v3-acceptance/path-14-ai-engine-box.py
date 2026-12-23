@@ -17,6 +17,10 @@ and tries those itself. The result gives each kind its own number: seen on the r
 rules, and seen with the engine absent or cleaned up. And macOS shows no other process's core-dump limit: the result
 names that as not visible, and a Runtime test reads it from inside a test engine. On Linux nothing is tried this way.
 
+Home itself holds a secret in its settings, which neither program may see. A person's Home gets one such setting from
+the shell it is started in: Wallet's own key for prices. The quick way gives Home two more, and at the second start the
+model provider's timings. Those three never reach a Home that a person started, so there they are left out.
+
 Not tried here: getting a model from Marketplace (the installed-Home journey in CI does that), the refusal on an
 Ubuntu that forbids private namespaces, and the static release (scripts/ci-engine-box.sh does both).
 
@@ -27,7 +31,11 @@ that nobody tests with another model or engine by accident; any other file is NO
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
+import time
+import v3home
 from pathlib import Path
 
 from v3home import LIMIT, ROOT, Case, Home, NoResult, script
@@ -35,6 +43,7 @@ from v3home import LIMIT, ROOT, Case, Home, NoResult, script
 box = script("installed-engine-box")
 box.PATIENCE = LIMIT  # a busy machine is slow, not wrong
 SECRET = "secret-canary"
+PRICE_KEY = "COINGECKO_DEMO_API_KEY"  # the one secret among the settings that a person's start gives to Home
 # SmolLM2-135M-Instruct-Q8_0.gguf: small and quick, a stand-in. It is not a model for people.
 MODEL = "c4a3dd037301b6ecea31d6da37f5cd793ead920dd5ddfe6d589294628d6ce66a"
 # The engine is the archive that scripts/release-upstream-recipes.json pins for this system. The lab's ARM64 Linux
@@ -57,13 +66,42 @@ def given(variable, name, *known):
     return path
 
 
+class BelowController:
+    """Home after a person's start, with the calls that the harness makes on a process it started itself. Home runs below
+    its update controller, so the harness must look at Home and not at the controller."""
+
+    def __init__(self, controller, pid):
+        self.controller, self.pid, self.birth = controller, pid, box.identity(pid)["start"]
+
+    def poll(self):
+        return None if box.alive(self.pid, self.birth) else 1
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        self.controller.wait(seconds)
+        while self.poll() is None:
+            if time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired("Home", seconds)
+            time.sleep(.05)
+
+    def kill(self):
+        """Home alone is killed. Its controller stands still meanwhile, so it neither clears up nor lets Home stop in
+        order, and then it ends too."""
+        self.controller.send_signal(signal.SIGSTOP)
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        finally:
+            self.controller.kill()
+
+    def terminate(self):
+        self.controller.terminate()  # it stops Home in order
+
+
 class Owner(box.Home):
     """The harness's prompts, sent through the acceptance Home as Assistant's page sends them."""
 
     def __init__(self, home):
-        self.home, self.data, self.extra = home, home.data, {}
-
-    child = property(lambda self: self.home.process)
+        self.home, self.data, self.extra, self.child = home, home.data, {}, None
 
     def call(self, method, path, body=None, token=None):
         reply = self.home.app(path, body, token=token)
@@ -77,8 +115,20 @@ class Owner(box.Home):
         assert status == 200 and box.OFFER in json.dumps(listed), f"Assistant is not offered the local model: {status}"
 
     def start(self):
-        # Two things the engine must never see, set on the Runtime itself.
-        self.home.start(env={"ELASTOS_BOX_CANARY": SECRET, "OPENAI_API_KEY": SECRET, **self.extra})
+        # Things the engine must never see, set on the Runtime itself.
+        given = {PRICE_KEY: SECRET, "ELASTOS_BOX_CANARY": SECRET, "OPENAI_API_KEY": SECRET, **self.extra}
+        lost = v3home.not_passed_on(given) if v3home.PERSON else []
+        self.home.start(env={name: value for name, value in given.items() if name not in lost})
+        self.child = (BelowController(self.home.process, self.home.host) if self.home.way == "home"
+                      else self.home.process)
+        if f"{PRICE_KEY}={SECRET}" not in box.look(lambda: environment(self.child.pid)):
+            raise NoResult("Home does not hold the secret, so nothing shows that the engine cannot see it")
+
+
+def environment(pid):
+    if box.LINUX:
+        return Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
+    return box.macos_ps_environment(pid)
 
 
 def add_engine(home, installed):
