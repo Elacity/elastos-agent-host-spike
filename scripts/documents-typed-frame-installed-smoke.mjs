@@ -43,20 +43,32 @@ const recorded = async () => {
 // app, so Home records none for it. It ends with its answer, within the 30
 // seconds Home gives it (EXCHANGE in worker_load_home.rs).
 const PREPARE_LIMIT_MS = 30000;
-// The processes of the running Documents, one for each that Home records. Those
-// named must be there at the first look, and only a preparing worker may end.
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const running = async () => (await recorded()).filter(app => app.status === "running").map(app => app.id).sort();
+// The processes of the running Documents, one for each that Home records. The
+// same Documents and the same processes must be there from the first look to the
+// last; only a worker beyond them may end meanwhile, and only a preparing one
+// does so without a change in Home's record.
 const documentsWorkers = async (count, why, named = []) => {
   const first = appWorkers();
   for (const pid of named) assert(first.includes(pid), `${why}: ${pid} is gone`);
-  assert.equal((await recorded()).filter(app => app.status === "running").length, count, `${why}: what Home records`);
+  const open = await running();
+  assert.equal(open.length, count, `${why}: what Home records`);
   const deadline = Date.now() + PREPARE_LIMIT_MS;
   let now = appWorkers();
   while (now.length > count && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await sleep(50);
     now = appWorkers();
   }
   assert.equal(now.length, count, `${why}: ${now}`);
+  for (const pid of now) assert(first.includes(pid), `${why}: ${pid} is new`);
   for (const pid of named) assert(now.includes(pid), `${why}: ${pid} is gone`);
+  // Home records a lost process within moments. Half a second later its record
+  // shows whether one of these processes stands in for a Documents that was lost.
+  await sleep(500);
+  assert.deepEqual(await running(), open, `${why}: Home's record changed`);
+  const last = appWorkers();
+  for (const pid of now) assert(last.includes(pid), `${why}: ${pid} is gone`);
   return now;
 };
 const { chromium } = requireProductSmokePlaywright();
