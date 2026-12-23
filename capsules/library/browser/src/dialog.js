@@ -1,6 +1,7 @@
 import {
   contentCid,
   escapeHtml,
+  outsideNameHtml,
   formatBytes,
   formatTime,
   hasCapability,
@@ -78,7 +79,7 @@ export function createLibraryDialog({
     dialog.innerHTML = `
       <div class="dialog-card properties-card window-item-properties">
         <div class="properties-window-title">
-          <span>${escapeHtml(object.name || "Object")} properties</span>
+          <span>${outsideNameHtml(object.name || "Object")} properties</span>
           <button type="button" aria-label="Close properties" data-dialog-close>&times;</button>
         </div>
         <div class="item-props-body">
@@ -140,10 +141,11 @@ export function createLibraryDialog({
 
   function propertiesRow(label, value) {
     const rendered = propertiesValue(value);
+    const shown = label === "Name" ? outsideNameHtml(rendered.title) : rendered.html;
     return `
       <tr>
         <td class="item-prop-label">${escapeHtml(label)}</td>
-        <td class="item-prop-val" title="${escapeHtml(rendered.title)}">${rendered.html}</td>
+        <td class="item-prop-val" title="${escapeHtml(rendered.title)}">${shown}</td>
       </tr>
     `;
   }
@@ -412,7 +414,7 @@ export function createLibraryDialog({
       <div class="dialog-card dialog-card-wide">
         <div>
           <p class="eyebrow">Availability</p>
-          <h2>${escapeHtml(object.name || "Item status")}</h2>
+          <h2>${outsideNameHtml(object.name || "Item status")}</h2>
           <p class="subtitle">Availability and sharing</p>
         </div>
         <div class="details">
@@ -489,7 +491,7 @@ export function createLibraryDialog({
       <div class="dialog-card dialog-card-wide">
         <div>
           <p class="eyebrow">Access Check</p>
-          <h2>${escapeHtml(object.name || "Shared item")}</h2>
+          <h2>${outsideNameHtml(object.name || "Shared item")}</h2>
           <p class="subtitle">Access was checked for this account.</p>
         </div>
         <div class="details">
@@ -531,7 +533,7 @@ export function createLibraryDialog({
           <form data-protect-and-list-form aria-describedby="protect-and-list-summary protect-and-list-hint">
             <div>
               <p class="eyebrow">Protect and List</p>
-              <h2 id="protect-and-list-title" data-protect-and-list-object>${escapeHtml(object.name || "File")}</h2>
+              <h2 id="protect-and-list-title" data-protect-and-list-object>${outsideNameHtml(object.name || "File")}</h2>
               <p class="subtitle">Protect and list this file. Review the listing terms before you submit them.</p>
             </div>
             <label class="dialog-field">
@@ -628,7 +630,7 @@ export function createLibraryDialog({
     dialog.innerHTML = `
       <div class="dialog-card" data-published-link>
         <div>
-          <h2>${escapeHtml(name || "Shared file")}</h2>
+          <h2>${outsideNameHtml(name || "Shared file")}</h2>
           <p class="subtitle">Paste this in a chat with a contact.</p>
         </div>
         <label class="dialog-field">

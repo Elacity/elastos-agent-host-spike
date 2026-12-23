@@ -1582,6 +1582,9 @@ impl CollaborationContactStore {
             if profile_did == self.local_profile_did {
                 anyhow::bail!("local profile is not an accepted contact head");
             }
+            if loaded.removed_contacts.contains_key(&profile_did) {
+                anyhow::bail!("profile chain belongs to a removed contact");
+            }
             let (known_revision, known_canonical) =
                 current_profile_presentation(loaded, &self.local_profile_did)?
                     .remove(&profile_did)
@@ -5682,6 +5685,56 @@ mod tests {
                 NOW + 10
             )
             .is_err());
+    }
+
+    #[test]
+    fn removed_contact_cannot_change_the_name_home_shows() {
+        let fixture = Fixture::new();
+        let (profile_signer, _) = generate_keypair();
+        let (device_key, _) = generate_keypair();
+        let head1 = accepted_contact_with_profile(&fixture, &profile_signer, &device_key);
+        let remote_did = head1.document().profile_did.clone();
+        fixture
+            .store
+            .record_local_contact_revocation(
+                &local_removal(&fixture, &remote_did, NOW + 3),
+                &fixture.local_profile,
+                NOW + 3,
+            )
+            .unwrap();
+        let before = fixture.store.snapshot().unwrap();
+        assert_eq!(before.contacts().len(), 0);
+        assert_eq!(before.removed().len(), 1);
+        assert_eq!(before.removed()[0].display_name(), "Remote");
+
+        let head2 = signed_profile_for_device(
+            &profile_signer,
+            &device_key,
+            "Remote Renamed",
+            Some("renamed"),
+            2,
+            Some(&profile_hash(&head1)),
+            NOW + 4,
+        );
+        let error = fixture
+            .store
+            .apply_accepted_profile_chain(
+                &[signed_bytes(&head2)],
+                &device_did(&device_key),
+                NOW + 5,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "profile chain belongs to a removed contact"
+        );
+
+        let after = fixture.store.snapshot().unwrap();
+        assert_eq!(after.contacts().len(), 0);
+        assert_eq!(after.removed().len(), 1);
+        assert_eq!(after.removed()[0].display_name(), "Remote");
+        assert_eq!(after.removed()[0].handle(), Some("remote"));
+        assert_eq!(fixture.store.snapshot().unwrap(), before);
     }
 
     #[test]

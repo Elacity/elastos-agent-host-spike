@@ -136,6 +136,14 @@
       return entry.kind === "provider_install_request" || entry.kind === "app_update_request";
     }
 
+    function showOutsideText(node, value) {
+      if (window.elastosName) {
+        window.elastosName.fill(node, value);
+        return;
+      }
+      node.textContent = value;
+    }
+
     function inboxEntryText(entry, field, fallback) {
       if (isCustodyRequest(entry)) {
         const request = custodyStepUpRequest(entry);
@@ -446,7 +454,7 @@
         name.textContent = label;
         const text = document.createElement("span");
         text.className = "entry-fact-value";
-        text.textContent = value;
+        showOutsideText(text, value);
         row.append(name, text);
         return row;
       };
@@ -719,7 +727,7 @@
       top.className = "entry-row-top";
       const title = document.createElement("span");
       title.className = "entry-row-title";
-      title.textContent = inboxEntryText(entry, "title", "Request");
+      showOutsideText(title, inboxEntryText(entry, "title", "Request"));
       const time = document.createElement("span");
       time.className = "entry-row-time";
       time.textContent = entry.created_at ? formatInboxTime(entry.created_at, entry.kind) : "";
@@ -727,7 +735,7 @@
 
       const snippet = document.createElement("span");
       snippet.className = "entry-row-snippet";
-      snippet.textContent = inboxEntryText(entry, "body", "This request needs your review.");
+      showOutsideText(snippet, inboxEntryText(entry, "body", "This request needs your review."));
 
       row.append(top, snippet);
       row.addEventListener("click", () => {
@@ -751,7 +759,7 @@
       top.className = "entry-row-top";
       const title = document.createElement("span");
       title.className = "entry-row-title";
-      title.textContent = inboxEntryText(entry, "title", "Request");
+      showOutsideText(title, inboxEntryText(entry, "title", "Request"));
       const time = document.createElement("span");
       time.className = "entry-row-time";
       time.textContent = entry.created_at ? formatInboxTime(entry.created_at, entry.kind) : "";
@@ -759,7 +767,7 @@
 
       const snippet = document.createElement("span");
       snippet.className = "entry-row-snippet";
-      snippet.textContent = inboxEntryText(entry, "body", "This request needs your review.");
+      showOutsideText(snippet, inboxEntryText(entry, "body", "This request needs your review."));
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
@@ -836,12 +844,17 @@
       }
     }
 
-    function confirmPublicMetadataStop() {
-      const dialog = document.querySelector("#public-metadata-confirm");
+    function confirmInboxSheet(dialog, yesValue) {
       return new Promise(resolve => {
-        dialog.addEventListener("close", () => resolve(dialog.returnValue === "stop"), {once:true});
+        dialog.returnValue = "cancel";
+        dialog.addEventListener("close", () => resolve(dialog.returnValue === yesValue), {once:true});
         dialog.showModal();dialog.querySelector('[value="cancel"]').focus();
       });
+    }
+
+    function confirmPublicMetadataStop() {
+      const dialog = document.querySelector("#public-metadata-confirm");
+      return confirmInboxSheet(dialog, "stop");
     }
 
     function fillPublicMetadataActions(actions, entry) {
@@ -902,11 +915,7 @@
           : question.dataset.original;
         confirm.textContent = sharedExit ? sharedExitOffLabel : confirm.dataset.original;
       }
-      return new Promise(resolve => {
-        dialog.returnValue = "cancel";
-        dialog.addEventListener("close", () => resolve(dialog.returnValue === "off"), {once:true});
-        dialog.showModal();dialog.querySelector('[value="cancel"]').focus();
-      });
+      return confirmInboxSheet(dialog, "off");
     }
 
     async function allowInternet(actionId, service = "browser") {
@@ -1150,7 +1159,7 @@
       titleRow.className = "entry-title-row";
       const title = document.createElement("div");
       title.className = "entry-title";
-      title.textContent = inboxEntryText(entry, "title", "Request");
+      showOutsideText(title, inboxEntryText(entry, "title", "Request"));
       titleRow.appendChild(title);
       if (entry.severity === "attention") {
         const badge = document.createElement("span");
@@ -1179,7 +1188,7 @@
         : isInstallOrUpdate(entry) || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
         ? createFactList(bodyText) : document.createElement("p");
       body.classList.add("entry-body");
-      if (body.tagName === "P") body.textContent = bodyText;
+      if (body.tagName === "P") showOutsideText(body, bodyText);
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
@@ -1226,7 +1235,7 @@
         if (!fact) {
           const note = document.createElement("p");
           note.className = "entry-fact-note";
-          note.textContent = line;
+          showOutsideText(note, line);
           list.append(note);
           continue;
         }
@@ -1237,7 +1246,7 @@
         label.textContent = `${fact[1]}: `;
         const value = document.createElement("span");
         value.className = "entry-fact-value";
-        value.textContent = fact[2];
+        showOutsideText(value, fact[2]);
         row.append(label, value);
         list.append(row);
       }

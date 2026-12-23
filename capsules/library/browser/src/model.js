@@ -1,10 +1,20 @@
 import { formatBytes } from "../byte-format.js?v=download-progress-20261112";
 export function escapeHtml(value) {
-  return String(value || "")
+  const shown = globalThis.elastosName
+    ? globalThis.elastosName.visible(String(value || ""))
+    : String(value || "");
+  return shown
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+export function outsideNameHtml(value) {
+  if (globalThis.elastosName) {
+    return globalThis.elastosName.html(value);
+  }
+  return escapeHtml(value);
 }
 
 export function shortUri(uri) {

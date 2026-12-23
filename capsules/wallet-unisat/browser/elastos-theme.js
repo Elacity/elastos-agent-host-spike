@@ -352,3 +352,87 @@
     };
   }
 })();
+
+// Names that come from outside Home can carry direction marks. Show those
+// marks as visible signs and isolate the name, so the text beside Approve
+// and Delete keeps its own direction. The stored name stays unchanged.
+(function () {
+  const MARK = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+  function visible(value) {
+    return String(value ?? "").replace(MARK, "\uFFFD");
+  }
+  function isolate(node) {
+    if (!node || typeof node.setAttribute !== "function") {
+      return;
+    }
+    node.setAttribute("dir", "auto");
+    if (node.style) {
+      node.style.unicodeBidi = "isolate";
+    }
+  }
+  function fill(node, value) {
+    if (!node) {
+      return;
+    }
+    node.textContent = visible(value);
+    isolate(node);
+  }
+  function html(value) {
+    const escaped = visible(value)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+    return `<bdi dir="auto">${escaped}</bdi>`;
+  }
+  function rewrite(node) {
+    if (!node) {
+      return;
+    }
+    if (node.nodeType === 3) {
+      const next = visible(node.nodeValue);
+      if (next !== node.nodeValue) {
+        node.nodeValue = next;
+      }
+      return;
+    }
+    if (node.nodeType !== 1) {
+      return;
+    }
+    const tag = node.tagName;
+    if (tag === "SCRIPT" || tag === "STYLE" || tag === "TEXTAREA" || tag === "INPUT") {
+      return;
+    }
+    if (node.isContentEditable) {
+      return;
+    }
+    const children = node.childNodes ? [...node.childNodes] : [];
+    for (const child of children) {
+      rewrite(child);
+    }
+  }
+  window.elastosName = { visible, isolate, fill, html };
+  const start = () => {
+    if (!document.body || typeof MutationObserver !== "function") {
+      return;
+    }
+    rewrite(document.body);
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === "characterData") {
+          rewrite(record.target);
+        }
+        for (const added of record.addedNodes || []) {
+          rewrite(added);
+        }
+      }
+    });
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+  };
+  if (document.readyState === "loading" && typeof document.addEventListener === "function") {
+    document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
+  }
+})();

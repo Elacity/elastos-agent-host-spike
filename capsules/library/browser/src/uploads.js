@@ -1,5 +1,5 @@
 import { createTransferProgress, announceTransferProgress } from "../transfer-progress.js?v=download-progress-20261112";
-import { escapeHtml } from "./model.js?v=download-progress-20261112";
+import { escapeHtml, outsideNameHtml } from "./model.js?v=download-progress-20261112";
 
 export function createLibraryUploads({ container, perf, state }) {
   let uploadRenderFrame = 0;
@@ -32,7 +32,7 @@ export function createLibraryUploads({ container, perf, state }) {
     container.innerHTML = state.uploads.map((upload) => `
       <div class="upload-row">
         <div>
-          <div class="upload-name">${escapeHtml(upload.name)}</div>
+          <div class="upload-name">${outsideNameHtml(upload.name)}</div>
           <div>${escapeHtml(upload.status)}</div>
         </div>
         <div class="upload-meter"></div>

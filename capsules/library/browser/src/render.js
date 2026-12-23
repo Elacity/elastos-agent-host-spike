@@ -1,5 +1,6 @@
 import {
   escapeHtml,
+  outsideNameHtml,
   formatBytes,
   formatTime,
   iconFor,
@@ -157,7 +158,7 @@ export function createLibraryRenderer({
     const badgesMarkup = badges ? `<span class="badges">${badges}</span>` : "";
     item.innerHTML = `
       ${iconPlaceholder(iconFor(object), "file-icon")}
-      <span class="item-name" data-name-uri="${escapeHtml(object.uri)}" title="${escapeHtml(object.name)}">${escapeHtml(object.name)}</span>
+      <span class="item-name" data-name-uri="${escapeHtml(object.uri)}" title="${escapeHtml(object.name)}">${outsideNameHtml(object.name)}</span>
       <span class="item-date">${escapeHtml(formatTime(object.modified_at))}</span>
       <span class="item-size">${escapeHtml(isDirectory(object) ? "-" : formatBytes(object.size))}</span>
       <span class="item-type">${escapeHtml(isDirectory(object) ? "Folder" : object.mime || "File")}</span>

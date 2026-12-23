@@ -586,7 +586,7 @@ function contactMarkup(contact) {
     : "";
   const confirmation = confirming ? `
     <div class="person-confirm" role="group" aria-label="Remove contact">
-      <p>Remove ${escapeHtml(name)} from People?</p>
+      <p>Remove ${outsideNameHtml(name)} from People?</p>
       <div class="person-confirm-actions">
         <button type="button" data-action="cancel-remove" data-contact-id="${escapeHtml(contactId)}"${disabled}>Cancel</button>
         <button class="danger" type="button" data-action="confirm-remove" data-contact-id="${escapeHtml(contactId)}"${disabled}>Remove</button>
@@ -647,7 +647,7 @@ function personCard({ name, initial, details, actions, confirmation = "" }) {
     <article class="person-card${confirmation ? " is-confirming" : ""}">
       <div class="person-avatar" aria-hidden="true">${escapeHtml(readText(initial).slice(0, 1).toUpperCase())}</div>
       <div class="person-copy">
-        <h4>${escapeHtml(displayName)}</h4>
+        <h4>${outsideNameHtml(displayName)}</h4>
         ${details ? `<p class="person-details">${details}</p>` : ""}
       </div>
       <div class="person-actions">${actions}</div>
@@ -789,11 +789,22 @@ function readText(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function shownOutsideName(value) {
+  return window.elastosName ? window.elastosName.visible(value) : String(value ?? "");
+}
+
 function escapeHtml(value) {
-  return String(value ?? "")
+  return shownOutsideName(value)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
+}
+
+function outsideNameHtml(value) {
+  if (window.elastosName) {
+    return window.elastosName.html(value);
+  }
+  return escapeHtml(value);
 }

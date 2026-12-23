@@ -1,6 +1,7 @@
 import {
   base64ToBlob,
   escapeHtml,
+  outsideNameHtml,
   formatBytes,
   previewKind,
   shortUri,
@@ -58,7 +59,7 @@ export function createLibraryPreview({
       <div class="dialog-card">
         <div>
           <p class="eyebrow">Preview</p>
-          <h2>${escapeHtml(object.name)}</h2>
+          <h2>${outsideNameHtml(object.name)}</h2>
         </div>
         <div class="preview-frame">${previewMarkup}</div>
         <div class="details">

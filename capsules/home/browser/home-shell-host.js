@@ -2986,6 +2986,37 @@ function homeSummarySignedIn(summary) {
   return summary?.authority?.signed_in === true;
 }
 
+function signedHomePersonChanged(previous, next) {
+  if (!homeSummarySignedIn(previous) || !homeSummarySignedIn(next)) {
+    return false;
+  }
+  const previousPrincipal = typeof previous?.authority?.principal_id === "string"
+    ? previous.authority.principal_id
+    : "";
+  const nextPrincipal = typeof next?.authority?.principal_id === "string"
+    ? next.authority.principal_id
+    : "";
+  const previousSession = typeof previous?.authority?.session_id === "string"
+    ? previous.authority.session_id
+    : "";
+  const nextSession = typeof next?.authority?.session_id === "string"
+    ? next.authority.session_id
+    : "";
+  return (previousPrincipal !== "" && nextPrincipal !== "" && previousPrincipal !== nextPrincipal)
+    || (previousSession !== "" && nextSession !== "" && previousSession !== nextSession);
+}
+
+function retireOpenWindowsForPersonChange() {
+  clearLaunchedAppContexts();
+  resetActiveShellReadyState();
+  shellState.activeShellRootLaunchSeq += 1;
+  shellState.activeShellRootRoute = "";
+  shellState.activeShellRootHomeToken = "";
+  if (activeShellFrame) {
+    clearActiveShellFrameSource();
+  }
+}
+
 function homeSummaryHasProofBoundSession(summary) {
   return (
     homeSummarySignedIn(summary) &&
@@ -3048,7 +3079,9 @@ async function refreshShellSummary({
   deferHomeGuiForRuntimeSettle = false,
   signal,
 } = {}) {
+  const previousSummary = shellState.currentSummary;
   const summary = await fetchJson("/api/apps/home/summary", { signal });
+  const personChanged = signedHomePersonChanged(previousSummary, summary);
   shellState.currentSummary = summary;
   syncHomeUpdateBar(summary);
   shellState.requestSummaryRefresh = refreshShellSummary;
@@ -3057,6 +3090,9 @@ async function refreshShellSummary({
     ensureHomeEventChannel();
   } else {
     stopHomeEventChannel();
+  }
+  if (personChanged) {
+    retireOpenWindowsForPersonChange();
   }
 
   const activeShellMode = await syncActiveShellRoot(summary, {

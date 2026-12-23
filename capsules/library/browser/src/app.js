@@ -993,7 +993,8 @@ import {
       const button = document.createElement("button");
       button.type = "button";
       button.className = current ? "crumb crumb-current" : "crumb";
-      button.textContent = label;
+      if (window.elastosName) window.elastosName.fill(button, label);
+      else button.textContent = label;
       button.dataset.uri = uri;
       button.disabled = current;
       return button;
