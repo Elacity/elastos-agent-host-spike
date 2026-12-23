@@ -173,11 +173,13 @@ fn raw_cid(bytes: &[u8]) -> String {
 
 /// The owner's approval of this publisher, as Home writes it. A Home that has a
 /// signed release takes other apps only from a publisher its owner approved.
-fn approved(key: &SigningKey) -> String {
+fn approved(key: &[u8; 32]) -> String {
+    let did = [&[0xed, 0x01], &key[..]].concat();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(key).unwrap();
     format!(
         "\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1\n",
-        elastos_server::crypto::encode_signing_key_did(key),
-        elastos_server::publisher_key::fingerprint(&key.verifying_key())
+        format!("did:key:z{}", bs58::encode(did).into_string()),
+        elastos_server::publisher_key::fingerprint(&key)
     )
 }
 
@@ -327,7 +329,13 @@ fn documented_stage_then_run_and_explicit_development_commands() {
         .append(true)
         .open(config_path)
         .unwrap()
-        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n{}", approved(&key)).as_bytes())
+        .write_all(
+            format!(
+                "trusted_keys = [\"{key_hex}\"]\n{}",
+                approved(key.verifying_key().as_bytes())
+            )
+            .as_bytes(),
+        )
         .unwrap();
     #[cfg(unix)]
     install_worker(Path::new(config_path).parent().unwrap(), true);
