@@ -45,7 +45,11 @@ impl Developer {
         fs::write(bundle.join("capsule.json"), manifest.to_string()).unwrap();
         let developer = Self { root };
         // The preview runs the app in the installed worker, as Home does.
-        app_worker::install_binary(developer.publisher_folder().parent().unwrap());
+        let home = developer.publisher_folder();
+        let home = home.parent().unwrap();
+        app_worker::install_binary(home);
+        // No signed release names that worker, as in a Home built from source.
+        fs::write(home.join("config.toml"), "dev_mode = true\n").unwrap();
         developer
     }
 
