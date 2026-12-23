@@ -5777,6 +5777,16 @@ async fn handle_request_with_launch(
         serde_json::from_str(line.trim()).context("Invalid JSON from guest")?;
 
     let id = envelope["id"].as_u64().unwrap_or(0);
+    // Every call of an app and of an agent passes here. A locked Home answers
+    // none, also when the lock could not stop the one that asks.
+    let home = ctx.as_ref().and_then(|ctx| ctx.data_dir.as_deref());
+    if let Some(home) = principal_data_dir(home) {
+        let locked = move || crate::shared_files::home_is_locked(&home);
+        if tokio::task::spawn_blocking(locked).await.unwrap_or(true) {
+            let locked = bridge_error_envelope(id, "home_locked", "Unlock Home first.");
+            return Ok(locked);
+        }
+    }
     let request = &envelope["request"];
     let request_type = request["type"].as_str().unwrap_or("");
 
@@ -7171,6 +7181,36 @@ pub(crate) mod tests {
         session_id: &str,
     ) -> BridgeContext {
         plan_wait_bridge(data_dir, requester_id, capsule_id, session_id)
+    }
+
+    /// The one way in for apps and agents answers nothing while Home is locked,
+    /// so it holds for an app that a lock could not stop.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_locked_home_answers_no_call_of_a_living_app() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        crate::HomeKeyVault::unlock_for_test(home.path()).unwrap();
+        let ctx = plan_wait_bridge(home.path(), "person:owner", "capsule:app", "session:app");
+        let ctx = Some(ctx);
+        let calls = [
+            serde_json::json!({"type": "request_capability", "resource": "localhost://Local/a", "action": "x"}),
+            serde_json::json!({"type": "resource_invoke", "uri": "localhost://did", "operation": "get_did", "token": ""}),
+            serde_json::json!({"type": "resource_invoke", "uri": "localhost://Local/a", "operation": "read", "token": ""}),
+        ];
+        let code = async |call: &serde_json::Value| {
+            let line = serde_json::json!({"id": 7, "request": call}).to_string();
+            let answer = handle_request(&line, &ctx).await.unwrap();
+            assert_eq!(answer["id"], 7);
+            answer["response"]["code"].clone()
+        };
+        for call in &calls {
+            assert_ne!(code(call).await, "home_locked", "{call}");
+        }
+        crate::HomeKeyVault::lock(home.path());
+        for call in &calls {
+            assert_eq!(code(call).await, "home_locked", "{call}");
+        }
     }
 
     #[cfg(unix)]

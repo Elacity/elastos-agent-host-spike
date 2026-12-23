@@ -1107,6 +1107,8 @@ pub struct Runtime {
     /// Launches kept for their page after the program's start is over, by a
     /// launch id of their own (`page_launch.rs`). The bridge never reads them.
     pub(crate) page_launches: crate::page_launch::PageLaunches,
+    /// The apps that run in a virtual machine of their own.
+    machines: std::sync::OnceLock<Arc<crate::supervisor::Supervisor>>,
     /// The rights check for a capsule whose manifest declares `access`.
     /// A Runtime with no rights adapter installed refuses every check.
     pub(crate) access_gate: InstalledGate,
@@ -3505,6 +3507,7 @@ impl Runtime {
             unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            machines: Default::default(),
             access_gate: InstalledGate::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
@@ -3555,6 +3558,7 @@ impl Runtime {
             unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            machines: Default::default(),
             access_gate: InstalledGate::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
@@ -5787,6 +5791,12 @@ impl Runtime {
         .map_err(ElastosError::from)
     }
 
+    /// The keeper of the virtual machines that this Runtime's API starts. Their
+    /// apps end with a Home lock too.
+    pub(crate) fn set_machines(&self, machines: Arc<crate::supervisor::Supervisor>) {
+        let _ = self.machines.set(machines);
+    }
+
     /// The Home whose lock covers this Runtime's apps.
     fn apps_home(&self) -> Option<PathBuf> {
         self.instance_authority
@@ -5798,14 +5808,14 @@ impl Runtime {
 
     /// Whether this Runtime's Home is locked, so that no app may start or be
     /// prepared. A Runtime without a Home has no lock.
-    fn home_is_locked(&self) -> bool {
+    pub(crate) fn home_is_locked(&self) -> bool {
         (self.apps_home()).is_some_and(|home| crate::shared_files::home_is_locked(&home))
     }
 
-    /// A start of a person's app by its CID: the same two checks as a start
-    /// from a folder.
-    fn refuse_locked_bundle(&self, person: bool) -> std::result::Result<(), BundleRefusal> {
-        if person && self.home_is_locked() {
+    /// A start of an app by its CID: the same two checks as a start from a
+    /// folder. A locked Home starts no app, whoever asks for it.
+    fn refuse_locked_bundle(&self) -> std::result::Result<(), BundleRefusal> {
+        if self.home_is_locked() {
             return Err(BundleRefusal::StartFailed("home_locked".into()));
         }
         Ok(())
@@ -5815,10 +5825,9 @@ impl Runtime {
     /// either lists this app or stops it here.
     async fn unless_locked(
         &self,
-        person: bool,
         handle: CapsuleHandle,
     ) -> std::result::Result<CapsuleHandle, LaunchError> {
-        if person && self.home_is_locked() {
+        if self.home_is_locked() {
             self.stop_capsule_with_reason(&handle.id.0, "Home locked")
                 .await?;
             return Err(ElastosError::PermissionDenied("home_locked".into()).into());
@@ -5847,8 +5856,7 @@ impl Runtime {
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
-        let person = launch.0.is_some();
-        if person && self.home_is_locked() {
+        if self.home_is_locked() {
             return Err(ElastosError::PermissionDenied("home_locked".into()).into());
         }
         let (principal_id, grant_name, input, folder_policy) = launch;
@@ -6366,7 +6374,7 @@ impl Runtime {
                         false
                     };
                     if !open_fresh {
-                        let handle = self.unless_locked(person, handle).await?;
+                        let handle = self.unless_locked(handle).await?;
                         return Ok((handle, Signer::Reused(info.status)));
                     }
                 }
@@ -6477,7 +6485,7 @@ impl Runtime {
         .map_err(ElastosError::from)?;
         unstarted.0 = None;
 
-        let handle = self.unless_locked(person, handle).await?;
+        let handle = self.unless_locked(handle).await?;
         Ok((handle, signer))
     }
 
@@ -6523,6 +6531,17 @@ impl Runtime {
         let before = (self.preparing.lock().expect("preparing")).replace(task.abort_handle());
         if let Some(before) = before {
             before.abort();
+        }
+    }
+
+    /// Home was locked: the preparing stops, and the programs it made go. An
+    /// open Home asks for them again.
+    fn forget_prepared_apps(&self) {
+        if let Some(task) = self.preparing.lock().expect("preparing").take() {
+            task.abort();
+        }
+        if let Some(component) = &self.component_provider {
+            component.keep_prepared(&|_| false);
         }
     }
 
@@ -6695,6 +6714,10 @@ impl Runtime {
             let parts: Vec<_> = held.parts.iter().flat_map(ModuleBundle::parts).collect();
             let made = component.compile_ahead(folder, &start.entrypoint, &parts, manifest);
             made.await.map_err(ElastosError::Compute)?;
+            if self.home_is_locked() {
+                self.forget_prepared_apps();
+                return Err(ElastosError::PermissionDenied("home_locked".into()));
+            }
             Ok(Some((cid, data)))
         }
     }
@@ -7236,8 +7259,7 @@ impl Runtime {
         // is refused here before the walk begins.
         crate::agent_admission::refuse_unadmitted_agent_principal(principal_id.as_deref())
             .map_err(|err| BundleRefusal::StartFailed(err.to_string()))?;
-        let person = principal_id.is_some();
-        self.refuse_locked_bundle(person)?;
+        self.refuse_locked_bundle()?;
         let AdmittedClosure {
             starts,
             accepted,
@@ -7313,7 +7335,7 @@ impl Runtime {
         drop(held);
         started?;
         // What the app wrote stays here when Home locked while it ran.
-        self.refuse_locked_bundle(person)?;
+        self.refuse_locked_bundle()?;
         Ok(crate::page_launch::Started {
             handle,
             accepted,
@@ -7368,7 +7390,7 @@ impl Runtime {
                 "a resident bundle start requires a verified human principal".to_string(),
             ));
         }
-        self.refuse_locked_bundle(true)?;
+        self.refuse_locked_bundle()?;
         let AdmittedClosure {
             mut starts,
             accepted,
@@ -7456,7 +7478,7 @@ impl Runtime {
             return Err(failure.into());
         }
         unstarted.0 = None;
-        if let Err(refusal) = self.refuse_locked_bundle(true) {
+        if let Err(refusal) = self.refuse_locked_bundle() {
             self.stop_capsule_with_reason(&handle.id.0, "Home locked")
                 .await
                 .map_err(failed)?;
@@ -9322,18 +9344,29 @@ impl Runtime {
 
     #[cfg(unix)]
     pub(crate) async fn lock_active_home_state(&self) -> bool {
+        // What a person had open is gone at once, and no app is prepared.
+        self.forget_kept_launches();
+        self.forget_prepared_apps();
         // One stop per active app in this snapshot. Release the registry
         // before provider calls and attempt every stop even after a failure.
         let snapshot = self.list_capsules().await;
-        let live = snapshot
-            .iter()
-            .filter(|row| row.ended_at.is_none() && row.principal.is_some());
-        futures_util::future::join_all(
+        let live = snapshot.iter().filter(|row| row.ended_at.is_none());
+        let apps = futures_util::future::join_all(
             live.map(|row| self.stop_capsule_with_reason(&row.id, "Home locked")),
-        )
-        .await
-        .into_iter()
-        .all(|stop| stop.is_ok_and(|end| end.is_none_or(|r| r.ended_at.is_some())))
+        );
+        let machines = async {
+            match self.machines.get() {
+                Some(machines) => machines.stop_apps().await,
+                None => true,
+            }
+        };
+        let (apps, machines) = tokio::join!(apps, machines);
+        let guests = self.component_provider.as_deref();
+        (self.shared_files.end_all(&self.host_state(), guests)).await;
+        machines
+            && apps
+                .into_iter()
+                .all(|stop| stop.is_ok_and(|end| end.is_none_or(|r| r.ended_at.is_some())))
     }
 
     /// Stop a capsule by its ID, with the reason `user`: the route without a

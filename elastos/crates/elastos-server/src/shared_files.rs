@@ -119,6 +119,13 @@ impl SharedFiles {
         self.end(signed_out, SIGNED_OUT, host, guests).await;
     }
 
+    /// Home was locked: every such right ends, also that of an app which did
+    /// not stop.
+    #[cfg(unix)]
+    pub(crate) async fn end_all(&self, host: &HostState, guests: Option<&ComponentProvider>) {
+        self.end(|_| true, LOCKED, Some(host), guests).await;
+    }
+
     /// The one place where such rights end. A file stays on the list until its
     /// right is gone everywhere. So a second request, which comes while the
     /// first still ends them, finds it here and waits. A request that is broken

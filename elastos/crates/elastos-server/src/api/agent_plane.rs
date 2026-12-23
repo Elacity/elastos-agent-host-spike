@@ -1025,7 +1025,13 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
     let asks = Router::new()
         .route("/api/audit", get(crate::api::handlers::get_audit_log))
         .route("/api/capability/pending", get(list_owner_pending))
-        .route("/api/capability/grant", post(grant_if_asker_is_live))
+        .route(
+            "/api/capability/grant",
+            post(grant_if_asker_is_live).layer(from_fn_with_state(
+                (data_dir.as_deref()).map(crate::runtime::shared_home_bundle_and_trust_dir),
+                crate::api::server::refuse_while_home_is_locked,
+            )),
+        )
         .route(
             "/api/capability/:id",
             axum::routing::delete(crate::api::handlers::revoke_capability)

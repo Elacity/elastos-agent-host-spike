@@ -146,7 +146,7 @@ fn attach_public_capsule_data(app: Router, dir: Option<&Path>) -> Router {
 
 /// Programs beside Home hold no key, so they are refused here while the Home
 /// they belong to is locked.
-async fn refuse_while_home_is_locked(
+pub(crate) async fn refuse_while_home_is_locked(
     State(home): State<Option<PathBuf>>,
     request: Request<axum::body::Body>,
     next: Next,
@@ -383,6 +383,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let locking_home = (data_dir.as_deref()).map(crate::runtime::shared_home_bundle_and_trust_dir);
     let open_home =
         axum_middleware::from_fn_with_state(locking_home.clone(), refuse_while_home_is_locked);
+    // Nor does it open an app or read what a person had open.
+    let open_app = open_home.clone();
 
     // Authenticated routes (require valid session token, rate-limited)
     let auth_routes = Router::new()
@@ -391,7 +393,10 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             "/api/capability/request",
             post(handlers::request_capability).layer(open_home.clone()),
         )
-        .route("/api/capability/request/:id", get(handlers::request_status))
+        .route(
+            "/api/capability/request/:id",
+            get(handlers::request_status).layer(open_home.clone()),
+        )
         .route("/api/capability/list", get(handlers::list_capabilities))
         .layer(axum_middleware::from_fn_with_state(
             general_rate_state.clone(),
@@ -430,6 +435,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
     // Supervisor routes (shell-only — capsule lifecycle for VM-based supervisor path)
     let supervisor_routes = if let Some(sup) = supervisor {
+        runtime.set_machines(sup.clone());
         let sup_state = handlers::supervisor_api::SupervisorState {
             supervisor: sup,
             data_dir: data_dir.clone(),
@@ -445,7 +451,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             )
             .route(
                 "/api/supervisor/launch-capsule",
-                post(handlers::supervisor_api::launch_capsule),
+                post(handlers::supervisor_api::launch_capsule).layer(open_home.clone()),
             )
             .route(
                 "/api/supervisor/stop-capsule",
@@ -457,7 +463,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             )
             .route(
                 "/api/supervisor/resolve-plan",
-                post(handlers::supervisor_api::resolve_plan),
+                post(handlers::supervisor_api::resolve_plan).layer(open_home.clone()),
             )
             .route(
                 "/api/supervisor/start-gateway",
@@ -601,7 +607,10 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let mut capsule_mgmt_routes = Router::new()
         .route("/api/capsules", get(routes::list_capsules))
         .route("/api/capsules", post(routes::launch_capsule))
-        .route("/api/capsules/prepare", post(routes::prepare_capsules));
+        .route(
+            "/api/capsules/prepare",
+            post(routes::prepare_capsules).layer(open_app.clone()),
+        );
     if crate::agents::build_allows() {
         capsule_mgmt_routes =
             capsule_mgmt_routes.route("/api/capsules/stop-agent", post(routes::stop_agent_session));
@@ -626,19 +635,25 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             post(routes::stop_app).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route("/api/capsules/:id", delete(routes::stop_capsule))
-        .route("/api/launch/open", post(routes::open_launch))
-        .route("/api/launch/resident", post(routes::resident_launch))
+        .route(
+            "/api/launch/open",
+            post(routes::open_launch).layer(open_app.clone()),
+        )
+        .route(
+            "/api/launch/resident",
+            post(routes::resident_launch).layer(open_app.clone()),
+        )
         .route(
             "/api/launch/:id/output/:name",
-            get(routes::kept_launch_output),
+            get(routes::kept_launch_output).layer(open_app.clone()),
         )
         .route(
             "/api/launch/:id/content/*path",
-            get(routes::kept_launch_content),
+            get(routes::kept_launch_content).layer(open_app.clone()),
         )
         .route(
             "/api/launch/:id/page/*path",
-            get(routes::kept_launch_page_file),
+            get(routes::kept_launch_page_file).layer(open_app),
         )
         .layer(axum_middleware::from_fn(shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(

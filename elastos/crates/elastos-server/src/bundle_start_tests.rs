@@ -5220,6 +5220,29 @@ async fn the_runtime_api_opens_and_reads_a_kept_launch_by_the_pages_token() {
     assert!(!tokens::person(&data).is_empty());
 }
 
+/// A lock forgets every launch that is kept for its page. An open whose start
+/// still runs keeps its place, so the bound on such starts holds.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_home_lock_forgets_what_a_person_had_open() {
+    use crate::page_launch::{take_place, KeptRead};
+    let publisher = key(97);
+    let home = Home::trusting(&[&publisher]).await;
+    let (cid, _) = staged_quiet_set(&home, &publisher, b"a picture").await;
+    let runtime = &home.runtime;
+    let opened = runtime.open_for_page(&home.data(), &cid, PERSON).await;
+    let opened = opened.unwrap();
+    let _starting = take_place(&runtime.page_launches, PERSON).unwrap();
+    let read = || {
+        let what = KeptRead::Content(ENTRYPOINT);
+        runtime.read_kept_launch(&opened.id, PERSON, &opened.page, what)
+    };
+    assert!(read().is_some());
+    assert!(runtime.lock_active_home_state().await);
+    assert!(read().is_none());
+    assert_eq!(runtime.kept_launch_count(), 1);
+}
+
 /// D1a-all. The Runtime keeps at most sixteen launches for everyone together:
 /// two people fill it, a third person's open is refused as the Runtime's,
 /// nothing kept is dropped for it, and when the time is up it opens.

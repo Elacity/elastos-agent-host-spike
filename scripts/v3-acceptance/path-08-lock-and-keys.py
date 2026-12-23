@@ -237,6 +237,14 @@ def recovery_code(home):
     return codes[0].strip()
 
 
+def of_path_6():
+    """The agent, the app and the helpers of the test of path 6, without its journey."""
+    text = Path(__file__).with_name("path-06-agents.py").read_text().split("\nwith Case(")[0]
+    names = {"__name__": "path_6"}
+    exec(compile(text, "path-06-agents.py", "exec"), names)
+    return names
+
+
 with Case("SEC-NSU") as case:
     with case.check("SEC-NSU") as proven:
         good, bad, unsure = [], [], []
@@ -370,6 +378,62 @@ with Case("SEC-NSU") as case:
             again = home.app(sessions, {"cols": 80, "rows": 24}, token=token)
             expect("no new terminal while locked", again.status == 423, f"it answered {again.status}")
 
+        def nobody_and_agents(home):
+            """What does not go through Home's page: an app that a program beside Home started for nobody, an agent,
+            and that program's own questions. After the lock none of them runs or gets an answer."""
+            six = of_path_6()
+            agents, folder = six["AGENTS"], home.data / "capsules" / six["SHARED"]
+            six["install"](home).start()
+            home.enrol()
+            home.ok("/api/apps/home/runtime/ensure", {})
+            for command, more in (("wrap-keys", ("--without-recovery-kit",)), ("unlock", ())):
+                code, _, err = approved_command(home, "security", command, *more, stdin=PHRASE)
+                assert code == 0, f"`security {command}` did not work: {said(err)}"
+            home.ok("/api/apps/home/runtime/ensure", {})
+            system = home.open_app("system")
+            proof = home.step_up("agents.enable", {"enabled": True}, app_token=system)
+            answer = home.app(f"{agents}/enable", {"step_up_token": proof}, token=system)
+            assert answer.status == 200, f"agents do not go on: {answer}"
+            made = home.app(f"{agents}/create", {"display_name": "Scout", "agent_host": "agent-probe",
+                                                 "request_id": "path-8"})
+            assert made.status == 200, f"no agent was made: {made}"
+            agent = made.json["agent_id"]
+            answer = home.app(f"{agents}/activate", {"agent_id": agent, "active": True})
+            assert answer.status == 200, f"the agent does not go on: {answer}"
+            running = lambda: sum("elastos-component-worker" in command for _, command in home.children())
+            started = six["start_agent"](home, agent)
+            assert started.status == 200, f"the agent does not start: {started}"
+            plans = home.data / "inspect-actions"
+            six["approve_until"](home, lambda: next(iter(plans.glob("*.json")), None), "the agent's plan")
+            expect("an agent runs before the lock", running() == 1, f"{running()} workers")
+            shell, client = six["attached"](home), six["attached"](home, "client")
+            start = lambda: shell("/api/capsules", "POST", {"path": str(folder)})
+            status, answer = start()
+            expect("a program beside Home starts an app for nobody", status == 200 and home.until(lambda: running() == 2),
+                   f"{status} {answer}")
+            wish = {"resource": "localhost://MyWebSite/path-8.txt", "action": "read", "reason": "path 8"}
+            asked = client("/api/capability/request", "POST", wish)[1]["request_id"]
+            six["runtime"](home, "/api/capability/grant", "POST", {"request_id": asked, "duration": "session"})
+            held = client(f"/api/capability/request/{asked}")[1]["token"]
+            questions = {
+                "a new right": lambda: client("/api/capability/request", "POST", wish),
+                "a right it was given": lambda: client(f"/api/capability/request/{asked}"),
+                "a file": lambda: client("/api/localhost/MyWebSite/path-8.txt", X_Capability_Token=held),
+                "content that was open": lambda: shell("/api/launch/none/content/a.md"),
+                "an app made ready": lambda: shell("/api/capsules/prepare", "POST", {"paths": [str(folder)]})}
+            for what, question in questions.items():
+                expect(f"{what}: asked beside an open Home", question()[0] != 423)
+            code, _, err = approved_command(home, "security", "lock")
+            assert code == 0, f"Home did not lock: {said(err)}"
+            expect("the lock ends the agent and the app of nobody", home.until(lambda: not running(), 60),
+                   f"{running()} workers")
+            for what, question in questions.items():
+                expect(f"{what}: refused beside a locked Home", question()[0] == 423, f"it answered {question()}")
+            status, answer = start()
+            expect("no app starts for nobody while locked", status >= 400 and not running(), f"{status} {answer}")
+            again = home.app(f"{agents}/launch", {"agent_id": agent})
+            expect("no agent starts while locked", again.status == 423, f"it answered {again.status}")
+
         def recovered(home, read, account):
             """The owner lost every passkey: a saved Recovery Kit, a new passkey, then the same passphrase."""
             wanted = {"principal_id": home.principal, "localhost_root": home.root, "label": "Owner",
@@ -488,6 +552,7 @@ with Case("SEC-NSU") as case:
             updated(case.home("updated").install(with_library))
             terminal(case.home("terminal").install(with_terminal))
             unfinished(case.home("unfinished").install(complete_release))
+            nobody_and_agents(case.home("beside"))
         except Exception as error:  # noqa: BLE001
             last = case.homes[-1]
             log = last.log.read_text(errors="replace").splitlines()[-6:] if getattr(last, "log", None) else []

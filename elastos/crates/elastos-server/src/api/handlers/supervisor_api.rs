@@ -198,6 +198,16 @@ pub async fn launch_capsule(
             resp.error.unwrap_or_else(|| "unknown error".into()),
         ));
     }
+    // The machine is listed now, so a lock during its start ends it here.
+    let home = state.data_dir.as_deref();
+    let home = home.map(crate::runtime::shared_home_bundle_and_trust_dir);
+    if home.is_some_and(|home| crate::shared_files::home_is_locked(&home)) {
+        if let Some(handle) = resp.handle {
+            let stop = SupervisorRequest::StopCapsule { handle };
+            state.supervisor.handle_request(stop).await;
+        }
+        return Err((StatusCode::LOCKED, "Unlock Home first.".into()));
+    }
     Ok(Json(resp.into()))
 }
 

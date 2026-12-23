@@ -1337,6 +1337,27 @@ async fn a_locked_home_refuses_an_app_start_inside_the_runtime() {
     crate::HomeKeyVault::lock(dir);
 }
 
+/// The lock asks nobody who started an app. One without a person, as a program
+/// beside Home starts it, is refused and is stopped like any other.
+#[tokio::test]
+async fn a_locked_home_refuses_and_stops_an_app_that_runs_for_nobody() {
+    let (runtime, home) = crate::runtime::tests::connected_people_runtime().await;
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let folder = dir.join("people");
+    let start = || runtime.start_local_with_signer(&folder, vec![], None, None, None);
+    let id = start().await.unwrap().0.id;
+    crate::HomeKeyVault::lock(dir);
+    assert!(runtime.lock_active_home_state().await);
+    let row = runtime.get_capsule(id.as_str()).await.unwrap();
+    assert_eq!(row.cause.as_deref(), Some("stopped: Home locked"));
+    let refused = start().await.err().unwrap().to_string();
+    assert!(refused.contains("home_locked"), "{refused}");
+    let live = runtime.list_capsules().await;
+    assert!(live.iter().all(|row| row.ended_at.is_some()));
+}
+
 #[tokio::test]
 async fn the_managed_runtime_opens_only_with_the_key_of_the_wrapped_file() {
     use crate::api::home_lock_gateway::unlock_residents;
@@ -1582,6 +1603,7 @@ async fn a_locked_home_gives_an_attached_program_no_grant_and_no_file() {
     let wanted = json!({"resource": "localhost://Local/a.md", "action": "read", "reason": "x"});
     let routes = [
         ("POST", "/api/capability/request", wanted.clone()),
+        ("GET", "/api/capability/request/none", json!(null)),
         ("GET", "/api/localhost/Local/a.md", json!(null)),
         (
             "POST",
@@ -1600,4 +1622,47 @@ async fn a_locked_home_gives_an_attached_program_no_grant_and_no_file() {
     }
     let list = ask("GET", "/api/capability/list", json!(null)).await;
     assert_eq!(list, StatusCode::OK);
+}
+
+/// What a person had open is kept in memory for its page. A lock empties that,
+/// and the ways to read it or to open more are shut.
+#[tokio::test]
+async fn a_locked_home_opens_no_content_and_serves_none() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let mut config = crate::api::server::tests::server_config(&home).await;
+    config.data_dir = Some(dir.to_path_buf());
+    let shell = config
+        .session_registry
+        .create_session(elastos_runtime::session::SessionType::Shell, None)
+        .await;
+    let app = crate::api::server::build_router(config).unwrap();
+    let ask = |method: &str, path: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", shell.token))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let routes = [
+        ("GET", "/api/launch/some/output/out.json"),
+        ("GET", "/api/launch/some/content/a.md"),
+        ("GET", "/api/launch/some/page/index.html"),
+        ("POST", "/api/launch/open"),
+        ("POST", "/api/launch/resident"),
+        ("POST", "/api/capsules/prepare"),
+    ];
+    unlock_phrase(dir);
+    for (method, path) in routes {
+        assert_ne!(ask(method, path).await, StatusCode::LOCKED, "{path}");
+    }
+    crate::HomeKeyVault::lock(dir);
+    for (method, path) in routes {
+        assert_eq!(ask(method, path).await, StatusCode::LOCKED, "{path}");
+    }
 }

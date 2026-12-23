@@ -1782,6 +1782,31 @@ async fn a_grant_with_no_live_session_is_refused_on_the_plane() {
     plane.shutdown().await;
 }
 
+/// An agent that a lock could not stop still gets no grant.
+#[cfg(feature = "passphrase-unlock")]
+#[tokio::test]
+async fn a_locked_home_grants_nothing_on_the_plane() {
+    let home = Home::open();
+    crate::HomeKeyVault::unlock_for_test(&home.data).unwrap();
+    let plane = home.plane().await;
+    let token = plane.token().await;
+    let client = reqwest::Client::new();
+    let grant = async || {
+        let response = client
+            .post(format!("{}/api/capability/grant", plane.url))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({"request_id": "missing-ask"}))
+            .send()
+            .await
+            .unwrap();
+        response.status().as_u16()
+    };
+    assert_eq!(grant().await, 404);
+    crate::HomeKeyVault::lock(&home.data);
+    assert_eq!(grant().await, 423);
+    plane.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_used_storage_grant_is_refused_after_stop_on_the_plane() {
     let home = Home::open();

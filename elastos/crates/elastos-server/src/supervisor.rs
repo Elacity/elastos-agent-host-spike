@@ -1270,6 +1270,23 @@ impl Supervisor {
         binary.is_file().then_some(binary)
     }
 
+    /// Home was locked: every app in a virtual machine ends. A machine that
+    /// serves Home itself, through a provider route, stays.
+    pub(crate) async fn stop_apps(&self) -> bool {
+        let apps: Vec<_> = (self.running.read().await.values())
+            .filter(|it| matches!(it.backend, CapsuleBackend::Vm(_)) && it.provider_route.is_none())
+            .map(|it| it.handle.clone())
+            .collect();
+        let mut stopped = true;
+        for handle in apps {
+            if let Err(error) = self.stop_capsule(&handle).await {
+                tracing::warn!(%error, %handle, "an app did not stop when Home was locked");
+                stopped = false;
+            }
+        }
+        stopped
+    }
+
     /// Stop a running capsule.
     async fn stop_capsule(&self, handle: &str) -> Result<()> {
         let capsule = {
@@ -1315,6 +1332,17 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Ends when this supervisor's Home is locked.
+    async fn home_locked(&self) {
+        let home = crate::runtime::shared_home_bundle_and_trust_dir(&self.data_dir);
+        let mut closings = crate::home_key_custody::CLOSINGS.subscribe();
+        while !crate::shared_files::home_is_locked(&home) {
+            if closings.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     /// Wait for a running capsule's VM process to exit.
     /// Returns Ok(exit_code) on clean exit, Err on wait failure or non-zero exit.
     pub async fn wait_for_exit(&self, handle: &str) -> Result<i32> {
@@ -1339,7 +1367,16 @@ impl Supervisor {
 
         let exit_code = match capsule.backend {
             CapsuleBackend::Vm(mut vm) => {
-                let code = match vm.wait_for_exit().await {
+                // This wait holds the machine, so it also ends it at a lock.
+                let ended = tokio::select! {
+                    ended = vm.wait_for_exit() => Some(ended),
+                    () = self.home_locked(), if capsule.provider_route.is_none() => None,
+                };
+                let Some(ended) = ended else {
+                    vm.stop().await?;
+                    bail!("Home was locked");
+                };
+                let code = match ended {
                     Ok(status) => {
                         let code = status.code().unwrap_or(-1);
                         eprintln!(
@@ -3029,6 +3066,23 @@ mod tests {
             provider_route: Some(route),
             backend: CapsuleBackend::Vm(Box::new(vm)),
         }
+    }
+
+    /// A lock ends the apps in virtual machines. A machine that serves Home
+    /// through a provider route is no app.
+    #[tokio::test]
+    async fn a_home_lock_ends_the_apps_in_virtual_machines() {
+        let supervisor = make_test_supervisor();
+        let service = ProviderRoute::SubProvider("storage".into());
+        let mut app = dead_vm_capsule("app-1", service.clone());
+        app.provider_route = None;
+        let service = dead_vm_capsule("service-1", service);
+        for it in [app, service] {
+            (supervisor.running.write().await).insert(it.handle.clone(), it);
+        }
+        assert!(supervisor.stop_apps().await);
+        let left: Vec<_> = (supervisor.running.read().await.keys().cloned()).collect();
+        assert_eq!(left, ["service-1"]);
     }
 
     fn host_process_capsule(handle: &str, route: ProviderRoute) -> RunningCapsule {
