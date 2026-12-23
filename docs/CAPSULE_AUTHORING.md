@@ -499,7 +499,10 @@ Create this Home's config file if needed:
 ```
 
 Add `trusted_keys = ["<publisher-public-key-hex>"]` to the `config.toml` path
-that command prints so this Home trusts the publisher key. Get the bundle CID:
+that command prints so this Home trusts the publisher key. This works on a
+source or CI Home only. On an installed signed release the owner has to approve
+the publisher; `trusted_keys` alone lets no app of another publisher in. Get the
+bundle CID:
 
 ```bash
 ./elastos/target/release/elastos stage-bundle my-app-bundle
