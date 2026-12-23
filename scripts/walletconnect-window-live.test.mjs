@@ -535,6 +535,27 @@ for(const engine of ['chromium','webkit'])test(`a pre-send failure can be review
  await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1);assert.equal(r.fixture.state.verified,1,'retry does not reconnect or relink');
 });
 
+// The window reads Home again after a failure. The person may act before that
+// read ends; holding it here makes the order certain instead of rare.
+for(const engine of ['chromium','webkit'])for(const next of ['returns to the connection','opens the request again','leaves a failed link'])test(`a failure already left stays left when the person ${next} before Home answers in ${engine}`,windowTestOptions(engine,60000),async t=>{
+ const r=await setup(t,engine),linking=next==='leaves a failed link',failing=linking?'**/api/auth/evm/verify':'**/wallet/approvals/left-early/approve';
+ if(!linking){await r.link();await r.approval('left-early');}
+ let release,entered,failed=false;const held=new Promise(resolve=>release=resolve),reading=new Promise(resolve=>entered=resolve);t.after(()=>release());
+ await r.page.route('**/wallet/approvals',async route=>{if(failed){entered();await held;}await route.continue();});
+ await r.page.route(failing,route=>{failed=true;return route.fulfill({status:503,body:'Home unavailable'});});
+ if(linking){r.peer.choose({proposal:'approve',request:'sign'});await r.qr();await r.pair();await r.state('link-error');}
+ else{await r.click('send-request');await r.state('request-unavailable');}
+ await reading;await r.click('back-to-connection');const left=linking?'saved-unlinked':'linked';await r.state(left);
+ if(next==='opens the request again'){await r.click('view-requests');await r.frame.locator('[data-focus-key="select-request:left-early"]').click();await r.state('request-waiting');}
+ const chosen=await r.frame.locator('main').getAttribute('data-state');
+ release();await r.page.unroute(failing);await r.page.waitForLoadState('networkidle');await r.refresh();
+ assert.deepEqual(r.errors,[],'the late end of the failed action draws no request that is gone');
+ assert.equal(await r.frame.locator('main').getAttribute('data-state'),chosen,'the late end of the failed action keeps the page the person chose');
+ if(linking)return;
+ if(next==='returns to the connection'){await r.click('view-requests');await r.frame.locator('[data-focus-key="select-request:left-early"]').click();await r.state('request-waiting');}
+ await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1);assert.equal(r.fixture.state.verified,1);
+});
+
 for(const engine of ['chromium','webkit'])test(`request picker capability follows refused access and window expiry in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);await r.link();await r.approval('queue-first');r.fixture.state.approvals.push({...r.fixture.state.approvals[0],request_id:'queue-second'});await r.refresh();await r.state('request-multiple');
  r.fixture.setPermission('refused');await r.refresh();await r.state('internet-refused');assert.equal(await r.frame.locator('[data-action=view-requests]').count(),0,'a refused gate cannot open the local picker');await r.capture('refused-queue-no-picker');

@@ -22,6 +22,7 @@ let connectionPage, homeReadFailed=false;
 const requestOutcomes=new Map();
 let unrecordedHash,proofAccount;
 let dispatchedRequestId;
+let shownError;
 let outcome, activeRequest, selectedId, deadline, qrData, qrControls, currentView, renderKey;
 let showPicker = false, addingAccount = false;
 let copying=false;
@@ -292,7 +293,7 @@ async function onConnect({fresh=true}={}) {
     notifyHomeSummaryChanged();await refreshWalletState();
     outcome=result.status === 'already-linked' ? 'account-already-linked' : undefined;
     if(result.status === 'linked'){addingAccount=false;connectionPage=undefined;}
-  } catch (error) {if (epoch === actionEpoch && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
+  } catch (error) {if (epoch === actionEpoch && error !== shownError && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {if (epoch === actionEpoch) {draw();checkConnection().catch(()=>{});}}
 }
 async function onRequestClick(approvalRequestId=currentView?.request?.id || selectedId) {
@@ -305,7 +306,7 @@ async function onRequestClick(approvalRequestId=currentView?.request?.id || sele
     await requestCapsuleWalletEffect({kind:'approve',approvalRequestId:request.request_id,intent:request.intent});
     if (epoch !== actionEpoch) return;
     notifyHomeSummaryChanged();await refreshWalletState();
-  } catch (error) {if (epoch === actionEpoch && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
+  } catch (error) {if (epoch === actionEpoch && error !== shownError && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {draw();}
 }
 async function disconnect() {
@@ -354,7 +355,9 @@ async function requestCapsuleWalletEffect(action) {
     return result;
   } catch(error) {
     if (epoch === actionEpoch && /^0x[0-9a-fA-F]{64}$/.test(error?.transactionHash || '')) unrecordedHash=error.transactionHash;
-    if (epoch === actionEpoch && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,action,effectPhase);draw();}
+    // The person can leave this result while the reads below still run. Its
+    // caller must not bring it back over the page or request they chose.
+    if (epoch === actionEpoch && !awaitingAccess()) {shownError=error;connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,action,effectPhase);draw();}
     throw error;
   } finally {
     if (epoch === actionEpoch) {
