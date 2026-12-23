@@ -1602,6 +1602,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/runtime_control.rs",
+        "take_back_questions",
+        "bearer_auth",
+        1,
+        mark("home-own", "client session", "elastos run", "The command that ends takes back what its app still asks"),
+    ),
+    row(
+        "elastos-server/src/runtime_control.rs",
         "stamp_managed_runtime",
         "load_or_create_did",
         1,

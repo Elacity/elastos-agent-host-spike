@@ -468,6 +468,17 @@ type Says = std::sync::Arc<std::sync::Mutex<Option<bool>>>;
 /// switch changes the answer later.
 #[cfg(unix)]
 fn home_that_answers(data_dir: &Path, app: &Path, open: Option<bool>) -> Says {
+    home_that_listens(data_dir, app, open, std::sync::mpsc::channel().0)
+}
+
+/// The same Home, which also passes on the first line of every request.
+#[cfg(unix)]
+fn home_that_listens(
+    data_dir: &Path,
+    app: &Path,
+    open: Option<bool>,
+    heard: std::sync::mpsc::Sender<String>,
+) -> Says {
     use std::io::{BufRead, BufReader, Read};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
@@ -476,22 +487,30 @@ fn home_that_answers(data_dir: &Path, app: &Path, open: Option<bool>) -> Says {
     let name = app.file_name().unwrap().to_str().unwrap();
     let locks_early = name == "late";
     let mut said = serde_json::json!({"token": "shell", "status": "ok", "path": app,
-        "capsules": [name], "externals": []});
+        "capsules": [name], "externals": [], "request_id": "question"});
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut request = BufReader::new(stream);
             let (mut line, mut length, mut asked) = (String::new(), 0, false);
+            let mut first = String::new();
             while request.read_line(&mut line).is_ok_and(|read| read > 2) {
                 if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap();
                 }
                 asked |= line.contains("/api/security/status");
+                if first.is_empty() {
+                    first = line.trim().to_string();
+                }
                 if line.contains("/api/supervisor/ensure-capsule") && locks_early {
                     *home_is_open.lock().unwrap() = Some(false);
                 }
                 line.clear();
             }
             let _ = request.read_exact(&mut vec![0; length]);
+            // An app's question, which nobody answers.
+            let question = first.contains("/api/capability/request");
+            said["status"] = serde_json::json!(if question { "pending" } else { "ok" });
+            let _ = heard.send(first);
             let open = *home_is_open.lock().unwrap();
             let status = match asked && open.is_none() {
                 true => "500 Internal Server Error",
@@ -661,6 +680,71 @@ fn a_capsule_does_not_start_when_home_locks_while_it_is_fetched() {
     let run = command(home.path(), &form);
     assert!(!run.status.success(), "{}", text(&run));
     assert!(text(&run).contains("Home is locked"), "{}", text(&run));
+}
+
+/// A command can end while its app asks the owner for a right. Home then takes
+/// the question back, so nobody says yes to an app that is gone.
+#[cfg(unix)]
+#[test]
+fn a_command_that_ends_takes_back_its_apps_open_question() {
+    use std::time::{Duration, Instant};
+    // A signed bundle names no rights, so only an app under development asks.
+    let (home, data_dir) = development_home();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&manifest_named("asking", None)).unwrap();
+    manifest["capabilities"] = serde_json::json!(["localhost://Local/a.md"]);
+    let bundle = bundle_named(home.path(), "asking", &manifest.to_string());
+    let asking = include_str!("../../../tests/fixtures/components/v1-asks-a-right.wat");
+    let program = wat::parse_str(asking).unwrap();
+    fs::write(bundle.join("my-app.component.wasm"), program).unwrap();
+    give_it_a_passphrase(&data_dir);
+    let folder = bundle.to_str().unwrap();
+    let forms: [&[&str]; 2] = [
+        &["run", "--dev-unsigned-component", folder],
+        &["capsule", "asking"],
+    ];
+    for form in forms {
+        for home_locks in [true, false] {
+            let (tell, heard) = std::sync::mpsc::channel();
+            let open = home_that_listens(&data_dir, &bundle, Some(true), tell);
+            let mut app = Command::new(env!("CARGO_BIN_EXE_elastos"))
+                .args(form)
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let hears = |line: &str| {
+                let limit = Instant::now() + Duration::from_secs(20);
+                while let Ok(said) = heard.recv_timeout(limit - Instant::now().min(limit)) {
+                    if said.starts_with(line) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let asked = hears("POST /api/capability/request ");
+            if home_locks {
+                *open.lock().unwrap() = Some(false);
+            } else {
+                let told = Command::new("kill").arg(app.id().to_string()).status();
+                assert!(told.unwrap().success());
+            }
+            let taken_back = asked && hears("DELETE /api/capability/request ");
+            let at = Instant::now();
+            while app.try_wait().unwrap().is_none() && at.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let ended = app.try_wait().unwrap().is_some();
+            let _ = app.kill();
+            let run = text(&app.wait_with_output().unwrap());
+            assert!(asked, "{form:?} {home_locks} did not ask {run}");
+            assert!(taken_back, "{form:?} {home_locks} left its question {run}");
+            assert!(ended, "{form:?} {home_locks} went on {run}");
+        }
+    }
 }
 
 /// An app that runs already ends too, soon after Home locks or goes away, and

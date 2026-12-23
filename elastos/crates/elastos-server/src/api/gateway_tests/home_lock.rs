@@ -1622,6 +1622,8 @@ async fn a_locked_home_gives_an_attached_program_no_grant_and_no_file() {
     }
     let list = ask("GET", "/api/capability/list", json!(null)).await;
     assert_eq!(list, StatusCode::OK);
+    let taken_back = ask("DELETE", "/api/capability/request", json!(null)).await;
+    assert_eq!(taken_back, StatusCode::NO_CONTENT);
 }
 
 /// What a person had open is kept in memory for its page. A lock empties that,

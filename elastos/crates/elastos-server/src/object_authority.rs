@@ -44,13 +44,6 @@ enum Access {
     Protected { data_key_id: String },
 }
 
-/// A content capability borrows its immutable context and any supplied key.
-/// Private fields keep metadata access from constructing a content capability.
-pub struct ContentAccess<'a> {
-    authority: &'a ObjectAuthorityV1,
-    protection: ContentProtection<'a>,
-}
-
 /// Storage must handle the explicit protection choice before writing content.
 /// A protected choice always carries a key; plaintext requires stored authority.
 pub enum ContentProtection<'a> {
@@ -155,7 +148,7 @@ impl ObjectAuthorityV1 {
     }
 
     pub(crate) fn bound_content(&self) -> anyhow::Result<ContentProtection<'_>> {
-        Ok(self.content_access(self.key.as_deref())?.protection)
+        self.content_access(self.key.as_deref())
     }
 
     pub(crate) fn data_key_id(&self) -> Option<&str> {
@@ -178,8 +171,8 @@ impl ObjectAuthorityV1 {
     pub fn content_access<'a>(
         &'a self,
         data_key: Option<&'a [u8; 32]>,
-    ) -> anyhow::Result<ContentAccess<'a>> {
-        let protection = match &self.access {
+    ) -> anyhow::Result<ContentProtection<'a>> {
+        Ok(match &self.access {
             Access::Metadata {} => bail!(METADATA_ONLY),
             Access::StoredUnprotected {} => {
                 if data_key.is_some() {
@@ -194,21 +187,7 @@ impl ObjectAuthorityV1 {
                 }
                 ContentProtection::Protected { data_key }
             }
-        };
-        Ok(ContentAccess {
-            authority: self,
-            protection,
         })
-    }
-}
-
-impl ContentAccess<'_> {
-    pub fn authority(&self) -> &ObjectAuthorityV1 {
-        self.authority
-    }
-
-    pub fn protection(&self) -> &ContentProtection<'_> {
-        &self.protection
     }
 }
 
@@ -250,9 +229,9 @@ mod tests {
 
     // This storage stand-in is reached only with a content capability. It
     // records both entry and the selected protection, rather than error wording.
-    fn write_content(access: ContentAccess<'_>, storage: &Cell<usize>) -> bool {
+    fn write_content(access: ContentProtection<'_>, storage: &Cell<usize>) -> bool {
         storage.set(storage.get() + 1);
-        matches!(access.protection(), ContentProtection::StoredUnprotected)
+        matches!(access, ContentProtection::StoredUnprotected)
     }
 
     fn attempt_write(
@@ -331,9 +310,8 @@ mod tests {
         assert_eq!(storage.get(), 1);
         let authority = ObjectAuthorityV1::from_request(&request).unwrap();
         let access = authority.content_access(Some(&key)).unwrap();
-        assert_eq!(access.authority().root(), authority.root());
-        match access.protection() {
-            ContentProtection::Protected { data_key } => assert_eq!(*data_key, &key),
+        match access {
+            ContentProtection::Protected { data_key } => assert_eq!(data_key, &key),
             ContentProtection::StoredUnprotected => panic!("protected access became plaintext"),
         }
     }

@@ -31,13 +31,13 @@ impl LibraryObjectStore for ExplicitStore {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>> {
-        let access = authority.content_access(None)?;
+        authority.content_access(None)?;
         ObjectStore {
             data_dir,
             path,
             expected: PrincipalRootObjectExpectation {
-                principal_id: access.authority().principal_id(),
-                localhost_root: access.authority().root(),
+                principal_id: authority.principal_id(),
+                localhost_root: authority.root(),
                 object_uri: uri,
                 data_key_id: None,
             },
@@ -54,13 +54,13 @@ impl LibraryObjectStore for ExplicitStore {
         bytes: &[u8],
         create_only: bool,
     ) -> anyhow::Result<()> {
-        let access = authority.content_access(None)?;
+        authority.content_access(None)?;
         let store = ObjectStore {
             data_dir,
             path,
             expected: PrincipalRootObjectExpectation {
-                principal_id: access.authority().principal_id(),
-                localhost_root: access.authority().root(),
+                principal_id: authority.principal_id(),
+                localhost_root: authority.root(),
                 object_uri: uri,
                 data_key_id: None,
             },
@@ -85,13 +85,13 @@ impl LibraryObjectStore for ExplicitStore {
         path: &Path,
         data_key_id: Option<&str>,
     ) -> anyhow::Result<u64> {
-        let access = authority.content_access(None)?;
+        authority.content_access(None)?;
         ObjectStore {
             data_dir,
             path,
             expected: PrincipalRootObjectExpectation {
-                principal_id: access.authority().principal_id(),
-                localhost_root: access.authority().root(),
+                principal_id: authority.principal_id(),
+                localhost_root: authority.root(),
                 object_uri: uri,
                 data_key_id,
             },
