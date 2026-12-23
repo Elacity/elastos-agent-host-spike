@@ -1205,7 +1205,12 @@ mod tests {
         asked.extend(
             crate::principal_did::odd_spellings()
                 .into_iter()
-                .map(|odd| (odd, "read", exact)),
+                .map(|odd| {
+                    // A name that no app may write at all is refused as such.
+                    let spelled = elastos_common::localhost::canonical_resource_name(&odd);
+                    let reason = spelled.err().unwrap_or(exact);
+                    (odd, "read", reason)
+                }),
         );
         for (resource, action, reason) in asked {
             let state = test_state();
@@ -2794,7 +2799,10 @@ mod tests {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(
                 "X-Capability-Token",
-                token.to_base64().unwrap().parse().unwrap(),
+                crate::app_grant_id::id_for_app(&token)
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
             );
             let err = handle_get_root(
                 State(state.clone()),

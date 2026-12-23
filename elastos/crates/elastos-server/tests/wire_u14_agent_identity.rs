@@ -30,7 +30,13 @@ use p256::ecdsa::signature::Signer;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+use app_worker::{worker_binary, WORKER};
+
 const SUBMIT: &str = "elastos://inspect/submit_agent_plan";
+/// The one name under which Home asks the owner.
+const SUBMIT_ASKED: &str = "localhost://inspect/submit_agent_plan";
 const RP: &str = "localhost";
 const AGENT_HOST_NAME: &str = "agent-host";
 const RECORDS: &str = "ElastOS/System/Auth/agent-records.json";
@@ -207,9 +213,22 @@ fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
 
     let release_path = format!("{AGENT_HOST_NAME}.tar.gz");
     let platform = elastos_server::update::detect_release_platform();
+    // Home runs every app in the worker that its signed release names.
+    app_worker::install_binary(data_dir);
+    let worker_platform = elastos_server::setup::detect_platform();
+    let template: Value =
+        serde_json::from_str(include_str!("../../../../components.json")).unwrap();
+    let mut worker = template["external"][WORKER].clone();
+    let mut worker_info = worker["platforms"][&worker_platform].take();
+    let worker_sha = hex::encode(Sha256::digest(worker_binary()));
+    worker_info["checksum"] = json!(format!("sha256:{worker_sha}"));
+    worker_info["size"] = json!(worker_binary().len());
+    worker_info["cid"] = json!(raw_cid(worker_binary()));
+    worker["platforms"] = json!({(&worker_platform): worker_info.clone()});
     let components = serde_json::json!({
         "schema": "elastos.components/v1",
         "external": {
+            (WORKER): worker,
             (AGENT_HOST_NAME): {
                 "platforms": {
                     "*": {
@@ -233,35 +252,32 @@ fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
         let bytes = sign_release_envelope(&release_key, &payload, domain);
         serde_json::from_slice(&bytes).unwrap()
     };
-    let record_v1 = sign_record(
-        serde_json::json!({
-            "schema": "elastos.capsule.record/v1",
-            "name": AGENT_HOST_NAME,
-            "platform": "*",
-            "capsule_version": null,
-            "sha256": archive_sha,
-            "size": archive_bytes.len(),
-            "cid": archive_cid,
-            "release_path": release_path,
-            "signer_did": publisher_did,
-        }),
-        "elastos.capsule.record.v1",
-    );
-    let record_v2 = sign_record(
-        serde_json::json!({
-            "schema": "elastos.capsule.record/v2",
-            "name": AGENT_HOST_NAME,
-            "platform": "*",
-            "capsule_version": null,
-            "sha256": archive_sha,
-            "size": archive_bytes.len(),
-            "cid": archive_cid,
-            "bundle_cid": bundle_cid,
-            "release_path": release_path,
-            "signer_did": publisher_did,
-        }),
-        "elastos.capsule.record.v2",
-    );
+    let host = json!({
+        "name": AGENT_HOST_NAME, "platform": "*", "sha256": archive_sha,
+        "size": archive_bytes.len(), "cid": archive_cid, "release_path": release_path,
+    });
+    let worker = json!({
+        "name": WORKER, "platform": worker_platform, "sha256": worker_sha,
+        "size": worker_info["size"], "cid": worker_info["cid"],
+        "release_path": worker_info["release_path"],
+    });
+    let worker_cid = worker["cid"].as_str().unwrap().to_owned();
+    let record = |row: &Value, version: u8, bundle_cid: &str| {
+        let mut row = row.clone();
+        row["schema"] = json!(format!("elastos.capsule.record/v{version}"));
+        row["capsule_version"] = Value::Null;
+        row["signer_did"] = json!(publisher_did);
+        if version == 2 {
+            row["bundle_cid"] = json!(bundle_cid);
+        }
+        sign_record(row, &format!("elastos.capsule.record.v{version}"))
+    };
+    let records = |version| {
+        json!([
+            record(&host, version, &bundle_cid),
+            record(&worker, version, &worker_cid)
+        ])
+    };
 
     let runtime_bytes = std::fs::read(runtime_bin).expect("read elastos binary");
     let release = sign_release_envelope(
@@ -270,8 +286,8 @@ fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
             "schema": "elastos.release/v1",
             "version": "2.0.2",
             "channel": "stable",
-            "capsule_records": [record_v1],
-            "capsule_records_v2": [record_v2],
+            "capsule_records": records(1),
+            "capsule_records_v2": records(2),
             "platforms": {
                 (platform): {
                     "binary": descriptor(&runtime_bytes),
@@ -570,7 +586,7 @@ async fn check_live_plan(
         if let Some(ask) = pending["requests"].as_array().unwrap().first() {
             assert_eq!(ask["agent_id"], agent);
             assert_eq!(ask["session_id"], session);
-            assert_eq!(ask["resource"], SUBMIT);
+            assert_eq!(ask["resource"], SUBMIT_ASKED);
             assert_eq!(ask["action"], "write");
             break ask["request_id"].as_str().unwrap().to_owned();
         }

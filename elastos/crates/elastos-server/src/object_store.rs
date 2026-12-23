@@ -257,14 +257,6 @@ const STORED_UNPROTECTED_FOUND_PROTECTED: &str =
     "stored-unprotected authority found protected object content";
 
 impl EnvelopeLibraryStore {
-    #[cfg(all(test, unix))]
-    pub(crate) fn is_protected(
-        &self,
-        authority: &crate::object_authority::ObjectAuthorityV1,
-    ) -> bool {
-        authority.access_kind() == crate::object_authority::AuthorityAccess::Protected
-    }
-
     fn admit_content<'a>(
         &self,
         authority: &'a crate::object_authority::ObjectAuthorityV1,

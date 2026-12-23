@@ -147,6 +147,8 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/auth/passkeys/:proof_binding_id/demote-guest",
     "POST /api/auth/passkeys/:proof_binding_id/promote-admin",
     "POST /api/auth/recovery/full-export",
+    "POST /api/apps/home/frame/picker",
+    "POST /api/auth/home/later",
     "POST /api/auth/recovery/full-import",
     "POST /api/auth/wallet-methods/begin",
     "POST /api/auth/wallet-methods/complete",

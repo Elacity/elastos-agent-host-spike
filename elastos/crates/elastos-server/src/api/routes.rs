@@ -13038,13 +13038,15 @@ pub(crate) mod tests {
         if crate::agents::require_build().is_err() {
             return;
         }
-        let home = ProbeLaunch::new(&[]).await;
-        let (spin_dir, spin_cid) = home.spin_host();
-        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let home = ProbeLaunch::new(&["waiting"]).await;
+        // Its guest waits for the owner's answer. One that computes would use
+        // up its fuel, and with it end its run, while this test still writes.
+        let agent = home.agents[0].clone();
         let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/t1/journal";
         let suffix = "/.AppData/Agents/agent-host/tasks/t1/journal";
 
-        let first = home.launch_from(&spin_dir, &agent).await.unwrap().0;
+        let first = home.launch(&agent).await.unwrap().0;
+        home.wait_pending(&first.id).await;
         home.wait_running(&first.id).await;
         let revision = write_ok_revision(
             &write_in_session(
@@ -13060,7 +13062,8 @@ pub(crate) mod tests {
         let (status, _) = stop_route(&home, &first.id, Some("user")).await;
         assert_eq!(status, StatusCode::OK);
 
-        let second = home.launch_from(&spin_dir, &agent).await.unwrap().0;
+        let second = home.launch(&agent).await.unwrap().0;
+        home.wait_pending(&second.id).await;
         home.wait_running(&second.id).await;
         let stale = write_in_session(
             &home,

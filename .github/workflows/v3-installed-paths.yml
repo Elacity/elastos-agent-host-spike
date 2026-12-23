@@ -4,14 +4,16 @@ name: v3 checks in the installed program
 # the v3 plan (scripts/v3-installed-binary-acceptance.sh). The table is the
 # answer to "which v3 checks really work"; unit tests cannot say that.
 #
-# This is the Linux x86-64 third. A check is closed only when it passes here, on a
-# Mac (ARM64) and on Linux ARM64 for the same commit: scripts/v3-acceptance/combine.py
-# puts the three together.
+# These are the two Linux thirds, x86-64 and ARM64, with the same steps and the same
+# command. A check is closed only when it passes on both and on a Mac (ARM64) for the
+# same commit: scripts/v3-acceptance/combine.py puts the three together. A Linux ARM64
+# result of the lab counts just as well as the one from here: what counts is the
+# commit, the programs of a release and Home's start, and each result names them.
 #
 # It reports and blocks nothing: it is not a required check and no pull request
 # waits for it, so a change of the product alone does not start it before it is
 # on the branch above. The next step, once the core has landed: run it for every
-# product change on Linux x86-64, Linux ARM64 and macOS ARM64, put the results
+# product change on both Linux systems and macOS ARM64, put the results
 # together with combine.py --require-all, and make that a required check.
 on:
   push:
@@ -41,18 +43,86 @@ jobs:
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       use-cache: true
+  # The same engine job as in ci.yml, which alone saves the cache. scripts/ci-release-policy-test.py compares the recipe.
+  engine-llama-arm64:
+    name: engine-llama-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    container:
+      image: ubuntu@sha256:1cc7bb38a74c0e126716646e47c0b3c5c139547d386d5ff7a64cf3ea316ca523
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      BUILD_CONTAINER_IMAGE: ubuntu@sha256:1cc7bb38a74c0e126716646e47c0b3c5c139547d386d5ff7a64cf3ea316ca523
+      ENGINE_BUILD_TOOLS: build-essential cmake git ca-certificates curl binutils file python3
+    steps:
+      # The container has no git yet, so the first checkout only brings the script that installs it.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: install engine build tools
+        timeout-minutes: 13
+        run: bash scripts/ci-apt-prerequisites.sh
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: bind engine cache to build recipe
+        id: engine-recipe
+        run: |
+          recipe_hash=$( {
+            cat scripts/build/build-llama-server-bundle.sh
+            cat scripts/verify-linux-engine.py
+            printf '\n%s\n%s\n' "$BUILD_CONTAINER_IMAGE" "$ENGINE_BUILD_TOOLS"
+          } | sha256sum | cut -d ' ' -f 1)
+          echo "cache-key=develop-llama-arm64-${recipe_hash}" >> "$GITHUB_OUTPUT"
+      - name: restore pinned ARM64 engine
+        id: engine-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/llama-arm64-bundle
+          key: ${{ steps.engine-recipe.outputs.cache-key }}
+      - name: build and validate pinned ARM64 engine
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        run: |
+          RECIPE_COMMIT="$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)"
+          export RECIPE_COMMIT
+          bash scripts/build/build-llama-server-bundle.sh "$RUNNER_TEMP/llama-arm64-bundle"
+      - name: upload pinned ARM64 engine
+        # The job below checks the archive against its pin before anything uses it.
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: llama-arm64-bundle
+          path: ${{ runner.temp }}/llama-arm64-bundle/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
   v3-installed-paths:
-    name: v3-installed-paths
-    needs: engine-llama-amd64
+    name: ${{ matrix.result }}
+    needs: [engine-llama-amd64, engine-llama-arm64]
     # Without the engine one row says NO RESULT. The other rows still get theirs.
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    strategy:
+      # Each system gets its table, also when the other one stops.
+      fail-fast: false
+      matrix:
+        include:
+          - result: v3-installed-paths
+            os: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-musl
+          - result: v3-installed-paths-arm64
+            os: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      # Only the link time differs from a release: no features, no test hooks.
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-      # Home as a person starts it: no other start closes a check.
+      # What a release ships, and Home as a person starts it: nothing else closes a check.
+      V3_BUILD: shipped
       V3_START: home
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -62,33 +132,81 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,${{ matrix.target }}
+      - name: install the musl compiler of the release job
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: musl-tools
+        run: bash scripts/ci-apt-prerequisites.sh
+      # The browser of paths 9, 11, 13 and 15: Playwright and Chromium as ci.yml pins them. Its installer
+      # hangs under Node 26, so Node 24 does that. Without a browser those checks are NO RESULT.
+      - name: install Playwright system libraries
+        id: playwright-libraries
+        continue-on-error: true
+        timeout-minutes: 13
+        env:
+          # The list of ci.yml; scripts/ci-release-policy-test.py compares them.
+          CI_APT_PACKAGES: >-
+            fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+            fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei gstreamer1.0-libav
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+            libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatomic1 libatspi2.0-0t64
+            libavif16 libcairo-gobject2 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libenchant-2-2
+            libepoxy0 libevent-2.1-7t64 libflite1 libfontconfig1 libfreetype6 libgbm1
+            libgdk-pixbuf-2.0-0 libgles2 libglib2.0-0t64 libgstreamer-gl1.0-0
+            libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer1.0-0
+            libgtk-4-1 libharfbuzz-icu0 libharfbuzz0b libhyphen0 libicu74 libjpeg-turbo8
+            liblcms2-2 libmanette-0.2-0 libnspr4 libnss3 libopus0 libpango-1.0-0
+            libpangocairo-1.0-0 libpng16-16t64 libsecret-1-0 libvpx9 libwayland-client0
+            libwayland-egl1 libwayland-server0 libwebp7 libwebpdemux2 libwoff1 libx11-6
+            libx264-164 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0
+            libxml2 libxrandr2 libxslt1.1 xfonts-cyrillic xfonts-scalable xvfb
+        run: bash scripts/ci-apt-prerequisites.sh
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: install the browser of the paths that click through a page
+        # A browser without its libraries would look like a fault of the product.
+        if: steps.playwright-libraries.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          npx --prefix elastos/tools/browser-playwright-engine playwright install chromium
+          echo "ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
       - name: fetch the pinned builder image for CC-2
-        # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
+        # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT, and so it is on ARM64:
+        # the image is for x86-64 only.
+        if: matrix.arch == 'amd64'
         continue-on-error: true
         run: docker pull --platform=linux/amd64 "$(jq -er .builder_image tools/capsule-builder/builder-pin.json)"
       - name: download the pinned AI engine for path 14
         continue-on-error: true
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          name: llama-amd64-bundle
-          path: ${{ runner.temp }}/llama-amd64-bundle
+          name: llama-${{ matrix.arch }}-bundle
+          path: ${{ runner.temp }}/llama-${{ matrix.arch }}-bundle
       - name: check the engine and fetch the pinned stand-in model for path 14
         # Path 14 fetches nothing itself and knows both files by their SHA-256. Without both SEC-CON-1 is NO RESULT.
         continue-on-error: true
         timeout-minutes: 15
+        env:
+          ENGINE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          CI_LLAMA_AMD64_SHA256="$(jq -er '.recipes[] | select(.component == "llama-server" and .platform == "linux-amd64")
+          pin="$(jq -er --arg platform "linux-$ENGINE_ARCH" '.recipes[] | select(.component == "llama-server" and .platform == $platform)
             | .source.checksum | ltrimstr("sha256:")' scripts/release-upstream-recipes.json)"
-          export CI_LLAMA_AMD64_SHA256
-          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
+          export "CI_LLAMA_$(tr a-z A-Z <<< "$ENGINE_ARCH")_SHA256=$pin"
+          bash scripts/build/build-llama-server-bundle.sh --platform "linux-$ENGINE_ARCH" --verify-archive "$RUNNER_TEMP/llama-$ENGINE_ARCH-bundle"
           scripts/pinned-model-consumer-proof.sh "$RUNNER_TEMP/model-inputs" --fetch --check-inputs
           # Ubuntu's documented setting for unprivileged namespaces. The engine refuses to start without them:
           # https://documentation.ubuntu.com/release-notes/24.04/
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           {
-            echo "V3_ENGINE_ARCHIVE=$RUNNER_TEMP/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"
+            echo "V3_ENGINE_ARCHIVE=$RUNNER_TEMP/llama-$ENGINE_ARCH-bundle/llama-b10516-bin-ubuntu22.04-$ENGINE_ARCH-cpu.tar.gz"
             echo "V3_ENGINE_MODEL=$RUNNER_TEMP/model-inputs/inputs/SmolLM2-135M-Instruct-Q8_0.gguf"
           } >> "$GITHUB_ENV"
       - name: install the program and try the 15 paths
@@ -99,7 +217,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: v3-installed-paths
+          name: ${{ matrix.result }}
           path: ${{ runner.temp }}/v3-acceptance
           retention-days: 14
           if-no-files-found: error

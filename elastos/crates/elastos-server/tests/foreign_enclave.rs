@@ -44,9 +44,12 @@ fn managed_serve_leaves_the_gateway_update_journal_to_its_owner() -> anyhow::Res
     visitor_env();
     let temp = tempfile::tempdir()?;
     let parent = temp.path().canonicalize()?;
-    let binary = parent.join("elastos");
+    // Not in the data folder itself: on a Mac its name is that of `ElastOS`.
+    let program = parent.join("program");
+    fs::create_dir(&program)?;
+    let binary = program.join("elastos");
     fs::copy(env!("CARGO_BIN_EXE_elastos"), &binary)?;
-    let journal = parent.join(".elastos.update-journal.json");
+    let journal = program.join(".elastos.update-journal.json");
     let record = json!({"schema":"elastos.install-transaction/v3","transaction_id":"a".repeat(32),
         "phase":"committed","binary_basename":"elastos","data_dir":parent,"entries":[]})
     .to_string();
@@ -1021,6 +1024,13 @@ fn installed_home(end: End) -> anyhow::Result<()> {
     };
     // The resident owns this Home, and has a protected file of their own.
     let (resident, resident_id) = sign_up("Resident")?;
+    // Setup ends with a passphrase. What people save is encrypted from then on.
+    let chosen = json!({"passphrase":"the Home of this test","without_recovery_kit":true});
+    for step in ["wrap-keys", "unlock"] {
+        let path = format!("/api/auth/home/{step}");
+        let set = post(&path, &resident, "", chosen.clone());
+        assert!(set.status().is_success(), "{step}: {}", set.text()?);
+    }
     let state = json!({"layout":{"note":"guest-notes"}});
     let saved = post("/api/apps/home/state", &resident, "", state.clone());
     assert!(saved.status().is_success(), "{}", saved.text()?);

@@ -314,13 +314,24 @@ with Case("SEC-ENC") as case:
         assert home.until(lambda: len(kept_files(home)) == 1, 60), "opening the app again left the earlier storage"
         during = {path: path.read_bytes() for path in kept_files(home)}
         assert during, "the second visitor's app saved nothing"
-        for pid in [pid for pid, _ in home.children()] + [home.process.pid]:
+        # Started as a person starts it, Home runs below its update controller: both are killed.
+        host = home.host
+
+        def gone(pid):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        # The controller goes first, so that it cannot start Home again.
+        for pid in dict.fromkeys([home.process.pid, host] + [pid for pid, _ in home.children()]):
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         home.process.wait(30)
-        if not home.until(lambda: not home.children(), 30):
+        if not home.until(lambda: not home.children() and gone(host), 30):
             raise NoResult("part of Home survived being killed, so this is not a crash")
         # The same encrypted files are still there, so only the next start can be what removes them.
         after = {path: path.read_bytes() for path in kept_files(home)}

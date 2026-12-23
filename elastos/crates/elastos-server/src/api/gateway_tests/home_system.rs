@@ -2407,6 +2407,14 @@ async fn managed_picker_journey(case: PickerCase) {
             }
         };
         assert_eq!(screen().await, json!(false));
+        // Another owner stays, or the last sign-out would lock Home and end the
+        // file for that reason.
+        passkey_authority_with_name_role_credential(
+            parent,
+            Some("Other owner"),
+            crate::auth::RuntimePrincipalRole::Admin,
+            "other-owner-who-stays",
+        );
         let reply = gateway_router(test_state(parent))
             .oneshot(
                 test_browser_request("localhost:61180", "http://localhost:61180")
@@ -20414,6 +20422,7 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
     let received =
         crate::carrier::tests::register_shared_content_receiver(&alice.registry, alice_dir.path())
             .await;
+    crate::library::register_test_object(&alice.registry, alice_dir.path()).await;
 
     // Community rows on Alice's Home: Bob links three files, Carol (not a
     // contact) links one.

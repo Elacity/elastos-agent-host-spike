@@ -100,15 +100,6 @@
   "test-only-item elastos/crates/elastos-server/src/localhost_file_migration.rs rewrite_temp_path": {"owner": "CORE-2", "reason": "not connected yet; wiring step U02"},
   "test-only-item elastos/crates/elastos-server/src/localhost_file_migration.rs startup_marker": {"owner": "CORE-2", "reason": "not connected yet; wiring step U02"},
   "test-only-item elastos/crates/elastos-server/src/main.rs host_shutdown": {"owner": "CTO", "reason": "the name does not say it, but only tests use this helper"},
-  "test-only-item elastos/crates/elastos-server/src/object_authority.rs AuthorityAccess": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_authority.rs ObjectAuthorityV1::access_kind": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_store.rs ENVELOPE_STORE": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_store.rs EnvelopeLibraryStore": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_store.rs PROTECTED_STORE_UNAVAILABLE": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_store.rs STORED_UNPROTECTED_FOUND_PROTECTED": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_store.rs impl EnvelopeLibraryStore": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_store.rs impl LibraryContext": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "test-only-item elastos/crates/elastos-server/src/object_store.rs impl LibraryObjectStore for EnvelopeLibraryStore": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
   "test-only-item elastos/crates/elastos-server/src/server_infra.rs managed": {"owner": "CORE-2", "reason": "not connected yet; wiring step U02"},
   "unreachable-fn elastos/crates/elastos-common/src/access_proof.rs AccessProof::from_canonical_bytes": {"owner": "PAID-1", "reason": "runs inside the paid app, not in Home"},
   "unreachable-fn elastos/crates/elastos-common/src/access_proof.rs decode_did_key_ed25519": {"owner": "PAID-1", "reason": "only tests use it, to compare key names with Home's own"},
@@ -130,11 +121,7 @@
   "unreachable-fn elastos/crates/elastos-server/src/enclave/key.rs EnclaveKey::locked_bytes": {"owner": "SEC-ENC", "reason": "not connected yet; wiring step U11"},
   "unreachable-fn elastos/crates/elastos-server/src/enclave/manager.rs EnclaveHandle::list_files": {"owner": "SEC-ENC", "reason": "not connected yet; wiring step U11"},
   "unreachable-fn elastos/crates/elastos-server/src/enclave/store.rs EnclaveStore::list_files": {"owner": "SEC-ENC", "reason": "not connected yet; wiring step U11"},
-  "unreachable-fn elastos/crates/elastos-server/src/home_key_custody.rs HomeKeyVault::unlock_with_kek": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U10"},
   "unreachable-fn elastos/crates/elastos-server/src/home_key_custody.rs probe_platform_kek": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U10"},
-  "unreachable-fn elastos/crates/elastos-server/src/object_authority.rs ContentAccess::authority": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "unreachable-fn elastos/crates/elastos-server/src/object_authority.rs ContentAccess::protection": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
-  "unreachable-fn elastos/crates/elastos-server/src/object_authority.rs ObjectAuthorityV1::content_access": {"owner": "SEC-NSU", "reason": "not connected yet; wiring step U09"},
   "unreachable-fn elastos/crates/elastos-server/src/stage_cmd.rs run_staged_folder": {"owner": "CORE-1", "reason": "not connected yet; connect it or delete it"}
  }
 }

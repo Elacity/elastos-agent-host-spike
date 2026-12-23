@@ -14,28 +14,15 @@ case "$target" in
     *) die "Unsupported musl target: $target" ;;
 esac
 case "$mode" in check|build) ;; *) die "Expected check or build" ;; esac
+release_build_settings "$platform"
+[[ "$RELEASE_TARGET" == "$target" ]] || die "A release builds $RELEASE_TARGET for $platform, not $target"
 rustup target add "$target"
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 started=$SECONDS
 (cd elastos && cargo "$mode" --locked --release --target "$target" -p elastos-server --bin elastos)
 
 # Use the release producer's list and platform resolution, including omissions.
-selected=$(python3 - "$platform" "${SUPPORT_BINARY_ASSETS[@]}" home-cli <<'PY'
-import importlib.util
-import json
-from pathlib import Path
-import sys
-
-spec = importlib.util.spec_from_file_location("integrity", "scripts/components-release-integrity-check.py")
-integrity = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(integrity)
-external = json.loads(Path("components.json").read_text())["external"]
-for name in dict.fromkeys(sys.argv[2:]):
-    _, info = integrity.resolve_platform_info(external[name], sys.argv[1])
-    if info is not None:
-        print(name)
-PY
-)
+selected=$(release_programs "$platform")
 while IFS= read -r name; do
     directory=$(resolve_capsule_dir "$name")
     (cd "$directory" && cargo "$mode" --locked --release --target "$target")

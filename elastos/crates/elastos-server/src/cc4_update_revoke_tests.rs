@@ -37,6 +37,43 @@ fn publish(dir: &Path, version: &str, wide: bool) -> Result<CatalogAppEntry> {
     Ok(publish_catalog_app(dir, &folder)?.entries.pop().unwrap())
 }
 
+/// Signs an app as releases before `record.json` did: beside the app and with
+/// nothing inside. Only such files can carry the signatures of two publishers.
+/// Since then an app names its one publisher itself.
+fn sign_without_record(
+    signer: &Path,
+    folder: &Path,
+    out: Option<&Path>,
+) -> Result<crate::publisher_key::SignedBundle> {
+    let record = folder.join("record.json");
+    if record.exists() {
+        fs::remove_file(record)?;
+    }
+    let key = open_publisher_key(signer)?;
+    let cid = bundle_cid(folder)?;
+    let signature_file = out.map_or_else(|| folder.with_extension("sig.json"), Path::to_owned);
+    fs::write(
+        &signature_file,
+        crate::bundle_admission::tests::signed(&cid, key.signing_key()),
+    )?;
+    Ok(crate::publisher_key::SignedBundle {
+        cid,
+        signer_did: key.did().into(),
+        fingerprint: key.fingerprint().into(),
+        signature_file,
+        record_inside: false,
+    })
+}
+
+/// [`publish`] for an app from before `record.json`.
+fn publish_without_record(dir: &Path, version: &str) -> Result<CatalogAppEntry> {
+    let mut entry = publish(dir, version, false)?;
+    let signed = sign_without_record(dir, &dir.join(version), None)?;
+    entry.bundle_signature_json = fs::read_to_string(signed.signature_file)?;
+    entry.bundle_cid = signed.cid;
+    Ok(entry)
+}
+
 fn write_component(
     folder: &Path,
     name: &str,
@@ -231,6 +268,9 @@ async fn restarted_process() -> Result<()> {
             == refusal,
         "run_staged_folder admitted a revoked bundle"
     );
+    // After a restart the owner's files stay closed until Home is unlocked.
+    anyhow::ensure!(state(&data, false).is_err(), "a locked Home was read");
+    crate::HomeKeyVault::unlock_for_test(&data)?;
     state(&data, false)?;
     Ok(())
 }
@@ -874,12 +914,12 @@ async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
     let home = tempfile::tempdir()?;
     let data = home.path();
     let (rt, key, _, _) = homes(publisher.path(), data).await?;
-    let old = publish(publisher.path(), "0.1.0", false)?;
+    let old = publish_without_record(publisher.path(), "0.1.0")?;
     install(data, &rt, publisher.path(), &old).await?;
     let (cid, files) = (&old.bundle_cid, publisher.path().join("0.1.0"));
     // This Home's own key is approved here, and signs the same files.
     let sig = data.join("other.sig.json");
-    let signed = crate::publisher_key::sign_bundle(data, &files, Some(&sig))?;
+    let signed = sign_without_record(data, &files, Some(&sig))?;
     assert_eq!(&signed.cid, cid);
     assert_ne!(signed.signer_did, key.did());
     let refused = stage_bundle(&rt, data, &files, &sig).await.unwrap_err();
@@ -956,7 +996,7 @@ async fn installed_pins_keep_their_own_publishers_during_staging_and_install() -
     let stage = async |name: &str, signer: &Path, pin: Option<(&str, &str)>| -> Result<String> {
         let folder = remote.join(name);
         write_component(&folder, name, "0.1.0", false, pin)?;
-        let signed = crate::publisher_key::sign_bundle(signer, &folder, None)?;
+        let signed = sign_without_record(signer, &folder, None)?;
         Ok(stage_bundle(&rt, data, &folder, &signed.signature_file)
             .await?
             .cid)
@@ -967,7 +1007,7 @@ async fn installed_pins_keep_their_own_publishers_during_staging_and_install() -
     let files = remote.join("helper");
     let original = remote.join("helper.sig.json");
     let other = data.join("other.sig.json");
-    crate::publisher_key::sign_bundle(remote, &files, Some(&other))?;
+    sign_without_record(remote, &files, Some(&other))?;
     let stored = crate::bundle_admission::bundle_signature_path(data, &leaf.parse()?);
     let first = fs::read(&stored)?;
     let owner = crate::app_install::Request::Owner(None);
@@ -1009,7 +1049,7 @@ async fn installed_pins_keep_their_own_publishers_during_staging_and_install() -
     stage_bundle(&rt, data, &files, &original).await?;
     let direct = remote.join("part");
     let second = data.join("other-part.sig.json");
-    crate::publisher_key::sign_bundle(data, &direct, Some(&second))?;
+    sign_without_record(data, &direct, Some(&second))?;
     assert_eq!(
         stage_bundle(&rt, data, &direct, &second).await.unwrap_err(),
         BundleRefusal::InstalledFromAnotherPublisher
@@ -1029,10 +1069,16 @@ async fn installed_pins_keep_their_own_publishers_during_staging_and_install() -
         .admit_folder_with_signer(&root_slot, Some(&root.parse()?))
         .await?;
     let folder = rt.run_admitted_wasm_folder(&root_slot, &admission).await;
-    let folder = folder.unwrap_err().to_string();
-    assert!(
-        folder.contains("bundle_publisher_changed") && folder.contains(helper_key.fingerprint()),
-        "{folder}"
+    // From its folder such an app does not run at all, whoever signed the pin.
+    let never = crate::runtime::BOUNDED_V2_REFUSAL;
+    assert_eq!(
+        folder.unwrap_err().to_string(),
+        elastos_common::ElastosError::InvalidManifest(never.into()).to_string()
+    );
+    let folder = run_staged_folder(&rt, data, &root_slot, vec![]).await;
+    assert_eq!(
+        folder.unwrap_err(),
+        BundleRefusal::StartFailed(never.into())
     );
     // The list still owns the pin when its signature needs repair.
     fs::remove_file(&stored)?;
@@ -1122,14 +1168,14 @@ async fn install_refuses_a_pin_whose_publisher_changed() -> Result<()> {
     let stage = async |name: &str, version: &str, pin: Option<(&str, &str)>| -> Result<String> {
         let folder = remote.join(format!("{name}-{version}"));
         write_component(&folder, name, version, false, pin)?;
-        let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
+        let signed = sign_without_record(remote, &folder, None)?;
         Ok(stage_bundle(&rt, data, &folder, &signed.signature_file)
             .await?
             .cid)
     };
     let helper = remote.join("helper-pin");
     write_component(&helper, "helper", "0.1.0", false, None)?;
-    let helper_signed = crate::publisher_key::sign_bundle(data, &helper, None)?;
+    let helper_signed = sign_without_record(data, &helper, None)?;
     let leaf = stage_bundle(&rt, data, &helper, &helper_signed.signature_file)
         .await?
         .cid;
@@ -1138,7 +1184,7 @@ async fn install_refuses_a_pin_whose_publisher_changed() -> Result<()> {
     let stored = crate::bundle_admission::bundle_signature_path(data, &leaf.parse()?);
     let first = fs::read(&stored)?;
     let other = remote.join("helper-other.sig.json");
-    crate::publisher_key::sign_bundle(remote, &helper, Some(&other))?;
+    sign_without_record(remote, &helper, Some(&other))?;
     fs::write(&stored, fs::read(&other)?)?;
     let changed = BundleRefusal::PublisherChanged(helper_key.fingerprint().into());
     let list = data.join("ElastOS/System/Auth/installed-apps.json");
@@ -1375,12 +1421,12 @@ async fn pins_follow_pending_declined_and_previous_versions() -> Result<()> {
     let (rt, key, _, _) = homes(remote, data).await?;
     let helper = remote.join("helper");
     write_component(&helper, "helper", "0.1.0", false, None)?;
-    let signed = crate::publisher_key::sign_bundle(remote, &helper, None)?;
+    let signed = sign_without_record(remote, &helper, None)?;
     let pin = stage_bundle(&rt, data, &helper, &signed.signature_file)
         .await?
         .cid;
     let other = data.join("other.sig.json");
-    crate::publisher_key::sign_bundle(data, &helper, Some(&other))?;
+    sign_without_record(data, &helper, Some(&other))?;
     let update = async |version: &str, wide: bool| -> Result<String> {
         let folder = remote.join(version);
         write_component(
@@ -1390,7 +1436,7 @@ async fn pins_follow_pending_declined_and_previous_versions() -> Result<()> {
             wide,
             wide.then_some(("helper", pin.as_str())),
         )?;
-        let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
+        let signed = sign_without_record(remote, &folder, None)?;
         let root = stage_bundle(&rt, data, &folder, &signed.signature_file)
             .await?
             .cid;
@@ -1472,11 +1518,11 @@ async fn overlapping_store_and_install_leave_an_app_that_opens() -> Result<()> {
     };
     // The same files, signed by their publisher and by this Home's own key.
     let signed = |version: &str| -> Result<(String, [std::path::PathBuf; 2])> {
-        let entry = publish(remote, version, false)?;
+        let entry = publish_without_record(remote, version)?;
         let theirs = data.join(format!("{version}.first.json"));
         fs::write(&theirs, &entry.bundle_signature_json)?;
         let other = data.join(format!("{version}.other.json"));
-        crate::publisher_key::sign_bundle(data, &remote.join(version), Some(&other))?;
+        sign_without_record(data, &remote.join(version), Some(&other))?;
         Ok((entry.bundle_cid, [theirs, other]))
     };
 
@@ -1627,7 +1673,7 @@ async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
             fs::write(path, serde_json::to_vec(&app)?)?;
         }
         let sig = dir.join("slot.sig.json");
-        crate::publisher_key::sign_bundle(dir, &folder, Some(&sig))?;
+        sign_without_record(dir, &folder, Some(&sig))?;
         let staged = stage_bundle(&rt, dir, &folder, &sig).await?;
         Ok(staged.cid)
     };
@@ -1708,7 +1754,7 @@ async fn revoked_slot_refuses_a_signed_folder() -> Result<()> {
     let wasm = fs::read(folder.join("app.component.wasm"))?;
     sign_capsule(&signer, &mut app, &hash_content(&wasm))?;
     fs::write(path, serde_json::to_vec(&app)?)?;
-    let sig = crate::publisher_key::sign_bundle(dir, &folder, None)?;
+    let sig = sign_without_record(dir, &folder, None)?;
     let staged = stage_bundle(&rt, dir, &folder, &sig.signature_file).await?;
     let slot = dir.join("capsules/by-cid").join(&staged.cid);
     let start = || {
@@ -1930,7 +1976,7 @@ async fn a_detached_recheck_names_a_changed_publisher() -> Result<()> {
         data.join("components.json"),
         r#"{"external":{},"capsules":{},"profiles":{}}"#,
     )?;
-    let old = publish(publisher.path(), "0.1.0", false)?;
+    let old = publish_without_record(publisher.path(), "0.1.0")?;
     let sig = data.join("signature.json");
     fs::write(&sig, &old.bundle_signature_json)?;
     stage_bundle(&rt, data, &publisher.path().join("0.1.0"), &sig).await?;
@@ -1961,7 +2007,7 @@ async fn a_detached_recheck_names_a_changed_publisher() -> Result<()> {
         end_removal(data, &removal)?;
         let files = publisher.path().join("0.1.0");
         let other = data.join("other.sig.json");
-        crate::publisher_key::sign_bundle(data, &files, Some(&other))?;
+        sign_without_record(data, &files, Some(&other))?;
         stage_bundle(&rt, data, &files, &other).await?;
         install_or_update_staged_app(&rt, data, &old.bundle_cid).await?;
         pause.release.notify_one();

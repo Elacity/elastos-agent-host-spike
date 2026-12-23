@@ -13906,12 +13906,15 @@ pub(crate) mod tests {
         crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
             .await
             .expect("test provider claim");
+        // A Home without its folder counts as locked.
+        let runtime_data = temp_dir.path().join("runtime-data");
+        std::fs::create_dir(&runtime_data).unwrap();
         runtime
             .set_provider_registry(
                 registry,
                 capability_manager.clone(),
                 pending_store.clone(),
-                temp_dir.path().join("runtime-data"),
+                runtime_data,
             )
             .await;
 
@@ -14390,12 +14393,15 @@ pub(crate) mod tests {
         crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
             .await
             .expect("test provider claim");
+        // A Home without its folder counts as locked.
+        let runtime_data = temp_dir.path().join("runtime-data");
+        std::fs::create_dir(&runtime_data).unwrap();
         runtime
             .set_provider_registry(
                 registry,
                 capability_manager.clone(),
                 pending_store.clone(),
-                temp_dir.path().join("runtime-data"),
+                runtime_data,
             )
             .await;
 
@@ -15003,7 +15009,7 @@ pub(crate) mod tests {
             let folder = temp.path().join(name);
             std::fs::create_dir_all(&folder).unwrap();
             let mut manifest: CapsuleManifest =
-                serde_json::from_str(&component_manifest_json("agent-host")).unwrap();
+                serde_json::from_str(&component_manifest_json(name)).unwrap();
             manifest.description = Some(name.to_string());
             manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
             manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
@@ -15063,7 +15069,8 @@ pub(crate) mod tests {
             }
             assert_ne!(handles[0].id, handles[1].id);
             for handle in &handles {
-                wait_v2_status(&runtime, handle.id.as_str(), true).await;
+                let row = wait_v2_status(&runtime, handle.id.as_str(), true).await;
+                assert!(row.ended_at.is_none(), "{row:?}");
             }
             for handle in &handles {
                 runtime
@@ -15150,6 +15157,7 @@ pub(crate) mod tests {
             let mut manifest: CapsuleManifest =
                 serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap())
                     .unwrap();
+            manifest.name = "agent-host".into();
             manifest.agent = Some(elastos_common::AgentDeclaration {
                 kind: elastos_common::AgentKind::Agent,
             });
