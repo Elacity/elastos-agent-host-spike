@@ -202,14 +202,24 @@ def programs_of_providers(home):
     signed_one_runs("after the files were put back")
 
 
-def second_process(home, app):
+def second_process(home, app, file=None):
     """Start Home and open an app from its launcher: (which of the two providers started in the Runtime process that
-    runs apps, by its own log; whether the app opened; that log; what Home's log says since this start)."""
+    runs apps, by its own log; whether the app opened; that log; what Home's log says since this start). `file` of
+    Home's folder changes after Home has started and before the app opens: a person's start checks and repairs the
+    release first, so a file that changed earlier would never reach the process that runs apps."""
     log = home.data / "logs/runtime.log"
     home.stop()
     log.write_text("")
     before = home.log.stat().st_size
     home.start()
+    put_back = changed_file(home.data / file) if file else lambda: None
+    try:
+        return opened_with(home, app, log, before)
+    finally:
+        put_back()
+
+
+def opened_with(home, app, log, before):
     launched = home.post("/api/apps/home/launch", {"target": app, "query": {"home_origin": home.origin}})
     opened = launched.status == 200 and bool(launched.json.get("capsule_id"))
 
@@ -234,11 +244,7 @@ def providers_of_the_second_process(home, app):
     both_start("with the files of the release")
     for name in SECOND:
         for file in (f"bin/{name}", f"capsules/{name}/capsule.json"):
-            put_back = changed_file(home.data / file)
-            try:
-                started, opened, runtime, own = second_process(home, app)
-            finally:
-                put_back()
+            started, opened, runtime, own = second_process(home, app, file)
             assert name not in started, f"{name} started although {file} was changed"
             assert "panicked at" not in runtime + own, f"with a changed {file} a program crashed: {said(runtime + own)}"
             # The refusal must come from the process that runs apps, or from Home when it did not start that process.

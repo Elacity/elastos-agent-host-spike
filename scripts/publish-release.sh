@@ -243,6 +243,52 @@ ensure_rust_target_installed() {
     fi
 }
 
+# How a release builds its programs for one system (linux-amd64, linux-arm64 or darwin-arm64): sets RELEASE_TARGET and
+# RELEASE_TARGET_ARGS, and exports what the C compiler and the linker need. prepare-release-platform.sh,
+# check-release-musl.sh and v3-installed-binary-acceptance.sh all take it from here, so a test runs what people get.
+release_build_settings() {
+    RELEASE_TARGET_ARGS=()
+    case "$1" in
+        linux-amd64)
+            RELEASE_TARGET=x86_64-unknown-linux-musl
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+            ;;
+        linux-arm64)
+            RELEASE_TARGET=aarch64-unknown-linux-musl
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+            ;;
+        darwin-arm64)
+            # The Mac's own target, built without naming it: the same Cargo cache as normal source-home builds.
+            RELEASE_TARGET=aarch64-apple-darwin
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+    RELEASE_TARGET_ARGS=(--target "$RELEASE_TARGET")
+}
+
+# The programs of SUPPORT_BINARY_ASSETS, and home-cli, that components.json has for one system.
+release_programs() {
+    python3 - "$1" "${SUPPORT_BINARY_ASSETS[@]}" home-cli <<'PY'
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+spec = importlib.util.spec_from_file_location("integrity", "scripts/components-release-integrity-check.py")
+integrity = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(integrity)
+external = json.loads(Path("components.json").read_text())["external"]
+for name in dict.fromkeys(sys.argv[2:]):
+    if name not in external:
+        raise SystemExit(f"Support asset is absent from components template: {name}")
+    _, info = integrity.resolve_platform_info(external[name], sys.argv[1])
+    if info is not None:
+        print(name)
+PY
+}
+
 resolve_capsule_dir() {
     local capsule="$1"
     if [[ -f "capsules/${capsule}/Cargo.toml" ]] || [[ -f "capsules/${capsule}/capsule.json" ]]; then
