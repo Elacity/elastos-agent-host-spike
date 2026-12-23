@@ -996,6 +996,14 @@ class HolderFixtureTests(unittest.TestCase):
                 (copies / copy).write_bytes(b"changed")
                 self.assertFalse(fixture.runs_installed(copies / copy, installed))
             self.assertFalse(fixture.runs_installed(copies / "ipfs-provider", data / "bin/ipfs-provider"))
+            # Another Runtime's copy counts only for a caller that names that Runtime's data folder.
+            second = data / "managed-runtimes/home/home/.local/share/elastos"
+            theirs = second / "provider-copies/elastos-provider-aB3dE6"
+            theirs.mkdir(parents=True)
+            (theirs / "kubo").write_bytes((data / "bin/kubo").read_bytes())
+            self.assertFalse(fixture.runs_installed(theirs / "kubo", data / "bin/kubo"))
+            for folder, expected in ((second, True), (data, False)):
+                self.assertEqual(fixture.private_copy_of(theirs / "kubo", data / "bin/kubo", folder), expected)
 
     def test_readlink_only_ignores_gone_processes(self):
         row = {"pid": 101, "command": "/proc/self/fd/9"}
