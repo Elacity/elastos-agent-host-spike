@@ -1595,6 +1595,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/runtime_control.rs",
+        "home_says_it_is_open",
+        "bearer_auth",
+        1,
+        mark("home-own", "Home shell session", "elastos run", "The command asks the running Home whether it is open"),
+    ),
+    row(
+        "elastos-server/src/runtime_control.rs",
         "stamp_managed_runtime",
         "load_or_create_did",
         1,
