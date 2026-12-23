@@ -106,6 +106,19 @@ entry owns all other fields. A host with none of those labels reports
 `NOT_APPLICABLE (Darwin-only operator fixture)`, which is not a pass. On macOS
 the same tests run in full. Exclusive creation keeps existing paths and symlinks intact.
 
+Each client that runs a probe has its own source Home from `write_client_home`:
+the two-setting config, and the program that runs its app,
+`elastos-component-worker`. The worker is built from this checkout like the
+provider, also when a Runtime is named, installed as `bin/elastos-component-worker`
+and named with its checksum and size in that Home's `components.json`. A Home
+with a signed release refuses `--dev-unsigned-component`, so no release signs
+this worker, and a source Home with `dev_mode = true` starts it without
+comparing it with that checksum. These rows give no evidence for the signed
+check of the worker. The signed operator starts no app and names no worker.
+`client_home_names_the_app_worker_it_installs` checks the copy and its entry.
+The versions receipt names the worker as `app_worker_sha256` and is incomplete
+without it when a probe was launched.
+
 The checksum test passes both `--addr 127.0.0.1:<free port>` and an in-root
 `--storage-path`. Provider verification stops startup before Carrier and HTTP
 bind (`server_infra.rs:768-776,1547`; `serve_cmd.rs:295,462`). F-ac1i changes the
@@ -146,6 +159,7 @@ Task 013 adds these rows to the same Cargo-derived table:
 - `fixture_operator_sockets_are_loopback_only`: measures every internet socket in the operator group at readiness and at least three seconds later. Both samples require the loopback API listener. `run.sh` also prints their socket counts.
 - `socket_census_requires_parseable_loopback_endpoints_and_api_listener`: checks field-format parsing with IPv4/IPv6, connected sockets, wildcard and remote addresses, malformed listings and missing API visibility.
 - `managed_child_stop_reaps_its_process_group`: checks SIGTERM and group cleanup with a parent and child fixture.
+- `a_killed_worker_takes_its_app_with_it`: checks that a killed worker needs an app process of its own, and that one which outlives the worker is refused.
 - `managed_child_drop_kills_its_group_and_keeps_root`: checks emergency group cleanup and root retention when a handle is dropped before stop.
 
 The [operator recipe](GAPS.md#operator-in-a-throwaway-home) owns the ordered
@@ -915,8 +929,10 @@ with its component hash and complete bundle lab CID.
 The first overlap barrier observes both clients alive with distinct pending
 requests. The shared controller grants instance-2's first read and leaves
 instance-1 pending. The harness sends SIGKILL through instance-1's owned child
-handle, reaps it, and records the signal request time. Collection requires an
-exit on signal 9. Instance-2 must check its own bytes and receive the same
+handle, reaps it, and records the signal request time. The app of instance-1
+runs in a process of its own, which gets no signal from the harness: it must be
+there before the kill and gone within two seconds after it. Collection requires
+an exit on signal 9. Instance-2 must check its own bytes and receive the same
 sibling denial as in 023.
 
 The controller polls through both exits. It accepts only the original orphan

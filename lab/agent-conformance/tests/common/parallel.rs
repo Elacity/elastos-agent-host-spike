@@ -4,7 +4,6 @@ use super::{build_probe, common, stage_probe, Effect, EFFECT_RUN};
 use agent_conformance::harness::{Completion, Launch, RunningInstances, ThrowawayHome};
 use agent_conformance::identity::Observation;
 use agent_conformance::runtime::runtime_under_test;
-use std::fs;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -43,11 +42,7 @@ fn exercise(runaway: bool, require_reason: bool) -> Vec<Completion> {
         .enumerate()
         .map(|(index, home)| {
             home.guard(home.home(), home.data()).unwrap();
-            fs::write(
-                home.data().join("config.toml"),
-                include_bytes!("../../fixtures/operator-config.toml"),
-            )
-            .unwrap();
+            common::write_client_home(home).expect("install the client's app worker");
             let selected = if runaway && index == 0 { 4 } else { index };
             let effect = if selected == 4 {
                 Effect::Runaway

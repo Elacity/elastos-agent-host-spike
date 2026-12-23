@@ -3,7 +3,9 @@
 use super::{common, grants, probe, refusal_evidence, stage_probe, EFFECT_RUN};
 use agent_conformance::harness::{Launch, RunningInstances, ThrowawayHome};
 use agent_conformance::identity::Observation;
-use agent_conformance::runtime::{localhost_provider_under_test, runtime_under_test};
+use agent_conformance::runtime::{
+    app_worker_under_test, localhost_provider_under_test, runtime_under_test, APP_WORKER,
+};
 use probe::{build_probe, Effect};
 use std::fs::{self, File};
 use std::io::Write;
@@ -67,11 +69,7 @@ pub fn exercise() {
     // The signed operator serves the fake file; the unsigned probe uses a source Home.
     let client = ThrowawayHome::new().unwrap_or_else(|reason| probe::skipped(reason));
     client.guard(client.home(), client.data()).unwrap();
-    fs::write(
-        client.data().join("config.toml"),
-        include_bytes!("../../fixtures/operator-config.toml"),
-    )
-    .unwrap();
+    common::write_client_home(&client).expect("install the client's app worker");
     let capsule = stage_probe(&client, &bytes, effect);
     let mut operator = common::operator::Operator::start(&home)
         .unwrap_or_else(|reason| probe::skipped(&format!("operator prerequisite: {reason}")));
@@ -147,6 +145,11 @@ pub fn exercise() {
                 Observation::Native {
                     role: "localhost-provider".into(),
                     sha256: localhost_provider_under_test().unwrap().sha256.clone(),
+                    path: None,
+                },
+                Observation::Native {
+                    role: APP_WORKER.into(),
+                    sha256: app_worker_under_test().unwrap().sha256.clone(),
                     path: None,
                 },
                 launched,

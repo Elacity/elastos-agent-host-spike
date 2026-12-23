@@ -1583,6 +1583,11 @@ pub fn assert_memory_surfaces() {
             sha256: "2".repeat(64),
             path: None,
         },
+        Observation::Native {
+            role: agent_conformance::runtime::APP_WORKER.into(),
+            sha256: "5".repeat(64),
+            path: None,
+        },
         Observation::Launched {
             probe: agent_conformance::identity::ProbeIdentity {
                 effect: "default".into(),
