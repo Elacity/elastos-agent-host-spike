@@ -1126,16 +1126,16 @@ async fn confined_worker_loses_home() {
     kill_home("confined_worker_loses_home").await;
 }
 
-/// The write-only pipes above stdio that `home` holds now, by pipe number.
+/// The write-only pipes above stdio that `home` holds at this moment.
 #[cfg(target_os = "linux")]
-fn input_pipes(home: u32) -> std::collections::BTreeMap<u64, std::path::PathBuf> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+fn input_pipes(home: u32) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
     let root = std::path::PathBuf::from(format!("/proc/{home}"));
-    let mut writers = std::collections::BTreeMap::new();
+    let mut writers = Vec::new();
     for entry in std::fs::read_dir(root.join("fd")).unwrap() {
         let path = entry.unwrap().path();
         let fd = path.file_name().unwrap().to_str().unwrap();
-        // A file that is closed while this looks is not one that lasts.
+        // One that is closed while this looks is not held any more.
         let (Ok(file), Ok(info)) = (
             path.metadata(),
             std::fs::read_to_string(root.join("fdinfo").join(fd)),
@@ -1150,34 +1150,32 @@ fn input_pipes(home: u32) -> std::collections::BTreeMap<u64, std::path::PathBuf>
             .find_map(|line| line.strip_prefix("flags:"))
             .unwrap();
         if i32::from_str_radix(flags.trim(), 8).unwrap() & libc::O_ACCMODE == libc::O_WRONLY {
-            writers.insert(file.ino(), path);
+            writers.push(path);
         }
     }
     writers
 }
 
-// The disposable Home has one worker. Its only lasting write-only pipe above
-// stdio feeds that worker. Open it through Home, since the worker is
-// non-dumpable. While Home starts a program it holds one more pipe for a
-// moment, so only the pipes that every look finds count. A second one that
-// lasts is still there at the end and fails the test.
+// The disposable Home has one worker. Its only write-only pipe above stdio
+// feeds that worker. Open it through Home, since the worker is non-dumpable.
+// While Home starts a program it holds one more for a moment, so this looks
+// until Home holds exactly one. With a second one that stays it never does.
 #[cfg(target_os = "linux")]
 fn hold_worker_input(home: u32) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt;
     let mut writers = input_pipes(home);
     for _ in 0..100 {
-        if writers.len() <= 1 {
+        if writers.len() == 1 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let now = input_pipes(home);
-        writers.retain(|pipe, _| now.contains_key(pipe));
+        writers = input_pipes(home);
     }
     assert_eq!(writers.len(), 1, "expected only the worker stdin writer");
     std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(writers.values().next().unwrap())
+        .open(&writers[0])
         .unwrap()
 }
 
