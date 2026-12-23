@@ -5354,9 +5354,18 @@ async fn refresh_support(
                 set_local_copy_permissions(&source, &dest)?;
             } else {
                 let row = records.next.row(name, info)?;
-                download_component(data_dir, &row, &dest, carrier_context)
+                let arrived = download_component(data_dir, &row, &dest, carrier_context)
                     .await
-                    .map_err(|error| storage_engine_advice(name, error))?;
+                    .map_err(|error| storage_engine_advice(name, error));
+                match arrived {
+                    // This Home did without the signed kubo until now, so
+                    // everything but its storage still works.
+                    Err(advice) if name == STORAGE_ENGINE && !home => {
+                        eprintln!("  {advice:#}");
+                        continue;
+                    }
+                    arrived => arrived?,
+                };
                 write_cache_metadata(new_manifest, Some(info), platform, name, &dest)?;
             }
             record_installed_capsule_folder(data_dir, &dest);
@@ -15528,6 +15537,50 @@ pub(crate) mod tests {
             assert_eq!(brought, expected);
             assert_eq!(data_dir.join("bin/kubo").exists(), installed);
         }
+    }
+
+    /// Without a source nothing can be fetched. The rest of this Home goes on.
+    #[tokio::test]
+    async fn a_storage_home_goes_on_when_kubo_does_not_arrive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let source = data_dir.join("source-ipfs-provider");
+        fs::write(&source, b"ipfs-provider-binary").unwrap();
+        let kubo = b"kubo-binary";
+        let manifest = serde_json::json!({
+            "external": {
+                "ipfs-provider": {"platforms": {"linux-amd64": {
+                    "strategy": "local-copy",
+                    "source": source.to_string_lossy(),
+                    "install_path": "bin/ipfs-provider"
+                }}},
+                "kubo": {"platforms": {"linux-amd64": {
+                    "release_path": "kubo", "install_path": "bin/kubo",
+                    "checksum": format!("sha256:{}", hex::encode(Sha256::digest(kubo))),
+                    "cid": crate::installed_release::tests::raw_cid(kubo),
+                    "size": kubo.len()
+                }}}
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        fs::write(data_dir.join("components.json"), &bytes).unwrap();
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::write(data_dir.join("bin/ipfs-provider"), b"ipfs-provider-binary").unwrap();
+        let brought = refresh_support(
+            data_dir,
+            &serde_json::from_slice(&bytes).unwrap(),
+            &serde_json::from_slice(&bytes).unwrap(),
+            "linux-amd64",
+            false,
+            &pinned_update(&bytes),
+            FirstPartyCarrierContext::Setup,
+        )
+        .await
+        .unwrap();
+        assert!(brought.is_empty(), "{brought:?}");
+        assert!(!data_dir.join("bin/kubo").exists());
     }
 
     #[test]
