@@ -4550,7 +4550,7 @@ echo '{"ready":true}'
             reply = {"exit": 0, "timed_out": False}
             if label == "v3-bundle-sign":
                 Path(args[-1]).write_text("{}")
-                out = json.dumps({"cid": "bafyfixture", "signer_did": did})
+                out = json.dumps({"cid": "bafyfixture", "signer_did": did, "fingerprint": "87cb-1b77"})
             elif label == "v3-trust-mode":
                 config.write_text("dev_mode = false\n")
                 out = "Set dev_mode in " + str(config)
@@ -4575,10 +4575,18 @@ echo '{"ready":true}'
         manager = SimpleNamespace(output=self.root, text=lambda label, stream="stdout": texts[label])
         return home, directory, worker, manager, command, calls
 
+    def v3_protections(self, manager, home, command, before):
+        """The journey's order: signed and refused, approved, taken while Home is stopped, run while it is open."""
+        manager.output = Path(tempfile.mkdtemp(dir=self.root))
+        signed = observer.cli_sign_app(manager, self.manifest, home, command)
+        proof = observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner", signed)
+        proof["app_kit"]["signed_app_ended"] = observer.cli_run_signed_app(manager, self.manifest, command, signed.named)
+        return proof
+
     def test_v3_protections_stage_one_signed_app_and_refuse_the_others(self):
         home, directory, _, manager, command, calls = self.v3_protection_fixture({})
         before = observer.cli_home_snapshot(self.manifest, home)
-        proof = observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+        proof = self.v3_protections(manager, home, command, before)
         self.assertEqual(proof["admission"], {"cid": "bafyfixture", "untrusted_refused": "bundle_trust_set_empty",
                                               "changed_refused": "bundle_signature_names_another_cid", "accepted": True})
         self.assertEqual(proof["app_kit"], {"signed_app_ended": "ok"})
@@ -4589,8 +4597,54 @@ echo '{"ready":true}'
         self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
         labels = [label for label, *_ in calls]
         self.assertLess(labels.index("v3-bundle-untrusted"), labels.index("v3-trust-mode"))
-        trusted = next(text for label, _, text in calls if label == "v3-bundle-stage")
-        self.assertIn('trusted_keys = ["' + (b"k" * 32).hex() + '"]', trusted)
+        # No line in the settings lets the app in: that is the owner's approval alone.
+        self.assertFalse([text for *_, text in calls if "trusted_keys" in text])
+
+    def test_the_owner_approves_the_publisher_of_the_signed_app(self):
+        """The runner asks a running Home, the owner approves on the page, and Home confirms it to the asker."""
+        named, asked = {"signer_did": "did:key:zpublisher", "fingerprint": "87cb-1b77"}, []
+
+        class Home(observer.http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                asked.append((self.path.rsplit("/", 1)[1], body, self.headers["Origin"]))
+                answer = {"request_id": "one"} if self.path.endswith("/request") else {"approved": approves}
+                raw = json.dumps(answer).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        server = observer.http.server.HTTPServer(("127.0.0.1", 0), Home)
+        observer.threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        origin = "http://127.0.0.1:" + str(server.server_address[1])
+
+        def ask(answers=True):
+            stages = Path(tempfile.mkdtemp(dir=self.root))
+
+            def poll():
+                if answers and (stages / "publisher-request.json").exists():
+                    self.assertEqual(observer.cli_json(stages / "publisher-request.json"), {"fingerprint": "87cb-1b77"})
+                    (stages / "publisher-approved.json").write_text("{}")
+                return None if answers else 1
+            observer.cli_publisher_approval(origin + "/home/", stages, SimpleNamespace(poll=poll), named)
+
+        approves = True
+        ask()
+        (first, request, sent), (then, claim, _) = asked
+        self.assertEqual((first, then, sent), ("request", "claim", origin))
+        self.assertEqual((request["did"], request["app_name"]), ("did:key:zpublisher", "asks-nothing"))
+        self.assertEqual(claim, {"request_id": "one", "requester_secret": request["requester_secret"]})
+        approves = False
+        with self.assertRaisesRegex(ValueError, "did not confirm the owner's approval"):
+            ask()
+        with self.assertRaisesRegex(ValueError, "could not approve the publisher"):
+            ask(answers=False)
 
     def test_v3_protections_refuse_a_home_without_them(self):
         for label, answer, message in (
@@ -4609,27 +4663,27 @@ echo '{"ready":true}'
                 if answer is None:
                     earlier, run = home / observer.CLI_DATA / observer.CLI_BUNDLE_STORE / "earlier/capsule.json", command
                     def command(name, args):
-                        if name == "v3-bundle-run":
+                        if name == "v3-bundle-stage":
                             earlier.write_text("changed")
                         return run(name, args)
                 with self.assertRaisesRegex(ValueError, message):
-                    observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+                    self.v3_protections(manager, home, command, before)
 
     def test_v3_protections_require_a_private_device_key_and_the_signed_worker(self):
         home, directory, worker, manager, command, _ = self.v3_protection_fixture({})
         before = observer.cli_home_snapshot(self.manifest, home)
         (directory / "identity/device.key").chmod(0o644)
         with self.assertRaisesRegex(ValueError, "device key"):
-            observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+            self.v3_protections(manager, home, command, before)
         (directory / "identity/device.key").chmod(0o600)
         # A worker that is installed but cannot start is not a worker.
         for broken in ("#!/bin/sh\nexit 0\n", "#!/bin/sh\necho '{\"ready\":false}'\n", "#!/bin/sh\necho '{\"ready\":true}'; exit 1\n"):
             worker.write_text(broken)
             with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "component worker did not start"):
-                observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+                self.v3_protections(manager, home, command, before)
         worker.unlink()
         with self.assertRaisesRegex(ValueError, "component worker"):
-            observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+            self.v3_protections(manager, home, command, before)
 
     def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
@@ -4782,6 +4836,17 @@ const page = { url: () => moved() ? otherUrl : homeUrl,
   screenshot: async () => {}, reload: async () => { reloaded = true; newPage ||= "updated.json" in files; },
   locator(selector) {
     if (selector === "#home-keys") return {count: async () => newPage ? 1 : 0};
+    if (selector === "#home-publisher-trust-dismiss") return {click: async () => { trusted.push("closed"); }};
+    if (selector === "#home-publisher-trust-prompt") return {
+      getByText: text => ({waitFor: async () => {
+        check(!locked, "a locked Home shows no publisher");
+        if (text.startsWith("Fingerprint: ")) check.equal(text, `Fingerprint: ${corrupt === "publisher" ? "other" : "87cb-1b77"}`);
+        else check.deepEqual([text, trusted], ["Publisher approved.", ["asked"]]);
+      }}),
+      getByRole: (role, {name}) => ({click: async () => {
+        check.deepEqual([role, name], ["button", "Trust publisher"]);
+        trusted = ["asked"];
+      }})};
     check.equal(selector, `#home-cli-mint-prompt[data-request-id="${request_id}"] #home-cli-mint-approve`);
     return {click: async () => { approved = true; }};
   },
@@ -4821,6 +4886,11 @@ const openDesktopAppWindow = async (_, target) => {
     if (corrupt !== "absent") states.shift();
   }
   return {evaluate: (fn, args) => fn(args)};
+};
+let trusted = [];
+const readFileSync = name => {
+  check.equal(name, "publisher-request.json");
+  return JSON.stringify({fingerprint: "87cb-1b77"});
 };
 const files = {}, writeFileSync = (name, text) => { files[name] = text; };
 const renameSync = (tmp, name) => {
@@ -4918,6 +4988,7 @@ const failures = {wallet_changed: /^Home changed the wallet account at rollback$
   wallet_second: /^Home did not show its one wallet account at rollback$/,
   wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
   stays_open: /^Home did not refuse its apps before the owner unlocked it at fresh-start$/,
+  publisher: /87cb-1b77/,
   summary_open: /^Home did not refuse its apps before the owner unlocked it at cutover$/,
   request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
   id: registration, pending: registration, claim: delivery, delivery, grant: delivery,
@@ -4932,7 +5003,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
   [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
-  [newPage, reloaded, nextLocked, later, refusals] = [false, false, false, 0, 0];
+  [newPage, reloaded, nextLocked, later, refusals, trusted] = [false, false, false, 0, 0, []];
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   states = journeyStates();
   if (!retry) states.splice(2, 1);
@@ -4947,6 +5018,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
     check.equal(wallets, retry ? 12 : 8);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
+    check.deepEqual(trusted, retry ? ["asked", "closed"] : []);
     if (retry) console.log(JSON.stringify(rows));
   }
 }
@@ -5034,7 +5106,7 @@ for (const mode of ["cli", "system"]) {
   check.equal(writes, 1);
   check.deepEqual([...new Set(markers)], mode === "cli" ? ["restart-cli.json"] :
     ["restart-rollback.json", "staging-ready.json", "restart-staging.json", "automatic-ready.json",
-      "restart-automatic.json", "cold-ready.json", "restart-cold.json", "retry-ready.json", "restart-fresh-start.json", "restart-undo.json", "restart-crash.json"]);
+      "restart-automatic.json", "cold-ready.json", "restart-cold.json", "retry-ready.json", "restart-fresh-start.json", "publisher-request.json", "restart-undo.json", "restart-crash.json"]);
 }
 """
         result = subprocess.run(["node", "--input-type=module"], input=smoke_assert + functions + script,

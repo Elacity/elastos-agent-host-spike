@@ -4787,6 +4787,19 @@ async function checkSystemUpdate(page, passkey) {
   assert(Number.isSafeInteger(stored.body.revision) && stored.body.revision > preference.revision, "Preference revision did not advance");
   preference = { theme: "light", revision: stored.body.revision };
   record("post-update-item", { theme: stored.body.theme, revision: stored.body.revision });
+  if (passphraseSet) {
+    // The runner asks for a publisher's approval, as an install does. The owner compares the
+    // key on Home's card and approves it with the passkey.
+    const asked = join(SYSTEM_UPDATE_DIR, "publisher-request.json"), deadline = Date.now() + 240_000;
+    while (!existsSync(asked) && Date.now() < deadline) await delay(1_000);
+    const { fingerprint } = JSON.parse(readFileSync(asked, "utf8"));
+    const card = page.locator("#home-publisher-trust-prompt");
+    await card.getByText(`Fingerprint: ${fingerprint}`).waitFor({ timeout: 60_000 });
+    await card.getByRole("button", { name: "Trust publisher" }).click();
+    await card.getByText("Publisher approved.").waitFor({ timeout: 60_000 });
+    await page.locator("#home-publisher-trust-dismiss").click();
+    record("publisher-approved", { fingerprint });
+  }
   // The runner undoes the update with `elastos update --rollback-to` and starts Home on the
   // first release with signed records. The account and the new preference remain.
   const after = await checkData("undo", await reopen("undo", "Home did not sign in again after the signed rollback"));

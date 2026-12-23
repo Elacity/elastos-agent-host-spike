@@ -4232,32 +4232,81 @@ def cli_base58(raw):
     return "1" * (len(raw) - len(raw.lstrip(b"\0"))) + text
 
 
-def cli_did_public_key(did):
-    """The Ed25519 key a did:key names, as config.toml lists it."""
-    prefix = "did:key:z"
-    need(isinstance(did, str) and did.startswith(prefix), "unexpected publisher identity")
-    value = 0
-    for letter in did[len(prefix):]:
-        digit = CLI_BASE58.find(letter)
-        need(digit >= 0, "unexpected publisher identity")
-        value = value * 58 + digit
-    raw = value.to_bytes(34, "big")
-    need(raw[:2] == b"\xed\x01" and prefix + cli_base58(raw) == did, "unexpected publisher identity")
-    return raw[2:].hex()
+def cli_stored_apps(home_path):
+    store = cli_path(home_path / CLI_DATA, CLI_BUNDLE_STORE)
+    return files(store) if store.exists() else {}
 
 
-def cli_v3_protections(processes, manifest, home_path, command, before, did):
+def cli_refused_app(processes, manifest, home_path, command, label, folder, signature, codes):
+    """The Home refuses to take this app for one of these reasons, and stores nothing."""
+    kept = cli_stored_apps(home_path)
+    result = command(label, ["stage-bundle", str(folder), "--signature", str(signature)])
+    output = processes.text(label, "stderr") + processes.text(label)
+    code = next((code for code in codes if code + ":" in output), None)
+    need(result["exit"] > 0 and not result["timed_out"] and code and cli_stored_apps(home_path) == kept,
+         "the upgraded Home did not refuse the " + label.removeprefix("v3-bundle-") + " app"
+         + cli_ci_stderr_detail(processes, manifest, label, "stage"))
+    return code
+
+
+def cli_sign_app(processes, manifest, home_path, command):
+    """A publisher signs an app. Nobody has approved this publisher, so the Home refuses it."""
+    work = processes.output / "v3-signed-app"
+    work.mkdir(mode=0o700)
+    app, changed, signature = work / "app", work / "changed", work / "app.sig.json"
+    shutil.copytree(CLI_SIGNED_APP, app)
+    shutil.copytree(CLI_SIGNED_APP, changed)
+    with (changed / "capsule.json").open("a") as stream:
+        stream.write("\n")
+    signed = command("v3-bundle-sign", ["sign-bundle", str(app), "--out", str(signature)])
+    need(signed["exit"] == 0, "the upgraded Home could not sign an app")
+    named = cli_json_text(processes.text("v3-bundle-sign"))
+    untrusted = cli_refused_app(processes, manifest, home_path, command, "v3-bundle-untrusted", app, signature,
+                                CLI_UNTRUSTED_REFUSALS)
+    return SimpleNamespace(app=app, changed=changed, signature=signature, named=named, untrusted=untrusted)
+
+
+def cli_publisher_approval(home_url, stages, browser, named):
+    """Ask the running Home for the owner's approval of this publisher, as an install does. The owner
+    reads the key on Home's page and approves it with the passkey; then Home tells the asker so."""
+    base = home_url.removesuffix("/home/")
+    secret = secrets.token_urlsafe(32)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def ask(route, body):
+        request = urllib.request.Request(base + "/api/home/publisher-trust/" + route, data=json.dumps(body).encode(), headers={
+            "Content-Type": "application/json", "Origin": base, "Referer": home_url, "Sec-Fetch-Site": "same-origin"})
+        with opener.open(request, timeout=30) as response:
+            return cli_json_text(response.read(65536).decode())
+
+    asked = ask("request", {"requester_secret": secret, "did": named["signer_did"], "app_name": "asks-nothing"})
+    write(stages / "publisher-request.json", {"fingerprint": named["fingerprint"]})
+    deadline = time.monotonic() + 240
+    while browser.poll() is None and not (stages / "publisher-approved.json").exists() and time.monotonic() < deadline:
+        time.sleep(.2)
+    need((stages / "publisher-approved.json").exists(), "the owner could not approve the publisher on Home's page")
+    answer = ask("claim", {"request_id": asked["request_id"], "requester_secret": secret})
+    need(answer.get("approved") is True, "Home did not confirm the owner's approval of the publisher")
+
+
+def cli_run_signed_app(processes, manifest, command, named):
+    """Home runs and is unlocked, so the app it took runs and ends well."""
+    ran = command("v3-bundle-run", ["run", "--bundle", named["cid"]])
+    need(ran["exit"] == 0, "the upgraded Home did not run the signed app"
+         + cli_ci_stderr_detail(processes, manifest, "v3-bundle-run", "run"))
+    ended = cli_json_text(processes.text("v3-bundle-run"))
+    need(ended.get("cid") == named["cid"] and ended.get("ended") == "ok", "the signed app did not end well")
+    return ended["ended"]
+
+
+def cli_v3_protections(processes, manifest, home_path, command, before, did, signed):
     """With Home stopped on the upgraded release, use its own commands to check what v3
-    adds: only a signed app from an accepted publisher enters, and it runs. The staged app
-    then joins `before`, so the automatic rollback that follows must keep it."""
+    adds: a changed app is refused, and the app of the publisher that the owner approved
+    enters. The staged app then joins `before`, so the automatic rollback that follows must
+    keep it. It runs later: a stopped Home with a passphrase starts nothing."""
     directory = home_path / CLI_DATA
-    store = cli_path(directory, CLI_BUNDLE_STORE)
     kept = before["preserved"]["data"].get(CLI_BUNDLE_STORE, {})
-
-    def stored():
-        return files(store) if store.exists() else {}
-
-    need(stored() == kept, "the upgrade changed the staged apps")
+    need(cli_stored_apps(home_path) == kept, "the upgrade changed the staged apps")
     identity = command("v3-did", ["keys", "node-id"])
     need(identity["exit"] == 0 and processes.text("v3-did").strip() == did, "the upgrade changed this Home's identity")
     key = cli_path(directory, "identity/device.key").lstat()
@@ -4274,44 +4323,17 @@ def cli_v3_protections(processes, manifest, home_path, command, before, did):
         raise ValueError("the installed component worker did not start") from error
     need(opened.returncode == 0 and opened.stdout == b'{"ready":true}\n',
          "the installed component worker did not start")
-    work = processes.output / "v3-signed-app"
-    work.mkdir(mode=0o700)
-    app, changed, signature = work / "app", work / "changed", work / "app.sig.json"
-    shutil.copytree(CLI_SIGNED_APP, app)
-    shutil.copytree(CLI_SIGNED_APP, changed)
-    with (changed / "capsule.json").open("a") as stream:
-        stream.write("\n")
-
-    def answer(label):
-        return cli_json_text(processes.text(label))
-
-    def refused(label, folder, codes):
-        result = command(label, ["stage-bundle", str(folder), "--signature", str(signature)])
-        output = processes.text(label, "stderr") + processes.text(label)
-        code = next((code for code in codes if code + ":" in output), None)
-        need(result["exit"] > 0 and not result["timed_out"] and code and stored() == kept, "the upgraded Home did not refuse the "
-             + label.removeprefix("v3-bundle-") + " app" + cli_ci_stderr_detail(processes, manifest, label, "stage"))
-        return code
-
-    signed = command("v3-bundle-sign", ["sign-bundle", str(app), "--out", str(signature)])
-    need(signed["exit"] == 0, "the upgraded Home could not sign an app")
-    named = answer("v3-bundle-sign")
-    untrusted = refused("v3-bundle-untrusted", app, CLI_UNTRUSTED_REFUSALS)
     trust = command("v3-trust-mode", ["config", "set", "dev_mode", "false"])
     config = Path(processes.text("v3-trust-mode").strip().removeprefix("Set dev_mode in "))
+    # The owner's approval alone lets the app in, never a line in the settings.
     need(trust["exit"] == 0 and config == directory / "config.toml" and "trusted_keys" not in config.read_text(),
          "the upgraded Home keeps its settings somewhere else")
-    # First, so it stays a setting of its own when the file ends in a table.
-    config.write_text('trusted_keys = ["' + cli_did_public_key(named["signer_did"]) + '"]\n' + config.read_text())
-    altered = refused("v3-bundle-changed", changed, (CLI_CHANGED_REFUSAL,))
-    staged = command("v3-bundle-stage", ["stage-bundle", str(app), "--signature", str(signature)])
-    need(staged["exit"] == 0 and answer("v3-bundle-stage").get("cid") == named["cid"],
-         "the upgraded Home did not accept the signed app")
-    ran = command("v3-bundle-run", ["run", "--bundle", named["cid"]])
-    need(ran["exit"] == 0, "the upgraded Home did not run the signed app"
-         + cli_ci_stderr_detail(processes, manifest, "v3-bundle-run", "run"))
-    ended = answer("v3-bundle-run")
-    need(ended.get("cid") == named["cid"] and ended.get("ended") == "ok", "the signed app did not end well")
+    altered = cli_refused_app(processes, manifest, home_path, command, "v3-bundle-changed", signed.changed, signed.signature,
+                              (CLI_CHANGED_REFUSAL,))
+    named = signed.named
+    staged = command("v3-bundle-stage", ["stage-bundle", str(signed.app), "--signature", str(signed.signature)])
+    need(staged["exit"] == 0 and cli_json_text(processes.text("v3-bundle-stage")).get("cid") == named["cid"],
+         "the upgraded Home did not accept the signed app" + cli_ci_stderr_detail(processes, manifest, "v3-bundle-stage", "stage"))
     after = cli_home_snapshot(manifest, home_path)
     held = after["preserved"]["data"].pop(CLI_BUNDLE_STORE, {})
     rest = {**before, "preserved": {**before["preserved"], "data": {
@@ -4321,9 +4343,9 @@ def cli_v3_protections(processes, manifest, home_path, command, before, did):
          and {name: held.get(name) for name in kept} == kept and after == rest,
          "staging an app changed another app, the installed release or user data")
     before["preserved"]["data"][CLI_BUNDLE_STORE] = held
-    return {"admission": {"cid": named["cid"], "untrusted_refused": untrusted, "changed_refused": altered, "accepted": True},
+    return {"admission": {"cid": named["cid"], "untrusted_refused": signed.untrusted, "changed_refused": altered, "accepted": True},
             "key_custody": {"did_unchanged": True, "device_key_private": True},
-            "workers": {"component_worker_installed": True, "component_worker_ready": True}, "app_kit": {"signed_app_ended": ended["ended"]}}
+            "workers": {"component_worker_installed": True, "component_worker_ready": True}, "app_kit": {}}
 
 
 def cli_check_v3_migration(home):
@@ -4518,6 +4540,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         written.write_text(os.urandom(16).hex() + "\n")
         written.chmod(0o600)
         before["preserved"]["data"]["state"]["written-after-update"] = digest(written)
+        signed = cli_sign_app(processes, manifest, home_path, command)
+        cli_publisher_approval(proof["home_url"], stages, browser, signed.named)
         need(stop() == 0, "Home did not stop cleanly before Undo")
         released()
         need(cli_home_snapshot(manifest, home_path) == before, "Home stop changed the updated installation or user data")
@@ -4551,7 +4575,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         expect("new")
         need(cli_home_snapshot(manifest, home_path) == before, "Undo changed user data or installed another release")
         cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
-        protections = proof["v3_migration"] = cli_v3_protections(processes, manifest, home_path, command, before, home_did)
+        protections = proof["v3_migration"] = cli_v3_protections(processes, manifest, home_path, command, before, home_did, signed)
         ready = restart("undo", "undo-home-start", "new")
         deadline = time.monotonic() + 420
         while browser.poll() is None and not (stages / "undone.json").exists() and time.monotonic() < deadline:
@@ -4568,6 +4592,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         need(state.get("locked") is False and state.get("kek_backend") == CLI_KEY_BACKEND,
              "the upgraded Home reported unusable keys")
         protections["key_custody"].update(locked=False, kek_backend=state["kek_backend"])
+        protections["app_kit"]["signed_app_ended"] = cli_run_signed_app(processes, manifest, command, signed.named)
+        need(cli_home_snapshot(manifest, home_path) == before, "running the signed app changed the installed release or user data")
 
         def refused_rollback(phase, label, boundary):
             publish(phase)
