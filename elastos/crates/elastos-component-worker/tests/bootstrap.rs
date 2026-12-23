@@ -1171,6 +1171,27 @@ fn hold_worker_input(home: u32) -> std::fs::File {
         std::thread::sleep(std::time::Duration::from_millis(10));
         writers = input_pipes(home);
     }
+    if writers.len() != 1 {
+        let show = |pid: String| {
+            for e in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
+                let n = e.file_name().into_string().unwrap();
+                let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).unwrap_or_default();
+                eprintln!("DIAG pid {pid} fd {n} -> {:?} {}", std::fs::read_link(e.path()), info.lines().nth(1).unwrap_or(""));
+            }
+        };
+        eprintln!("DIAG home {home}");
+        show(home.to_string());
+        eprintln!("DIAG parent");
+        show(std::process::id().to_string());
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let n = e.file_name().into_string().unwrap();
+            if n.parse::<u32>().is_ok() {
+                if let Ok(c) = std::fs::read_to_string(format!("/proc/{n}/stat")) {
+                    if c.contains("elastos") || c.contains("bootstrap") || c.contains("ps)") { eprintln!("DIAG proc {}", c.chars().take(60).collect::<String>()); }
+                }
+            }
+        }
+    }
     assert_eq!(writers.len(), 1, "expected only the worker stdin writer");
     std::fs::OpenOptions::new()
         .write(true)
