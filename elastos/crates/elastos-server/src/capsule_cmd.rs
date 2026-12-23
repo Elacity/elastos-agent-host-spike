@@ -163,7 +163,9 @@ async fn run_component_capsule(
     let manifest_capabilities = manifest.resource_authority_bounds();
     let audit_data_dir = default_data_dir();
     let hostcall_handle = tokio::runtime::Handle::current();
-    let (_calls, running) = tokio::sync::watch::channel(());
+    let session = (api_url.clone(), client_token.clone());
+    let session = tokio::sync::OnceCell::new_with(Some(session));
+    let (calls, running) = crate::run_cmd::AppCalls::new(session.into());
     runtime.set_bridge_hostcall(std::sync::Arc::new(
         move |line, capsule_id, principal_id| {
             let call = async {
@@ -191,7 +193,9 @@ async fn run_component_capsule(
         let ran = runtime.run_local(&capsule_dir, Vec::new()).await;
         ran.map_err(|e| anyhow!("Component capsule failed: {}", e))
     };
-    crate::runtime_control::while_home_stays_open(&default_data_dir(), &runtime, app).await?;
+    let data_dir = default_data_dir();
+    let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
+    calls.end_with(app).await?;
 
     Ok(())
 }

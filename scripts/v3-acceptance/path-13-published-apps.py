@@ -131,7 +131,17 @@ with Case("CC-3") as case:
         clicked = click_through(carol, offer)
 
         # 5. Alice publishes a new version. Bob's Home gets it with a refresh, and nobody tells it where to look.
-        two = publish(alice, build(alice, project, "0.2.0", SHOW))
+        # She has not signed it before. Her Home signs a copy, says so, and leaves her folder as the build made it.
+        second = build(alice, project, "0.2.0", SHOW)
+        made = sorted(path.relative_to(second) for path in second.rglob("*"))
+        assert not (second / "record.json").exists(), "the build already signed the app"
+        two = publish(alice, second)
+        code, _, told = alice.command("publish", second, "--bundle", "--key", alice.data / "publisher/signing.key")
+        told = told if isinstance(told, str) else told.decode()
+        assert code == 0 and two["bundle_cid"] in told and offer["publisher_did"] in told \
+            and "Your folder is unchanged." in told, \
+            f"publishing the same app again does not name the app and its signer: {told}"
+        assert sorted(path.relative_to(second) for path in second.rglob("*")) == made, "publishing changed her folder"
         bob.run("catalog", "refresh", "--publisher", offer["publisher_did"])
         assert installed(bob) == [(two["bundle_cid"], "0.2.0")], f"the update did not land: {installed(bob)}"
         app = bob.open_from_launcher(APP, two["bundle_cid"])

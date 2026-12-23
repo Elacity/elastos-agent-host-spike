@@ -6328,6 +6328,7 @@ mod tests {
         new_home_state(data_dir)
     }
 
+    #[cfg(unix)]
     fn new_home_state(data_dir: &std::path::Path) -> GatewayState {
         GatewayState {
             provider_registry: None,

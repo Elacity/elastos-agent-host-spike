@@ -83,6 +83,9 @@ pub fn signed(app: PathBuf, key: PathBuf) -> anyhow::Result<()> {
         .context("Start Home once before you publish an app")?;
     let notice = publish_signed_third_party_bundle(&home, did, &app)?;
     println!("{}", serde_json::to_string(&notice)?);
+    eprintln!("Signed a copy of your app with your own key. Your folder is unchanged.");
+    eprintln!("  bundle_cid:     {}", notice.bundle_cid());
+    eprintln!("  signer_did:     {}", notice.publisher_did());
     eprintln!("Published. Other people see it while this Home is running.");
     Ok(())
 }

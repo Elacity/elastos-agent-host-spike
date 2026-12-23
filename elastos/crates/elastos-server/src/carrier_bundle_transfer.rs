@@ -66,6 +66,17 @@ impl PublishedCapsuleStore {
         Ok(Self { cids })
     }
 
+    /// What [`Self::record`] would refuse about this app, before it is stored.
+    pub(crate) fn has_room_for(data_dir: &Path, bundle: &CheckedBundle) -> Result<()> {
+        check_paths(bundle)?;
+        let cids = Self::load(data_dir)?.cids;
+        ensure!(
+            cids.len() < MAX_PUBLISHED || cids.contains(&bundle.cid().to_string()),
+            "published capsule store is full"
+        );
+        Ok(())
+    }
+
     pub(crate) fn record(data_dir: &Path, cid: &LabCid) -> Result<()> {
         use crate::auth_state_files::{home_mutex, HomeMutexes};
         static LOCKS: HomeMutexes = HomeMutexes::new();
@@ -178,11 +189,16 @@ fn snapshot(data_dir: &Path, cid: &LabCid) -> Result<(CheckedBundle, Vec<u8>)> {
         bundle.cid() == *cid,
         "published slot does not match its CID"
     );
+    check_paths(&bundle)?;
+    Ok((bundle, signature))
+}
+
+fn check_paths(bundle: &CheckedBundle) -> Result<()> {
     ensure!(
         bundle.entries().iter().all(|e| safe_rel_path(&e.path)),
         "published bundle path is not allowed"
     );
-    Ok((bundle, signature))
+    Ok(())
 }
 
 // One transfer per authenticated sender and four checked snapshots per process.

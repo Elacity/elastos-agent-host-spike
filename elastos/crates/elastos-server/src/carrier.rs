@@ -11196,6 +11196,13 @@ fn carrier_provider_invoke_result(response: serde_json::Value) -> Result<serde_j
     }
 }
 
+pub(crate) fn has_room_for_bundle(
+    data_dir: &Path,
+    bundle: &elastos_bundle_identity::CheckedBundle,
+) -> Result<()> {
+    bundle_transfer::PublishedCapsuleStore::has_room_for(data_dir, bundle)
+}
+
 pub fn record_published_bundle(data_dir: &Path, cid: &str) -> Result<()> {
     let cid = elastos_bundle_identity::LabCid::from_str(cid)
         .map_err(|error| anyhow::anyhow!("{error}"))?;

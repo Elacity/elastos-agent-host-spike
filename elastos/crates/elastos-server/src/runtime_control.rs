@@ -1459,6 +1459,18 @@ async fn home_says_it_is_open(
     open.ok_or_else(|| anyhow::anyhow!("the answer does not say whether Home is open"))
 }
 
+/// Tells Home that the program of this client session ends, so that its open
+/// questions leave the owner's Inbox.
+pub async fn take_back_questions(api_url: &str, client_token: &str) -> anyhow::Result<()> {
+    attach_http_client()?
+        .delete(LoopbackHttpBaseUrl::parse(api_url)?.join("/api/capability/request")?)
+        .bearer_auth(client_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
 /// Exchange the attach secret for short-lived session tokens.
 ///
 /// Calls `/api/auth/attach` twice — once for shell scope, once for client scope.

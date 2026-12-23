@@ -35,6 +35,12 @@ impl KeyTasks {
         .unwrap_or_else(|_| (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response())
     }
 
+    /// How many accepted changes have not ended yet.
+    #[cfg(test)]
+    pub(super) fn active(&self) -> usize {
+        self.0.receiver_count()
+    }
+
     pub(super) async fn lock_on_shutdown(
         &self,
         dir: &Path,

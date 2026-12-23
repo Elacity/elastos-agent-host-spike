@@ -203,6 +203,9 @@ class Runtime:
         assert used.status == 200 and used.json.get("status") == "ok", f"{when} does not work: {used}"
 
 
+NO_ID = "this is not an id that an app was given"
+
+
 def with_connector(home):
     """The settings that a release brings for WalletConnect. The project's name is this test's own: nothing connects."""
     pinned = json.loads((ROOT / "capsules/wallet-walletconnect/vendor/adapter.json").read_text())
@@ -340,11 +343,14 @@ def rotation(home):
         f"a permission of another program is not refused as somebody else's: {taken}"
     runtime.works(program, permission, "a permission that another program tried")
     home.stop()
-    # An app holds a sealed id and not the grant, so what it kept opens nothing after any restart.
+    # An app holds a sealed id and not the grant, so what it kept opens nothing after any restart. A new permission works,
+    # so the key itself is unharmed.
     runtime = Runtime(home)
-    plain = runtime.use(runtime.session("client"), permission)
-    assert plain.status == 403 and "not an id that an app was given" in plain.text, \
+    program = runtime.session("client")
+    plain = runtime.use(program, permission)
+    assert plain.status == 403 and NO_ID in plain.text, \
         f"an app's permission from before a restart is not refused as unknown: {plain}"
+    runtime.works(program, runtime.grant(program), "a new permission after a plain restart")
     home.stop()
     keys = {path: path.read_bytes() for path in home.data.rglob("signing_key")}
     assert len(keys) >= 2, f"Home and the Runtime for apps should each have a key: {len(keys)}"
@@ -367,7 +373,7 @@ def rotation(home):
     runtime = Runtime(home)
     program = runtime.session("client")
     old = runtime.use(program, permission)
-    assert old.status == 403 and "not an id that an app was given" in old.text, \
+    assert old.status == 403 and NO_ID in old.text, \
         f"an app's permission from before the rotation is not refused as unknown: {old}"
     runtime.works(program, runtime.grant(program), "a new permission after the rotation")
     home.stop()

@@ -5727,6 +5727,9 @@ pub(crate) async fn handle_component_resource_request_with_launch(
     handle_request_with_launch(line, &Some(ctx), component).await
 }
 
+/// What an app hears when its visitor has no such files.
+pub(crate) const VISITORS_FILES_ONLY: &str = "Guests can use only local scratch files.";
+
 /// Handle a single request from the guest capsule.
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
     handle_request_with_launch(line, ctx, None).await
@@ -5913,6 +5916,16 @@ async fn handle_request_with_launch(
                         "id": id,
                         "response": resource_error_response("principal_context_required", &message),
                     }));
+                }
+                // A visitor keeps files only in the storage of the visit. Nobody
+                // can give them others, so nobody is asked.
+                let visits = ctx.stop.as_ref().is_some_and(|stop| stop.guest.is_some());
+                if visits
+                    && rooted_localhost_uri(resource).is_some_and(|file| {
+                        file != "localhost://Local" && !file.starts_with("localhost://Local/")
+                    })
+                {
+                    return Ok(bridge_error_envelope(id, "denied", VISITORS_FILES_ONLY));
                 }
                 let agents = ctx.principal_id.as_deref();
                 if let Some(reason) =
@@ -11210,6 +11223,50 @@ pub(crate) mod tests {
         let answer = read(held.to_string()).await.unwrap();
         assert_eq!(answer["response"]["result"]["status"], "ok", "{answer}");
         assert_eq!(provider.requests().await.len(), 1);
+        served.abort();
+    }
+
+    /// A command that ends takes back what its own app still asks, and nothing
+    /// of another one. The owner can then not say yes to an app that is gone.
+    #[tokio::test]
+    async fn a_program_that_ends_takes_back_only_its_own_open_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::api::server::tests::server_config(&dir).await;
+        config.attach_secret = Some("attach-fixture".into());
+        let pending = config.pending_store.clone();
+        let router = crate::api::server::build_router(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let attach = client.post(format!("{url}/api/auth/attach"));
+            let secret = serde_json::json!({"secret": "attach-fixture", "scope": "client"});
+            let attached = attach.json(&secret).send().await.unwrap();
+            let attached: serde_json::Value = attached.json().await.unwrap();
+            let session = attached["token"].as_str().unwrap().to_string();
+            let answer = client
+                .post(format!("{url}/api/capability/request"))
+                .bearer_auth(&session)
+                .json(&serde_json::json!({
+                    "resource": "localhost://Local/a.md", "action": "read", "reason": "x"
+                }))
+                .send()
+                .await
+                .unwrap();
+            let answer: serde_json::Value = answer.json().await.unwrap();
+            asked.push((session, answer["request_id"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(pending.list_pending().await.len(), 2);
+        crate::runtime_control::take_back_questions(&url, &asked[0].0)
+            .await
+            .unwrap();
+        let open = pending.list_pending().await;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id.as_str(), asked[1].1);
+        let gone = pending.get_request(&asked[0].1).await.unwrap();
+        assert!(gone.is_denied(), "{:?}", gone.status);
         served.abort();
     }
 

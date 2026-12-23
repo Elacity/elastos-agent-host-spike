@@ -13,6 +13,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from app_workers import workers
 from v3home import LIMIT, ROOT, Case, NoResult, Passkey, one_line, said
 
 PHRASE = b"a long home passphrase\n"
@@ -400,7 +401,7 @@ with Case("SEC-NSU") as case:
             agent = made.json["agent_id"]
             answer = home.app(f"{agents}/activate", {"agent_id": agent, "active": True})
             assert answer.status == 200, f"the agent does not go on: {answer}"
-            running = lambda: sum("elastos-component-worker" in command for _, command in home.children())
+            running = lambda: len(workers(home))
             started = six["start_agent"](home, agent)
             assert started.status == 200, f"the agent does not start: {started}"
             plans = home.data / "inspect-actions"

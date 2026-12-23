@@ -519,8 +519,15 @@ class Home:
             itself += [pid for pid in found[1:]
                        if rows[pid][0] == itself[0] and rows[pid][1].endswith(" home --browser")]
         mine = str(self.data)
+
+        def of_its_session(pid):
+            # A helper whose Home has ended has another parent, and one that runs from a private copy does not name Home's folder.
+            try:
+                return bool(self.process) and os.getsid(pid) == self.process.pid
+            except OSError:
+                return False  # it has ended, or it is another user's
         return [(pid, rows[pid][1]) for pid in rows if pid not in itself and pid != os.getpid() and
-                (pid in found or mine in rows[pid][1])]
+                (pid in found or mine in rows[pid][1] or of_its_session(pid))]
 
     def stop(self):
         if not self.process:
@@ -606,14 +613,22 @@ class Home:
             "ceremony_id": begin["ceremony_id"], "intent": intent,
             "response": self.passkey.create(begin["options"]["publicKey"], self.origin)})
         self.token, self.system_token, self.principal = done["home_token"], done["system_token"], done["principal_id"]
-        keys = self.get("/api/auth/home/lock-status") if passphrase else None
-        if keys and keys.status == 200 and keys.json["kek_backend"] == "none":
-            self.ok("/api/auth/home/wrap-keys", {"passphrase": PASSPHRASE})  # this leaves Home locked
-            self.opener = self.token, self.jar
-            self.open_keys()
-            done.update(self.ok("/api/auth/sessions/refresh", {}))  # the page loads again and does this
-            self.token, self.system_token = done["home_token"], done["system_token"]
-            self.opener = self.token, self.jar
+        if passphrase:
+            done.update(self.set_passphrase())
+        return done
+
+    def set_passphrase(self):
+        """The owner ends the setup of a new Home with a passphrase. Home's page asks for it after the first passkey,
+        and before it brings back a Recovery Kit. Returns the refreshed sign-in, or {} when Home has its keys already."""
+        keys = self.get("/api/auth/home/lock-status")
+        if keys.status != 200 or keys.json["kek_backend"] != "none":
+            return {}
+        self.ok("/api/auth/home/wrap-keys", {"passphrase": PASSPHRASE})  # this leaves Home locked
+        self.opener = self.token, self.jar
+        self.open_keys()
+        done = self.ok("/api/auth/sessions/refresh", {})  # the page loads again and does this
+        self.token, self.system_token = done["home_token"], done["system_token"]
+        self.opener = self.token, self.jar
         return done
 
     def open_keys(self):

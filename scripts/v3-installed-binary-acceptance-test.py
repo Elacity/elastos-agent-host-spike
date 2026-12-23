@@ -938,6 +938,20 @@ esac
   assert v3home.port_is_free(one.port) and host not in v3home.table_of_processes()""")
         self.assertEqual(state, "PASS", private)
 
+    def test_a_helper_that_outlives_home_is_seen(self):
+        """Home has ended. Its helper has another parent now and does not name Home's folder in its command."""
+        state, _, private, _ = self.start("""one.start()
+  one.stop()
+  ended = v3home.subprocess.Popen(["/bin/sh", "-c", "sleep 47 & exit 1"], start_new_session=True)
+  ended.wait()
+  one.process, one.way = ended, "home"
+  told = lambda: [command.split() for _, command in one.children()]
+  assert one.until(lambda: told() == [["sleep", "47"]], 20), one.children()  # the shell may still be becoming it
+  helper = one.children()[0][0]
+  one.stop()
+  assert one.until(lambda: helper not in v3home.table_of_processes(), 20), "the helper is still there" """)
+        self.assertEqual(state, "PASS", private)
+
     def test_one_path_at_a_time_has_the_persons_port(self):
         turn = (self.root / "elastos-v3-acceptance/port-8090.lock")
         turn.parent.mkdir(mode=0o700, exist_ok=True)

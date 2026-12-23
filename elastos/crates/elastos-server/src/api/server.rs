@@ -417,7 +417,9 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .route("/api/session", get(handlers::session_info))
         .route(
             "/api/capability/request",
-            post(handlers::request_capability).layer(open_home.clone()),
+            post(handlers::request_capability)
+                .layer(open_home.clone())
+                .delete(handlers::take_back_requests),
         )
         .route(
             "/api/capability/request/:id",

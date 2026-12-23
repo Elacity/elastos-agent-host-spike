@@ -222,6 +222,25 @@ pub async fn request_capability(
     }))
 }
 
+/// DELETE /api/capability/request
+///
+/// The program behind this session ends, so nobody waits for its open
+/// questions any more. They leave the owner's Inbox as refused. Answered ones
+/// stay as they are. A locked Home does this too: it gives nothing away.
+pub async fn take_back_requests(
+    State(state): State<CapabilityState>,
+    Extension(session): Extension<Session>,
+) -> StatusCode {
+    let store = &state.pending_store;
+    for request in store.list_session_pending(session.id.as_str()).await {
+        // One that the owner answers at this moment is settled already.
+        let _ = store
+            .deny_request_by(request.id.as_str(), "the app has ended", Settler::Runtime)
+            .await;
+    }
+    StatusCode::NO_CONTENT
+}
+
 // === Request Status ===
 
 #[derive(Debug, Serialize)]

@@ -45,6 +45,38 @@ async fn linked_start_journey_fresh_start_after_update_keeps_summary_and_updates
     fixture.stop().await;
 }
 
+/// The person reads it in System's update row, which shows this field.
+#[tokio::test]
+async fn system_summary_says_when_home_must_be_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let _app = gateway_router(test_state(dir.path()));
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    );
+    configure_update_summary(dir.path());
+    let summary = async || {
+        system_runtime_update_summary_with_cache(
+            dir.path(),
+            &context,
+            &tokio::sync::Mutex::new(UpdateCheckCache::default()),
+            |_, _, _| async { None },
+        )
+        .await
+        .unwrap()
+    };
+    assert!(summary().await["start_needed"].is_null());
+    crate::update_controller::set_home_repaired_late_for_test(dir.path());
+    assert_eq!(
+        summary().await["start_needed"],
+        "Home repaired its apps late. Stop Home and start it again to use them."
+    );
+}
+
 #[tokio::test]
 async fn system_channel_choice_requires_owner_and_exact_fresh_approval() {
     let dir = tempfile::tempdir().unwrap();
