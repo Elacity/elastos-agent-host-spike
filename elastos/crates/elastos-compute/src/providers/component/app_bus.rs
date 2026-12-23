@@ -943,7 +943,8 @@ async fn line(
         let _leg = BridgeLegGuard::enter(ComponentBridgeLeg::Caller);
         hostcall(&line, &id, principal.as_deref())
     });
-    let answer = tokio::time::timeout(COMPONENT_RUN_DEADLINE, call)
+    // The bridge itself ends a question to a person, a little after 30 s.
+    let answer = tokio::time::timeout(COMPONENT_RUN_DEADLINE + V2_APPROVAL_DEADLINE, call)
         .await
         .map_err(|_| V2BusError::Timeout("the bridge did not answer in time".into()))?
         .map_err(|_| V2BusError::Internal("the bridge call ended".into()))?

@@ -476,6 +476,39 @@ async fn open_v1_calls_are_limited_for_each_person_also_after_their_app_ended() 
     .await;
 }
 
+/// A person has 30 seconds to answer an app's question. The app hears that
+/// answer, or that nobody answered, and not that Home was too slow.
+#[tokio::test]
+async fn a_v1_app_waits_as_long_as_a_person_may_take_to_answer() {
+    let (answer, person) = std::sync::mpsc::channel::<String>();
+    let person = Mutex::new(person);
+    let mut state = state();
+    state.hostcall = Some(Arc::new(move |_, _, _| {
+        Ok(person.lock().unwrap().recv().unwrap())
+    }));
+    let (mut bus, _events, _revoked) = home_of(false, state);
+    let ask = Ask::<Block>::Line {};
+    let message = pack(&FromWorker::Ask { id: 1, ask }, b"{}").unwrap();
+    let mut call = bus.receive(message).unwrap().expect("a call");
+    let waits = std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx)));
+    assert!(waits.await.is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let waits = std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx)));
+    assert!(
+        waits.await.is_pending(),
+        "Home gave up before the person's time was over"
+    );
+    tokio::time::resume();
+    answer.send("nobody answered".into()).unwrap();
+    let (FromHome::Answer { answer, .. }, bytes) = unpack(within(call).await.message).unwrap()
+    else {
+        panic!("not an answer");
+    };
+    assert!(matches!(answer, Answer::Line {}), "{answer:?}");
+    assert_eq!(bytes, b"nobody answered");
+}
+
 /// A v1 answer may be large and has no read hold, so it is counted: a worker
 /// that never reads one cannot ask for a third.
 #[tokio::test]
