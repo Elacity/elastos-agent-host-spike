@@ -1243,6 +1243,9 @@ fn string_end(bytes: &[u8], i: usize) -> Option<usize> {
     if prev_ident_byte(bytes, i) {
         return None;
     }
+    if bytes[i] == b'\'' {
+        return char_end(bytes, i);
+    }
     let rest = &bytes[i..];
     for prefix in [
         b"br#".as_slice(),
@@ -1347,6 +1350,21 @@ fn finish_char(bytes: &[u8], quote: usize) -> usize {
     }
 }
 
+/// The end of a character literal. `'a` without a closing quote is a lifetime.
+fn char_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    let first = *bytes.get(quote + 1)?;
+    if first == b'\\' {
+        return Some(finish_char(bytes, quote));
+    }
+    let width = match first {
+        0xf0.. => 4,
+        0xe0.. => 3,
+        0xc0.. => 2,
+        _ => 1,
+    };
+    (bytes.get(quote + 1 + width) == Some(&b'\'')).then_some(quote + 2 + width)
+}
+
 fn prev_ident_byte(bytes: &[u8], i: usize) -> bool {
     i > 0 && is_ident_char(bytes[i - 1])
 }
@@ -1404,6 +1422,32 @@ mod scanner_rules {
         assert_eq!(calls.len(), 1);
         let subs = method_calls(&blank, &fns, "register_sub_provider", true);
         assert!(subs.is_empty());
+    }
+
+    #[test]
+    fn a_brace_in_a_character_does_not_open_a_block() {
+        let src = r#"
+            fn live<'a>(registry: &'a Registry, text: &'a str) {
+                registry.register(text.find('{'));
+            }
+            #[cfg(test)]
+            mod checks {
+                fn helper(registry: &Registry, text: &str) {
+                    registry.register((text.find('{'), text.find('\''), text.find('\u{7b}')));
+                }
+                fn after(registry: &Registry) {
+                    registry.register(1);
+                }
+            }
+        "#;
+        let blank = blank_source(src);
+        let live: Vec<_> = production_fns(&blank)
+            .into_iter()
+            .filter(|item| !item.test_item)
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(live, ["live"]);
+        assert_eq!(blank.matches("&'a").count(), 2, "a lifetime is not text");
     }
 
     #[test]
