@@ -574,6 +574,7 @@ pub(super) fn update_account_view(
         "checking":checking,
         "available":available,
         "can_apply":can_apply,
+        "start_needed":crate::update_controller::home_start_needed(data_dir),
         "current_version":source.installed_version,
         "new_version":check.map(|check|check.latest_version.as_str()),
         "publisher":check.map(|check|check.publisher_did.as_str()),
