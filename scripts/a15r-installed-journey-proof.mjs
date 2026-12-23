@@ -267,9 +267,15 @@ export function judgeCreatingOwner(input) {
   return { ok: true, reason: "" };
 }
 
-// Comments are not calls. A call is a name followed by `(`.
+// Comments are not calls. A call is a name followed by `(`. What stands in
+// quotes stays: `"elastos://notes/*"` opens no comment.
+const QUOTED_OR_COMMENT = new RegExp([
+  String.raw`(\br(#*)"[\s\S]*?"\2|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\\n])')`,
+  String.raw`\/\*[\s\S]*?\*\/`,
+  String.raw`\/\/.*`,
+].join("|"), "g");
 function sourceCode(text) {
-  return String(text || "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  return String(text || "").replace(QUOTED_OR_COMMENT, (_, quoted) => quoted ?? "");
 }
 
 function calls(text, name) {
