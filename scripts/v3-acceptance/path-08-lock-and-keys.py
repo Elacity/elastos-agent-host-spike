@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -256,6 +257,7 @@ def on_the_page(home):
     done = subprocess.run([node, str(ROOT / "scripts/home-keys-installed-browser.mjs"), home.origin,
                            PHRASE.decode().strip()], capture_output=True, text=True, timeout=LIMIT,
                           env=dict(os.environ, HOME=real))
+    print(done.stderr, file=sys.stderr)  # for the private log: what the page showed and which answers it got
     told = " ".join(line.strip() for line in (done.stderr or done.stdout).splitlines()[:8])
     return (done.returncode == 0 and done.stdout.startswith("sets the passphrase"),
             told.replace("AssertionError [ERR_ASSERTION]: ", "").replace("Expected values to be strictly equal: ", ""))
