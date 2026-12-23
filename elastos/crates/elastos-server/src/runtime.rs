@@ -16184,6 +16184,93 @@ pub(crate) mod tests {
         }
     }
 
+    /// An app that is still there after its Home was locked shows nothing and
+    /// hears nothing, on every one of its routes. What was asked just before the
+    /// lock is not answered either.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn an_app_that_outlives_a_home_lock_shows_nothing() {
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::bus2_ui::Block;
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let launcher = Some(BridgePrincipal::for_test("guest"));
+        let opened =
+            runtime.start_local_with_signer(&folder, vec![], launcher, Some("people"), None);
+        let id = opened.await.unwrap().0.id;
+        let provider = runtime.component_guests().unwrap();
+        let show = |text: &str| {
+            provider.testing_store_v2_frame(id.as_str(), Some("guest"), vec![Block::text(text)]);
+        };
+        show("before");
+        runtime.serve_a_home_with_a_passphrase(dir.path());
+        let runtime = Arc::new(runtime);
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        shells.note_frame(&shell.token, "guest");
+        let app = crate::api::server::resident_frame_routes(runtime.clone(), sessions, shells);
+        let ask = |method: &str, path: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/residents/{path}"))
+                .header("authorization", format!("Bearer {}", shell.token))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let answer = app.clone().oneshot(request);
+            async move {
+                let answer = answer.await.unwrap();
+                let status = answer.status().as_u16();
+                let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let frame = format!("frame?app={id}&principal=guest");
+        let (status, body) = ask("GET", &frame).await;
+        assert!(status == 200 && body.contains("before"), "{status} {body}");
+
+        // Only the vault locks here, so the app itself goes on. It locks while
+        // this press is on its way in, after the first question.
+        let home = dir.path().to_path_buf();
+        let body = async move {
+            crate::HomeKeyVault::lock(&home);
+            Ok::<_, std::convert::Infallible>("{}")
+        };
+        let press = Request::post("/api/residents/press")
+            .header("authorization", format!("Bearer {}", shell.token))
+            .header("content-type", "application/json")
+            .body(Body::from_stream(futures_util::stream::once(body)))
+            .unwrap();
+        let answer = app.clone().oneshot(press).await.unwrap();
+        assert_eq!(answer.status().as_u16(), 423);
+        show("after");
+        for (method, path) in [
+            ("GET", frame.as_str()),
+            ("POST", "press"),
+            ("POST", "frame/change"),
+            ("POST", "frame/submit"),
+            ("POST", "frame/picker"),
+            ("POST", "frame/press"),
+        ] {
+            let (status, body) = ask(method, path).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (423, "Unlock Home first."),
+                "{path}"
+            );
+        }
+        crate::HomeKeyVault::unlock_for_test(dir.path()).unwrap();
+        let (status, body) = ask("GET", &frame).await;
+        assert!(status == 200 && body.contains("after"), "{status} {body}");
+        runtime.stop_capsule_by_id(id.as_str()).await.unwrap();
+    }
+
     /// Two Documents opens at once keep one resident and a frame that presses.
     #[cfg(unix)]
     #[tokio::test]

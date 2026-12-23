@@ -161,6 +161,28 @@ pub(crate) async fn refuse_while_home_is_locked(
     next.run(request).await
 }
 
+/// The same for what a running app shows and hears. A lock stops the apps, but
+/// one that is still ending, or did not stop, may not show a person's things.
+/// A frame can wait for a change, so the question comes again before the answer.
+async fn refuse_frames_while_home_is_locked(
+    State(runtime): State<Arc<Runtime>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let locked = || async {
+        let runtime = runtime.clone();
+        let asked = tokio::task::spawn_blocking(move || runtime.home_is_locked());
+        asked.await.unwrap_or(true)
+    };
+    if !locked().await {
+        let answer = next.run(request).await;
+        if !locked().await {
+            return answer;
+        }
+    }
+    (axum::http::StatusCode::LOCKED, "Unlock Home first.").into_response()
+}
+
 /// The same for the one shell route that gives a grant. A locked Home still
 /// lists, denies and revokes.
 async fn refuse_approval_while_home_is_locked(
@@ -229,6 +251,10 @@ pub(crate) fn resident_frame_routes(
             "/api/residents/frame/press",
             post(routes::resident_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
+        .layer(axum_middleware::from_fn_with_state(
+            runtime.clone(),
+            refuse_frames_while_home_is_locked,
+        ))
         .layer(Extension(runtime))
         .layer(Extension(sessions))
         .layer(Extension(shells))
