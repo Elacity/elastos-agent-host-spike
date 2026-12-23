@@ -29,6 +29,10 @@ from typing import NamedTuple
 TIMING = runpy.run_path(str(Path(__file__).with_name("ci-installed-model-timing.py")))
 UPSTREAM = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.py")))
 BOX = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py")))
+SIGNING = runpy.run_path(str(Path(__file__).with_name("holder-canary-fixture.py")))
+APP_WORKER = "elastos-component-worker"
+# Home starts these from a private copy, and nothing else on Linux.
+COPIED_PROGRAMS = ("ipfs-provider", "kubo", "tunnel-provider", "cloudflared", "media-provider")
 DISK_RESERVE_BYTES = 2 * 1024 ** 3
 
 
@@ -294,8 +298,10 @@ def failure_suffix(failure):
     return f" ({failure['phase']}: {failure['type']}: {failure['message']})" if failure else ""
 
 
-def linux_process_identity(pid, proc=Path("/proc"), retained=None):
-    """Bind a live process by UID, kernel start tick and executable inode."""
+def linux_process_identity(pid, proc=Path("/proc"), retained=None, protected=None):
+    """Bind a live process by UID, kernel start tick and executable inode.
+
+    `protected` names the executable of a process that shows it to root only."""
     directory = proc / str(pid)
     stat = bounded_text(directory / "stat", 4096)
     fields = stat[stat.rfind(")") + 2:].split()
@@ -309,13 +315,28 @@ def linux_process_identity(pid, proc=Path("/proc"), retained=None):
         executable = (directory / "exe").resolve(strict=True)
         metadata = executable.stat()
         identity.update(executable=str(executable), device=metadata.st_dev, inode=metadata.st_ino)
+    except PermissionError:
+        if protected is None:
+            raise
+        identity.update(protected(identity, retained))
     except FileNotFoundError:
         # A dead main thread can leave live siblings. The caller retains its
         # flags=0 pidfd and checks whole-process exit; state Z is no exit proof.
-        if identity["state"] != "Z" or retained is None or not same_birth(identity, retained):
+        # Home also removes a private copy that its program can still run from.
+        if (retained is None or not same_birth(identity, retained)
+                or identity["state"] != "Z" and not runs_retained_file(directory / "exe", retained)):
             raise
         identity.update({key: retained[key] for key in ("executable", "device", "inode")})
     return identity
+
+
+def runs_retained_file(link, retained):
+    """The kernel's link still leads to a removed file. It must be the one seen before."""
+    try:
+        metadata = os.stat(link)
+    except OSError:
+        return False
+    return (metadata.st_dev, metadata.st_ino) == (retained["device"], retained["inode"])
 
 
 def same_birth(left, right):
@@ -660,6 +681,33 @@ class FiniteRuntime:
             detail[key] = sample
         self.census_gap = detail
 
+    def protected_worker(self, identity, retained):
+        """An app's process shows its executable to root only. Ask as root, and
+        accept nothing but the installed app worker: its path and its file."""
+        worker = (self.data / "bin" / APP_WORKER).resolve()
+        metadata = worker.stat()
+        seen = {"executable": str(worker), "device": metadata.st_dev, "inode": metadata.st_ino}
+        if retained and same_birth(identity, retained) and all(retained[key] == seen[key] for key in seen):
+            return seen
+        link = f"/proc/{identity['pid']}/exe"
+        try:
+            path = self.command("readlink", link).rstrip("\n")
+            file = self.command("stat", "--dereference", "--format=%d %i", link).split()
+        except subprocess.CalledProcessError as error:
+            raise FileNotFoundError(link) from error  # it ended; the caller asks its pidfd
+        if path != str(worker) or file != [str(metadata.st_dev), str(metadata.st_ino)]:
+            raise RuntimeError("finite journey child executable is outside installed artifacts")
+        return seen
+
+    def installed_program(self, executable):
+        """Installed bytes, in their own place or in the private copy Home makes to start them."""
+        if executable == (self.data / "bin" / APP_WORKER).resolve():
+            platform = json.loads((self.data / "receipts/source-home-installation.json").read_text())["platform"]
+            worker = json.loads((self.data / "components.json").read_text())["external"][APP_WORKER]
+            return worker["platforms"][platform]["checksum"] == "sha256:" + digest(executable)
+        return (is_installed_native(executable, self.data)
+                or any(SIGNING["runs_installed"](executable, self.data / "bin" / name) for name in COPIED_PROGRAMS))
+
     def observe_once(self, require_runtime=True):
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
                 or self.metric("pids.max") != "512"):
@@ -689,7 +737,7 @@ class FiniteRuntime:
         for pid in pids:
             retained = self.known.get(pid)
             try:
-                identity = linux_process_identity(pid, retained=retained)
+                identity = linux_process_identity(pid, retained=retained, protected=self.protected_worker)
             except FileNotFoundError:
                 if pid in self.fds and pidfd_exited(self.fds[pid]):
                     continue
@@ -722,14 +770,16 @@ class FiniteRuntime:
                         os.close(fd)
                         continue
                     try:
-                        rebound = linux_process_identity(pid, retained=identity)
+                        rebound = linux_process_identity(pid, retained=identity, protected=self.protected_worker)
                     except FileNotFoundError:
                         if pidfd_exited(fd):
                             os.close(fd)
                             continue
                         raise
-                    if not same_process(identity, rebound):
+                    # The same process can have started its program meanwhile.
+                    if not same_birth(identity, rebound):
                         raise RuntimeError("finite journey process changed during pidfd binding")
+                    identity = rebound
                 except BaseException:
                     os.close(fd)
                     raise
@@ -749,11 +799,17 @@ class FiniteRuntime:
             if "--internal-local-llama-guard" in command:
                 raise RuntimeError("finite journey observed retired guard process")
             executable = Path(identity["executable"])
-            native = is_installed_native(executable, self.data)
-            if not native and (pid != int(self.binding["MainPID"]) or executable != Path(sys.executable).resolve()):
-                raise RuntimeError("finite journey child executable is outside installed artifacts")
             if retained is None or not same_process(retained, identity):
-                identity["exe_sha256"] = digest(Path(identity["executable"]))
+                helper = pid == int(self.binding["MainPID"]) and executable == Path(sys.executable).resolve()
+                try:
+                    if not helper and not self.installed_program(executable):
+                        raise RuntimeError("finite journey child executable is outside installed artifacts")
+                    identity["exe_sha256"] = digest(executable)
+                except FileNotFoundError:
+                    # A private copy goes when its program ends.
+                    if pidfd_exited(self.fds[pid], timeout=250):
+                        continue
+                    raise
                 identity["role"] = ("runtime" if pid == self.pid else
                                     "helper" if pid == int(self.binding["MainPID"]) else
                                     "model_provider" if executable == (self.data / "bin/model-provider").resolve() else
