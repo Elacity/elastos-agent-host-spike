@@ -9,6 +9,7 @@ import os
 import urllib.error
 import urllib.request
 
+import grants
 import v3home
 from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, Reply, said
 
@@ -275,7 +276,7 @@ def lasting_permission(home):
     assert kept.works(), "a plain restart ended the owner's lasting yes"
     home.stop()
     # Another permission key in place of Home's own, and nothing else changed. The revocation numbers stay, so only the
-    # signature of the kept yes can be the reason why Home refuses it. With its own key back, Home takes it again.
+    # key can be the reason why Home refuses the kept yes. With its own key back, Home takes it again.
     key, numbers = home.data / "signing_key", {path: path.read_bytes() for path in home.data.rglob("capability_store/epoch")}
     own = key.read_bytes()
     key.write_bytes(os.urandom(len(own)))
@@ -291,6 +292,18 @@ def lasting_permission(home):
     home.start()
     kept.sign_in()
     assert kept.works(), "the owner's yes does not work with Home's own key back in place"
+    # That is two reasons at once: the signature, and who the permission says has issued it. So each of them alone, in the
+    # permission that Home keeps, with Home's own key and everything else as it was.
+    place = home.data / "ElastOS/SystemServices/WalletConnect/internet.json"
+    saved = place.read_bytes()
+    record = json.loads(saved)
+    for fault, permission in grants.with_one_fault(record["capability"], own).items():
+        place.write_text(json.dumps(dict(record, capability=permission)))
+        try:
+            assert not kept.works(), f"a permission works that is {fault}"
+        finally:
+            place.write_bytes(saved)
+        assert kept.works(), f"the owner's yes does not work after a permission was refused that is {fault}"
     home.stop()
     yield kept
     home.start()
