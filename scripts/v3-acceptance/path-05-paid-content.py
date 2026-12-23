@@ -33,11 +33,13 @@ class LocalChain:
     """Answers `hasAccess(wallet, contract, item)` for the wallets in `holders`, at its newest block.
 
     It knows the exact calls Home should make for the wallets in `wallets`. Any other question is kept in
-    `wrong` and gets no answer. After `sell_after` more answers of yes, the item is sold."""
+    `wrong` and gets no answer. After `sell_after` more answers of yes, the item is sold. `odd` names one server, 0 or 1,
+    that tells something else than the other: about the "access", or about which "block" is the newest."""
 
     def __init__(self):
         self.holders, self.wallets, self.down, self.delay, self.sell_after = set(), [], False, 0, None
         self.asked, self.wrong, self.servers, self.lock = 0, [], [], threading.Lock()
+        self.odd = None  # (which server, "access" or "block")
         self.order = []  # the wallets asked about, in the order of their first question
         self.height = 43
         self.new_block()
@@ -48,7 +50,8 @@ class LocalChain:
                 query = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 time.sleep(chain.delay)
                 many = isinstance(query, list)
-                answers = [chain.answer(one) for one in (query if many else [query])]
+                which = chain.servers.index(self.server)
+                answers = [chain.answer(one, which) for one in (query if many else [query])]
                 body = json.dumps(answers if many else answers[0]).encode()
                 self.send_response(503 if chain.down else 200)
                 self.send_header("Content-Type", "application/json")
@@ -76,15 +79,23 @@ class LocalChain:
         self.height += 1
         self.block = {"number": hex(self.height), "timestamp": hex(int(time.time())), "hash": f"0x{self.height:064x}"}
 
-    def answer(self, query):
+    def answer(self, query, which):
         method, params = query["method"], query.get("params")
+        odd = self.odd[1] if self.odd and self.odd[0] == which else None
+        block = dict(self.block, hash=f"0x{self.height + 2 ** 64:064x}") if odd == "block" else self.block
         known = {self.call(wallet, item): (wallet, item) for wallet in self.wallets for item in (7, 8)}
         if method == "eth_chainId":
             result = hex(31337)
         elif method == "eth_getBlockByNumber" and params == ["latest", False]:
-            result = self.block
+            result = block
+        elif method == "eth_getBlockByNumber" and self.odd and self.odd[1] == "block" and params == [block["number"], False]:
+            result = block  # two servers with different newest blocks are asked again about one height, and disagree there too
+        elif (method == "eth_call" and self.odd and self.odd[1] == "block" and len(params) == 2
+              and params[1].get("blockHash") != block["hash"]):
+            # As a real server answers about a block that it does not have.
+            return {"jsonrpc": "2.0", "id": query["id"], "error": {"code": -32000, "message": "unknown block"}}
         elif (method == "eth_call" and len(params) == 2 and params[0]["to"] == GATEWAY
-              and params[0]["data"] in known and params[1].get("blockHash") == self.block["hash"]):
+              and params[0]["data"] in known and params[1].get("blockHash") == block["hash"]):
             with self.lock:
                 self.asked += 1
                 if known[params[0]["data"]][0] not in self.order:
@@ -92,7 +103,7 @@ class LocalChain:
                 yes = known[params[0]["data"]] in self.holders and self.sell_after != 0
                 if yes and self.sell_after:
                     self.sell_after -= 1
-            result = f"0x{int(yes):064x}"
+            result = f"0x{int(yes != (odd == 'access')):064x}"
         else:
             self.wrong.append(query)
             return {"jsonrpc": "2.0", "id": query["id"], "error": {"code": -32601, "message": "not here"}}
@@ -334,6 +345,18 @@ def paid_path(home, chain):
         opened = open_installed(home)
         assert opened == ("failed", "access_unchecked", None), f"the icon while the chain does not answer: {opened}"
         chain.down = False
+        # Two servers that disagree are no yes, whichever of them says it, for a person who holds the item and for one who
+        # does not. Neither are two servers that do not have the same newest block.
+        for held in (chain.holders, set()):
+            truth, chain.holders = chain.holders, held
+            for which in (0, 1):
+                for about in ("access", "block"):
+                    chain.odd = which, about
+                    what = f"server {which} tells something else about the {about}, item {'held' if held else 'not held'}"
+                    refused(home, cid, 503, "the rights check is unavailable", what)
+                    opened = open_installed(home)
+                    assert opened == ("failed", "access_unchecked", None), f"the icon while {what}: {opened}"
+            chain.odd, chain.holders = None, truth
         reply = home.launch(broken)
         broke = "bundle_not_a_component", "failed to parse component entrypoint"
         assert reply.status == 400 and all(words in reply.text for words in broke), f"the holder's broken app: {reply}"
@@ -427,6 +450,24 @@ def paid_path(home, chain):
         chain.holders = set()
         icon.press("again").locked(denied, "an item lost while the installed app runs")
 
+    # An ordinary person, who runs nothing on this Home. The icon asks for the item and not for a role: without it the
+    # app does not open, with it it does, and starting an app by its content ID stays with the people who run Home.
+    ordinary = Person(home, "Ordinary")
+    chain.wallets.append(ordinary.wallet)
+    with ordinary:
+        opened = open_installed(home)
+        assert opened == ("failed", "access_not_held", None), f"the icon for an ordinary person without the item: {opened}"
+        chain.holders = {(ordinary.wallet, 7)}
+        # The item is there, so only the missing role can refuse this: this person does not run the Home.
+        by_cid = home.launch(cid)
+        assert by_cid.status == 403 and denied not in by_cid.text, f"a person without a role here starts by CID: {by_cid}"
+        theirs = Screen(home, home.open_from_launcher(INSTALLED, INSTALLED))
+        assert theirs.open and theirs.proof, f"an ordinary holder stays locked out: {theirs.why!r}"
+        chain.holders = set()
+        theirs.press("again").locked(denied, "an item that an ordinary person lost")
+
+    with holder:
+
         # 9. The holder has eight wallets, the item is in the one Home asks about last, and the chain is slow. A check
         # takes about 80 seconds: once at each start, by CID and by icon, and once more for the app that asks itself.
         # That is longer than every limit a single step ever had, and half of what Home gives one wallet.
@@ -464,4 +505,4 @@ with Case("PAID-1") as case:
     with case.check("PAID-1") as proven:
         paid_path(case.home(), LocalChain())
         proven("a holder opens the paid app by CID and by icon, and the app verifies the proof; others are refused and "
-               "get no app; old, foreign and expired proofs and a sold item lock it; a slow check does not")
+               "get no app; two chain servers that disagree are no yes; an ordinary person with the item opens it by icon; old, foreign and expired proofs and a sold item lock it; a slow check does not")

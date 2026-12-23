@@ -5,11 +5,13 @@ could not be looked at is NotSeen: it proves nothing, so it is never a pass.
 Both systems can show every fact in FACTS.
 """
 import ctypes
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import signal
 import subprocess
 import sys
@@ -43,6 +45,41 @@ FACTS = {
     "darwin": ("the installed program", "a sandbox", "three open files, all pipes",
                "an environment with nothing of this Home", "a debugger is refused (tried)"),
 }
+
+
+# What an app's worker must not be able to do. Every one is tried or asked beside a program without a box, which can.
+DENIED = ("read this Home's device key", "read this Home's sign-in record", "read the owner's file", "list the Home folder",
+          "read another app's program", "write in the Home folder", "run another program", "start another process",
+          "connect to an address", "signal another program")
+WHOLE = ("connect to an address", "signal another program")
+# Run as root: the worker lets no program of its own user look into it. For each process, first the control and then the
+# workers, the calls are made in the process itself and its registers and memory are put back as they were.
+CALLER = r'''
+import json, os, runpy, socket, sys, uuid
+box, asked = runpy.run_path(sys.argv[1]), json.load(sys.stdin)
+answers = []
+for pid in asked["processes"]:
+    seen = {}
+    with box["LiveCalls"](pid) as live:
+        for name, path in asked["read"].items():
+            seen[name] = live.opens(path)
+        seen["list the Home folder"] = live.opens(asked["folder"], os.O_DIRECTORY)
+        target = os.path.join(asked["folder"], "worker-probe-" + uuid.uuid4().hex)
+        seen["write in the Home folder"] = live.opens(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        if os.path.lexists(target):
+            os.unlink(target)
+        # The file is no program, and the clone, the descriptor and the signal ask for nothing: where these are allowed
+        # the answer is another error, and nothing happens.
+        seen["run another program"] = live.call("execve", os.fsencode(asked["program"]), 0, 0)
+        seen["start another process"] = live.call("clone", 0x800, 0, 0, 0, 0)
+        made = live.call("socket", socket.AF_INET, socket.SOCK_STREAM, 0)
+        seen["connect to an address"] = [made, live.call("connect", -1, 0, 0)]
+        if made >= 0:
+            live.call("close", made)
+        seen["signal another program"] = live.call("kill", asked["other"], 0)
+    answers.append(seen)
+print(json.dumps(answers))
+'''
 
 
 class NotSeen(Exception):
@@ -134,6 +171,101 @@ def look(workers, home, digest, one=None):
         if missing:
             raise NotSeen(f"the worker of {name}: {', '.join(sorted(missing))}")
     return seen
+
+
+def targets(home, owners_file, other_program):
+    """The files that the harness itself can open, so that a refusal says something about the worker."""
+    read = {"read this Home's device key": home / "identity/device.key",
+            "read this Home's sign-in record": home / "ElastOS/System/Auth/auth-state.json",
+            "read the owner's file": Path(owners_file), "read another app's program": Path(other_program)}
+    for name, path in read.items():
+        try:
+            path.read_bytes()
+        except OSError as error:
+            raise NotSeen(f"the harness itself cannot {name}: {error}") from error
+    return read
+
+
+def linux_refusals(pids, home, read):
+    """{pid: what it was refused}, from system calls made in each live worker."""
+    program = home / f"worker-program-{os.urandom(8).hex()}"
+    program.write_bytes(b"not a program")
+    program.chmod(0o700)
+    control = subprocess.Popen(["sleep", "600"])  # the same user, no box
+    try:
+        root = [] if os.getuid() == 0 else ["sudo", "-n"]
+        asked = {"processes": [control.pid, *pids], "read": {name: str(path) for name, path in read.items()},
+                 "folder": str(home), "program": str(program), "other": os.getpid()}
+        try:
+            done = subprocess.run([*root, sys.executable, "-I", "-c", CALLER,
+                                   str(Path(__file__).with_name("installed-engine-box.py"))],
+                                  input=json.dumps(asked), capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise NotSeen(f"calls in the live process: {type(error).__name__}") from error
+        if done.returncode:
+            raise NotSeen(f"calls in the live process: {(done.stderr.strip().splitlines() or ['no answer'])[-1]}")
+    finally:
+        control.kill()
+        control.wait()
+        program.unlink()
+    free, *answers = json.loads(done.stdout)
+    if control.returncode != -signal.SIGKILL:
+        raise NotSeen("the control ended by itself")
+    allowed = {"run another program": lambda value: value == -errno.ENOEXEC,
+               "start another process": lambda value: value == -errno.EINVAL,
+               "connect to an address": lambda value: value[0] >= 0 and value[1] == -errno.EBADF}
+    for name in DENIED:
+        if not allowed.get(name, lambda value: value >= 0)(free[name]):
+            raise NotSeen(f"a program without a box cannot {name} here either: {free[name]}")
+    for answer in answers:
+        for name in DENIED:
+            values = answer[name] if isinstance(answer[name], list) else [answer[name]]
+            assert set(values) == {-errno.EACCES}, f"it can {name}, or is refused for another reason: {answer[name]}"
+    return dict(zip(pids, (DENIED for _ in answers)))
+
+
+def macos_refusals(pids, home, read):
+    """{pid: what it was refused}, by the system's own answer about the live worker. A worker's rules cannot be read from
+    outside, so nothing can be tried under them. For connections and signals macOS gives one answer for all of them: it
+    would also say no where the rules allow a few, so report() says that these two are not tried one by one here."""
+    box, refused = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py"))), {}
+    asked = {**{name: (b"file-read-data", path, 1) for name, path in read.items()},
+             "list the Home folder": (b"file-read-data", home, 1),
+             "write in the Home folder": (b"file-write-create", home, 1),
+             "run another program": (b"process-exec*", "/bin/sh", 1),
+             "start another process": (b"process-fork", None, 1),
+             "connect to an address": (b"network-outbound", None, 1),
+             "signal another program": (b"signal", None, 1)}
+    try:
+        for name, question in asked.items():
+            if not box["macos_allowed"](os.getpid(), *question):
+                raise NotSeen(f"a program without a box cannot {name} here either")
+        for pid in pids:
+            for name, question in asked.items():
+                assert not box["macos_allowed"](pid, *question), f"it can {name}"
+            refused[pid] = tuple(asked)
+    except box["Unsure"] as error:
+        raise NotSeen(str(error)) from error
+    return refused
+
+
+def refusals(workers, home, owners_file, other_program):
+    """Each worker in {name: pid} is really refused everything in DENIED, and goes on living."""
+    home = Path(os.path.realpath(home))
+    read = targets(home, owners_file, other_program)
+    one = {"darwin": macos_refusals, "linux": linux_refusals}[sys.platform]
+    for name, pid in workers.items():
+        try:
+            refused = one([pid], home, read)
+        except AssertionError as error:
+            raise AssertionError(f"the worker of {name}: {error}") from error
+        except NotSeen as error:
+            raise NotSeen(f"the worker of {name}: {error}") from error
+        if set(refused[pid]) != set(DENIED):
+            raise NotSeen(f"the worker of {name}: not everything was tried")
+        os.kill(pid, 0)
+    limit = " (macOS answers for the last two only as a whole; Linux tries each)" if sys.platform == "darwin" else ""
+    return ", ".join((*(name for name in DENIED if name not in WHOLE), *WHOLE)) + limit
 
 
 def report(seen):

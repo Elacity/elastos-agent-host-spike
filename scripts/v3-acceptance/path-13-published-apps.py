@@ -1,4 +1,5 @@
 """Path 13: find, install and update an app that another person published (CC-3)."""
+import hashlib
 import json
 import os
 import shutil
@@ -6,7 +7,7 @@ import subprocess
 
 import v3home
 from notes_app import APP, SAVE, SHOW, build
-from two_homes import fixed_home, join_homes, publish
+from two_homes import DIRECT, fixed_home, join_homes, publish
 from v3home import Case, NoResult, NotConnected, one_line
 
 LIST = "/api/apps/marketplace/capsules"
@@ -44,6 +45,15 @@ class Market:
         assert (app["publisher_did"], app["app_name"]) == (offer["publisher_did"], offer["name"]), f"Home lists {app}"
         named = {key: app[key] for key in ("publisher_did", "app_name", "install_number")}
         return self.home.app(LIST + "/remove", named, token=self.token)
+
+
+def fingerprint(did):
+    """The short form of a publisher's key, worked out from the publisher's identity and not asked from Home (as path 4)."""
+    number = 0
+    for letter in did.removeprefix("did:key:z"):
+        number = number * 58 + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(letter)
+    digest = hashlib.sha256(number.to_bytes(34, "big")[2:]).hexdigest()
+    return "-".join(digest[at:at + 4] for at in range(0, 16, 4))
 
 
 def approve_publisher(home, offer):
@@ -94,9 +104,16 @@ with Case("CC-3") as case:
         alice.run("sign-bundle", first, "--out", alice.folder / "first.sig.json")  # makes this Home's publisher key
         code, _, err = alice.command("publish", first, "--bundle", "--key", alice.data / "publisher/signing.key")
         assert code and "Start Home once" in err, f"publishing before Home ever ran says: {err}"
-        join_homes(alice, bob, carol)
+        # Carol and Bob each have a Home that is started as a person starts it, one after the other: that start has one
+        # port. Only Alice, who publishes, has the second Home beside them.
+        join_homes(alice, first=carol, later=[bob])
+        one = publish(alice, first)
+        # Carol finds, approves, installs and opens the app with clicks on her page. Nobody approved the publisher before.
+        clicked = click_through(carol, {"publisher_fingerprint": fingerprint(one["publisher_did"]),
+                                        "bundle_cid": one["bundle_cid"]})
+        carol.stop()
+        bob.start(env=DIRECT)
         bob.enrol("Bob")
-        one = publish(alice, first)  # all three Homes are running
 
         # 1. Bob finds the app in his Marketplace, and reads what it asks for. Finding it changes nothing.
         market = Market(bob)
@@ -127,8 +144,8 @@ with Case("CC-3") as case:
         saved = bob.settle(app, ("0.1.0 ",))
         assert saved.startswith("0.1.0 write ok"), f"the installed app does not work: {saved}"
 
-        # 4. Carol does the same with clicks on her page. Home shows her that nobody but she approved the publisher.
-        clicked = click_through(carol, offer)
+        # 4. The key that Home showed Carol and Bob is the same one.
+        assert offer["publisher_fingerprint"] == fingerprint(one["publisher_did"]), "two people saw different keys"
 
         # 5. Alice publishes a new version. Bob's Home gets it with a refresh, and nobody tells it where to look.
         two = publish(alice, build(alice, project, "0.2.0", SHOW))
