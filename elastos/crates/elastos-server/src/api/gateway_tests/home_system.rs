@@ -10959,6 +10959,16 @@ async fn system_summary_waits_for_the_end_of_an_update() {
     assert_eq!(held.status(), StatusCode::SERVICE_UNAVAILABLE);
     // The page's own retry reads this status from its opaque frame.
     assert_eq!(held.headers()["access-control-allow-origin"], "null");
+    let sentence = axum::body::to_bytes(held.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let sentence = std::str::from_utf8(&sentence).unwrap();
+    assert!(!sentence.is_empty());
+    assert!(
+        include_str!("../../../../../../capsules/system/browser/system.js")
+            .contains(&format!("error.detail === \"{sentence}\"")),
+        "System does not know the sentence {sentence:?}"
+    );
     // Another app is refused as ever; the hold is System's.
     let other = test_browser_request("localhost:61180", "null")
         .uri(summary)

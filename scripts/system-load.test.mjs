@@ -147,7 +147,7 @@ test("the page reloads itself only when Home answers again", async () => {
 test("a Home that does not come back leaves a message, not a browser error page", async () => {
   const { events, node, waited } = await runPageRetry(["down"]);
   assert.equal(events.includes("reload"), false);
-  assert.equal(waited >= 300_000 && waited < 310_000, true);
+  assert.equal(waited >= 390_000 && waited < 400_000, true);
   assert.equal(node.hidden, false);
   assert.match(node.textContent, /Reload Home to try again/);
 });

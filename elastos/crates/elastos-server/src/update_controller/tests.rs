@@ -10642,6 +10642,7 @@ async fn check_update_settles(case: Unsettled) {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(signed_archive_repair_pending(&data));
         assert!(!home_update_unsettled(&data));
+        assert_eq!(home_start_needed(&data), None);
         tokio::time::resume();
         // System may reload from here on, so the late repair ends without a
         // second start. The next start of Home finds the archive in place.
@@ -10657,6 +10658,7 @@ async fn check_update_settles(case: Unsettled) {
             "Home started again after System was told that the update is over"
         );
         assert!(cached.is_file());
+        assert_eq!(home_start_needed(&data), Some(HOME_REPAIRED_LATE));
         assert!(home_restart().restart.is_none());
         assert!(!home_update_unsettled(&data));
         return;
@@ -10702,6 +10704,26 @@ async fn check_update_settles(case: Unsettled) {
     }
     assert!(!signed_archive_repair_pending(&data));
     assert!(home_restart().restart.is_none());
+}
+
+/// Both waits of System's window last as long as the longest update can.
+#[test]
+fn system_waits_for_the_longest_second_start() {
+    let longest = format!(
+        "{}_000 + {}_000 + 30_000;",
+        UPDATE_UNSETTLED_LIMIT.as_secs(),
+        READY_TIMEOUT.as_secs()
+    );
+    let page = include_str!("../../../../../capsules/system/browser/index.html");
+    assert!(
+        page.contains(&format!("Date.now() + {longest}")),
+        "{longest}"
+    );
+    let system = include_str!("../../../../../capsules/system/browser/system.js");
+    assert!(
+        system.contains(&format!("const UPDATE_END_MS = {longest}")),
+        "{longest}"
+    );
 }
 
 #[test]

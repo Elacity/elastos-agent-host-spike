@@ -168,6 +168,8 @@ let runtimeUpdateFeedback = "";
 const RUNTIME_UPDATE_RESTART_TEXT = "Restarting to finish the update. Home is usually back within two minutes.";
 // Polls are 2 s apart while Home restarts: 150 polls outlast the controller's 120 s restart budget with margin.
 const RUNTIME_UPDATE_RESTART_POLLS = 150;
+// The longest wait for Home's repair, its second start, and the stop between them.
+const UPDATE_END_MS = 240_000 + 120_000 + 30_000;
 const runtimeUpdateRequests = new Set();
 const DEFAULT_BACKGROUND_IMAGE_URL = "/apps/home-gui/wallpaper.webp";
 const BACKGROUND_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
@@ -255,7 +257,7 @@ async function boot() {
   configureDeviceDidCopy();
   configureRuntimeUpdate();
   initialRecoveryState = (async () => {
-    await refreshSystemSummary().catch(reloadWhenUpdateEnds);
+    try { await refreshSystemSummary(); } catch (error) { await reloadWhenUpdateEnds(error); }
     await refreshActiveShell().catch((error) => showActiveShellStatus(String(error.message || error), "error"));
     await refreshAccountList().catch(() => {});
     await refreshRecoveryStatus();
@@ -432,7 +434,7 @@ async function refreshSystemSummary() {
     try {
       systemSummary = await fetchRuntimeUpdateJson({ headers: shellHeaders() });
     } catch (error) {
-      if (runtimeUpdateActive) showCommunityUnavailable(error);
+      if (runtimeUpdateActive && !homeEndsUpdate(error)) showCommunityUnavailable(error);
       throw error;
     }
     if (runtimeUpdateActive) {
@@ -4511,6 +4513,8 @@ function renderRuntimeUpdate(update) {
   } else if (["staging", "downloading", "verifying", "restarting"].includes(phase)) {
     showRuntimeUpdateStatus(phase === "restarting"
       ? RUNTIME_UPDATE_RESTART_TEXT : readText(controller?.message) || "Checking the signed update. Keep Home open.");
+  } else if (readText(runtimeUpdate?.start_needed)) {
+    showRuntimeUpdateStatus(readText(runtimeUpdate.start_needed));
   } else if (runtimeUpdateFeedback) {
     showRuntimeUpdateStatus(runtimeUpdateFeedback);
   } else if (phase === "updated" && systemReloadedForUpdate() && readText(controller.new_version)) {
@@ -4560,26 +4564,37 @@ function reloadForRuntimeUpdate() {
   window.location.reload();
 }
 
+function homeEndsUpdate(error) {
+  return error.status === 503 && error.detail === "Home is finishing the update.";
+}
+
 // Home can start once more to end an update, and until then it has no summary for System.
 // Other reads of this page can meet that start too, so load the page whole afterwards.
 async function reloadWhenUpdateEnds(error) {
-  if (error.status !== 503 || error.detail !== "Home is finishing the update.") throw error;
+  if (!homeEndsUpdate(error)) throw error;
+  window.clearTimeout(runtimeUpdateTimer);
   if (errorNode) {
     errorNode.hidden = false;
     errorNode.textContent = "Home is finishing the update. System opens when Home is ready.";
   }
-  for (let ask = 0; ask < RUNTIME_UPDATE_RESTART_POLLS; ask += 1) {
+  const until = Date.now() + UPDATE_END_MS;
+  let failure = error;
+  // A refused session reads like a Home that is down, but then Home still serves this page's files.
+  for (let refused = 0; refused < 3 && Date.now() < until;) {
     await new Promise((resolve) => { window.setTimeout(resolve, 2_000); });
     try {
       await fetchRuntimeUpdateJson({ headers: shellHeaders() });
+      reloadForRuntimeUpdate();
+      await new Promise(() => {});
     } catch (later) {
-      if (later.status >= 400 && later.status < 500) throw later;
-      continue;
+      failure = later;
+      if (later.status >= 400 && later.status < 500) break;
+      refused = !later.status && await fetch("./system-load.mjs", { cache: "no-store", signal: AbortSignal.timeout(10_000) })
+        .then((file) => file.ok, () => false) ? refused + 1 : 0;
     }
-    reloadForRuntimeUpdate();
-    await new Promise(() => {});
   }
-  throw error;
+  scheduleRuntimeUpdateRefresh();
+  throw failure;
 }
 
 function runtimeUpdatePollLimit() {

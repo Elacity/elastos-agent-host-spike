@@ -1142,6 +1142,9 @@ struct HomeRestart {
     /// second start. A planned one keeps the update open past that time.
     #[cfg(unix)]
     unsettled: Option<(PathBuf, tokio::time::Instant)>,
+    /// The Home whose repair ended too late for a second start.
+    #[cfg(unix)]
+    repaired_late: Option<PathBuf>,
 }
 
 static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
@@ -1154,6 +1157,8 @@ static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
         repair_drain: None,
         #[cfg(unix)]
         unsettled: None,
+        #[cfg(unix)]
+        repaired_late: None,
     });
 
 fn home_restart() -> std::sync::MutexGuard<'static, HomeRestart> {
@@ -1210,6 +1215,23 @@ pub(crate) fn home_update_unsettled(data: &Path) -> bool {
     state.unsettled.as_ref().is_some_and(|(home, until)| {
         *home == data && (state.restart.is_some() || tokio::time::Instant::now() < *until)
     })
+}
+
+#[cfg(unix)]
+const HOME_REPAIRED_LATE: &str =
+    "Home repaired its apps late. Stop Home and start it again to use them.";
+
+/// What System says until this Home is started again after a late repair.
+#[cfg(unix)]
+pub(crate) fn home_start_needed(data: &Path) -> Option<&'static str> {
+    let data = fs::canonicalize(data).ok()?;
+    (home_restart().repaired_late.as_ref() == Some(&data)).then_some(HOME_REPAIRED_LATE)
+}
+
+/// Only Unix plans a second start.
+#[cfg(not(unix))]
+pub(crate) fn home_start_needed(_data: &Path) -> Option<&'static str> {
+    None
 }
 
 /// Preparation, admission and repair share the boot's gate even after the
@@ -1281,6 +1303,11 @@ pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
 pub(crate) fn set_home_update_unsettled_for_test(data: Option<&Path>) {
     let until = tokio::time::Instant::now() + UPDATE_UNSETTLED_LIMIT;
     home_restart().unsettled = data.map(|data| (fs::canonicalize(data).unwrap(), until));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_home_repaired_late_for_test(data: &Path) {
+    home_restart().repaired_late = Some(fs::canonicalize(data).unwrap());
 }
 
 #[cfg(all(test, unix))]
@@ -1495,7 +1522,8 @@ fn request_home_restart_after_archive_repair(
             .as_ref()
             .is_some_and(|(_, until)| tokio::time::Instant::now() >= *until)
         {
-            eprintln!("Home repaired its apps late. Stop Home and start it again to use them.");
+            slot.repaired_late = Some(data.to_path_buf());
+            eprintln!("{HOME_REPAIRED_LATE}");
             return Ok(());
         }
         slot.restart = Some(SignedArchiveRepairRestart {
