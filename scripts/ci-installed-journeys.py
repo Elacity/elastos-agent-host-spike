@@ -46,6 +46,10 @@ print(json.dumps(seen))
 """
 # Home starts these from a private copy, and nothing else on Linux.
 COPIED_PROGRAMS = ("ipfs-provider", "kubo", "tunnel-provider", "cloudflared", "media-provider")
+# `elastos gateway` starts a second Runtime for its apps (runtime_control.rs). It has
+# this data folder inside the Home's, with its own private copies and its own copy
+# of the app worker. Every other program it starts from the Home's bin folder.
+APPS_RUNTIME = "managed-runtimes/home/home/.local/share/elastos"
 DISK_RESERVE_BYTES = 2 * 1024 ** 3
 
 
@@ -296,7 +300,40 @@ FINITE_OBSERVER_MESSAGES = frozenset({
 })
 
 
+def public_program(path, data):
+    """Name a program for the CI log: its path in the Home's data folder, or only its
+    file name when it is elsewhere. A part that could be a key or an id is left out."""
+    if path is None:
+        return "an unknown program"
+    text = str(path)
+    path, data = Path(text.removesuffix(" (deleted)")), Path(os.path.realpath(data))
+    inside = path.is_relative_to(data)
+
+    def public(part):
+        if re.fullmatch("elastos-provider-[A-Za-z0-9]{6}", part):
+            return "elastos-provider-*"
+        return part if re.fullmatch(r"[A-Za-z0-9._+ -]{1,64}", part) and redact(part) == part else "<name>"
+
+    return (("" if inside else "outside Home: ")
+            + "/".join(map(public, path.relative_to(data).parts if inside else (path.name,)))
+            + (" (deleted)" if text.endswith(" (deleted)") else ""))
+
+
+class UnknownProgram(RuntimeError):
+    """The census refuses a program. The text is public: it is made here, from
+    names that public_program() lets through and a rule this file writes."""
+    def __init__(self, data, program, parent, rule):
+        super().__init__("finite journey child executable is outside installed artifacts: "
+                         f"{public_program(program, data)}, started by {public_program(parent, data)}: {rule}")
+
+
+PUBLIC_ERROR_TYPES[UnknownProgram] = "RuntimeError"
+
+
 def finite_observer_failure(phase, error, roots=()):
+    if type(error) is UnknownProgram:
+        # redact() takes a long path with a digit for a key; its parts are checked already.
+        return {"phase": redact(phase, roots), "type": PUBLIC_ERROR_TYPES[UnknownProgram], "message": error.args[0][:480]}
     message = (error.args[0] if type(error) is RuntimeError and len(error.args) == 1
                and type(error.args[0]) is str else None)
     if message not in FINITE_OBSERVER_MESSAGES:
@@ -701,23 +738,61 @@ class FiniteRuntime:
         UID and start tick, so no earlier answer holds."""
         if identity["uid"] != os.getuid():
             raise RuntimeError("finite journey child UID differs")
-        worker = (self.data / "bin" / APP_WORKER).resolve()
-        try:
-            metadata = worker.stat()
-        except FileNotFoundError as error:
-            raise RuntimeError("finite journey child executable is outside installed artifacts") from error
         link = f"/proc/{identity['pid']}/exe"
         seen = json.loads(self.command(sys.executable, "-I", "-c", ROOT_LOOK, link))
         # A path that was seen counts, also when the process ended after it.
-        if seen.get("path", str(worker)) != str(worker):
-            raise RuntimeError("finite journey child executable is outside installed artifacts")
+        if "path" in seen and Path(seen["path"]) not in self.app_workers():
+            raise self.unknown_program(identity, seen["path"], "it hides its file and is not the app worker")
         if seen.get("errno") in (errno.ENOENT, errno.ESRCH):
             raise FileNotFoundError(link)  # it ended; the caller asks its pidfd
         if "errno" in seen:
             raise OSError(seen["errno"], os.strerror(seen["errno"]), link)
+        try:
+            metadata = os.stat(seen["path"])
+        except FileNotFoundError:
+            raise self.unknown_program(identity, seen["path"], "the app worker is not installed there") from None
         if seen["file"] != [metadata.st_dev, metadata.st_ino]:
-            raise RuntimeError("finite journey child executable is outside installed artifacts")
-        return {"executable": str(worker), "device": metadata.st_dev, "inode": metadata.st_ino}
+            raise self.unknown_program(identity, seen["path"], "it is not the app worker's installed file")
+        return {"executable": seen["path"], "device": metadata.st_dev, "inode": metadata.st_ino}
+
+    def data_folders(self):
+        """The Home's data folder, and that of the second Runtime it starts for its apps."""
+        data = Path(os.path.realpath(self.data))
+        return data, data / APPS_RUNTIME
+
+    def app_workers(self):
+        """The installed app worker, and the second Runtime's copy of it."""
+        return (self.data / "bin" / APP_WORKER).resolve(), self.data_folders()[1] / "bin" / APP_WORKER
+
+    def private_copy(self, executable):
+        """The installed program that a private copy in this place must equal, or None."""
+        return next((self.data / "bin" / name for folder in self.data_folders() for name in COPIED_PROGRAMS
+                     if SIGNING["private_copy_of"](executable, self.data / "bin" / name, folder)), None)
+
+    def unknown_program(self, identity, program, rule):
+        parent = self.known.get(identity["parent"], {}).get("executable")
+        if parent is None:
+            try:
+                parent = os.readlink(f"/proc/{identity['parent']}/exe")
+            except OSError:
+                pass  # ended or hidden; the message says it is unknown
+        return UnknownProgram(self.data, program, parent, rule)
+
+    def checked_digest(self, identity, fd):
+        """The digest of an accepted program. None: it ended, and its private copy went with it."""
+        executable = Path(identity["executable"])
+        try:
+            if self.accepted_program(identity["pid"], executable):
+                return digest(executable)
+        except FileNotFoundError:
+            if pidfd_exited(fd, timeout=250):
+                return None
+            raise self.unknown_program(identity, executable, "it runs, but its file or the installed one is gone") from None
+        rule = ("its bytes are not those of the installed program"
+                if executable in self.app_workers() or self.private_copy(executable) else
+                "a private copy in another place or under another name" if "provider-copies" in executable.parts else
+                "not a place Home starts programs from")
+        raise self.unknown_program(identity, executable, rule)
 
     def accepted_program(self, pid, executable):
         """The unit's own helper, or an installed program."""
@@ -726,12 +801,14 @@ class FiniteRuntime:
 
     def installed_program(self, executable):
         """Installed bytes, in their own place or in the private copy Home makes to start them."""
-        if executable == (self.data / "bin" / APP_WORKER).resolve():
+        if executable in self.app_workers():
             platform = json.loads((self.data / "receipts/source-home-installation.json").read_text())["platform"]
             worker = json.loads((self.data / "components.json").read_text())["external"][APP_WORKER]
             return worker["platforms"][platform]["checksum"] == "sha256:" + digest(executable)
-        return (is_installed_native(executable, self.data)
-                or any(SIGNING["runs_installed"](executable, self.data / "bin" / name) for name in COPIED_PROGRAMS))
+        installed = self.private_copy(executable)
+        if installed:
+            return installed.is_file() and digest(executable) == digest(installed)
+        return is_installed_native(executable, self.data)
 
     def observe_once(self, require_runtime=True):
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
@@ -806,8 +883,9 @@ class FiniteRuntime:
                     # second one below.
                     if not same_birth(identity, rebound):
                         raise RuntimeError("finite journey process changed during pidfd binding")
-                    if not same_process(identity, rebound) and not self.accepted_program(pid, Path(identity["executable"])):
-                        raise RuntimeError("finite journey child executable is outside installed artifacts")
+                    if not same_process(identity, rebound) and self.checked_digest(identity, fd) is None:
+                        os.close(fd)
+                        continue
                     identity = rebound
                 except BaseException:
                     os.close(fd)
@@ -829,15 +907,9 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey observed retired guard process")
             executable = Path(identity["executable"])
             if retained is None or not same_process(retained, identity):
-                try:
-                    if not self.accepted_program(pid, executable):
-                        raise RuntimeError("finite journey child executable is outside installed artifacts")
-                    identity["exe_sha256"] = digest(executable)
-                except FileNotFoundError:
-                    # A private copy goes when its program ends.
-                    if pidfd_exited(self.fds[pid], timeout=250):
-                        continue
-                    raise
+                identity["exe_sha256"] = self.checked_digest(identity, self.fds[pid])
+                if identity["exe_sha256"] is None:
+                    continue
                 identity["role"] = ("runtime" if pid == self.pid else
                                     "helper" if pid == int(self.binding["MainPID"]) else
                                     "model_provider" if executable == (self.data / "bin/model-provider").resolve() else

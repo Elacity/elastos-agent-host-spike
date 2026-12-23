@@ -6580,33 +6580,76 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         owner.observe_once()
 
     def test_finite_census_accepts_a_private_copy_only_in_its_place_with_installed_bytes(self):
-        for name, copy in (("ipfs-provider", "provider"), ("kubo", "kubo")):
-            for fault in (None, "bytes", "folder", "name", "program"):
-                with self.subTest(name=name, fault=fault), tempfile.TemporaryDirectory() as temp:
-                    owner, _ = self.finite_owner(Path(temp))
-                    installed = owner.data / "bin" / ("unlisted-tool" if fault == "program" else name)
-                    installed.write_bytes(name.encode())
-                    folder = owner.data / "provider-copies" / ("elastos-other-aB3dE6" if fault == "folder" else "elastos-provider-aB3dE6")
-                    folder.mkdir(parents=True)
-                    executable = folder / ("other" if fault == "name" else installed.name if fault == "program" else copy)
-                    executable.write_bytes(b"changed" if fault == "bytes" else name.encode())
-                    rows = self.process_rows(owner)
-                    rows[104] = dict(rows[102], pid=104, start_ticks=804, executable=str(executable),
-                                     device=executable.stat().st_dev, inode=executable.stat().st_ino)
-                    with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
-                            mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
-                        if fault:
-                            with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
-                                owner.observe_once()
-                        else:
-                            self.assertEqual(owner.observe_once()[104]["role"], "other")
-                            self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(name.encode()).hexdigest())
+        # The second Runtime, which runs the apps, keeps its private copies in its own data folder.
+        second = "managed-runtimes/home/home/.local/share/elastos"
+        rules = {"bytes": "its bytes are not those of the installed program", "gone": "its file or the installed one is gone",
+                 "folder": "in another place or under another name", "name": "in another place or under another name",
+                 "program": "in another place or under another name", "runtime": "in another place or under another name"}
+        for (name, copy), runtime, fault in itertools.product((("ipfs-provider", "provider"), ("kubo", "kubo")), ("", second),
+                                                              (None, "ended", *rules)):
+            with self.subTest(name=name, runtime=runtime, fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                if fault == "runtime":
+                    runtime = "managed-runtimes/other/home/.local/share/elastos"
+                installed = owner.data / "bin" / ("unlisted-tool" if fault == "program" else name)
+                installed.write_bytes(name.encode())
+                folder = owner.data / runtime / "provider-copies" / ("elastos-other-aB3dE6" if fault == "folder" else "elastos-provider-aB3dE6")
+                folder.mkdir(parents=True)
+                executable = folder / ("other" if fault == "name" else installed.name if fault == "program" else copy)
+                executable.write_bytes(b"changed" if fault == "bytes" else name.encode())
+                rows = self.process_rows(owner)
+                rows[104] = dict(rows[102], pid=104, start_ticks=804, executable=str(executable),
+                                 device=executable.stat().st_dev, inode=executable.stat().st_ino)
+                if fault in ("ended", "gone"):
+                    executable.unlink()
+                with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    if fault == "ended":
+                        # Quiet when it is bound, gone within the wait that follows.
+                        self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == 1104 and timeout == 250
+                        with mock.patch.object(owner, "exiting_outside_census", return_value=True):
+                            self.assertNotIn(104, owner.observe_once())
+                        self.assertNotIn(104, owner.known)
+                    elif fault:
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts: .*, started by bin/elastos: .*" + rules[fault]):
+                            owner.observe_once()
+                    else:
+                        self.assertEqual(owner.observe_once()[104]["role"], "other")
+                        self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(name.encode()).hexdigest())
+
+    def test_finite_census_names_the_program_it_refuses_and_nothing_private(self):
+        fixed = "finite journey child executable is outside installed artifacts"
+        key = "Ab1" * 12
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp).resolve() / "ci-person/elastos"
+            for program, parent, seen in (
+                    (data / "managed-runtimes/home/home/.local/share/elastos/provider-copies/elastos-provider-aB3dE6/provider", data / "bin/elastos",
+                     "managed-runtimes/home/home/.local/share/elastos/provider-copies/elastos-provider-*/provider, started by bin/elastos"),
+                    ("/usr/bin/hostname", None, "outside Home: hostname, started by an unknown program"),
+                    (f"{data}/bin/kubo (deleted)", data / "bin/kubo", "bin/kubo (deleted), started by bin/kubo"),
+                    (data.parent / "tool", f"/home/ci-person/{key}", "outside Home: tool, started by outside Home: <name>"),
+                    (data / key / "did:key:z6MkPrivate/tool", data / "a\nb", "<name>/<name>/tool, started by <name>")):
+                with self.subTest(seen=seen):
+                    error = self.journey["UnknownProgram"](data, program, parent, "a rule")
+                    failure = self.journey["finite_observer_failure"]("census", error, (data.parent, data))
+                    self.assertEqual(failure, {"phase": "census", "type": "RuntimeError", "message": f"{fixed}: {seen}: a rule"})
+                    self.assertEqual(self.globals["failure_suffix"](failure), f" (census: RuntimeError: {fixed}: {seen}: a rule)")
+                    for private in ("ci-person", key, "z6Mk", str(data)):
+                        self.assertNotIn(private, str(error))
+        # The same words from anywhere else are still redacted.
+        other = self.journey["finite_observer_failure"]("census", RuntimeError(f"{fixed}: /home/ci-person/tool"))
+        self.assertEqual(other["message"], "observer detail redacted")
 
     def test_finite_census_asks_root_which_program_hides_and_accepts_only_the_app_worker(self):
-        for fault in (None, "path", "file", "checksum", "ended", "gone", "path_then_ended", "refused", "missing", "sudo", "uid", "replaced", "replaced_binding"):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+        second = "managed-runtimes/home/home/.local/share/elastos"
+        for runtime, fault in itertools.product(("", second, "managed-runtimes/other/home/.local/share/elastos"), (
+                None, "path", "file", "checksum", "ended", "gone", "path_then_ended", "refused", "missing", "sudo", "uid", "replaced", "replaced_binding")):
+            if "other" in runtime and fault:
+                continue
+            with self.subTest(runtime=runtime, fault=fault), tempfile.TemporaryDirectory() as temp:
                 owner, _ = self.finite_owner(Path(temp))
-                worker = owner.data / "bin/elastos-component-worker"
+                worker = owner.data / runtime / "bin/elastos-component-worker"
+                worker.parent.mkdir(parents=True, exist_ok=True)
                 worker.write_bytes(b"fixture app worker")
                 checksum = "sha256:" + hashlib.sha256(b"other" if fault == "checksum" else worker.read_bytes()).hexdigest()
                 manifest = json.loads((owner.data / "components.json").read_text())
@@ -6664,8 +6707,10 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         self.assertIn(104, owner.observe_once())
                         with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
                             owner.observe_once()
-                    elif fault:
-                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
+                    elif fault or "other" in runtime:
+                        rule = {"file": "it is not the app worker's installed file", "missing": "the app worker is not installed there",
+                                "checksum": "its bytes are not those of the installed program"}.get(fault, "it hides its file and is not the app worker")
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts: .*, started by bin/elastos: " + rule):
                             owner.observe_once()
                     else:
                         self.assertEqual(owner.observe_once()[104]["executable"], str(worker.resolve()))
