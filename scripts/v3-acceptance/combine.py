@@ -104,6 +104,9 @@ def inspect(path, result):
         if kinds is not None and (row["state"] != "NO RESULT" or not isinstance(kinds, list) or not kinds or
                                   not set(kinds) <= set(run.OUTSIDE)):
             refuse(f"gives a reason outside Home for {row['check']} that nobody knows")
+        if kinds and any(isinstance(half, dict) and half.get("state") not in ("PASS", "NO RESULT")
+                         for half in (row.get("halves") or {}).values()):
+            refuse(f"would set {row['check']} aside although one half of it found something out")
         # Both halves or no result at all, and never a better word than the worse one of them.
         halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
         if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or

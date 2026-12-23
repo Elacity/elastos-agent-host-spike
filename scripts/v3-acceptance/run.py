@@ -121,8 +121,12 @@ def outside(state, reason):
 
 
 def all_outside(check, found):
-    """The kinds when every part of this check that gave no result has a reason outside Home, else none."""
-    kinds = [outside(*found[name]) for name in (check, *HALVES.get(check, ())[:1]) if found[name][0] == "NO RESULT"]
+    """The kinds when every part of this check that gave no result has a reason outside Home and the others passed, else
+    none: a half that is not connected, or fails, is something that the run did find out."""
+    parts = [found[name] for name in (check, *HALVES.get(check, ())[:1])]
+    if any(state not in ("PASS", "NO RESULT") for state, _ in parts):
+        return []
+    kinds = [outside(*part) for part in parts if part[0] == "NO RESULT"]
     return sorted({kind for part in kinds for kind in part}) if kinds and all(kinds) else []
 
 

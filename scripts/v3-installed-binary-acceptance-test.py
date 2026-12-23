@@ -560,6 +560,16 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 self.assertEqual(row["state"], state, self.private.read_text())
                 self.assertIn("WEB-1/B, with the test's own servers, proves", row["reason"])
                 self.assertEqual(set(row["halves"]), {"WEB-1", "WEB-1/B"})
+        # A reason outside Home in one half says nothing about the other half, which may have found something out.
+        def part(kind):
+            return USE.replace("import Case", "import Outside, Case") + 'with Case("WEB-1") as c:\n' + "".join(
+                f' with c.check("{name}") as proven:\n  home = install(c); home.run("version")\n  {what}\n'
+                for name, what in (("WEB-1", 'raise Outside("service", "down")'), ("WEB-1/B", kind)))
+        for what, wanted in ((good, ["service"]), ('raise Outside("tool", "none")', ["service", "tool"]), (bad, None),
+                             (slow, None), ('raise NotConnected("no")', None)):
+            with self.subTest(what):
+                row = self.table({"path-09-a.py": part(what)}, "--path", "9")[1]["WEB-1"]
+                self.assertEqual(row.get("outside"), wanted, self.private.read_text())
         # The table of three systems: a half that is missing, or a word that is better than the worse half, is refused.
         systems = ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")
 
@@ -582,6 +592,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                         ("a second half with an unknown start", {"start": "home"}, {"start": "somehow"}))}}.items():
             with self.subTest(name):
                 self.assertIn("refused", result[0].stderr)
+        aside = told("NO RESULT", "NO RESULT", "NOT CONNECTED", outside=["service"])
+        self.assertIn("would set WEB-1 aside", aside[0].stderr)
         halved = {"halves": {"CC-4": {"state": "PASS", "start": "home"}}}
         self.assertIn("refused", self.combine((systems[0], {"CC-4": "PASS"}, {}, halved))[0].stderr)
 
@@ -891,6 +903,24 @@ esac
         self.assertIn("V3_START", subprocess.run(
             [sys.executable, str(self.run_py), "--out", str(self.root / "out")], capture_output=True, text=True,
             env=dict(os.environ, V3_BIN=str(self.root), V3_START="door")).stderr)
+
+    def test_only_another_program_on_the_port_is_a_reason_outside_home(self):
+        """A Home that an earlier test left on the port is Home's own fault, and so is a port that nobody can explain."""
+        holds = ("other = subprocess.Popen([sys.executable, '-c', 'import socket, sys, time; "
+                 "held = socket.create_server((\\'127.0.0.1\\', int(sys.argv[1]))); time.sleep(60)', "
+                 "str(v3home.PERSON_PORT){more}], cwd='/'); one.until(lambda: not v3home.port_is_free(v3home.PERSON_PORT), 30)"
+                 "{then}\n  try: one.start()\n  finally: other.kill(); other.wait()")
+        for name, more, then, wanted in (
+                ("another program", "", "", ["port"]),
+                ("a Home", ", 'home --browser'", "", None),
+                ("an update controller", ", '__update-controller'", "", None),
+                ("a Home of these tests", ", '/x/elastos-v3-acceptance/p2-x/home'", "", None),
+                ("nobody says who", "", "; v3home.listeners = lambda _: set()", None)):
+            with self.subTest(name):
+                state, _, private, _ = self.start(holds.format(more=more, then=then), "home")
+                self.assertEqual(state, "NO RESULT", private)
+                row, = [row for row in json.loads((self.root / "out/v3-acceptance.json").read_text())["rows"] if row["ran"]]
+                self.assertEqual(row.get("outside"), wanted, private)
 
     def test_the_start_is_told_for_each_check(self):
         """A second Home that one check needs says nothing about the others of its path."""
