@@ -4741,8 +4741,8 @@ async function checkSystemUpdate(page, passkey) {
     "Home lost the account after cutover");
   await checkData("cutover", cutover);
   if (passphraseSet) {
-    // The published release's updater still runs beside this Home and cannot open one with a
-    // passphrase. Home keeps the update from it and says what to do. The person does that.
+    // The published release's updater still runs beside this Home and knows no passphrase.
+    // Home keeps the update from it and says what to do. The person does that.
     await reach("updater-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
       "System did not offer an update after the owner set a passphrase");
     await approve();

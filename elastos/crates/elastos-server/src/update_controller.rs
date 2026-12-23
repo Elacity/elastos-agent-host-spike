@@ -160,8 +160,8 @@ fn browser_home_runtime(
 
 /// Until Home accepts an update it can still return to the older version, which
 /// opens only the key files it left. Keys move to their wrapped files after
-/// that. The guards keep the next update out while they move, also one that an
-/// owner has approved and the updater has not begun yet.
+/// that. The guards keep the next update out while they move, and no key moves
+/// from the moment an update is queued until it has ended.
 ///
 /// The question is about the release this data belongs to, never about the file
 /// that runs now: a person's Home runs from a private copy of its program.
@@ -183,7 +183,7 @@ pub(crate) fn accepted_installation(data: &Path) -> Result<Option<AcceptedInstal
     match installed() {
         Ok(None) => Ok(None),
         Ok(Some(binary)) => {
-            let owner = no_approved_update(data)?;
+            let owner = no_queued_update(data)?;
             Ok(
                 accepted_binary(&binary)?.map(|installation| AcceptedInstallation {
                     installation,
@@ -205,27 +205,33 @@ pub(crate) struct AcceptedInstallation {
     _owner: Option<FileLock>,
 }
 
-/// An updater from before Home had a passphrase opens the owner's files with the
-/// open key, so that key stays until the approved update has ended.
+/// No key moves while an update is queued or running. An approval that is not
+/// queued yet holds nothing back: queueing asks about the updater again.
 #[cfg(unix)]
-fn no_approved_update(data: &Path) -> Result<Option<FileLock>> {
-    if !path_present(&data.join(DIRECTORY))? {
+fn no_queued_update(data: &Path) -> Result<Option<FileLock>> {
+    let unchecked = |error: anyhow::Error| {
+        tracing::warn!(error = %format!("{error:#}"), "the owner's update cannot be checked");
+        anyhow::anyhow!(UPDATE_UNCHECKED)
+    };
+    if !path_present(&data.join(DIRECTORY)).map_err(unchecked)? {
         return Ok(None);
     }
     let (_, owner) = owner_action_guard(data).map_err(|error| {
         if error.is::<UpdateInProgress>() {
-            return anyhow::anyhow!(UPDATE_UNFINISHED);
+            anyhow::anyhow!(UPDATE_UNFINISHED)
+        } else {
+            unchecked(error)
         }
-        tracing::warn!(error = %format!("{error:#}"), "the owner's update cannot be checked");
-        anyhow::anyhow!(UPDATE_UNCHECKED)
     })?;
-    anyhow::ensure!(!has_queued_update(data)?, UPDATE_UNFINISHED);
+    anyhow::ensure!(
+        !has_queued_update(data).map_err(unchecked)?,
+        UPDATE_UNFINISHED
+    );
     Ok(Some(owner))
 }
 
 /// The updater beside Home stays the program that Home was started with. One
-/// from 2.0.2 or before knows no wrapped keys: it would make an open key of its
-/// own, fail, and leave that key in the owner's way.
+/// from 2.0.2 or before knows no wrapped keys, so its update cannot succeed.
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct UpdaterFromBefore;
@@ -233,7 +239,7 @@ pub(crate) struct UpdaterFromBefore;
 #[cfg(unix)]
 impl std::fmt::Display for UpdaterFromBefore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Home has a passphrase now, and its updater still runs from before that. Stop Home and start it again, then select Update.")
+        f.write_str("Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update.")
     }
 }
 
@@ -249,6 +255,10 @@ pub(crate) fn require_updater_for_passphrase(data: &Path) -> Result<()> {
     }
     let knows = || -> Result<bool> {
         let receipt: Receipt = read_private_json(&data.join(DIRECTORY).join(RECEIPT))?;
+        anyhow::ensure!(
+            receipt.data_dir == fs::canonicalize(data)?,
+            "Controller receipt belongs to another Home"
+        );
         validate_retained_receipt(&receipt)?;
         let started_with = semver::Version::parse(&receipt.trusted_source.installed_version)?;
         if started_with

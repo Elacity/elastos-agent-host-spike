@@ -3917,7 +3917,7 @@ class CliFixtureTests(unittest.TestCase):
                     "retry-offer": stage(pinned, new, "Fixture new", "The previous Runtime is ready. Check the update and approve it again."),
                     "updated": stage(new, status=f"Updated to {new}. Reload Home to finish."),
                     "updater-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
-                    "updater-from-before": stage(new, following, "Fixture tampered-binary", "Home has a passphrase now, and its updater still runs from before that. Stop Home and start it again, then select Update.", True),
+                    "updater-from-before": stage(new, following, "Fixture tampered-binary", "Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update.", True),
                     "tampered-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
                     "refused": stage(new, following, "Fixture tampered-binary", mismatch, True),
                     "installer-offer": stage(new, following, "Fixture unknown-kind", mismatch, True),

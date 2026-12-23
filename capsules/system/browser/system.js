@@ -4724,7 +4724,7 @@ async function onRuntimeUpdateApply() {
         : error.status === 423
           ? "Another update was started on this Home. Wait for it to finish, then check the update again."
         : error.status === 412
-          ? "Home has a passphrase now, and its updater still runs from before that. Stop Home and start it again, then select Update."
+          ? "Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update."
         : error.status === 410
           ? "This approval is no longer valid. Check for the update again and approve it once more."
         : error.status === 401 || error.status === 403

@@ -1532,6 +1532,101 @@ async fn system_update_exact_retry_recovers_both_queue_write_boundaries() {
     }
 }
 
+/// A Home with an updater of `version`, its app, and the owner's approved update.
+fn approved_update(
+    version: &str,
+) -> (
+    crate::update_controller::tests::PrivateFixture,
+    Router,
+    String,
+    Value,
+) {
+    let home = crate::update_controller::tests::home_with_updater(version);
+    let app = gateway_router(test_state(&home.data));
+    configure_update_summary(&home.data);
+    let owner = passkey_authority_with_name(&home.data, Some("owner"));
+    let mut body = update_intent();
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        &home.data,
+        SYSTEM_CAPSULE_ID,
+        &owner.system_token,
+        UPDATE_APPLY_OPERATION,
+        &update_intent(),
+    ));
+    (home, app, owner.system_token, body)
+}
+
+/// The refusal comes before the approval is used up, so nothing is spent.
+#[tokio::test]
+async fn system_update_with_an_old_updater_spends_no_approval() {
+    let (home, app, token, body) = approved_update("2.0.2");
+    crate::auth::archive_custody::unlock_fixture(&home.data);
+    let (status, answer) =
+        home_test_post_json(&app, UPDATE_APPLY_ROUTE, &token, "null", body).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{answer}");
+    assert!(answer["error"]
+        .as_str()
+        .unwrap()
+        .ends_with("Stop Home and start it again, then select Update."));
+    assert_eq!(consumed_passkey_step_up_count_for_test(&home.data), 0);
+    assert_update_stays_unqueued(&home.data);
+}
+
+/// Between an approval and its queueing the owner can still set a passphrase.
+/// Either the keys move and the update is refused, or it is queued and no key
+/// moves. Never both.
+#[tokio::test]
+async fn system_update_and_a_new_passphrase_never_both_win() {
+    use super::super::gateway_home_update::TEST_UPDATE_CHECK;
+    use crate::update_controller::accepted_installation;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Keys {
+        MoveBefore,
+        StillMove,
+        ComeLater,
+    }
+    for (keys, expected) in [
+        (Keys::MoveBefore, StatusCode::PRECONDITION_FAILED),
+        (Keys::StillMove, StatusCode::LOCKED),
+        (Keys::ComeLater, StatusCode::OK),
+    ] {
+        let (home, app, token, body) = approved_update("2.0.2");
+        let data = home.data.clone();
+        let moving = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let held = moving.clone();
+        let check = Box::new(move || {
+            if keys != Keys::ComeLater {
+                let accepted = accepted_installation(&data).unwrap();
+                assert!(accepted.is_some(), "a release is installed");
+                crate::auth::archive_custody::unlock_fixture(&data);
+                if keys == Keys::StillMove {
+                    *held.borrow_mut() = accepted;
+                }
+            }
+            cached_offer()
+        });
+        let (status, answer) = TEST_UPDATE_CHECK
+            .scope(
+                check,
+                home_test_post_json(&app, UPDATE_APPLY_ROUTE, &token, "null", body),
+            )
+            .await;
+        assert_eq!(status, expected, "{keys:?}: {answer}");
+        moving.borrow_mut().take();
+        let queued = home.data.join("update-controller/request.json").exists();
+        let moved = crate::wallet_key_custody::passphrase_set(&home.data);
+        assert_eq!(queued, keys == Keys::ComeLater, "{keys:?}");
+        assert_eq!(moved, !queued, "{keys:?}");
+        if queued {
+            let refusal = accepted_installation(&home.data).err().unwrap();
+            assert_eq!(
+                refusal.to_string(),
+                crate::update_controller::UPDATE_UNFINISHED
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn system_update_failures_explain_the_cause_without_private_error_details() {
     for (error, expected_status, expected_cause) in [

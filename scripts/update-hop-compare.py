@@ -4778,7 +4778,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     new_warnings = sorted(set(warnings_after) - set(warnings_before) | set(cli_provider_warnings_text(new_log)))
     need(not new_warnings, "the updated Home added provider warnings: " + "; ".join(new_warnings))
     # The owner has set a passphrase, and the updater beside Home is still the published
-    # release's. It would make an open key of its own. Home gives it nothing and names the way on.
+    # release's, which knows no passphrase. Home gives it nothing and names the way on.
     controller, keys = home_path / CLI_DATA / "update-controller", home_path / CLI_DATA / "ElastOS/System/Auth"
 
     def updater():

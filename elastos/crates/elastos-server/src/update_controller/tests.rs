@@ -3445,8 +3445,29 @@ fn set_fixture_passphrase(fixture: &PrivateFixture) {
     fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
 }
 
-/// 2.0.2's updater makes an open key when it finds none. So it gets no update of
-/// a Home with a passphrase, and the owner reads how to go on.
+/// The updater beside this Home says that it is `version`.
+#[cfg(unix)]
+fn set_fixture_updater(fixture: &PrivateFixture, version: &str) {
+    let path = fixture.directory.join(RECEIPT);
+    let mut receipt: Receipt = read_private_json(&path).unwrap();
+    receipt.trusted_source.installed_version = version.into();
+    receipt.signed_controller_release = BASE64.encode(signed_release_for_version(
+        &receipt.controller_sha256,
+        version,
+    ));
+    write_private(&path, &receipt).unwrap();
+}
+
+/// A Home whose updater says that it is `version`, for the tests of the route.
+#[cfg(unix)]
+pub(crate) fn home_with_updater(version: &str) -> PrivateFixture {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    set_fixture_updater(&fixture, version);
+    fixture
+}
+
+/// The owner of a Home with a passphrase reads how to go on.
 #[cfg(unix)]
 #[test]
 fn an_updater_from_before_gets_no_update_of_a_home_with_a_passphrase() {
@@ -3465,14 +3486,7 @@ fn an_updater_from_before_gets_no_update_of_a_home_with_a_passphrase() {
     ] {
         let case = format!("{passphrase} {started_with} {installed:?}");
         let (fixture, request) = owner_queue_fixture();
-        let path = fixture.directory.join(RECEIPT);
-        let mut receipt: Receipt = read_private_json(&path).unwrap();
-        receipt.trusted_source.installed_version = started_with.into();
-        receipt.signed_controller_release = BASE64.encode(signed_release_for_version(
-            &receipt.controller_sha256,
-            started_with,
-        ));
-        write_private(&path, &receipt).unwrap();
+        set_fixture_updater(&fixture, started_with);
         if installed == Installed::Another {
             fs::write(&fixture.binary, b"the Runtime after the update").unwrap();
         }
@@ -3505,16 +3519,26 @@ fn an_updater_from_before_gets_no_update_of_a_home_with_a_passphrase() {
 fn an_unknown_updater_gets_no_update_of_a_home_with_a_passphrase() {
     let (fixture, _) = owner_queue_fixture();
     set_fixture_passphrase(&fixture);
-    fs::write(fixture.directory.join(RECEIPT), b"{no receipt").unwrap();
-    let error = require_updater_for_passphrase(&fixture.data).unwrap_err();
-    assert!(error.is::<UpdaterFromBefore>(), "{error:#}");
+    let path = fixture.directory.join(RECEIPT);
+    let refused = |case: &str| {
+        let error = require_updater_for_passphrase(&fixture.data).unwrap_err();
+        assert!(error.is::<UpdaterFromBefore>(), "{case}: {error:#}");
+    };
+    set_fixture_updater(&fixture, "3.0.0");
+    require_updater_for_passphrase(&fixture.data).unwrap();
+    let mut receipt: Receipt = read_private_json(&path).unwrap();
+    receipt.data_dir = fixture.data.join("another-home");
+    write_private(&path, &receipt).unwrap();
+    refused("the record of another Home");
+    fs::write(&path, b"{no receipt").unwrap();
+    refused("an unreadable record");
 }
 
-/// The other order: from the owner's approval until the update has ended no key
-/// moves, and while keys move no update is approved.
+/// The other order: from queueing until the update has ended no key moves, and
+/// while keys move no update is queued.
 #[cfg(unix)]
 #[test]
-fn an_approved_update_keeps_the_key_files_in_place() {
+fn a_queued_update_keeps_the_key_files_in_place() {
     let (fixture, request) = owner_queue_fixture();
     let accepted = || accepted_installation(&fixture.data);
     let refused = || accepted().err().map(|error| error.to_string());
@@ -3539,6 +3563,30 @@ fn an_approved_update_keeps_the_key_files_in_place() {
     assert_eq!(refused().as_deref(), Some(UPDATE_UNFINISHED), "running");
     fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
     assert_eq!(refused(), None, "ended");
+    let (_, owner) = owner_action_guard(&fixture.data).unwrap();
+    assert_eq!(refused().as_deref(), Some(UPDATE_UNFINISHED), "approving");
+    drop(owner);
+    fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(refused().as_deref(), Some(UPDATE_UNCHECKED), "unchecked");
+    fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// The page shows a plain sentence, so the reason must be in the log.
+#[test]
+fn a_failed_update_leaves_its_reason_in_the_log() {
+    let failing = "missing_v2_records_are_refused_by_controller_with_version_unchanged";
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg(format!("update_controller::tests::{failing}"))
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    let line = format!(
+        "The update did not finish: {}",
+        crate::capsule_record::UpdateRequired
+    );
+    assert!(log.contains(&line), "{log}");
 }
 
 #[test]

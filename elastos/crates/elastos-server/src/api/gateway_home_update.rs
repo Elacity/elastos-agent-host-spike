@@ -383,7 +383,12 @@ static UPDATE_CHECK: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<Updat
     std::sync::OnceLock::new();
 
 #[cfg(test)]
+type TestUpdateCheck = Box<dyn Fn() -> crate::operator_control::OperatorUpdateCheck>;
+
+#[cfg(test)]
 tokio::task_local! {
+    /// Answers the check between an owner's approval and its queueing.
+    pub(super) static TEST_UPDATE_CHECK: TestUpdateCheck;
     static TEST_CHECK_CACHE: std::sync::Arc<tokio::sync::Mutex<UpdateCheckCache>>;
 }
 
@@ -667,6 +672,16 @@ pub(super) fn system_update_failure(error: &anyhow::Error) -> Response {
     (status, Json(serde_json::json!({"error":message}))).into_response()
 }
 
+async fn current_update_check(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<crate::operator_control::OperatorUpdateCheck> {
+    #[cfg(test)]
+    if let Ok(check) = TEST_UPDATE_CHECK.try_with(|check| check()) {
+        return Ok(check);
+    }
+    crate::operator_control::gather_local_update_check(data_dir).await
+}
+
 fn updater_from_before(error: &anyhow::Error) -> Option<String> {
     #[cfg(unix)]
     return error
@@ -724,7 +739,7 @@ async fn system_update_apply_inner(
         &effect.step_up_id,
         &effect.request_sha256,
     )? {
-        let check = crate::operator_control::gather_local_update_check(&state.data_dir).await?;
+        let check = current_update_check(&state.data_dir).await?;
         anyhow::ensure!(
             choice_matches(&request, &check),
             "Home update choice changed"
