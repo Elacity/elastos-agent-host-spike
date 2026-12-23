@@ -764,10 +764,10 @@ class FiniteRuntime:
         """The installed app worker, and the second Runtime's copy of it."""
         return (self.data / "bin" / APP_WORKER).resolve(), self.data_folders()[1] / "bin" / APP_WORKER
 
-    def private_copy(self, executable):
-        """The installed program that a private copy in this place must equal, or None."""
-        return next((self.data / "bin" / name for folder in self.data_folders() for name in COPIED_PROGRAMS
-                     if SIGNING["private_copy_of"](executable, self.data / "bin" / name, folder)), None)
+    def private_copies(self, executable):
+        """The installed programs that a private copy in this place can be: each copied provider is named `provider`."""
+        return [self.data / "bin" / name for folder in self.data_folders() for name in COPIED_PROGRAMS
+                if SIGNING["private_copy_of"](executable, self.data / "bin" / name, folder)]
 
     def unknown_program(self, identity, program, rule):
         parent = self.known.get(identity["parent"], {}).get("executable")
@@ -778,18 +778,17 @@ class FiniteRuntime:
                 pass  # ended or hidden; the message says it is unknown
         return UnknownProgram(self.data, program, parent, rule)
 
-    def checked_digest(self, identity, fd):
-        """The digest of an accepted program. None: it ended, and its private copy went with it."""
+    def checked_digest(self, identity):
+        """The digest of an accepted program. None: it is in an accepted place, but
+        its file is gone. Then the caller must see that the process has ended."""
         executable = Path(identity["executable"])
         try:
             if self.accepted_program(identity["pid"], executable):
                 return digest(executable)
         except FileNotFoundError:
-            if pidfd_exited(fd, timeout=250):
-                return None
-            raise self.unknown_program(identity, executable, "it runs, but its file or the installed one is gone") from None
+            return None
         rule = ("its bytes are not those of the installed program"
-                if executable in self.app_workers() or self.private_copy(executable) else
+                if executable in self.app_workers() or self.private_copies(executable) else
                 "a private copy in another place or under another name" if "provider-copies" in executable.parts else
                 "not a place Home starts programs from")
         raise self.unknown_program(identity, executable, rule)
@@ -805,9 +804,10 @@ class FiniteRuntime:
             platform = json.loads((self.data / "receipts/source-home-installation.json").read_text())["platform"]
             worker = json.loads((self.data / "components.json").read_text())["external"][APP_WORKER]
             return worker["platforms"][platform]["checksum"] == "sha256:" + digest(executable)
-        installed = self.private_copy(executable)
+        installed = self.private_copies(executable)
         if installed:
-            return installed.is_file() and digest(executable) == digest(installed)
+            sha = digest(executable)
+            return any(path.is_file() and digest(path) == sha for path in installed)
         return is_installed_native(executable, self.data)
 
     def observe_once(self, require_runtime=True):
@@ -860,6 +860,10 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey child UID differs")
             if retained and not same_birth(retained, identity):
                 raise RuntimeError("finite journey process identity changed")
+            # Every program seen is checked at once. Only after that can a process
+            # that has ended be left out below.
+            checked = [(identity, retained["exe_sha256"] if retained and same_process(retained, identity)
+                        else self.checked_digest(identity))]
             if pid not in self.fds:
                 if len(self.fds) >= 512:
                     raise RuntimeError("finite journey observed process bound exceeded")
@@ -879,13 +883,11 @@ class FiniteRuntime:
                             continue
                         raise
                     # The same process can have started its program meanwhile.
-                    # Both programs count: the first one is checked here, the
-                    # second one below.
+                    # Both programs count.
                     if not same_birth(identity, rebound):
                         raise RuntimeError("finite journey process changed during pidfd binding")
-                    if not same_process(identity, rebound) and self.checked_digest(identity, fd) is None:
-                        os.close(fd)
-                        continue
+                    if not same_process(identity, rebound):
+                        checked.append((rebound, self.checked_digest(rebound)))
                     identity = rebound
                 except BaseException:
                     os.close(fd)
@@ -894,6 +896,12 @@ class FiniteRuntime:
             elif pidfd_exited(self.fds[pid]):
                 # A reused PID cannot become another owned process under this FD.
                 continue
+            gone = next((row for row, sha in checked if sha is None), None)
+            if gone:
+                # A private copy goes when its program ends.
+                if pidfd_exited(self.fds[pid], timeout=250):
+                    continue
+                raise self.unknown_program(gone, gone["executable"], "it runs, but its file or the installed one is gone")
             try:
                 membership = cgroup_membership(pid)
                 command = bounded_text(Path("/proc") / str(pid) / "cmdline", 8192).split("\0")
@@ -907,9 +915,7 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey observed retired guard process")
             executable = Path(identity["executable"])
             if retained is None or not same_process(retained, identity):
-                identity["exe_sha256"] = self.checked_digest(identity, self.fds[pid])
-                if identity["exe_sha256"] is None:
-                    continue
+                identity["exe_sha256"] = checked[-1][1]
                 identity["role"] = ("runtime" if pid == self.pid else
                                     "helper" if pid == int(self.binding["MainPID"]) else
                                     "model_provider" if executable == (self.data / "bin/model-provider").resolve() else

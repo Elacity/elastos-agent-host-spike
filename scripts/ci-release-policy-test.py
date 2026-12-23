@@ -6695,12 +6695,17 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
         rules = {"bytes": "its bytes are not those of the installed program", "gone": "its file or the installed one is gone",
                  "folder": "in another place or under another name", "name": "in another place or under another name",
                  "program": "in another place or under another name", "runtime": "in another place or under another name"}
-        for (name, copy), runtime, fault in itertools.product((("ipfs-provider", "provider"), ("kubo", "kubo")), ("", second),
-                                                              (None, "ended", *rules)):
+        cases = [*itertools.product((("ipfs-provider", "provider"), ("kubo", "kubo")), ("", second), (None, "ended", *rules)),
+                 *itertools.product((("tunnel-provider", "provider"), ("cloudflared", "cloudflared"), ("media-provider", "provider")),
+                                    ("", second), (None,))]
+        for (name, copy), runtime, fault in cases:
             with self.subTest(name=name, runtime=runtime, fault=fault), tempfile.TemporaryDirectory() as temp:
                 owner, _ = self.finite_owner(Path(temp))
                 if fault == "runtime":
                     runtime = "managed-runtimes/other/home/.local/share/elastos"
+                # Three of them share the file name of their copy, so all are installed.
+                for program in self.journey["COPIED_PROGRAMS"]:
+                    (owner.data / "bin" / program).write_bytes(program.encode())
                 installed = owner.data / "bin" / ("unlisted-tool" if fault == "program" else name)
                 installed.write_bytes(name.encode())
                 folder = owner.data / runtime / "provider-copies" / ("elastos-other-aB3dE6" if fault == "folder" else "elastos-provider-aB3dE6")
@@ -6726,6 +6731,89 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     else:
                         self.assertEqual(owner.observe_once()[104]["role"], "other")
                         self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(name.encode()).hexdigest())
+
+    def test_finite_census_refuses_other_programs_in_the_second_runtimes_folder(self):
+        for place in ("bin/localhost-provider", "bin/stranger", "libexec/engine/llama-server"):
+            with self.subTest(place=place), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                executable = owner.data / "managed-runtimes/home/home/.local/share/elastos" / place
+                executable.parent.mkdir(parents=True)
+                # The bytes are installed ones: the place alone refuses it.
+                executable.write_bytes((owner.data / "bin/elastos").read_bytes())
+                rows = self.process_rows(owner)
+                rows[104] = dict(rows[102], pid=104, start_ticks=804, executable=str(executable),
+                                 device=executable.stat().st_dev, inode=executable.stat().st_ino)
+                with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    with self.assertRaisesRegex(RuntimeError, re.escape(place) + ", started by bin/elastos: not a place Home starts programs from"):
+                        owner.observe_once()
+
+    def test_finite_census_checks_every_program_it_saw_before_it_leaves_an_ended_process_out(self):
+        # Each way out: the process ends before its handle, at it, at the second look,
+        # after an earlier census, before its command line, or with its copy.
+        ways = ("no_handle", "ended_at_handle", "ended_at_second_look", "known", "command", "first_copy_gone")
+        for way, stranger in itertools.product(ways, (False, True)):
+            with self.subTest(way=way, stranger=stranger), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                copy = owner.data / "provider-copies/elastos-provider-aB3dE6/provider"
+                copy.parent.mkdir(parents=True)
+                for path in (owner.data / "bin/ipfs-provider", owner.data / "stranger", copy):
+                    path.write_bytes(b"fixture provider")
+                rows = self.process_rows(owner)
+
+                def program(path):
+                    return dict(rows[102], pid=104, start_ticks=804, executable=str(path),
+                                device=path.stat().st_dev, inode=path.stat().st_ino)
+
+                seen = program(owner.data / ("stranger" if stranger else "bin/ipfs-provider"))
+                looks = [seen]
+                if way == "first_copy_gone":
+                    looks = [program(copy), seen]
+                    copy.unlink()
+                elif way == "ended_at_second_look":
+                    looks = [seen, None]
+                elif way == "known":
+                    owner.known[104] = dict(program(copy), exe_sha256="earlier", role="other")
+                    owner.fds[104] = 1104
+
+                def identity(pid, **_):
+                    if pid != 104:
+                        return dict(rows[pid])
+                    look = looks.pop(0) if len(looks) > 1 else looks[0]
+                    if look is None:
+                        raise FileNotFoundError("fixture process ended")
+                    return dict(look)
+
+                def handle(pid, flags):
+                    if pid == 104 and way == "no_handle":
+                        raise ProcessLookupError("fixture process ended")
+                    return pid + 1000
+
+                asked = []
+
+                def exited(fd, timeout=0):
+                    if fd != 1104:
+                        return False
+                    asked.append(timeout)
+                    # In these ways it still runs when its handle is opened.
+                    return len(asked) > 1 or way in ("ended_at_handle", "known")
+
+                with self.observations(owner, {**rows, 104: seen}):
+                    read = self.globals["bounded_text"]
+
+                    def text(path, *limits):
+                        if way == "command" and Path(path) == Path("/proc/104/cmdline"):
+                            raise FileNotFoundError("fixture process ended")
+                        return read(path, *limits)
+
+                    with mock.patch.dict(self.globals, {"linux_process_identity": identity, "pidfd_exited": exited, "bounded_text": text}), \
+                            mock.patch.object(os, "getuid", return_value=1001), mock.patch.object(os, "close"), \
+                            mock.patch.object(os, "pidfd_open", side_effect=handle, create=True):
+                        if stranger:
+                            with self.assertRaisesRegex(RuntimeError, "outside installed artifacts: stranger, started by bin/elastos: not a place"):
+                                owner.observe_once()
+                        else:
+                            self.assertNotIn(104, owner.observe_once())
 
     def test_finite_census_names_the_program_it_refuses_and_nothing_private(self):
         fixed = "finite journey child executable is outside installed artifacts"

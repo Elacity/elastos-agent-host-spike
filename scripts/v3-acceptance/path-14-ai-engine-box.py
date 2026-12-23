@@ -6,7 +6,7 @@ answer grows, this test looks at the two live programs, the engine and the model
 - it tries what they must not do, such as opening Home's keys, settings and other files, running or starting
   another program, reaching an address and signalling another process. needed_facts() in
   scripts/installed-engine-box.py lists what is asked of each program on each system.
-First the model provider's manifest on disk is changed after the release was signed, to one that grants nothing. Home
+First the model provider's manifest on disk is changed after the release was signed, to one that allows a little more. Home
 must refuse to start that provider and say why. Then the change is undone, and the same Home offers the model.
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
@@ -101,7 +101,7 @@ def refusals(home):
     logs = {home.folder / "home.log", home.data / "update-controller/runtime.log"}
     said = "".join(log.read_text(errors="replace") for log in logs if log.is_file())
     return [line for line in said.splitlines()
-            if "The signed release does not admit the installed model-provider: " in line and "capsule.json" in line]
+            if "The signed release does not admit the installed model-provider: " in line and "bundle_cid_mismatch" in line]
 
 
 with Case("SEC-CON-1") as case:
