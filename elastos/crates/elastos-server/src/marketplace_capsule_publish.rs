@@ -36,45 +36,54 @@ pub(crate) fn preview(
 }
 /// Sign and store an app this Home offers. A running Home announces what is
 /// stored here, so this is also the whole of the command-line publish.
+///
+/// Signing adds the publisher's record to an app, and that gives it another
+/// content ID. So this Home signs a copy of its own first and offers that. The
+/// person's folder stays as it is, whatever happens here. The same app signed
+/// again with the same key has the same content ID.
 pub fn publish_signed_third_party_bundle(
     home: &Path,
     holder: String,
     folder: &Path,
 ) -> Result<CapsuleAnnouncementV1> {
+    // The one read of the folder, within the limits of an app and without links.
     let built = staged_bundle(folder)?;
     let key = publisher_key::open_publisher_key(home)?;
-    // An app that nobody may offer stays as it was built.
-    preview(&built, key.did(), holder.clone(), 0, String::new())?;
-    // Signing adds the publisher's record to the app, so the content ID is
-    // known only afterwards.
-    let scratch = tempfile::tempdir_in(home.join("publisher"))?;
-    let sealed = publisher_key::sign_bundle(home, folder, Some(&scratch.path().join("sig.json")))?;
-    let app = staged_bundle(folder)?;
+    let root = home.join("marketplace-published");
+    crate::auth_state_files::ensure_regular_auth_parent(home, &root)?;
+    // Only what the published list names is ever offered, so a copy that a
+    // killed command leaves here is never seen.
+    let temp = tempfile::tempdir_in(&root)?;
+    let copy = temp.path().join("app");
+    fs::create_dir(&copy)?;
+    for entry in built.entries() {
+        let dest = copy.join(&entry.path);
+        fs::create_dir_all(dest.parent().context("bundle path")?)?;
+        fs::write(&dest, &entry.content)?;
+    }
+    let sealed = publisher_key::sign_bundle(home, &copy, Some(&temp.path().join("sig.json")))?;
+    let app = staged_bundle(&copy)?;
     let cid = app.cid().to_string();
-    ensure!(cid == sealed.cid, "Bundle changed after signing");
+    let matches = sealed.cid == cid && sealed.signer_did == key.did();
+    ensure!(matches, "published_slot_mismatch");
     let sk = key.signing_key();
     let signature =
         crate::crypto::domain_separated_sign(sk, BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes()).0;
     let now = crate::auth::now_ts();
     let listing = preview(&app, key.did(), holder, now, signature)?;
     let notice = sign_capsule_announcement(&key, listing)?;
-    let root = home.join("marketplace-published");
-    crate::auth_state_files::ensure_regular_auth_parent(home, &root)?;
     let slot = root.join(&cid);
     if slot.try_exists()? {
         let current = staged_bundle(&slot)?.cid();
         ensure!(current == app.cid(), "published_slot_mismatch");
     } else {
-        let temp = tempfile::tempdir_in(&root)?;
         for entry in app.entries() {
-            let dest = temp.path().join(&entry.path);
-            fs::create_dir_all(dest.parent().context("bundle path")?)?;
-            fs::write(&dest, &entry.content)?;
-            let mut mode = dest.metadata()?.permissions();
+            let file = copy.join(&entry.path);
+            let mut mode = file.metadata()?.permissions();
             mode.set_readonly(true);
-            fs::set_permissions(dest, mode)?;
+            fs::set_permissions(file, mode)?;
         }
-        fs::rename(temp.path(), &slot)?;
+        fs::rename(&copy, &slot)?;
     }
     let signed =
         publisher_key::sign_bundle(home, &slot, Some(&root.join(format!("{cid}.sig.json"))))?;
@@ -83,7 +92,7 @@ pub fn publish_signed_third_party_bundle(
     carrier::record_published_bundle(home, &cid)?;
     // The same version goes into the signed catalog, so Homes that installed an
     // earlier one get it with a refresh. An older version is refused here.
-    crate::app_catalog::publish_catalog_app(home, folder)?;
+    crate::app_catalog::publish_catalog_app(home, &slot)?;
     let path = root.join(format!("{cid}.notice"));
     crate::auth_state_files::write_secret_bytes_atomic(&path, &serde_json::to_vec(&notice)?)?;
     Ok(notice)

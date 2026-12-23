@@ -272,6 +272,7 @@ enum Commands {
     Publish {
         /// Path to capsule directory
         path: PathBuf,
+        /// Offer this app from your Home. Home signs a copy with your key and leaves the folder as it is
         #[arg(long, requires = "key")]
         bundle: bool,
         #[arg(long, requires = "bundle", help = "This Home's publisher/signing.key")]

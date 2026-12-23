@@ -2813,12 +2813,13 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     fs::write(app.join("capsule.json"), m.to_string())?;
     let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
     fs::write(app.join("app.component.wasm"), wat::parse_str(wat)?)?;
-    let publish = || {
+    let publish = |app: &FsPath| {
         let holder = crate::carrier::public_key_to_did(&first.endpoint.id())?;
-        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(a, holder, &app)
+        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(a, holder, app)
     };
-    let refused = publish().err().unwrap().to_string();
+    let refused = publish(&app).err().unwrap().to_string();
     assert_eq!(refused, crate::app_install::NEEDS_HELPER);
+    assert!(!app.join("record.json").exists());
     assert!(!a.join("marketplace-published-capsules.json").exists());
     // A publisher's Home without this rule offers it all the same.
     let key = crate::publisher_key::open_publisher_key(a)?;
@@ -2832,10 +2833,46 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let seal = slots.join(format!("{with_helper}.sig.json"));
     fs::copy(signed.signature_file, &seal)?;
     fs::write(app.join("capsule.json"), plain)?;
-    // A developer publishes what the build made. Nobody has signed it yet.
+    // A developer publishes what the build made, or an app that they signed
+    // before. Both are the same offer, and the folder stays as it is.
     fs::remove_file(app.join("record.json"))?;
-    let published = json!(publish()?);
-    assert!(app.join("record.json").is_file());
+    let unsigned = publish(&app)?;
+    assert!(!app.join("record.json").exists());
+    let sealed = crate::publisher_key::sign_bundle(a, &app, None)?;
+    assert_eq!(unsigned.bundle_cid(), sealed.cid);
+    let published = json!(publish(&app)?);
+    assert_eq!(published["payload"]["bundle_cid"], sealed.cid);
+    // Another app under the same version is refused, and its folder stays too.
+    let changed = drafts.join("changed");
+    fs::create_dir_all(&changed)?;
+    fs::copy(
+        app.join("app.component.wasm"),
+        changed.join("app.component.wasm"),
+    )?;
+    let mut other: Value = serde_json::from_slice(&fs::read(app.join("capsule.json"))?)?;
+    other["description"] = json!("Changed under the same version");
+    fs::write(changed.join("capsule.json"), other.to_string())?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert_eq!(refused, "Publish a newer app version");
+    assert!(!changed.join("record.json").exists());
+    // A link is refused, and so is an app that another publisher has signed.
+    // Its record stays as it is.
+    std::os::unix::fs::symlink("capsule.json", changed.join("link"))?;
+    assert!(publish(&changed).is_err());
+    fs::remove_file(changed.join("link"))?;
+    crate::publisher_key::sign_bundle(b, &changed, None)?;
+    let theirs = fs::read(changed.join("record.json"))?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert!(
+        refused.contains("does not verify for this publisher key"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(changed.join("record.json"))?, theirs);
+    // Neither an offer nor a refusal leaves a private copy behind.
+    for left in fs::read_dir(&slots)? {
+        let left = left?.file_name().into_string().unwrap();
+        assert!(!left.starts_with('.'), "{left}");
+    }
     crate::carrier::record_published_bundle(a, &with_helper)?;
     let cid = crate::stage_cmd::bundle_cid(&app)?;
     assert!(fs::read_to_string(a.join("marketplace-published-capsules.json"))?.contains(&cid));
