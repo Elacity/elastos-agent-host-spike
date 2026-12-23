@@ -102,7 +102,7 @@ test("cutover retries stay short enough to reload after a stuck child import", (
 });
 
 // The page's own script, run as the browser runs it, against a Home that is down or restarting.
-async function runPageRetry(answers) {
+async function runPageRetry(answers, { token = "signed", files = false } = {}) {
   const source = page.match(/<script type="module" data-system-cutover-retry>\n([\s\S]*?)<\/script>/)[1];
   assert.equal(source.split("await import(").length, 2);
   const run = Object.getPrototypeOf(async () => {}).constructor(
@@ -115,10 +115,14 @@ async function runPageRetry(answers) {
   await run(
     { name: "" },
     { querySelector: () => node },
-    { href: "http://localhost/apps/system/#home_token=signed", hash: "#home_token=signed",
+    { href: "http://localhost/apps/system/", hash: token && `#home_token=${token}`,
       reload: () => events.push("reload") },
     { replaceState() {} },
     async (url, options) => {
+      if (url.startsWith("./system-load.mjs")) {
+        if (!files) throw new TypeError("Failed to fetch");
+        return { ok: true };
+      }
       const answer = answers.length > 1 ? answers.shift() : answers[0];
       events.push(answer);
       assert.equal(url, "/api/apps/system/summary");
@@ -135,8 +139,8 @@ async function runPageRetry(answers) {
 }
 
 test("the page reloads itself only when Home answers again", async () => {
-  const { events, node } = await runPageRetry([503, "down", "down", 200]);
-  assert.deepEqual(events, [503, "down", "down", 200, "reload"]);
+  const { events, node } = await runPageRetry([503, "down", 502, "down", 200]);
+  assert.deepEqual(events, [503, "down", 502, "down", 200, "reload"]);
   assert.equal(node.hidden, true);
 });
 
@@ -146,4 +150,14 @@ test("a Home that does not come back leaves a message, not a browser error page"
   assert.equal(waited >= 300_000 && waited < 310_000, true);
   assert.equal(node.hidden, false);
   assert.match(node.textContent, /Reload Home to try again/);
+});
+
+test("a window without a usable token shows the message at once", async () => {
+  const refused = await runPageRetry(["down"], { files: true });
+  assert.equal(refused.events.includes("reload"), false);
+  assert.equal(refused.waited < 10_000, true, `waited ${refused.waited} ms`);
+  assert.equal(refused.node.hidden, false);
+  const missing = await runPageRetry(["down"], { token: "" });
+  assert.deepEqual(missing.events, []);
+  assert.equal(missing.node.hidden, false);
 });

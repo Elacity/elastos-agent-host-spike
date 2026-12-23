@@ -10563,7 +10563,7 @@ async fn an_update_whose_repair_fails_settles() {
 }
 
 #[tokio::test]
-async fn an_update_whose_repair_hangs_settles_at_the_limit() {
+async fn an_update_whose_repair_hangs_settles_at_the_limit_for_this_run() {
     check_update_settles(Unsettled::RepairHangs).await;
 }
 
@@ -10607,7 +10607,7 @@ async fn check_update_settles(case: Unsettled) {
     let archive = fs::read(&cached).unwrap();
     let provider = fs::read(data.join("bin/localhost-provider")).unwrap();
     let mut files = std::collections::HashMap::new();
-    if case == Unsettled::SecondStart {
+    if matches!(case, Unsettled::SecondStart | Unsettled::RepairHangs) {
         files.insert(raw_cid(&archive), archive);
         files.insert(raw_cid(&provider), provider);
     }
@@ -10634,11 +10634,30 @@ async fn check_update_settles(case: Unsettled) {
         .await;
     fs::remove_file(journal).unwrap();
     if case == Unsettled::RepairHangs {
+        let gate = signed_archive_cutover_gate(&data).unwrap();
+        wait_for_fixture("repair did not reach the gate", || gate.try_read().is_err()).await;
         tokio::time::pause();
         tokio::time::advance(UPDATE_UNSETTLED_LIMIT - Duration::from_secs(1)).await;
         assert!(home_update_unsettled(&data));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(signed_archive_repair_pending(&data));
+        assert!(!home_update_unsettled(&data));
+        tokio::time::resume();
+        // System may reload from here on, so the late repair ends without a
+        // second start. The next start of Home finds the archive in place.
+        drop(reader);
+        wait_for_fixture("the late repair did not end", || {
+            !signed_archive_repair_pending(&data)
+        })
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut shutdown)
+                .await
+                .is_err(),
+            "Home started again after System was told that the update is over"
+        );
+        assert!(cached.is_file());
+        assert!(home_restart().restart.is_none());
         assert!(!home_update_unsettled(&data));
         return;
     }
@@ -10665,6 +10684,12 @@ async fn check_update_settles(case: Unsettled) {
         assert!(
             home_update_unsettled(&data),
             "the update settled while Home drained for the second start"
+        );
+        tokio::time::pause();
+        tokio::time::advance(UPDATE_UNSETTLED_LIMIT).await;
+        assert!(
+            home_update_unsettled(&data),
+            "the limit ended the hold while a second start was planned"
         );
         return;
     }

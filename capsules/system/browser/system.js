@@ -255,7 +255,7 @@ async function boot() {
   configureDeviceDidCopy();
   configureRuntimeUpdate();
   initialRecoveryState = (async () => {
-    await refreshSystemSummary();
+    await refreshSystemSummary().catch(reloadWhenUpdateEnds);
     await refreshActiveShell().catch((error) => showActiveShellStatus(String(error.message || error), "error"));
     await refreshAccountList().catch(() => {});
     await refreshRecoveryStatus();
@@ -4558,6 +4558,28 @@ function reloadForRuntimeUpdate() {
   runtimeUpdateActive = false;
   window.clearTimeout(runtimeUpdateTimer);
   window.location.reload();
+}
+
+// Home can start once more to end an update, and until then it has no summary for System.
+// Other reads of this page can meet that start too, so load the page whole afterwards.
+async function reloadWhenUpdateEnds(error) {
+  if (error.status !== 503 || error.detail !== "Home is finishing the update.") throw error;
+  if (errorNode) {
+    errorNode.hidden = false;
+    errorNode.textContent = "Home is finishing the update. System opens when Home is ready.";
+  }
+  for (let ask = 0; ask < RUNTIME_UPDATE_RESTART_POLLS; ask += 1) {
+    await new Promise((resolve) => { window.setTimeout(resolve, 2_000); });
+    try {
+      await fetchRuntimeUpdateJson({ headers: shellHeaders() });
+    } catch (later) {
+      if (later.status >= 400 && later.status < 500) throw later;
+      continue;
+    }
+    reloadForRuntimeUpdate();
+    await new Promise(() => {});
+  }
+  throw error;
 }
 
 function runtimeUpdatePollLimit() {

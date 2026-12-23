@@ -1077,7 +1077,7 @@ const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const BROWSER_ARCHIVE_REPAIR_WAIT: Duration = Duration::from_secs(45);
 
-/// System's window learns that the update is over at most this much later.
+/// A second start is planned within this time or not in this run at all.
 /// The published System asks for 300 s before it gives up.
 #[cfg(unix)]
 const UPDATE_UNSETTLED_LIMIT: Duration = Duration::from_secs(240);
@@ -1138,7 +1138,8 @@ struct HomeRestart {
     /// binary treats that signal as an external stop and arms a 15 s kill.
     #[cfg(unix)]
     repair_drain: Option<tokio::sync::watch::Sender<bool>>,
-    /// The Home whose update is not over yet, and when that stops counting.
+    /// The Home whose update is not over yet, and until when it may plan a
+    /// second start. A planned one keeps the update open past that time.
     #[cfg(unix)]
     unsettled: Option<(PathBuf, tokio::time::Instant)>,
 }
@@ -1205,10 +1206,10 @@ pub(crate) fn home_update_unsettled(data: &Path) -> bool {
     let Ok(data) = fs::canonicalize(data) else {
         return false;
     };
-    home_restart()
-        .unsettled
-        .as_ref()
-        .is_some_and(|(home, until)| *home == data && tokio::time::Instant::now() < *until)
+    let state = home_restart();
+    state.unsettled.as_ref().is_some_and(|(home, until)| {
+        *home == data && (state.restart.is_some() || tokio::time::Instant::now() < *until)
+    })
 }
 
 /// Preparation, admission and repair share the boot's gate even after the
@@ -1484,6 +1485,17 @@ fn request_home_restart_after_archive_repair(
         let mut slot = home_restart();
         #[cfg(unix)]
         if matches!(slot.signal, RestartSignal::Stopping | RestartSignal::Sent) {
+            return Ok(());
+        }
+        // System was told that the update is over, so its window may be loading.
+        // The apps on disk are whole; the next start of Home admits them.
+        #[cfg(unix)]
+        if slot
+            .unsettled
+            .as_ref()
+            .is_some_and(|(_, until)| tokio::time::Instant::now() >= *until)
+        {
+            eprintln!("Home repaired its apps late. Stop Home and start it again to use them.");
             return Ok(());
         }
         slot.restart = Some(SignedArchiveRepairRestart {

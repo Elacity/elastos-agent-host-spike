@@ -564,8 +564,9 @@ if (!window.__elastosSystemCutover) {
     const page = new URL(location.href);
     const named = /^elastos-cutover:(\d+)$/.exec(window.name || "");
     const reloads = Number(page.searchParams.get("cutover") || (named ? named[1] : "0"));
+    const token = new URLSearchParams(location.hash.slice(1)).get("home_token");
     let homeAnswers = false;
-    if (reloads < cutoverReloadLimit) {
+    if (token && reloads < cutoverReloadLimit) {
       const next = String(reloads + 1);
       window.name = `elastos-cutover:${next}`;
       page.searchParams.set("cutover", next);
@@ -574,17 +575,21 @@ if (!window.__elastosSystemCutover) {
       } catch {
       }
       // A reload while Home is down leaves a browser error page, and no script runs there.
-      const token = new URLSearchParams(location.hash.slice(1)).get("home_token") || "";
+      // A refused token reads like a Home that is down, but then Home still serves this page's files.
       const until = Date.now() + 300_000;
-      while (!homeAnswers && Date.now() < until) {
+      let refused = 0;
+      while (!homeAnswers && refused < 3 && Date.now() < until) {
         try {
           const answer = await fetch("/api/apps/system/summary", {
             cache: "no-store",
             headers: { "x-elastos-home-token": token },
             signal: AbortSignal.timeout(10_000),
           });
-          homeAnswers = answer.status !== 503;
+          homeAnswers = answer.status < 500;
+          refused = 0;
         } catch {
+          refused = await fetch(cutoverLoader, { cache: "no-store", signal: AbortSignal.timeout(10_000) })
+            .then((file) => file.ok, () => false) ? refused + 1 : 0;
         }
         if (!homeAnswers) {
           await new Promise((resolve) => {

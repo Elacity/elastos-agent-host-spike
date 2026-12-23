@@ -8679,8 +8679,13 @@ pub(super) async fn system_summary(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
-    // System keeps asking on this answer. It reloads on the new version and on
-    // a refused token, and a reload must not meet Home's second start.
+    let authority =
+        match require_runtime_wallet_authority(&state.data_dir, &headers, &[SYSTEM_CAPSULE_ID]) {
+            Ok(authority) => authority,
+            Err(err) => return system_error_response(err),
+        };
+    // System keeps asking on this answer. It reloads on the new version, and a
+    // reload must not meet Home's second start. system.js knows this sentence.
     #[cfg(unix)]
     if crate::update_controller::home_update_unsettled(&state.data_dir) {
         return (
@@ -8689,11 +8694,6 @@ pub(super) async fn system_summary(
         )
             .into_response();
     }
-    let authority =
-        match require_runtime_wallet_authority(&state.data_dir, &headers, &[SYSTEM_CAPSULE_ID]) {
-            Ok(authority) => authority,
-            Err(err) => return system_error_response(err),
-        };
     let context = authority.home_launch_context();
 
     let host_log_allowed = acts_for_host(&state.data_dir, context.proof_binding_id());

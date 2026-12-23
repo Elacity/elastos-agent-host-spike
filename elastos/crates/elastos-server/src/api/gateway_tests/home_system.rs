@@ -10916,7 +10916,7 @@ async fn test_system_summary_reports_identity_and_app_id() {
     assert!(payload.get("instance").is_none());
     assert_eq!(payload["runtime_log"]["available"], false);
 }
-#[cfg(unix)]
+
 /// The published System reloads its window when this answer names the new
 /// version. Until no second start can follow, it gets a temporary answer.
 #[cfg(unix)]
@@ -10959,13 +10959,37 @@ async fn system_summary_waits_for_the_end_of_an_update() {
     assert_eq!(held.status(), StatusCode::SERVICE_UNAVAILABLE);
     // The page's own retry reads this status from its opaque frame.
     assert_eq!(held.headers()["access-control-allow-origin"], "null");
-    // The update controller proves the new Home ready through other routes.
-    assert_eq!(ask("/healthz").await.status(), StatusCode::OK);
+    // Another app is refused as ever; the hold is System's.
+    let other = test_browser_request("localhost:61180", "null")
+        .uri(summary)
+        .header("x-elastos-home-token", authority.people_token.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let other = app.clone().oneshot(other).await.unwrap().status();
+    assert!(other.is_client_error(), "{other}");
+    // The update controller proves this Home ready through its control address.
+    let control = crate::api::gateway_local_control::start_gateway_local_control(
+        dir.path(),
+        std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
+    )
+    .await
+    .unwrap();
+    let coords: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(crate::runtime_control::gateway_runtime_coord_path(
+            dir.path(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let health = format!("{}/api/health", coords["api_url"].as_str().unwrap());
+    assert!(reqwest::get(health).await.unwrap().status().is_success());
+    control.shutdown().await.unwrap();
 
     set_home_update_unsettled_for_test(None);
     assert_eq!(ask(summary).await.status(), StatusCode::OK);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_system_summary_reports_trusted_source_update_policy() {
     let dir = tempfile::tempdir().unwrap();

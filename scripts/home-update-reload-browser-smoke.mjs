@@ -364,6 +364,35 @@ try {
 
   assert.deepEqual(errors, []);
   assert.deepEqual(systemFixture.requestFailures, []);
+  await systemFixture.close();
+
+  stage = "System opened while Home finishes the update";
+  // Home's first start holds the summary, then Home is away, then its second start answers.
+  let home = "finishing";
+  const accountReads = [];
+  systemFixture = await startSystemFixtureServer({
+    title: "System opened during an update",
+    async onApiRequest({ response, url }) {
+      if (url.pathname === "/api/auth/passkeys") accountReads.push(home);
+      if (home === "away") { response.destroy(); return true; }
+      if (url.pathname !== "/api/apps/system/summary") return false;
+      if (home === "ready") { jsonResponse(response, makeSystemSummary(makeAppearanceRecord())); return true; }
+      response.writeHead(503, HEADERS);
+      response.end("Home is finishing the update.");
+      return true;
+    },
+  });
+  await systemPage.goto(`${systemFixture.baseUrl}/fixture?settings=account`);
+  const notice = system.locator(".system-error");
+  await notice.filter({ hasText: "Home is finishing the update. System opens when Home is ready." }).waitFor({ timeout: 10_000 });
+  home = "away";
+  await new Promise((done) => setTimeout(done, 3_000));
+  assert.equal(await notice.isVisible(), true, "System gave up while Home was away");
+  assert.deepEqual(accountReads, []);
+  home = "ready";
+  await system.locator("#account-list").filter({ hasNotText: "Loading sign-in methods" }).waitFor({ timeout: 10_000 });
+  await notice.waitFor({ state: "hidden", timeout: 10_000 });
+  assert.ok(accountReads.includes("ready"), "System did not load the accounts after the update");
   console.log("PASS Home update reload: one Reload bar after a version change (not on first load, same version, under a sheet or signed out), Reload reloads Home; System reloaded by its update says to reload Home");
 } catch (error) {
   console.error(`Home update reload smoke failed at ${stage}`);
