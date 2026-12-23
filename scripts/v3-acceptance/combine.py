@@ -7,6 +7,12 @@
 run") and never counts as a pass. A pass counts only from a run of what a release ships (V3_BUILD=shipped) that
 started Home as a person does (V3_START=home). Any other pass reads "quick only", and the row says why. For a check
 of run.TWO_HOMES a second Home may use the gateway; the last lines name these checks and what stays unproven.
+A check of run.HALVES passes only when both halves of the same run passed. The first half must have started Home as a
+person does; the last lines say which half proves what.
+
+A system may have more than one result, for Linux ARM64 one of the lab and one of GitHub's machine. The worst one counts,
+with one exception: a run that found nothing out (NO RESULT) takes nothing from a run of the same commit that passed as
+above. The last lines name each such run.
 
 A check is "closed" only when, besides that, the commit is main's newest one (REF, by default
 origin/spike/agent-host; run `git fetch` first) and has this very test and this runner. So everything a test uses is
@@ -34,15 +40,18 @@ sys.dont_write_bytecode = True
 import run  # noqa: E402 - the runner beside this file
 
 SYSTEMS = {"Darwin-arm64": "Mac ARM64", "Linux-aarch64": "Linux ARM64", "Linux-x86_64": "Linux x86-64"}
-# The worst state wins, so nothing one system found is hidden by the other.
+# The worst state wins, so nothing one system found is hidden by the other. merge() says what NO RESULT is worth.
 ORDER = ("FAIL", "NO RESULT", "NOT CONNECTED", "PASS")
 QUICK = "quick only"  # it passes, but not with the shipped programs, or not with Home started as a person does
 
 
-def merge(old, new):
-    """Two results of one system. A quick pass adds nothing to a result that counts."""
-    both = [state for state in (old, new) if state != QUICK]
-    return min(both, key=ORDER.index) if both else QUICK
+def merge(states):
+    """All results of one system, in any order. A quick pass adds nothing to a result that counts, and a run that found
+    nothing out takes nothing from a pass that counts. What any run did find out stays: FAIL and NOT CONNECTED."""
+    counted = [state for state in states if state != QUICK]
+    if "PASS" in counted:
+        counted = [state for state in counted if state != "NO RESULT"]
+    return min(counted, key=ORDER.index) if counted else QUICK
 
 
 def git(*args):
@@ -67,9 +76,12 @@ def inspect(path, result):
         refuse(f"does not say what was tested ({result['commit']})")
     if not re.fullmatch(r"[0-9a-f]{64}", result.get("program_sha256") or ""):
         refuse("does not say which program was tested")
-    if result.get("start") not in run.STARTS or any(
-            row.get("start") not in ("none", "home", "home+second", "gateway") or
-            result["start"] != "home" and row["start"].startswith("home") for row in result["rows"]):
+
+    def told(start):
+        """Whether a row or a half says how its Homes were started, in words that fit this run."""
+        return start in ("none", "home", "home+second", "gateway") and \
+            (result["start"] == "home" or not start.startswith("home"))
+    if result.get("start") not in run.STARTS or not all(told(row.get("start")) for row in result["rows"]):
         refuse("does not say how Home was started")
     if result.get("build") not in run.BUILDS:
         refuse("does not say which build was tested")
@@ -85,6 +97,14 @@ def inspect(path, result):
         if row["ran"] not in (True, False) or (row.get("test_file") or row["state"] == "PASS") and \
                 not re.fullmatch(own, row.get("test_file") or ""):
             refuse(f"says that {row['check']} was tested by {row.get('test_file')}, not by a test of its path")
+        # Both halves or no result at all, and never a better word than the worse one of them.
+        halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
+        if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or
+                    any(half["state"] not in ORDER or not told(half.get("start")) for half in halves.values()) or
+                    halves[row["check"]]["start"] != row["start"] or
+                    ORDER.index(row["state"]) > min(ORDER.index(half["state"]) for half in halves.values())) or \
+                halves and not two:
+            refuse(f"does not say truly how the two halves of {row['check']} ended")
     passed = sorted(row["check"] for row in result["rows"] if row["state"] == "PASS")
     if passed != result["passed"] or any(row["state"] == "PASS" and not row["ran"] for row in result["rows"]):
         refuse("has a PASS that its own runner did not count")
@@ -161,8 +181,8 @@ def main(argv=None):
     commit = commits.pop()
     # Every check is in the table, also one that no result names.
     seen, tests = {check: {} for _, checks in run.PATHS.values() for check in checks}, {}
-    seen["PERF-1"], second, reasons = {}, {}, {}
-    for result in results:
+    seen["PERF-1"], second, reasons, unknown, found = {}, {}, {}, [], {}
+    for path, result in zip(options.results, results):
         system = SYSTEMS[result["platform"]]
         for row in result["rows"]:
             if row["ran"]:
@@ -182,8 +202,11 @@ def main(argv=None):
                       ["not started as a person does"]),
                     *(["not what a release ships"] if result["build"] != "shipped" else [])]
                 state = QUICK if why else row["state"]
-                states[system] = merge(states.get(system, QUICK), state)
+                found.setdefault((row["check"], system), []).append(state)
+                states[system] = merge(found[row["check"], system])
                 reasons[row["check"], system] = " and ".join(why)
+                if state == "NO RESULT":
+                    unknown.append((row["check"], system, path.name))
                 if state == "PASS" and row["start"] == "home+second":
                     second[row["check"]] = run.TWO_HOMES[row["check"]]
     on_main = (git("rev-parse", "--verify", f"{options.main}^{{commit}}") or b"").decode().strip() == commit
@@ -229,6 +252,10 @@ def main(argv=None):
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")
+    lines += [f"{check} on {system}: {name} found nothing out; another run passed." for check, system, name in unknown
+              if seen[check][system] == "PASS"]
+    lines += [f"{check}: {what}." for check, (_, what) in run.HALVES.items() if any(
+        row["check"] == check and row["ran"] for result in results for row in result["rows"])]
     lines.append(run.WITHOUT_ROW)
     print("\n".join(lines))
     if options.out:

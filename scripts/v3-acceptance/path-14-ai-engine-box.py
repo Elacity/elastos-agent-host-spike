@@ -11,11 +11,18 @@ must refuse to start that provider and say why. Then the change is undone, and t
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
+A person's start notices the changed manifest even before Home runs, and does not start. There this test demands
+exactly that in place of the provider's refusal.
+
 macOS needs a second kind of answer. It gives no exact one about another process's connections, signals and new
 processes: it says "refused" even where the rules allow some. So the harness takes on the live process's own rules
 and tries those itself. The result gives each kind its own number: seen on the running programs, tried under their
 rules, and seen with the engine absent or cleaned up. And macOS shows no other process's core-dump limit: the result
 names that as not visible, and a Runtime test reads it from inside a test engine. On Linux nothing is tried this way.
+
+Home itself holds a secret in its settings, which neither program may see. A person's Home gets one such setting from
+the shell it is started in: Wallet's own key for prices. The quick way gives Home two more, and at the second start the
+model provider's timings. Those three never reach a Home that a person started, so there they are left out.
 
 Not tried here: getting a model from Marketplace (the installed-Home journey in CI does that), the refusal on an
 Ubuntu that forbids private namespaces, and the static release (scripts/ci-engine-box.sh does both).
@@ -26,8 +33,13 @@ that nobody tests with another model or engine by accident; any other file is NO
 """
 import json
 import os
+import re
 import shutil
+import signal
+import subprocess
 import sys
+import time
+import v3home
 from pathlib import Path
 
 from app_workers import workers
@@ -36,35 +48,63 @@ from v3home import LIMIT, ROOT, Case, Home, NoResult, script
 box = script("installed-engine-box")
 box.PATIENCE = LIMIT  # a busy machine is slow, not wrong
 SECRET = "secret-canary"
+PRICE_KEY = "COINGECKO_DEMO_API_KEY"  # the one secret among the settings that a person's start gives to Home
 # SmolLM2-135M-Instruct-Q8_0.gguf: small and quick, a stand-in. It is not a model for people.
 MODEL = "c4a3dd037301b6ecea31d6da37f5cd793ead920dd5ddfe6d589294628d6ce66a"
-# The engine is the archive that scripts/release-upstream-recipes.json pins for this system. The lab's ARM64 Linux
-# machines have this one instead: llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz.
-LAB_ENGINE = "a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8"
 
 
 def pinned_engine():
+    """The engine a release ships on this system, and no other. Its pin is also ci.yml's."""
     recipes = json.loads((ROOT / "scripts/release-upstream-recipes.json").read_text())["recipes"]
     return next(row["source"]["checksum"] for row in recipes if row["component"] == "llama-server"
                 and row["platform"] == Home.platform_key()).removeprefix("sha256:")
 
 
-def given(variable, name, *known):
+def given(variable, name, known):
     path = Path(os.environ.get(variable) or Path(os.environ["V3_SAFE"]) / "inputs" / name)
     if not path.is_file():
         raise NoResult(f"{name} is not on this machine; set {variable}")
-    if box.sha256(path) not in known:
+    if box.sha256(path) != known:
         raise NoResult(f"{name} is not the file this test was written for; its SHA-256 is {box.sha256(path)}")
     return path
+
+
+class BelowController:
+    """Home after a person's start, with the calls that the harness makes on a process it started itself. Home runs below
+    its update controller, so the harness must look at Home and not at the controller."""
+
+    def __init__(self, controller, pid):
+        self.controller, self.pid, self.birth = controller, pid, box.identity(pid)["start"]
+
+    def poll(self):
+        return None if box.alive(self.pid, self.birth) else 1
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        self.controller.wait(seconds)
+        while self.poll() is None:
+            if time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired("Home", seconds)
+            time.sleep(.05)
+
+    def kill(self):
+        """Home alone is killed. Its controller stands still meanwhile, so it neither clears up nor lets Home stop in
+        order, and then it ends too."""
+        self.controller.send_signal(signal.SIGSTOP)
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        finally:
+            self.controller.kill()
+
+    def terminate(self):
+        self.controller.terminate()  # it stops Home in order
 
 
 class Owner(box.Home):
     """The harness's prompts, sent through the acceptance Home as Assistant's page sends them."""
 
     def __init__(self, home):
-        self.home, self.data, self.extra = home, home.data, {}
-
-    child = property(lambda self: self.home.process)
+        self.home, self.data, self.extra, self.child = home, home.data, {}, None
 
     def call(self, method, path, body=None, token=None):
         reply = self.home.app(path, body, token=token)
@@ -78,15 +118,50 @@ class Owner(box.Home):
         assert status == 200 and box.OFFER in json.dumps(listed), f"Assistant is not offered the local model: {status}"
 
     def start(self):
-        # Two things the engine must never see, set on the Runtime itself.
-        self.home.start(env={"ELASTOS_BOX_CANARY": SECRET, "OPENAI_API_KEY": SECRET, **self.extra})
+        # Things the engine must never see, set on the Runtime itself.
+        given = {PRICE_KEY: SECRET, "ELASTOS_BOX_CANARY": SECRET, "OPENAI_API_KEY": SECRET, **self.extra}
+        lost = v3home.not_passed_on(given) if v3home.PERSON else []
+        self.home.start(env={name: value for name, value in given.items() if name not in lost})
+        self.child = (BelowController(self.home.process, self.home.host) if self.home.way == "home"
+                      else self.home.process)
+        if f"{PRICE_KEY}={SECRET}" not in box.look(lambda: environment(self.child.pid)):
+            raise NoResult("Home does not hold the secret, so nothing shows that the engine cannot see it")
+
+
+def environment(pid):
+    if box.LINUX:
+        return Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
+    return box.macos_ps_environment(pid)
+
+
+def refused_start(home):
+    """A person's start compares the installed parts with the signed release before Home runs. The changed manifest is
+    noticed and Home does not start with it: Home wants the signed one again, and this release has no place to fetch it
+    from. Where a release can be fetched, Home would replace the changed file instead; that is not tried here."""
+    manifest = home.data / "capsules/model-provider/capsule.json"
+    changed, before = manifest.read_bytes(), home.log.stat().st_size if home.log.is_file() else 0
+    try:
+        home.start()
+    except AssertionError as ended:
+        assert "Home stopped while starting" in str(ended), ended
+    else:
+        raise AssertionError("Home started although the model provider's manifest was changed")
+    said = home.log.read_bytes()[before:].decode(errors="replace")
+    assert home.process.returncode > 0 and "panicked at" not in said, f"Home did not end in order: {v3home.said(said)}"
+    # By name, and no other part: so it was this change that Home noticed. That the same Home starts after the change
+    # is undone is the other half of this proof.
+    wanted = set(re.findall(r"Download of (\S+) failed", said))
+    assert wanted == {"model-provider"}, f"Home wanted {wanted or 'nothing'} again: {v3home.said(said)}"
+    assert manifest.read_bytes() == changed, "the changed manifest was replaced, so nothing was refused"
+    left = home.children()
+    assert not left, f"programs of a Home that did not start: {left}"
+    home.stop()
 
 
 def add_engine(home, installed):
-    lab = [LAB_ENGINE] if Home.platform_key() == "linux-arm64" else []
-    archive = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", pinned_engine(), *lab)
+    archive = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", pinned_engine())
     model = given("V3_ENGINE_MODEL", "model.gguf", MODEL)
-    entry, facts = box.add_engine(home.data, archive, model, unpinned=True)
+    entry, facts = box.add_engine(home.data, archive, model)
     installed.update(facts)
     components = json.loads((home.data / "components.json").read_text())
     components["external"]["llama-server"] = entry
@@ -112,22 +187,28 @@ with Case("SEC-CON-1") as case:
         engine, provider = installed["engine_sha256"], box.sha256(home.data / "bin/model-provider")
         owner = Owner(home)
         try:
-            owner.start()
-            home.enrol()
-            # The provider's manifest was changed after signing, so the provider does not start.
-            try:
-                owner.open_assistant()
-            except AssertionError as refused:
-                assert "is not offered the local model" in str(refused), refused
+            if v3home.PERSON:
+                refused_start(home)
+                told = []
             else:
-                raise AssertionError("Home offers the model although its provider's manifest was changed")
-            told = refusals(home)
-            assert told, "Home does not say that it refused the changed model provider"
-            assert not workers(home, "model-provider"), "the changed model provider runs"
-            assert not box.engine_processes(home.data), "an engine runs without its provider"
-            home.stop()
+                owner.start()
+                home.enrol()
+                # The provider's manifest was changed after signing, so the provider does not start.
+                try:
+                    owner.open_assistant()
+                except AssertionError as refused:
+                    assert "is not offered the local model" in str(refused), refused
+                else:
+                    raise AssertionError("Home offers the model although its provider's manifest was changed")
+                told = refusals(home)
+                assert told, "Home does not say that it refused the changed model provider"
+                assert not workers(home, "model-provider"), "the changed model provider runs"
+                assert not box.engine_processes(home.data), "an engine runs without its provider"
+                home.stop()
             undo()
             owner.start()
+            if v3home.PERSON:
+                home.enrol()
             owner.open_assistant()
             assert refusals(home) == told, "Home still refuses the model provider after the change was undone"
             # The look that found no provider before does find it now.
@@ -142,6 +223,5 @@ with Case("SEC-CON-1") as case:
             raise NoResult(why) from why
         except box.BoxError as wrong:
             raise AssertionError(wrong) from wrong
-        pinned = "the pinned engine" if installed["engine_archive_pinned"] else "the lab's own engine build"
-        proven(f"{pinned} answered in its box on {sys.platform}, before and after a killed Home, and was gone when Home "
-               f"stopped: {box.summary(box.total(seen))}")
+        proven(f"the pinned engine answered in its box on {sys.platform}, before and after a killed Home, and was gone when "
+               f"Home stopped: {box.summary(box.total(seen))}")
