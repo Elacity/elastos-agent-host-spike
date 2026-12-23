@@ -516,8 +516,15 @@ class Home:
             itself += [pid for pid in found[1:]
                        if rows[pid][0] == itself[0] and rows[pid][1].endswith(" home --browser")]
         mine = str(self.data)
+
+        def of_its_session(pid):
+            # A helper whose Home has ended has another parent, and one that runs from a private copy does not name Home's folder.
+            try:
+                return bool(self.process) and os.getsid(pid) == self.process.pid
+            except OSError:
+                return False  # it has ended, or it is another user's
         return [(pid, rows[pid][1]) for pid in rows if pid not in itself and pid != os.getpid() and
-                (pid in found or mine in rows[pid][1])]
+                (pid in found or mine in rows[pid][1] or of_its_session(pid))]
 
     def stop(self):
         if not self.process:
