@@ -21,6 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+use app_worker::WORKER;
+
 const PHRASE: &str = "  installed Home phrase  ";
 
 fn repo() -> PathBuf {
@@ -167,38 +171,55 @@ fn install(dir: &Path) -> Result<()> {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin)?;
     let mut external = serde_json::Map::new();
+    let mut records = Vec::new();
+    let signer = elastos_server::crypto::encode_signing_key_did(&publisher());
     for (name, provides) in [
         ("localhost-provider", "localhost://*"),
         ("object-provider", "elastos://object/*"),
         ("wallet-provider", "elastos://wallet/meta/status"),
         ("did-provider", "elastos://did/*"),
         ("shell", ""),
+        (WORKER, ""),
     ] {
-        // The managed Runtime only starts when these last two are installed.
-        // Nothing here calls them.
+        // The managed Runtime only starts when the shell and the DID provider are
+        // installed. Nothing here calls them.
         let bytes = match name {
             "did-provider" | "shell" => b"#!/bin/sh\nexit 1\n".to_vec(),
+            WORKER => app_worker::worker_binary().to_vec(),
             _ => fs::read(built_provider(name))?,
         };
         let path = bin.join(name);
-        fs::write(&path, &bytes)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        if name == WORKER {
+            app_worker::install_binary(dir);
+        } else {
+            fs::write(&path, &bytes)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
         let platform = elastos_server::setup::detect_platform();
-        external.insert(
-            name.into(),
-            json!({
-                "install_path": format!("bin/{name}"),
-                "provider_runtime": {
-                    "role": "provider", "substrate": "native",
-                    "runtime_abi": "elastos.provider-stdio/v1",
-                    "execution": "native-provider", "provides": provides
-                },
-                "platforms": { platform: {
-                    "checksum": format!("sha256:{}", hex::encode(Sha256::digest(&bytes))),
-                    "size": bytes.len(), "install_path": format!("bin/{name}")
-                }}
-            }),
-        );
+        // A program is its own archive, so one CID names both.
+        let program = descriptor(&bytes)?;
+        records.push(json!({
+            "schema": "elastos.capsule.record/v2", "name": name, "platform": platform,
+            "capsule_version": null, "sha256": program["sha256"], "size": program["size"],
+            "cid": program["cid"], "bundle_cid": program["cid"], "release_path": name,
+            "signer_did": signer
+        }));
+        let mut row = json!({
+            "install_path": format!("bin/{name}"),
+            "platforms": { platform: {
+                "checksum": format!("sha256:{}", program["sha256"].as_str().unwrap()),
+                "size": program["size"], "cid": program["cid"], "release_path": name,
+                "install_path": format!("bin/{name}")
+            }}
+        });
+        if name != WORKER {
+            row["provider_runtime"] = json!({
+                "role": "provider", "substrate": "native",
+                "runtime_abi": "elastos.provider-stdio/v1",
+                "execution": "native-provider", "provides": provides
+            });
+        }
+        external.insert(name.into(), row);
     }
     fs::create_dir_all(dir.join("capsules/wallet-provider"))?;
     fs::copy(
@@ -243,7 +264,6 @@ fn install(dir: &Path) -> Result<()> {
         })
         .to_string(),
     )?;
-    let mut records = Vec::new();
     let mut installed = serde_json::Map::new();
     for name in ["library", "people", "browser", "wallet", "notes-app"] {
         let folder = dir.join("capsules").join(name);
@@ -284,7 +304,7 @@ fn install(dir: &Path) -> Result<()> {
             "schema": "elastos.capsule.record/v2", "name": name, "platform": "*",
             "capsule_version": null, "sha256": sha256, "size": archive["size"], "cid": cid,
             "bundle_cid": bundle_cid.to_string(), "release_path": release_path,
-            "signer_did": elastos_server::crypto::encode_signing_key_did(&publisher())
+            "signer_did": signer
         }));
     }
     let components = serde_json::to_vec(&json!({
