@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { pinnedWorkers } from "./lib/app-worker-pin.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, data, evidence] = process.argv.slice(2);
@@ -38,39 +39,38 @@ const recorded = async () => {
   assert.equal(listed.status, 200);
   return (await listed.json()).capsules.filter(app => app.name === "documents");
 };
-// Home also has a worker compile an app ahead of the next press: after a launch,
-// and again once it dropped a program whose app was lost. That worker runs no
-// app, so Home records none for it. It ends with its answer, within the 30
-// seconds Home gives it (EXCHANGE in worker_load_home.rs).
-const PREPARE_LIMIT_MS = 30000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const running = async () => (await recorded()).filter(app => app.status === "running").map(app => app.id).sort();
-// The processes of the running Documents, one for each that Home records. The
-// same Documents and the same processes must be there from the first look to the
-// last; only a worker beyond them may end meanwhile, and only a preparing one
-// does so without a change in Home's record.
-const documentsWorkers = async (count, why, named = []) => {
-  const first = appWorkers();
-  for (const pid of named) assert(first.includes(pid), `${why}: ${pid} is gone`);
-  const open = await running();
-  assert.equal(open.length, count, `${why}: what Home records`);
-  const deadline = Date.now() + PREPARE_LIMIT_MS;
-  let now = appWorkers();
-  while (now.length > count && Date.now() < deadline) {
-    await sleep(50);
-    now = appWorkers();
+const frameOf = person => person.evaluate(async () => {
+  const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
+  return fetchJson("/api/apps/home/frame?app=documents");
+});
+// This person's Documents draws again after each of two presses. Only its
+// running process can do that. It shows the document at the end.
+const documentsAnswers = async person => {
+  for (const action of ["view.outline", "view.document"]) {
+    const { revision } = await frameOf(person);
+    const status = await person.evaluate(async ({ action, revision }) => {
+      const { homeAuthorityToken } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
+      return (await fetch("/api/apps/home/press", { method: "POST",
+        headers: { "content-type": "application/json", "x-elastos-home-token": homeAuthorityToken },
+        body: JSON.stringify({ app: "documents", revision, action }) })).status;
+    }, { action, revision });
+    assert.equal(status, 204, `Documents takes ${action}`);
+    const deadline = Date.now() + 10000;
+    while (!((await frameOf(person)).revision > revision)) {
+      assert(Date.now() < deadline, `Documents answers ${action}`);
+      await sleep(50);
+    }
   }
-  assert.equal(now.length, count, `${why}: ${now}`);
-  for (const pid of now) assert(first.includes(pid), `${why}: ${pid} is new`);
-  for (const pid of named) assert(now.includes(pid), `${why}: ${pid} is gone`);
-  // Home records a lost process within moments. Half a second later its record
-  // shows whether one of these processes stands in for a Documents that was lost.
-  await sleep(500);
-  assert.deepEqual(await running(), open, `${why}: Home's record changed`);
-  const last = appWorkers();
-  for (const pid of now) assert(last.includes(pid), `${why}: ${pid} is gone`);
-  return now;
 };
+// Home has a worker compile an app ahead of the next press: after a launch, and
+// again once it dropped a program whose app was lost. It ends with its answer,
+// within the 30 seconds Home gives it (EXCHANGE in worker_load_home.rs).
+const documentsWorkers = (people, why, named) => pinnedWorkers({
+  count: people.length, why, named, limit: 30000, look: appWorkers, recorded: running, sleep,
+  answer: async () => { for (const person of people) await documentsAnswers(person); },
+});
 const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch(productSmokeLaunchOptions());
 try {
@@ -127,10 +127,7 @@ try {
   assert.equal(documents.attach_kind, "component");
   assert.equal(documents.capsule_id, "documents");
   assert.equal(documents.route, "");
-  const readFrame = () => page.evaluate(async () => {
-    const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
-    return fetchJson("/api/apps/home/frame?app=documents");
-  });
+  const readFrame = () => frameOf(page);
   try {
     await page.locator('#home-v2-frame[data-app="documents"]').getByRole("button", { name: "Outline", exact: true }).waitFor({ state: "visible", timeout: 60000 });
   } catch (err) {
@@ -162,7 +159,6 @@ try {
   const after = await readFrame();
   assert.equal(after.revision, 2);
   assert.notDeepEqual(after.nodes, before.nodes);
-  await documentsWorkers(1, "Documents answered that press from a worker process of its own");
   assert(!JSON.stringify(after.nodes).includes("Retained body."));
   for (const action of ["view.outline", "unknown"]) {
     const refusal = await page.evaluate(async ({ action }) => {
@@ -172,6 +168,7 @@ try {
     }, { action });
     assert.equal(refusal, 409);
   }
+  await documentsWorkers([page], "Documents answers from a worker process of its own");
   const writeDocument = async (name, text) => {
     const target = `${home.browser_state.localhost_root}/Documents/${name}`;
     const written = await context.request.post(`${base}/api/provider/object/write`, { headers: {
@@ -331,22 +328,19 @@ try {
       "x-elastos-home-token": guestLibraryToken, origin: "null", referer: `${base}/apps/library/`,
     }, data: { uri: guestUri, data: Buffer.from("# Guest Notes\n\nGuest principal file.\n").toString("base64") } });
     assert.equal(guestWrite.status(), 200, await guestWrite.text());
-    const ownersWorker = await documentsWorkers(1, "only the owner's Documents runs");
+    const ownersWorker = await documentsWorkers([page], "only the owner's Documents runs");
     const guestDocuments = await guestLaunch("documents", { uri: guestUri });
     assert.equal(guestDocuments.attach_kind, "component");
     assert.equal(guestDocuments.launch_status, "launched");
     await guestPage.locator('#home-v2-frame[data-app="documents"]').getByText("Guest Notes", { exact: true }).waitFor({ timeout: 60000 });
-    const guestFrame = await guestPage.evaluate(async () => {
-      const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
-      return fetchJson("/api/apps/home/frame?app=documents");
-    });
+    const guestFrame = await frameOf(guestPage);
     const guestText = JSON.stringify(guestFrame.nodes);
     assert(guestText.includes("Guest principal file."));
     assert(!guestText.includes("A name with a space."));
     // Two people, two Documents, two processes. The owner's is lost: the
     // owner's app ends, and the guest's still answers a press.
     const lost = ownersWorker[0];
-    const both = await documentsWorkers(2, "each person's Documents has a process", [lost]);
+    const both = await documentsWorkers([page, guestPage], "each person's Documents has a process", [lost]);
     const open = (await recorded()).filter(app => app.status === "running").map(app => app.id);
     assert.equal(open.length, 2, "two Documents are running");
     const outcomes = async () => (await recorded()).filter(app => open.includes(app.id))
@@ -359,7 +353,7 @@ try {
     const kept = both.filter(pid => pid !== lost);
     // Home records the end after it has waited for the process: no grace here.
     assert(!appWorkers().includes(lost), "the owner's process is gone once Home records its end");
-    await documentsWorkers(1, "only the guest's Documents runs", kept);
+    await documentsWorkers([guestPage], "only the guest's Documents runs", kept);
     const guestPress = guestPage.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
     await guestPage.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
     assert.equal((await guestPress).status(), 204);
@@ -377,12 +371,12 @@ try {
     const refused = await launch("documents", { uri: spacedUri });
     assert.equal(refused.launch_status, "failed");
     assert(JSON.stringify(refused).includes("app_worker_unavailable"), JSON.stringify(refused));
-    await documentsWorkers(1, "a refused open runs no app", kept);
+    await documentsWorkers([guestPage], "a refused open runs no app", kept);
     renameSync(`${installed}.away`, installed);
     const repaired = await launch("documents", { uri: spacedUri });
     assert.equal(repaired.launch_status, "launched", JSON.stringify(repaired));
     await page.locator('#home-v2-frame[data-app="documents"]').getByText("New File", { exact: true }).waitFor({ timeout: 60000 });
-    await documentsWorkers(2, "the guest's Documents kept its process", kept);
+    await documentsWorkers([page, guestPage], "the guest's Documents kept its process", kept);
     const stillGuests = guestPage.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
     await guestPage.locator("#home-v2-frame").getByRole("button", { name: "Document", exact: true }).click();
     assert.equal((await stillGuests).status(), 204, "the guest's Documents still answers");
