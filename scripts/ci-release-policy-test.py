@@ -2939,6 +2939,19 @@ class ReleasePolicyTests(unittest.TestCase):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
         job = jobs(source)["v3-installed-paths"]
         self.assertEqual((field(job, "V3_START"), field(job, "V3_BUILD")), ("home", "shipped"))
+        # Both Linux systems get the same steps, each on a machine of its own kind with the target its release has.
+        platforms = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/release-platform-input.py"))["PLATFORMS"].values()
+        rows = [dict(re.findall(r"(\w+): (\S+)", row))
+                for row in job.split("        include:\n", 1)[1].split("    runs-on:", 1)[0].split("          - ")[1:]]
+        self.assertEqual(rows, [
+            {"result": "v3-installed-paths" + suffix, "os": "ubuntu-24.04" + machine, "arch": arch, "target": target}
+            for suffix, machine, arch in (("", "", "amd64"), ("-arm64", "-arm", "arm64"))
+            for name, target, _ in platforms if name == "linux-" + arch])
+        self.assertEqual((field(job, "fail-fast"), field(job, "runs-on")), ("false", "${{ matrix.os }}"))
+        self.assertIn("          targets: wasm32-unknown-unknown,${{ matrix.target }}\n", job)
+        only_one = [step for step in steps("v3-installed-paths", jobs(source)) if "matrix.arch ==" in step]
+        self.assertEqual([field(step, "if") for step in only_one], ["matrix.arch == 'amd64'"])
+        self.assertIn("docker pull --platform=linux/amd64", only_one[0])
         self.assertNotIn("CARGO_PROFILE", job)  # a release has no profile of its own
         # The browser of the paths, with ci.yml's pins, before the paths run. A browser that does not install costs
         # its own rows, never the table.
@@ -4648,7 +4661,19 @@ class ReleasePolicyTests(unittest.TestCase):
         workflow_jobs = jobs(source)
         self.assertEqual(source.count("uses: ./.github/workflows/engine-llama-amd64.yml\n"), 1)
         # A failed engine job must not take the other rows of the table with it.
-        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "engine-llama-amd64")
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "[engine-llama-amd64, engine-llama-arm64]")
+        # The ARM64 engine: the machine, the container and the recipe of ci.yml, whose cache this job reads but never writes.
+        def recipe(source_jobs):
+            job = source_jobs["engine-llama-arm64"]
+            named = {step.splitlines()[0]: step for step in steps("engine-llama-arm64", source_jobs)}
+            restore = named["name: restore pinned ARM64 engine"]
+            return ([field(job, name) for name in ("runs-on", "image", "BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS")],
+                    [run_script(named[f"name: {name}"]) for name in (
+                        "install engine build tools", "bind engine cache to build recipe",
+                        "build and validate pinned ARM64 engine")],
+                    [field(restore, name) for name in ("uses", "path", "key")])
+        self.assertEqual(recipe(workflow_jobs), recipe(JOBS))
+        self.assertNotIn("actions/cache/save@", source)
         self.assertEqual(field(workflow_jobs["v3-installed-paths"], "if"), "${{ !cancelled() }}")
         all_steps = steps("v3-installed-paths", workflow_jobs)
         download, = [step for step in all_steps if "actions/download-artifact@" in step]
@@ -4660,21 +4685,24 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual(field(step, "continue-on-error"), "true")
         self.assertNotIn("V3_ENGINE", install)
         script, repo = run_script(check), WORKFLOW.parents[2]
-        for engine, model, given in ((0, 0, True), (1, 0, False), (0, 1, False)):
-            with self.subTest(engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
+        for arch, engine, model, given in ((arch, *case) for arch in ("amd64", "arm64")
+                                           for case in ((0, 0, True), (1, 0, False), (0, 1, False))):
+            with self.subTest(arch=arch, engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
                 root, env_file = Path(directory), Path(directory) / "env"
                 (root / "scripts/build").mkdir(parents=True)
                 shutil.copy2(repo / "scripts/release-upstream-recipes.json", root / "scripts")
                 (root / "scripts/build/build-llama-server-bundle.sh").write_text(
-                    f'[[ "$CI_LLAMA_AMD64_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || exit 9\nexit {engine}\n')
+                    f'[[ "$CI_LLAMA_{arch.upper()}_SHA256" =~ ^[0-9a-f]{{64}}$ && "$*" == '
+                    f'"--platform linux-{arch} --verify-archive $RUNNER_TEMP/llama-{arch}-bundle" ]] || exit 9\nexit {engine}\n')
                 for path, status in ((root / "scripts/pinned-model-consumer-proof.sh", model), (root / "sudo", 0)):
                     path.write_text(f"#!/bin/sh\nexit {status}\n")
                     path.chmod(0o700)
                 env_file.write_text("")
                 done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True, timeout=30, env={
                     **os.environ, "PATH": directory + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": directory,
-                    "GITHUB_ENV": str(env_file)})
+                    "GITHUB_ENV": str(env_file), "ENGINE_ARCH": arch})
                 self.assertEqual(done.returncode == 0, given, done.stderr)
+                self.assertEqual(f"ubuntu22.04-{arch}-cpu" in env_file.read_text(), given)
                 names = [line.split("=")[0] for line in env_file.read_text().splitlines()]
                 self.assertEqual(names, ["V3_ENGINE_ARCHIVE", "V3_ENGINE_MODEL"] if given else [])
 

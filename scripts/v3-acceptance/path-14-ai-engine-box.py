@@ -51,22 +51,20 @@ SECRET = "secret-canary"
 PRICE_KEY = "COINGECKO_DEMO_API_KEY"  # the one secret among the settings that a person's start gives to Home
 # SmolLM2-135M-Instruct-Q8_0.gguf: small and quick, a stand-in. It is not a model for people.
 MODEL = "c4a3dd037301b6ecea31d6da37f5cd793ead920dd5ddfe6d589294628d6ce66a"
-# The engine is the archive that scripts/release-upstream-recipes.json pins for this system. The lab's ARM64 Linux
-# machines have this one instead: llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz.
-LAB_ENGINE = "a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8"
 
 
 def pinned_engine():
+    """The engine a release ships on this system, and no other. Its pin is also ci.yml's."""
     recipes = json.loads((ROOT / "scripts/release-upstream-recipes.json").read_text())["recipes"]
     return next(row["source"]["checksum"] for row in recipes if row["component"] == "llama-server"
                 and row["platform"] == Home.platform_key()).removeprefix("sha256:")
 
 
-def given(variable, name, *known):
+def given(variable, name, known):
     path = Path(os.environ.get(variable) or Path(os.environ["V3_SAFE"]) / "inputs" / name)
     if not path.is_file():
         raise NoResult(f"{name} is not on this machine; set {variable}")
-    if box.sha256(path) not in known:
+    if box.sha256(path) != known:
         raise NoResult(f"{name} is not the file this test was written for; its SHA-256 is {box.sha256(path)}")
     return path
 
@@ -161,10 +159,9 @@ def refused_start(home):
 
 
 def add_engine(home, installed):
-    lab = [LAB_ENGINE] if Home.platform_key() == "linux-arm64" else []
-    archive = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", pinned_engine(), *lab)
+    archive = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", pinned_engine())
     model = given("V3_ENGINE_MODEL", "model.gguf", MODEL)
-    entry, facts = box.add_engine(home.data, archive, model, unpinned=True)
+    entry, facts = box.add_engine(home.data, archive, model)
     installed.update(facts)
     components = json.loads((home.data / "components.json").read_text())
     components["external"]["llama-server"] = entry
@@ -226,6 +223,5 @@ with Case("SEC-CON-1") as case:
             raise NoResult(why) from why
         except box.BoxError as wrong:
             raise AssertionError(wrong) from wrong
-        pinned = "the pinned engine" if installed["engine_archive_pinned"] else "the lab's own engine build"
-        proven(f"{pinned} answered in its box on {sys.platform}, before and after a killed Home, and was gone when Home "
-               f"stopped: {box.summary(box.total(seen))}")
+        proven(f"the pinned engine answered in its box on {sys.platform}, before and after a killed Home, and was gone when "
+               f"Home stopped: {box.summary(box.total(seen))}")

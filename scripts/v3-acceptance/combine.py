@@ -10,6 +10,10 @@ of run.TWO_HOMES a second Home may use the gateway; the last lines name these ch
 A check of run.HALVES passes only when both halves of the same run passed. The first half must have started Home as a
 person does; the last lines say which half proves what.
 
+A system may have more than one result, for Linux ARM64 one of the lab and one of GitHub's machine. The worst one counts,
+with one exception: a run that found nothing out (NO RESULT) takes nothing from a run of the same commit that passed as
+above. The last lines name each such run.
+
 A check is "closed" only when, besides that, the commit is main's newest one (REF, by default
 origin/spike/agent-host; run `git fetch` first) and has this very test and this runner. So everything a test uses is
 what main has today, and a branch, or a test that nobody has merged, can show that a check works but cannot close it.
@@ -36,15 +40,18 @@ sys.dont_write_bytecode = True
 import run  # noqa: E402 - the runner beside this file
 
 SYSTEMS = {"Darwin-arm64": "Mac ARM64", "Linux-aarch64": "Linux ARM64", "Linux-x86_64": "Linux x86-64"}
-# The worst state wins, so nothing one system found is hidden by the other.
+# The worst state wins, so nothing one system found is hidden by the other. merge() says what NO RESULT is worth.
 ORDER = ("FAIL", "NO RESULT", "NOT CONNECTED", "PASS")
 QUICK = "quick only"  # it passes, but not with the shipped programs, or not with Home started as a person does
 
 
-def merge(old, new):
-    """Two results of one system. A quick pass adds nothing to a result that counts."""
-    both = [state for state in (old, new) if state != QUICK]
-    return min(both, key=ORDER.index) if both else QUICK
+def merge(states):
+    """All results of one system, in any order. A quick pass adds nothing to a result that counts, and a run that found
+    nothing out takes nothing from a pass that counts. What any run did find out stays: FAIL and NOT CONNECTED."""
+    counted = [state for state in states if state != QUICK]
+    if "PASS" in counted:
+        counted = [state for state in counted if state != "NO RESULT"]
+    return min(counted, key=ORDER.index) if counted else QUICK
 
 
 def git(*args):
@@ -174,8 +181,8 @@ def main(argv=None):
     commit = commits.pop()
     # Every check is in the table, also one that no result names.
     seen, tests = {check: {} for _, checks in run.PATHS.values() for check in checks}, {}
-    seen["PERF-1"], second, reasons = {}, {}, {}
-    for result in results:
+    seen["PERF-1"], second, reasons, unknown, found = {}, {}, {}, [], {}
+    for path, result in zip(options.results, results):
         system = SYSTEMS[result["platform"]]
         for row in result["rows"]:
             if row["ran"]:
@@ -195,8 +202,11 @@ def main(argv=None):
                       ["not started as a person does"]),
                     *(["not what a release ships"] if result["build"] != "shipped" else [])]
                 state = QUICK if why else row["state"]
-                states[system] = merge(states.get(system, QUICK), state)
+                found.setdefault((row["check"], system), []).append(state)
+                states[system] = merge(found[row["check"], system])
                 reasons[row["check"], system] = " and ".join(why)
+                if state == "NO RESULT":
+                    unknown.append((row["check"], system, path.name))
                 if state == "PASS" and row["start"] == "home+second":
                     second[row["check"]] = run.TWO_HOMES[row["check"]]
     on_main = (git("rev-parse", "--verify", f"{options.main}^{{commit}}") or b"").decode().strip() == commit
@@ -242,6 +252,8 @@ def main(argv=None):
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")
+    lines += [f"{check} on {system}: {name} found nothing out; another run passed." for check, system, name in unknown
+              if seen[check][system] == "PASS"]
     lines += [f"{check}: {what}." for check, (_, what) in run.HALVES.items() if any(
         row["check"] == check and row["ran"] for result in results for row in result["rows"])]
     lines.append(run.WITHOUT_ROW)
