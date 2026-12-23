@@ -41,9 +41,17 @@ pub fn publish_signed_third_party_bundle(
     holder: String,
     folder: &Path,
 ) -> Result<CapsuleAnnouncementV1> {
-    let app = staged_bundle(folder)?;
+    let built = staged_bundle(folder)?;
     let key = publisher_key::open_publisher_key(home)?;
+    // An app that nobody may offer stays as it was built.
+    preview(&built, key.did(), holder.clone(), 0, String::new())?;
+    // Signing adds the publisher's record to the app, so the content ID is
+    // known only afterwards.
+    let scratch = tempfile::tempdir_in(home.join("publisher"))?;
+    let sealed = publisher_key::sign_bundle(home, folder, Some(&scratch.path().join("sig.json")))?;
+    let app = staged_bundle(folder)?;
     let cid = app.cid().to_string();
+    ensure!(cid == sealed.cid, "Bundle changed after signing");
     let sk = key.signing_key();
     let signature =
         crate::crypto::domain_separated_sign(sk, BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes()).0;

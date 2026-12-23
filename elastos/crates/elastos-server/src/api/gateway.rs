@@ -2832,7 +2832,10 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let seal = slots.join(format!("{with_helper}.sig.json"));
     fs::copy(signed.signature_file, &seal)?;
     fs::write(app.join("capsule.json"), plain)?;
+    // A developer publishes what the build made. Nobody has signed it yet.
+    fs::remove_file(app.join("record.json"))?;
     let published = json!(publish()?);
+    assert!(app.join("record.json").is_file());
     crate::carrier::record_published_bundle(a, &with_helper)?;
     let cid = crate::stage_cmd::bundle_cid(&app)?;
     assert!(fs::read_to_string(a.join("marketplace-published-capsules.json"))?.contains(&cid));
