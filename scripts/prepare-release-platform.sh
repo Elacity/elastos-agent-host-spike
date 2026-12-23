@@ -164,20 +164,15 @@ PY
     SUPPORT_BINARY_ASSETS=()
     REUSE_SUPPORT_ARGS=(--reuse-support)
 else
-python3 - "$SETUP_PLATFORM" "$WORK_DIR" "${SUPPORT_BINARY_ASSETS[@]}" <<'PY'
-import importlib.util, json, pathlib, sys
-spec = importlib.util.spec_from_file_location("integrity", "scripts/components-release-integrity-check.py")
-integrity = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(integrity)
-platform, work = sys.argv[1], pathlib.Path(sys.argv[2])
-external = json.loads(pathlib.Path("components.json").read_text())["external"]
-selected, omitted = [], []
-for name in dict.fromkeys(sys.argv[3:]):
-    if name not in external:
-        raise SystemExit(f"Support asset is absent from components template: {name}")
-    _, info = integrity.resolve_platform_info(external[name], platform)
-    (selected if info is not None else omitted).append(name)
-(work / "native-assets.txt").write_text("".join(name + "\n" for name in selected))
+# release_programs also names home-cli, which build_supported_direct_assets builds by itself.
+release_programs "$SETUP_PLATFORM" > "$WORK_DIR/release-programs.txt"
+python3 - "$WORK_DIR" "${SUPPORT_BINARY_ASSETS[@]}" <<'PY'
+import json, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+shipped = (work / "release-programs.txt").read_text().split()
+names = list(dict.fromkeys(sys.argv[2:]))
+omitted = [name for name in names if name not in shipped]
+(work / "native-assets.txt").write_text("".join(name + "\n" for name in names if name in shipped))
 (work / "omissions.json").write_text(json.dumps(omitted) + "\n")
 for name in omitted:
     print(f"Platform-absent helper: {name}", file=sys.stderr)

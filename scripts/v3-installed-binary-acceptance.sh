@@ -76,6 +76,21 @@ else
       Darwin:arm64) platform=darwin-arm64 ;;
       *) echo "no release is built for $(uname -s) $(uname -m)" >&2; exit 2 ;;
     esac
+    # What this shell or machine sets for its own builds would make other programs than the release job makes.
+    local setting
+    for setting in $(compgen -e); do
+      case "$setting" in
+        CARGO_PROFILE_* | CARGO_BUILD_TARGET | CARGO_TARGET_*_LINKER | CARGO_UNSTABLE_* | *RUSTFLAGS | RUSTC* | \
+          ELASTOS_RELEASE_* | MACOSX_DEPLOYMENT_TARGET | CC | CC_* | CXX | CXX_* | AR | AR_* | LDFLAGS | CPPFLAGS | \
+          CFLAGS* | CXXFLAGS* | SDKROOT) unset "$setting" ;;
+      esac
+    done
+    for setting in "${CARGO_HOME:-$HOME/.cargo}"/config "${CARGO_HOME:-$HOME/.cargo}"/config.toml; do
+      if [[ -e "$setting" ]] && grep -qE '^[[:space:]]*\[(profile|build|target|env|unstable)|rustflags' "$setting"; then
+        echo "$setting changes how this machine builds, so this would not be the shipped build" >&2
+        exit 2
+      fi
+    done
     release_build_settings "$platform"
     # A release always names its version; without it the program calls itself a development build.
     ELASTOS_RELEASE_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' \
@@ -93,11 +108,11 @@ else
     if jq -e --arg platform "$platform" '.external["browser-vz-engine-supervisor"].platforms[$platform]' \
         components.json >/dev/null; then
       build elastos "$@" -p elastos-vz --bin browser-vz-engine-supervisor
-    fi
-    if [[ "$platform" == darwin-arm64 ]]; then
-      cp "$bin/browser-vz-engine-supervisor" "$bin/.signed"  # Cargo's own file stays as it is
-      scripts/dev/sign-elastos-vz/sign.sh "$bin/.signed"
-      mv -f "$bin/.signed" "$bin/browser-vz-engine-supervisor"
+      if [[ "$platform" == darwin-arm64 ]]; then
+        cp "$bin/browser-vz-engine-supervisor" "$bin/.signed"  # Cargo's own file stays as it is
+        scripts/dev/sign-elastos-vz/sign.sh "$bin/.signed"
+        mv -f "$bin/.signed" "$bin/browser-vz-engine-supervisor"
+      fi
     fi
   }
   # The program with its default features, then every helper components.json gives a Home.

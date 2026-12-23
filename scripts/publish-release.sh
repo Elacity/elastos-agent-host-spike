@@ -281,6 +281,8 @@ integrity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(integrity)
 external = json.loads(Path("components.json").read_text())["external"]
 for name in dict.fromkeys(sys.argv[2:]):
+    if name not in external:
+        raise SystemExit(f"Support asset is absent from components template: {name}")
     _, info = integrity.resolve_platform_info(external[name], sys.argv[1])
     if info is not None:
         print(name)

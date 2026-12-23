@@ -1519,20 +1519,28 @@ class ReleasePolicyTests(unittest.TestCase):
                 (folder / "cargo").write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
                                               "with open(os.environ['BUILDS'], 'a') as out: out.write(json.dumps("
                                               "[os.getcwd(), sys.argv[1:], os.environ.get(os.environ['SETTING']), "
-                                              "os.environ.get('ELASTOS_RELEASE_VERSION')]) + '\\n')\n")
+                                              "os.environ.get('ELASTOS_RELEASE_VERSION'), "
+                                              "sorted(set(os.environ) & set(os.environ['OWN'].split()))]) + '\\n')\n")
                 (folder / "uname").write_text(f'#!/bin/sh\n[ "$1" = -m ] && echo {machine} || echo {system}\n')
                 for shim in ("cargo", "uname"):
                     (folder / shim).chmod(0o755)
+                # What somebody sets for their own builds does not reach the shipped one.
+                own = {"CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+                       "RUSTFLAGS": "-Cdebug-assertions", "CARGO_ENCODED_RUSTFLAGS": "-g", "CARGO_BUILD_TARGET": "x",
+                       "CARGO_TARGET_X_LINKER": "ld", "CFLAGS_x": "-g", "CC": "false",
+                       "ELASTOS_RELEASE_RELAY_URL": "https://example.invalid"}
+                (folder / "cargo-home").mkdir()
+                dirty = {**clean, **own, "OWN": " ".join(own), "CARGO_HOME": str(folder / "cargo-home")}
                 done = subprocess.run(
                     ["bash", "scripts/v3-installed-binary-acceptance.sh", "--out", str(folder / "out")], cwd=root,
-                    env={**clean, "V3_BUILD": "shipped", "BUILDS": str(folder / "builds"), "SETTING": setting,
+                    env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "builds"), "SETTING": setting,
                          "CARGO_TARGET_DIR": str(folder / "target"), "PATH": f"{folder}:{os.environ['PATH']}"},
                     capture_output=True, text=True)
                 self.assertNotEqual(done.returncode, 0)  # nothing was built, so there is no program to test
                 # Building ahead of a run makes the same programs and leaves nothing beside them.
                 ahead = subprocess.run(
                     ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only"], cwd=root,
-                    env={**clean, "V3_BUILD": "shipped", "BUILDS": str(folder / "ahead"), "SETTING": setting,
+                    env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "ahead"), "SETTING": setting,
                          "CARGO_TARGET_DIR": str(folder / "ahead-target"), "PATH": f"{folder}:{os.environ['PATH']}"},
                     capture_output=True, text=True)
                 if not mac:  # there the signing step needs a real program
@@ -1546,9 +1554,18 @@ class ReleasePolicyTests(unittest.TestCase):
                 start = ["build", "--locked", "--release", "--message-format=json-render-diagnostics",
                          *([] if mac else ["--target", target])]
                 for build in builds:
-                    self.assertEqual((build[1][:len(start)], build[2:]), (start, [value, version]), build)
+                    self.assertEqual((build[1][:len(start)], build[2:]), (start, [value, version, []]), build)
                 rest = [(Path(build[0]).name, build[1][len(start):]) for build in builds]
                 self.assertEqual(rest.pop(0), ("elastos", ["-p", "elastos-server", "--bin", "elastos"]))
+                # A machine whose own Cargo settings change every build cannot make the shipped one.
+                (folder / "config.toml").write_text("[profile.release]\nlto = false\n")
+                other = subprocess.run(
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only"], cwd=root,
+                    env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "other"), "SETTING": setting,
+                         "CARGO_HOME": str(folder), "CARGO_TARGET_DIR": str(folder / "other-target"),
+                         "PATH": f"{folder}:{os.environ['PATH']}"}, capture_output=True, text=True)
+                self.assertNotEqual(other.returncode, 0)
+                self.assertIn("this would not be the shipped build", other.stderr)
                 if platform in external["browser-vz-engine-supervisor"]["platforms"]:
                     self.assertEqual(rest.pop(), ("elastos", ["-p", "elastos-vz", "--bin", "browser-vz-engine-supervisor"]))
                 self.assertEqual(rest, [(one, []) for one in [*names, "home-cli"]
@@ -2906,6 +2923,23 @@ class ReleasePolicyTests(unittest.TestCase):
         job = jobs(source)["v3-installed-paths"]
         self.assertEqual((field(job, "V3_START"), field(job, "V3_BUILD")), ("home", "shipped"))
         self.assertNotIn("CARGO_PROFILE", job)  # a release has no profile of its own
+        # The browser of the paths, with ci.yml's pins, before the paths run. A browser that does not install costs
+        # its own rows, never the table.
+        def packages(block, name):
+            return re.search(rf"(?m)^ *{name}: >-\n((?: +[^\n]*\n)+?)(?=\n| *run:)", block)[1].split()
+        libraries, = [step for step in steps("v3-installed-paths", jobs(source)) if "install Playwright system libraries" in step]
+        self.assertEqual(packages(libraries, "CI_APT_PACKAGES"), packages(SOURCE, "CI_PLAYWRIGHT_APT_PACKAGES"))
+        browser, = [step for step in steps("v3-installed-paths", jobs(source)) if "playwright install chromium" in step]
+        for step in (libraries, browser):
+            self.assertEqual(field(step, "continue-on-error"), "true")
+        engine = "elastos/tools/browser-playwright-engine"
+        for line in (f"npm ci --ignore-scripts --prefix {engine}", f"npx --prefix {engine} playwright install chromium"):
+            self.assertIn(f"          {line}\n", browser)
+            self.assertIn(line, SOURCE)
+        self.assertIn(f'"ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/{engine}/node_modules/playwright/index.mjs"', browser)
+        self.assertEqual(json.loads((WORKFLOW.parents[2] / engine / "package.json").read_text())["dependencies"]["playwright"], "1.59.1")
+        self.assertLess(job.index("ELASTOS_PLAYWRIGHT_MODULE="), job.index("scripts/v3-installed-binary-acceptance.sh"))
+        self.assertEqual(re.findall(r"node-version: '(\d+)'", job), ["24", "26"])
         concurrency = source.split("\nconcurrency:\n", 1)[1].split("\njobs:\n", 1)[0]
         for event, ref in (("pull_request", "refs/pull/9/merge"), ("push", "refs/heads/spike/agent-host"),
                            ("schedule", "refs/heads/spike/agent-host"), ("workflow_dispatch", "refs/heads/spike/agent-host")):

@@ -174,10 +174,12 @@ def main(argv=None):
                     raise SystemExit(f"refused: {row['check']} was tested by another version of its test; run it again")
             states = seen[row["check"]]
             if row["ran"]:
-                as_a_person = row["start"] in ("home", "none") or \
-                    row["start"] == "home+second" and row["check"] in run.TWO_HOMES
+                as_a_person = result["start"] == "home" and (
+                    row["start"] == "home" or row["start"] == "none" and row["check"] in run.NO_HOME or
+                    row["start"] == "home+second" and row["check"] in run.TWO_HOMES)
                 why = [] if row["state"] != "PASS" else [
-                    *(["not started as a person does"] if not as_a_person else []),
+                    *([] if as_a_person else ["no Home was started"] if row["start"] == "none" else
+                      ["not started as a person does"]),
                     *(["not what a release ships"] if result["build"] != "shipped" else [])]
                 state = QUICK if why else row["state"]
                 states[system] = merge(states.get(system, QUICK), state)

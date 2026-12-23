@@ -45,6 +45,7 @@ NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "NOT CONNECTED": "the installed program does not offer this yet, or no full test exists",
            "NO RESULT": "the test could not find out, for example on a busy machine; run it again"}
 TIME_LIMIT = int(os.environ.get("V3_PATH_SECONDS", 3600))
+TURN_LIMIT = int(os.environ.get("V3_TURN_SECONDS", 2 * TIME_LIMIT))
 # The 12 paths of the wiring map, three more for CC-3, SEC-CON-1 and KIT-1, and the checks each one proves.
 PATHS = {
     1: ("First start and Home startup", ["CORE-2", "SEC-CON-2"]),
@@ -67,6 +68,8 @@ PATHS = {
 # `elastos gateway`. What is lost: whether the second person's Home also works when a person started it.
 TWO_HOMES = {"CC-4": "the publisher's Home", "ID-1": "the other computer of the same person",
              "BUS-2": "the other person's Home", "CC-3": "the publisher's Home"}
+# Checks of the developer's commands alone, which no running Home answers. Every other check needs a Home.
+NO_HOME = {"CC-2"}
 # Not a path: scripts/perf-gate.py measures it on three systems, and combine.py --perf reads what it wrote.
 MEASURED = {"PERF-1": "Speed and size, by its own gate"}
 WITHOUT_ROW = ("v3 checks without a row: APP-1 to APP-4 and E2E-1 (planned for v3.1), E2E-2 to E2E-5 (the last proof, "
@@ -89,8 +92,8 @@ def harness():
 
 
 def start_of(work, check):
-    """How the Homes of this check were started, those of the whole path included: "home" only when every one was
-    started as a person does."""
+    """How the Homes that this check used were started, those of the whole path included: "home" only when every one
+    was started as a person does. v3home writes a line for each start, and for each check that uses a Home."""
     told = work / "starts"
     rows = [line.split("\t") for line in told.read_text().splitlines()] if told.is_file() else []
     ways = {row[1] for row in rows if row[0] in ("-", check)}
@@ -100,17 +103,24 @@ def start_of(work, check):
 
 
 def alone(folder, start):
-    """The person's start has one port, so one path at a time does it on a machine. This waits for its turn; the wait
-    does not count against the path's time. The lock ends with the file, also when this program is killed."""
+    """The person's start has one port, so one path at a time does it on a machine. This waits for its turn: (the lock,
+    why there is none). The wait does not count against the path's time, but it has a limit of its own, longer than
+    one path may take. The lock ends with the file, also when this program is killed."""
     if start != "home":
-        return None
-    turn = (folder / "port-8090.lock").open("a")
-    try:
-        fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("waiting: another run on this machine has a Home on port 8090", file=sys.stderr, flush=True)
-        fcntl.flock(turn, fcntl.LOCK_EX)
-    return turn
+        return None, None
+    turn, deadline, told = (folder / "port-8090.lock").open("a"), time.monotonic() + TURN_LIMIT, False
+    while True:
+        try:
+            fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return turn, None
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                turn.close()
+                return None, f"another run kept Home's port 8090 for more than {TURN_LIMIT} seconds"
+        if not told:
+            print("waiting: another run on this machine has a Home on port 8090", file=sys.stderr, flush=True)
+            told = True
+        time.sleep(1)
 
 
 def processes(work):
@@ -318,9 +328,9 @@ def main():
         one = len(files) == 1
         asked = {"test_file": f"scripts/v3-acceptance/{files[0].name}" if one else None,
                  "test_sha256": digest(files[0]) if one else None}
-        turn = alone(safe, start) if one else None
+        turn, late = alone(safe, start) if one else (None, None)
         began = time.monotonic()
-        found = run_path(number, files, work, expected)
+        found = {check: ("NO RESULT", late) for check in checks} if late else run_path(number, files, work, expected)
         ways = {check: start_of(work, check) for check in checks}
         if turn:
             turn.close()

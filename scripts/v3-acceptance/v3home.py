@@ -226,7 +226,7 @@ class Home:
         self.token = self.system_token = ""
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
-        self.log, self.way = folder / "home.log", None
+        self.log, self.way, self.told = folder / "home.log", None, set()
         HOMES.append(self)
 
     # -- install ----------------------------------------------------------------------------------
@@ -351,6 +351,7 @@ class Home:
     # -- commands ---------------------------------------------------------------------------------
     def command(self, *args, stdin=b"", timeout=LIMIT, cwd=None):
         """Run the installed `elastos`: (exit code, output, errors)."""
+        self.tell()
         program = self.installed()
         done = subprocess.run([str(self.elastos), *map(str, args)], input=stdin, capture_output=True,
                               env=self.env, cwd=cwd or self.folder, timeout=timeout)
@@ -415,20 +416,38 @@ class Home:
                     raise NoResult(words)  # somebody was faster
                 raise AssertionError(f"Home stopped while starting: {words}")
             with contextlib.suppress(OSError):
-                if self.get("/healthz").status == 200:
+                if self.healthy():
                     why = self.stranger() if way == "home" else ""
                     if not why:
+                        self.record(self.running, "start")
                         if way == "home":  # Home writes there; home.log has the update controller's words
                             self.log = self.data / "update-controller/runtime.log"
                         return self
             time.sleep(0.2)
         raise NoResult(f"Home did not answer in {LIMIT} s: {why or self.last_log()}")
 
+    def healthy(self):
+        """Whether something answers at this Home's address. Only a question: start() judges when Home has ended, and
+        a program that never answers may not hold the start up."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(self.origin + "/healthz", timeout=5) as answer:
+            return answer.status == 200
+
     def started_as(self, way, why=""):
         """Tell the runner how this Home was started. It writes that into the result."""
-        self.way = way
+        self.way, self.told = way, {CURRENT[0]}
         with (Path(os.environ["V3_WORK"]) / "starts").open("a") as starts:
             starts.write(f"{CURRENT[0]}\t{way}\t{self.folder.name}\t{why}\n")
+
+    def tell(self):
+        """A check uses this Home while it runs. Tell how it was started, also when another check started it. What
+        happens outside the checks, such as the stop at the end, says nothing about one of them."""
+        if self.process and self.way is None:
+            self.started_as("own", "the test started this Home itself, so nobody can say how")
+        elif self.process and CURRENT[0] not in self.told | {"-"}:
+            self.told.add(CURRENT[0])
+            with (Path(os.environ["V3_WORK"]) / "starts").open("a") as starts:
+                starts.write(f"{CURRENT[0]}\t{self.way}\t{self.folder.name}\tused, started before\n")
 
     def stranger(self):
         """Why the Home that answers may be another one than this, which the update controller runs. "" when it is not."""
@@ -446,6 +465,7 @@ class Home:
     @property
     def host(self):
         """The process that is Home. After a person's start home.process is the update controller that runs it."""
+        self.tell()
         if self.way != "home":
             return self.process.pid
         found = [pid for pid, (parent, command) in table_of_processes().items()
@@ -463,6 +483,7 @@ class Home:
 
     def children(self):
         """Every process this Home started: [(pid, command)]. Not Home itself, nor its update controller."""
+        self.tell()
         rows = table_of_processes()
         found = [self.process.pid] if self.process else []
         for pid in found:
@@ -497,8 +518,7 @@ class Home:
 
     # -- HTTP as Home's page sends it -------------------------------------------------------------
     def send(self, path, body=None, token=None, page="/home/", headers=None):
-        if self.process and self.way is None:
-            self.started_as("own")  # the test started this Home itself, so nobody can say how
+        self.tell()
         sent = {"Origin": self.origin, "Referer": self.origin + page, "Sec-Fetch-Site": "same-origin"}
         if token is None:
             token = self.token
@@ -646,6 +666,7 @@ class Home:
 
     def run_approved(self, sentence, *args):
         """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey."""
+        self.tell()
         program, base, deadline = self.installed(), "/api/home/cli-mint/", time.monotonic() + LIMIT
         waiting = subprocess.Popen([str(self.elastos), *map(str, args)], stdout=subprocess.PIPE, text=True,
                                    stderr=subprocess.PIPE, env=self.env, cwd=self.folder)

@@ -39,7 +39,7 @@ words = sys.argv[1:]
 if Path("ends").exists(): sys.exit("Error: it does not want to")
 if Path("taken").exists(): sys.exit("Error: Home cannot start because another program is using port " + Path("port").read_text() + ";")
 if words == ["home", "--browser", "--no-open"] and not Path("alone").exists():
-    child = subprocess.Popen([sys.executable, __file__, "home", "--browser"], start_new_session=False, process_group=0)
+    child = subprocess.Popen([sys.executable, __file__, "home", "--browser"], preexec_fn=lambda: os.setpgid(0, 0))
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
     Path("update-words").write_text("the controller")
     sys.exit(child.wait())
@@ -476,7 +476,13 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertEqual(self.combine(*((name, three, {}) for name in systems if name != system),
                                       (system, three, {}, beside))[1]["CORE-3"], "NO RESULT")
         # A check that uses no Home at all.
-        self.assertEqual(self.combine(*rest, (system, one, {}, {"start": "none"}))[1]["CC-4"], "PASS")
+        # Only a check of the developer's commands alone may do that, and never in a run with the quick start.
+        done, rows = self.combine(*rest, (system, one, {}, {"start": "none"}))
+        self.assertEqual(rows["CC-4"], "NO RESULT")
+        self.assertRegex(done.stdout, r"(?m)^CC-4 .*quick only +PASS +Linux ARM64: no Home was started$")
+        for whole, wanted in (({}, "PASS"), ({"start": "gateway"}, "NO RESULT")):
+            told = [(name, {"CC-2": "PASS"}, whole, {"start": "none"}) for name in systems]
+            self.assertEqual(self.combine(*told)[1]["CC-2"], wanted)
         # A check that no result names is not closed.
         self.assertEqual(self.combine(*every, options=["--require-all"])[0].returncode, 1)
         self.assertEqual(self.combine(*((system, {}, {}) for system in systems),
@@ -603,7 +609,7 @@ esac
           (home.data / file).parent.mkdir(parents=True, exist_ok=True); (home.data / file).write_text(text)
   home.log = home.folder / "home.log"; home.log.write_text("could not start the installed app: an older start")
   (home.data / "logs").mkdir()
-  def start():
+  def launch(*_):  # the file has changed by now, and it had not when Home started
       runtime = own = ""
       home.opens = True
       for name, line in SECOND.items():
@@ -623,8 +629,11 @@ esac
               break
       (home.data / "logs/runtime.log").write_text(runtime)
       home.log.open("a").write(own)
-  home.stop, home.start = (lambda: None), start
-  home.post = lambda *_: type("Reply", (), dict(status=200, json=dict(capsule_id="a" if home.opens else None)))
+      return type("Reply", (), dict(status=200, json=dict(capsule_id="a" if home.opens else None)))
+  def start():
+      for name in SECOND:
+          assert (home.data / f"bin/{{name}}").read_text() == "the file", "a person's start repairs a changed file"
+  home.stop, home.start, home.post = (lambda: None), start, launch
   providers_of_the_second_process(home, "app")
   proven("refused")
 """, seconds=20)[0], state)
@@ -747,6 +756,10 @@ esac
                 # Without the turn-taking of these tests: the program itself finds its port taken. No word about the program.
                 ("a port that somebody took meanwhile", "(one.folder / 'taken').touch(); one.start()", "home",
                  ("NO RESULT", "home")),
+                # The same while the other program takes every call and never answers one.
+                ("a port with somebody silent", "v3home.port_is_free = lambda _: True; (one.folder / 'taken').touch(); "
+                 "held = socket.create_server(('127.0.0.1', v3home.PERSON_PORT)); one.start()", "home",
+                 ("NO RESULT", "home")),
                 ("a program that ends", "(one.folder / 'ends').touch(); one.start()", "home", ("FAIL", "home")),
                 ("a port that somebody has", "held = socket.create_server(('127.0.0.1', v3home.PERSON_PORT)); one.start()",
                  "home", ("NO RESULT", "none"))):
@@ -774,6 +787,31 @@ esac
         rows = self.table({"path-01-a.py": text}, "--path", "1", extra={"V3_START": "home"})[1]
         self.assertEqual((rows["CORE-2"]["start"], rows["SEC-CON-2"]["start"]), ("home", "home+second"))
 
+    def test_a_home_that_another_check_started_is_told_too(self):
+        """The first check stops the shared Home and starts it again in the quick way. The second one only uses it."""
+        self.start("one.start()")  # the stand-in program and its settings
+        text = (self.tests / "path-04-a.py").read_text().split("\n  one = home(")[0]
+        text = text.replace('with Case("CC-4") as c:', 'with Case("CORE-2", "SEC-CON-2") as c:')
+        text = text.replace('with c.check("CC-4") as proven:', 'if True:') + """
+  one = home("one")
+  one.start()
+  with c.check("CORE-2"):
+      one.stop()
+      one.start(env=dict(OTHER="1"))
+      raise NotConnected("no")
+  with c.check("SEC-CON-2"):
+      USE
+      raise NotConnected("no")
+"""
+        (self.tests / "path-04-a.py").unlink()
+        for use, wanted in (("one.get('/')", "gateway"), ("one.command('version')", "gateway"),
+                            ("one.children()", "gateway"), ("one.host", "gateway"), ("pass", "home")):
+            with self.subTest(use):
+                rows = self.table({"path-01-a.py": text.replace("USE", use)}, "--path", "1",
+                                  extra={"V3_START": "home"})[1]
+                self.assertEqual((rows["CORE-2"]["start"], rows["SEC-CON-2"]["start"]), ("gateway", wanted),
+                                 self.private.read_text())
+
     def test_only_what_home_started_counts_as_its_child(self):
         """Neither the update controller nor Home itself, and nothing is left after a stop."""
         state, _, private, _ = self.start("""one.start()
@@ -797,6 +835,12 @@ esac
                 self.assertEqual((state, "waiting: another run" in done.stderr), ("PASS", waits), done.stderr)
                 self.assertTrue(not waits or time.monotonic() - began >= 2)
                 time.sleep(0 if waits else 2.2)
+        # Somebody who never lets go holds nobody up for ever.
+        with turn.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            state, private, _, _ = self.one(code, extra={"V3_START": "home", "V3_TURN_SECONDS": "1"})
+        self.assertEqual(state, "NO RESULT")
+        self.assertIn("another run kept Home's port 8090 for more than 1 seconds", private)
 
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
@@ -819,7 +863,8 @@ esac
         tree, name = self.root / "harness", next(SOURCE.glob("path-04-*.py")).name
         test = self.run_py.parent / name
         (tree / "rust-toolchain.toml").write_text('channel = "1.95.0"\n')
-        test.write_text(RAN + 'proven("fine")\n')
+        used = RAN + 'c.homes[0].started_as("home")\n  '
+        test.write_text(used + 'proven("fine")\n')
         self.git("init", "-q", "-b", "main", tree=tree)
         self.save(tree)
 
@@ -848,7 +893,7 @@ esac
             self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
-        test.write_text(RAN + 'proven("better")\n')
+        test.write_text(used + 'proven("better")\n')
         self.save(tree)
         self.assertRegex(every().stdout, r"CC-4 +passes on all 3")
         self.git("checkout", "-q", "main", tree=tree)
