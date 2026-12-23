@@ -75,7 +75,7 @@ def start_refused(home, what, names):
 
 
 def refused_starts(home, older):
-    """Three records that only a person with access to the disk can make: Home starts with none of them, and with its own
+    """Four records that only a person with access to the disk can make: Home starts with none of them, and with its own
     files put back it starts again."""
     state = home.data / "ElastOS/System/Auth/auth-state.json"
     mark = state.with_name("audit-chain-required.json")
@@ -225,6 +225,8 @@ class LastingPermission:
             "ceremony_id": begin["ceremony_id"],
             "response": self.home.passkey.sign(begin["options"]["publicKey"], self.home.origin)}, token="")
         self.home.token, self.home.system_token = done["home_token"], done["system_token"]
+        if self.home.opener:  # the next start opens the keys with the session that is good now
+            self.home.opener = self.home.token, self.home.jar
 
     def answer(self, verb, operation):
         inbox = self.home.open_app("inbox")
@@ -300,6 +302,11 @@ def rotation(home):
         f"a permission with an older revocation number is not refused for it: {old}"
     permission = runtime.grant(program)
     runtime.works(program, permission, "a permission with the new revocation number")
+    # The same Runtime can still open this id, so here the grant itself is judged: it is another program's.
+    taken = runtime.use(runtime.session("client"), permission)
+    assert taken.status == 403 and "wrong capsule" in taken.text, \
+        f"a permission of another program is not refused as somebody else's: {taken}"
+    runtime.works(program, permission, "a permission that another program tried")
     home.stop()
     # An app holds a sealed id and not the grant, so what it kept opens nothing after any restart.
     runtime = Runtime(home)

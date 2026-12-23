@@ -21,7 +21,7 @@ const MARK_MISSING: &str = "The signed end mark of the audit record is missing. 
 #[cfg(unix)]
 const SAVING: &str = "Home is saving new records right now. Run this check again.";
 const MARK_CHANGED: &str =
-    "The signed end mark of the audit record was changed, or another key signed it.";
+    "The signed end mark of the audit record was changed or damaged, or another key signed it.";
 
 /// The kept part of the record, after every check passed.
 pub struct HomeAuditRecord {

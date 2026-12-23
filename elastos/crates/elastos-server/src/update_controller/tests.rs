@@ -3896,8 +3896,12 @@ async fn every_home_start_has_one_finite_readiness_budget() {
 }
 
 /// The start of a Home whose audit record was changed: what the terminal says,
-/// and whether a Home process ran. `binary` is the installed program.
-async fn start_on_a_changed_audit_record(binary: &[u8]) -> (String, bool, PrivateFixture) {
+/// and whether a Home process ran. `binary` is the installed program. With
+/// `no_wait` the time limit runs out at once.
+async fn start_on_a_changed_audit_record(
+    binary: &[u8],
+    no_wait: bool,
+) -> (String, bool, PrivateFixture) {
     let fixture = PrivateFixture::new();
     fs::write(&fixture.binary, binary).unwrap();
     publish_retained_receipt(&fixture);
@@ -3953,19 +3957,27 @@ async fn start_on_a_changed_audit_record(binary: &[u8]) -> (String, bool, Privat
         download_meter: Default::default(),
         test_readiness: None,
     };
+    if no_wait {
+        tokio::time::pause();
+    }
     let message = format!("{:#}", controller.start_initial().await.unwrap_err());
     let launched = controller.child.is_some();
+    if no_wait {
+        // The real clock again, for the system's own end of the process.
+        tokio::time::resume();
+    }
     controller.stop_child().await.unwrap();
     (message, launched, fixture)
 }
 
 /// The person sees this terminal and not Home's log, so the reason stands here
-/// when a launched Home ended and its audit record is why.
+/// when a launched Home ended and its audit record is not intact.
 #[tokio::test]
 async fn a_start_refused_for_its_audit_record_says_so_at_the_terminal() {
-    // This stand-in runs, writes to its log and ends, as a Home that refuses does.
+    // This stand-in ends by itself. That a real Home ends because of such a record
+    // is shown with the installed program, by path 12 of scripts/v3-acceptance.
     let home = b"#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.0\\n'; exit 0; fi\nprintf 'the stand-in for Home ran\\n' >&2\nexit 1\n";
-    let (message, launched, fixture) = start_on_a_changed_audit_record(home).await;
+    let (message, launched, fixture) = start_on_a_changed_audit_record(home, false).await;
     let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default();
     assert!(
         launched && log.contains("the stand-in for Home ran"),
@@ -3989,9 +4001,21 @@ async fn a_start_refused_for_its_audit_record_says_so_at_the_terminal() {
 async fn a_home_that_was_never_launched_does_not_blame_its_audit_record() {
     // Nothing can run this program, because the one it names does not exist.
     let (message, launched, _fixture) =
-        start_on_a_changed_audit_record(b"#!/no/such/program\n").await;
+        start_on_a_changed_audit_record(b"#!/no/such/program\n", false).await;
     assert!(
         !launched && message.contains("startup log"),
+        "launched: {launched}, it says: {message}"
+    );
+    assert!(!message.contains("audit record"), "{message}");
+}
+
+#[tokio::test]
+async fn a_home_that_still_runs_does_not_blame_its_audit_record() {
+    // It never gets ready and does not end, so no start was refused.
+    let (message, launched, _fixture) =
+        start_on_a_changed_audit_record(b"#!/bin/sh\nexec /bin/sleep 600\n", true).await;
+    assert!(
+        launched && message.contains("startup log") && message.contains("within"),
         "launched: {launched}, it says: {message}"
     );
     assert!(!message.contains("audit record"), "{message}");
