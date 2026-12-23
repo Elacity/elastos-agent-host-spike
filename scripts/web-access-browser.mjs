@@ -2,14 +2,17 @@
 // The owner allows an address in Marketplace, in Home's own page and a real browser: read the sentence, press Allow,
 // read Home's box, confirm with the passkey, and see the item. Then the same shelf at phone size.
 // scripts/v3-acceptance/path-09-messages-and-web.py starts the installed Home and calls this.
+// With "-" for the name any item counts that Home really got from the public list. With "gone" the owner has taken the yes
+// back: the page must ask again and show no item.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { openInstalledApp } from "./ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
-const [base, item, picture] = process.argv.slice(2);
+let [base, item, picture] = process.argv.slice(2);
+const real = item === "-";
 assert(base && item, "usage: web-access-browser.mjs <Home address> <name of the item> [folder for pictures]");
-const { name, id, key, count, hosts } = JSON.parse(readFileSync(0, "utf8")); // from the test, which made the account
+const { name, id, key, count, hosts, gone } = JSON.parse(readFileSync(0, "utf8")); // from the test, which made the account
 const wait = { timeout: 60000 };
 
 let browser;
@@ -73,6 +76,22 @@ async function readable(page, frame, words) {
   }
 }
 
+// The title of a card that is about an item in Home's own answer. A title that the page cuts off cannot be read whole.
+async function realItem(frame, items) {
+  const end = Date.now() + wait.timeout;
+  while (Date.now() < end) {
+    for (const entry of items()) {
+      const title = frame.locator(`.store-row-media[data-id="${entry.ledger}:${entry.tokenId}"] .card-title`).first();
+      if (!await title.count()) continue;
+      const whole = await title.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight + 1);
+      const words = (await title.innerText()).trim();
+      if (whole && words) return words;
+    }
+    await new Promise((done) => setTimeout(done, 500));
+  }
+  throw new Error("no real item appeared after the owner allowed the address");
+}
+
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   // Home's page must not reach another address either.
@@ -86,6 +105,11 @@ try {
     return route.continue();
   });
   const page = await context.newPage();
+  let items = []; // what Home gave the page last
+  page.on("response", async (response) => {
+    if (new URL(response.url()).pathname !== "/api/apps/marketplace/items" || !response.ok()) return;
+    items = (await response.json().catch(() => ({}))).items ?? [];
+  });
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
@@ -111,27 +135,38 @@ try {
   const sentence = await ask.locator("p").innerText();
   for (const host of hosts) assert(sentence.includes(host), `the sentence leaves out ${host}: ${sentence}`);
   await readable(page, frame, sentence);
-  assert.equal(await frame.getByText(item).count(), 0, "the item is there before the owner allowed its address");
-  await ask.locator("button").click(wait);
+  if (real) assert.equal(await frame.locator(".store-row-media").count(), 0, "an item is there although no address is allowed");
+  else assert.equal(await frame.getByText(item).count(), 0, "the item is there before the owner allowed its address");
+  if (gone) {
+    await page.waitForTimeout(5000); // a late answer would show now
+    assert.equal(await frame.locator(".store-row-media").count(), 0, "an item came although the owner took the yes back");
+    await readable(page, frame, sentence);
+    assert.deepEqual(strangers, [], "Home's page asked another address");
+    console.log("PASS no item after the owner took the yes back");
+  } else {
+    await ask.locator("button").click(wait);
 
-  const box = page.locator("#home-web-access");
-  await box.waitFor({ state: "visible", ...wait });
-  assert.deepEqual(await box.locator("li").allInnerTexts(), hosts, "Home's box lists other addresses");
-  for (const host of hosts) await readable(page, page.mainFrame(), host);
-  if (picture) await page.screenshot({ path: `${picture}/home-asks.png` });
-  await box.locator("#home-web-access-allow").click(wait);
+    const box = page.locator("#home-web-access");
+    await box.waitFor({ state: "visible", ...wait });
+    assert.deepEqual(await box.locator("li").allInnerTexts(), hosts, "Home's box lists other addresses");
+    for (const host of hosts) await readable(page, page.mainFrame(), host);
+    if (picture) await page.screenshot({ path: `${picture}/home-asks.png` });
+    await box.locator("#home-web-access-allow").click(wait);
 
-  await readable(page, frame, item);
-  await ask.waitFor({ state: "detached", ...wait });
-  if (picture) await page.screenshot({ path: `${picture}/item-desktop.png` });
-  console.log("PASS the item appears after Allow, at desktop size");
+    if (real) item = await realItem(frame, () => items);
+    await readable(page, frame, item);
+    await ask.waitFor({ state: "detached", ...wait });
+    if (picture) await page.screenshot({ path: `${picture}/item-desktop.png` });
+    console.log("PASS the item appears after Allow, at desktop size");
 
-  await page.setViewportSize({ width: 390, height: 844 });
-  await shell.locator('body[data-form-factor="phone"]:not([data-stage-reset])').waitFor({ state: "attached", ...wait });
-  await readable(page, frame, item);
-  if (picture) await page.screenshot({ path: `${picture}/item-phone.png` });
-  console.log("PASS the item is there at phone size");
-  assert.deepEqual(strangers, [], "Home's page asked another address");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await shell.locator('body[data-form-factor="phone"]:not([data-stage-reset])').waitFor({ state: "attached", ...wait });
+    if (real) item = await realItem(frame, () => items); // another width cuts off other titles
+    await readable(page, frame, item);
+    if (picture) await page.screenshot({ path: `${picture}/item-phone.png` });
+    console.log("PASS the item is there at phone size");
+    assert.deepEqual(strangers, [], "Home's page asked another address");
+  }
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

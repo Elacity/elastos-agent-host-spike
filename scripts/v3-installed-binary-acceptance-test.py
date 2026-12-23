@@ -129,8 +129,12 @@ class TableTest(unittest.TestCase):
         # The script asks this before the build.
         env.setdefault("V3_COMMIT", subprocess.run([sys.executable, str(self.run_py), "--source"], env=env,
                                                    capture_output=True, text=True).stdout.strip())
-        done = subprocess.run([sys.executable, str(self.run_py), "--tests", str(self.tests), "--out", str(self.root / "out"),
-                               "--private", str(self.private), *options], env=env, capture_output=True, text=True)
+        # What the runner says goes to a file, so that a test can wait for it while the runner still runs.
+        with (self.root / "said").open("w") as said:
+            done = subprocess.run([sys.executable, str(self.run_py), "--tests", str(self.tests), "--out",
+                                   str(self.root / "out"), "--private", str(self.private), *options], env=env,
+                                  stdout=subprocess.PIPE, stderr=said, text=True)
+        done.stderr = (self.root / "said").read_text()
         self.assertTrue((self.root / "out/v3-acceptance.json").is_file(), done.stderr)
         result = json.loads((self.root / "out/v3-acceptance.json").read_text())
         self.assertEqual(done.stdout, (self.root / "out/v3-acceptance.txt").read_text())
@@ -515,6 +519,46 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertEqual(self.combine(*((system, {}, {}) for system in systems),
                                       options=["--require-all"])[0].returncode, 1)
 
+    def test_a_check_in_two_halves_needs_both(self):
+        def halves(first, second):
+            blocks = "".join(f' with c.check("{name}") as proven:\n  home = install(c); home.run("version")\n  {what}\n'
+                             for name, what in (("WEB-1", first), ("WEB-1/B", second)) if what)
+            _, rows, result = self.table({"path-09-a.py": USE + 'with Case("WEB-1") as c:\n' + blocks}, "--path", "9")
+            self.assertEqual("WEB-1" in result["passed"], rows["WEB-1"]["state"] == "PASS")
+            return rows["WEB-1"]
+        good, bad, slow = 'proven("fine")', 'assert False, "wrong"', 'raise TimeoutError("slow")'
+        for first, second, state in ((good, good, "PASS"), (good, bad, "FAIL"), (bad, good, "FAIL"), (good, None, "NO RESULT"),
+                                     (None, good, "NO RESULT"), (good, slow, "NO RESULT"), (slow, bad, "FAIL"),
+                                     (good, 'raise NotConnected("no")', "NOT CONNECTED")):
+            with self.subTest(first=first, second=second):
+                row = halves(first, second)
+                self.assertEqual(row["state"], state, self.private.read_text())
+                self.assertIn("WEB-1/B, with the test's own servers, proves", row["reason"])
+                self.assertEqual(set(row["halves"]), {"WEB-1", "WEB-1/B"})
+        # The table of three systems: a half that is missing, or a word that is better than the worse half, is refused.
+        systems = ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")
+
+        def told(state, first="PASS", second="PASS", start="home", **more):
+            both = {"WEB-1": {"state": first, "start": start}, "WEB-1/B": {"state": second, "start": "gateway"}}
+            row = dict({"start": start, "halves": both}, **more)
+            return self.combine(*((name, {"WEB-1": state}, {}, row) for name in systems))
+        done, rows = told("PASS")
+        self.assertEqual(rows["WEB-1"], "PASS", done.stderr)
+        self.assertIn("WEB-1: WEB-1 itself, with the real public addresses, proves", done.stdout)
+        self.assertEqual(told("PASS", start="gateway")[1]["WEB-1"], "NO RESULT")
+        for name, result in {"no halves": told("PASS", halves=None), "one half": told("PASS", halves={
+                "WEB-1": {"state": "PASS", "start": "home"}}), "a better word": told("PASS", second="FAIL"),
+                "a hidden failure": told("NO RESULT", second="FAIL"), **{name: told("PASS", halves={
+                    "WEB-1": {"state": "PASS", **first}, "WEB-1/B": {"state": "PASS", **second}})
+                    for name, first, second in (
+                        ("a row that hides how its own half was started", {"start": "gateway"}, {"start": "gateway"}),
+                        ("a second half without its start", {"start": "home"}, {}),
+                        ("a second half with an unknown start", {"start": "home"}, {"start": "somehow"}))}}.items():
+            with self.subTest(name):
+                self.assertIn("refused", result[0].stderr)
+        halved = {"halves": {"CC-4": {"state": "PASS", "start": "home"}}}
+        self.assertIn("refused", self.combine((systems[0], {"CC-4": "PASS"}, {}, halved))[0].stderr)
+
     def test_a_result_that_contradicts_itself_is_refused(self):
         one, row = {"CC-4": "PASS"}, {"check": "CC-4", "path": 4, "state": "PASS", "ran": True}
         for name, result in {
@@ -855,13 +899,32 @@ esac
         for start, waits in (("home", True), ("gateway", False)):
             with self.subTest(start), turn.open("a") as held:
                 fcntl.flock(held, fcntl.LOCK_EX)
-                threading.Timer(2, lambda: fcntl.flock(held, fcntl.LOCK_UN)).start()
-                began = time.monotonic()
-                # The path has less time than the wait takes: waiting for the turn is not part of it.
-                state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
+                (self.root / "said").write_text("")
+                freed, over = threading.Event(), threading.Event()
+
+                def free_when_the_runner_waits():
+                    # Not after a fixed time: a busy machine may need longer than that to reach the port.
+                    ends = time.monotonic() + 60
+                    while time.monotonic() < ends and "waiting: another run" not in (self.root / "said").read_text():
+                        if over.wait(0.1):
+                            return
+                    if over.wait(2):
+                        return
+                    freed.set()
+                    fcntl.flock(held, fcntl.LOCK_UN)
+
+                other = threading.Thread(target=free_when_the_runner_waits)
+                if waits:
+                    other.start()
+                try:
+                    state, _, _, done = self.one(code, seconds=60, extra={"V3_START": start})
+                finally:
+                    over.set()  # also when the runner failed early: the thread ends before its lock file is closed
+                    if waits:
+                        other.join()
                 self.assertEqual((state, "waiting: another run" in done.stderr), ("PASS", waits), done.stderr)
-                self.assertTrue(not waits or time.monotonic() - began >= 2)
-                time.sleep(0 if waits else 2.2)
+                # The quick way passes while the other run still holds the port; the person's start only after it.
+                self.assertEqual(freed.is_set(), waits)
         # Somebody who never lets go holds nobody up for ever.
         with turn.open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
