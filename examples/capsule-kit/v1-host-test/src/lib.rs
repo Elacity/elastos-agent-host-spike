@@ -7,6 +7,7 @@
 //! capsule's own `host-test/tests/component.rs` keeps its fixtures and tests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -277,14 +278,25 @@ fn home_with_worker() -> &'static Path {
             .expect("cargo names the app worker");
         let home = worker.with_file_name("capsule-v1-host-test-home");
         std::fs::create_dir_all(home.join("bin")).unwrap();
-        // Test processes can share this folder, so each file appears whole.
-        let place = |from: PathBuf, to: PathBuf| std::fs::rename(from, to).unwrap();
-        let mine = home.join(format!("worker-{}", std::process::id()));
-        std::fs::copy(&worker, &mine).unwrap();
-        place(mine, home.join("bin").join(worker.file_name().unwrap()));
-        let mine = home.join(format!("config-{}", std::process::id()));
-        std::fs::write(&mine, "dev_mode = true\n").unwrap();
-        place(mine, home.join("config.toml"));
+        // Test processes can share this folder. Each file appears whole, and one
+        // that is right already stays, because another test may be starting it.
+        let place = |bytes: Vec<u8>, mode: u32, to: PathBuf| {
+            if std::fs::read(&to).is_ok_and(|found| found == bytes) {
+                return;
+            }
+            let mine = to.with_extension(std::process::id().to_string());
+            std::fs::write(&mine, bytes).unwrap();
+            std::fs::set_permissions(&mine, PermissionsExt::from_mode(mode)).unwrap();
+            std::fs::rename(mine, to).unwrap();
+        };
+        let bytes = std::fs::read(&worker).unwrap();
+        let installed = home.join("bin").join(worker.file_name().unwrap());
+        place(bytes, 0o755, installed);
+        place(
+            b"dev_mode = true\n".to_vec(),
+            0o600,
+            home.join("config.toml"),
+        );
         home
     })
 }
