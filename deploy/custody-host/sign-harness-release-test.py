@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,42 @@ class HarnessRelease(unittest.TestCase):
                                 '--manifest', str(components), '--platform', PLATFORM[1],
                                 '--profile', 'custody-host'], capture_output=True, text=True)
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assert_clean()
+
+    @unittest.skipUnless(shutil.which('jq'), 'the image build stamps with jq')
+    def test_the_image_names_and_signs_the_kubo_that_ipfs_provider_starts(self):
+        # The Dockerfile's own program, on fixture bytes.
+        dockerfile = SCRIPT.with_name('Dockerfile').read_text()
+        self.assertNotIn('ELASTOS_IPFS_KUBO_PATH', dockerfile)
+        program = dockerfile.split("\njq \\\n", 1)[1].split("    '\n", 1)[1].split("\n    ' /src/components.json", 1)[0]
+        command = ['jq', '--arg', 'platform', PLATFORM[1]]
+        for short, name in (('custody', PROVIDERS[0]), ('ipfs', PROVIDERS[1]), ('chain', PROVIDERS[2]), ('kubo', 'kubo')):
+            path = self.data / 'bin' / name
+            if name == 'kubo':
+                path.write_bytes(b'kubo fixture binary')
+                path.chmod(0o700)
+            command += ['--arg', 'cs_' + short, 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest(),
+                        '--argjson', 'sz_' + short, str(path.stat().st_size)]
+        components = self.data / 'components.json'
+        stamped = subprocess.run([*command, program, str(ROOT / 'components.json')], capture_output=True, text=True)
+        self.assertEqual(stamped.returncode, 0, stamped.stderr)
+        components.write_text(stamped.stdout)
+        result = self.sign('--bundle-cid-bin', self.helper(2))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(components.read_bytes())
+        row = manifest['external']['kubo']['platforms'][PLATFORM[1]]
+        kubo = (self.data / 'bin/kubo').read_bytes()
+        self.assertEqual((row['install_path'], row['checksum'], row['size']),
+                         ('bin/kubo', 'sha256:' + hashlib.sha256(kubo).hexdigest(), len(kubo)))
+        self.assertNotIn('extract_path', row)
+        self.assertEqual(manifest['profiles']['custody-host']['components'], [*PROVIDERS, 'kubo'])
+        release = json.loads((self.data / 'ElastOS/SystemServices/Publisher/release.json').read_bytes())
+        records = {record['payload']['name']: record['payload'] for record in release['payload']['capsule_records_v2']}
+        self.assertEqual(set(records), {*PROVIDERS, 'kubo'})
+        self.assertEqual(records['kubo']['sha256'], hashlib.sha256(kubo).hexdigest())
+        # A container copies every installed program from the image into its Home.
+        entrypoint = SCRIPT.with_name('entrypoint.sh').read_text()
+        self.assertEqual(entrypoint.count('for name in elastos ' + ' '.join([*PROVIDERS, 'kubo']) + '; do'), 2)
         self.assert_clean()
 
     def test_resign_after_removing_provider_drops_stale_row_and_record(self):
