@@ -97,6 +97,48 @@ def test_files(number, folder, tree):
     return [], "none"
 
 
+# The start of every test process. It notes each file under a scripts folder that the test opens, imports or starts, so
+# that the result can name the files that really asked the questions, and not only the path file.
+START = """
+import importlib.util, os, runpy, sys
+here, own, test, notes, *roots = sys.argv[1:]
+noted = set()
+def note(event, details):
+    names = [details[0]] if event == "open" else details[1] if event == "subprocess.Popen" else ()
+    for name in (names,) if isinstance(names, (str, bytes)) else names or ():
+        if not isinstance(name, (str, os.PathLike)):
+            continue
+        path = os.path.realpath(os.fspath(name))
+        if isinstance(path, str) and path not in noted and any(path.startswith(root + os.sep) for root in roots):
+            noted.add(path)
+            if path.endswith(".pyc"):
+                path = importlib.util.source_from_cache(path)
+            if os.path.isfile(path):
+                with open(notes, "a") as file:
+                    file.write(path + chr(10))
+sys.addaudithook(note)
+sys.path[:1] = [here]
+import v3home
+sys.path[:1] = [own]
+sys.argv = [test]
+runpy.run_path(test, run_name="__main__")
+"""
+
+
+def helpers(work, tree):
+    """{name in the repository: SHA-256} of every file under scripts/ that the test used, without the runner and the path
+    file, which a result names anyway. v3home.py is in every list, so an empty one says that nothing was noted. A page or
+    a program that such a file loads itself lies beside it, in the same checkout."""
+    notes, found = work / "used-files", {}
+    for line in sorted(set(notes.read_text().splitlines())) if notes.is_file() else ():
+        path = Path(line)
+        root = next((root for root in (tree, ROOT) if str(path).startswith(f"{root.resolve() / 'scripts'}{os.sep}")), None)
+        if root:
+            found[str(path.relative_to(root.resolve()))] = digest(path)
+    return {name: sha256 for name, sha256 in found.items()
+            if not re.fullmatch(r"scripts/v3-acceptance/(run|path-\d\d-.*)\.py", name)}
+
+
 def harness():
     """Which version of the shared part of these tests this is. combine.py accepts no other version's results."""
     parts = (HERE / "run.py", HERE / "v3home.py", HERE.parent / "v3-installed-binary-acceptance.sh")
@@ -121,8 +163,12 @@ def outside(state, reason):
 
 
 def all_outside(check, found):
-    """The kinds when every part of this check that gave no result has a reason outside Home, else none."""
-    kinds = [outside(*found[name]) for name in (check, *HALVES.get(check, ())[:1]) if found[name][0] == "NO RESULT"]
+    """The kinds when every part of this check that gave no result has a reason outside Home and the others passed, else
+    none: a half that is not connected, or fails, is something that the run did find out."""
+    parts = [found[name] for name in (check, *HALVES.get(check, ())[:1])]
+    if any(state not in ("PASS", "NO RESULT") for state, _ in parts):
+        return []
+    kinds = [outside(*part) for part in parts if part[0] == "NO RESULT"]
     return sorted({kind for part in kinds for kind in part}) if kinds and all(kinds) else []
 
 
@@ -214,7 +260,7 @@ def program_was_used(check, work, expected):
     return None
 
 
-def run_path(number, files, work, expected=None):
+def run_path(number, files, work, expected=None, tree=None):
     """{check: (state, reason)} for one path. The second half of a check has a result of its own here."""
     checks = PATHS[number][1] + [HALVES[check][0] for check in PATHS[number][1] if check in HALVES]
     rows = {}
@@ -222,9 +268,8 @@ def run_path(number, files, work, expected=None):
         why = "no acceptance test is plugged in for this path" if not files else "more than one test file for this path"
         return {check: ("NOT CONNECTED" if not files else "NO RESULT", why) for check in checks}
     # Always with the v3home.py beside this runner, also when a branch has an older copy beside its own test.
-    command = [sys.executable, "-c", "import runpy, sys; here, own, test = sys.argv[1:]; sys.path[:1] = [here]; "
-               "import v3home; sys.path[:1] = [own]; sys.argv = [test]; runpy.run_path(test, run_name='__main__')",
-               str(HERE), str(files[0].parent), str(files[0])]
+    command = [sys.executable, "-c", START, str(HERE), str(files[0].parent), str(files[0]), str(work / "used-files"),
+               *dict.fromkeys(str((root / "scripts").resolve()) for root in (tree or ROOT, ROOT))]
     # PYTHONOPTIMIZE would remove every assertion and leave the PASS, so no Python setting is passed on.
     env = {name: value for name, value in os.environ.items() if not name.startswith(("PYTHON", "GIT_"))}
     env.update(V3_WORK=str(work), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(HERE))
@@ -373,7 +418,7 @@ def main():
                  "test_sha256": digest(files[0]) if one else None}
         turn, late = alone(safe, start) if one else (None, None)
         began = time.monotonic()
-        found = run_path(number, files, work, expected) if not late else {
+        found = run_path(number, files, work, expected, tree) if not late else {
             name: ("NO RESULT", f"[port] {late}") for check in checks for name in (check, *HALVES.get(check, ())[:1])}
         joined = {check: both_halves(check, found, work) for check in checks}
         ways = {check: start_of(work, check) for check in checks}
@@ -384,6 +429,7 @@ def main():
         if options.private and (work / "test.log").is_file():
             private.append(f"--- path {number} log, last lines\n" + "\n".join(
                 (work / "test.log").read_text(errors="replace").splitlines()[-40:]))
+        asked["helpers"] = helpers(work, tree)
         clear(work, base)
         for check in checks:
             state, reason, halves = joined[check]

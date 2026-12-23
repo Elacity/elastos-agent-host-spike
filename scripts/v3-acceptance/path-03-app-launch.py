@@ -13,6 +13,7 @@ import runpy
 import shutil
 import signal
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 
@@ -211,6 +212,16 @@ with Case("CORE-3") as case:
             seen = facts["look"]({"the first app": lost, "the second app": kept}, home.data, digest)
         except facts["NotSeen"] as unseen:
             raise NoResult(f"not seen: {unseen}") from unseen
+        # A box by name is not enough: what each worker must not do is tried, or asked of the system, one by one.
+        home.ok("/api/apps/home/state", {"layout": {"note": "the owner's own"}})
+        kept_note = next((home.data / "Users").rglob("browser-state.json"))
+        other_program = home.data / "capsules/documents/documents.component.wasm"
+        try:
+            denied = facts["refusals"]({"the first app": lost, "the second app": kept}, home.data, kept_note, other_program)
+        except facts["NotSeen"] as unseen:
+            raise NoResult(f"not seen: {unseen}") from unseen
+        assert set(workers(home)) == {lost, kept}, "a worker ended or came while it was asked what it may do"
+        screen = press(second, screen, "Presses: 2")
 
         os.kill(lost, signal.SIGKILL)
         assert home.until(lambda: lost not in dict(home.children()), 60), "the killed worker is still there"
@@ -227,7 +238,7 @@ with Case("CORE-3") as case:
         assert refused.status == 409, f"a press on the lost app answered {refused}"
         assert recorded(home, second)[0] == "running", "the other app ended too"
         # The other app is alive: its guest answers one more press.
-        press(second, screen, "Presses: 2")
+        press(second, screen, "Presses: 3")
         assert set(workers(home)) == {kept}, "the other app's worker process changed"
         assert home.get("/healthz").status == 200, "Home stopped when an app's worker was killed"
         # What Home's page asks for after a person signs in. Home then prepares the apps in its launcher.
@@ -241,7 +252,9 @@ with Case("CORE-3") as case:
         compiler, running = prepared.split()
         assert not compiler and len(running) == 1, "Documents was prepared, and is compiled again when it opens"
         # The second app pins its interfaces one by one, the first names a whole contract.
-        proven("each app runs in its own confined worker under elastos gateway; killing one app's worker "
+        proven("each app runs in its own confined worker; killing one app's worker "
                "ends that app only, and the other app still answers a press. An app is compiled by a worker of its "
                "own that ends: at the press when it was opened too early, once for the same app, and before the press "
-               "for Documents, which then starts from the prepared program. Seen: " + facts["report"](seen))
+               "for Documents, which then starts from the prepared program. Seen: " + facts["report"](seen)
+               + ("; the system says that both workers may not: " if sys.platform == "darwin" else
+                  "; tried in both workers, and refused: ") + denied)

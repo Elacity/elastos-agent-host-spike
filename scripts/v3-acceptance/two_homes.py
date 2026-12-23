@@ -17,8 +17,11 @@ def fixed_home(case, name):
         lambda home: (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n'))
 
 
-def join_homes(alice, *others):
-    """Put these Homes in one community, with the installed program's own commands. Nobody passes an address on."""
+def join_homes(alice, *others, first=None, later=()):
+    """Put these Homes in one community, with the installed program's own commands. Nobody passes an address on.
+
+    A person's start has one port on a machine, so the Home that starts first is the one started as a person does. `first`
+    starts before the publisher's; the Homes in `later` belong to the community and are started by the test itself."""
     work = alice.folder / "community"
     work.mkdir(mode=0o700)
     alice.start(env=DIRECT)
@@ -30,9 +33,11 @@ def join_homes(alice, *others):
                    "--output", work / "community.json")):
         alice.run("collaboration-config", *words)
     alice.stop()
-    for home in (alice, *others):
+    running = [home for home in (first, alice, *others) if home]
+    for home in (*running, *later):
         shutil.copyfile(work / "community.json", home.data / "collaboration-network-v1.json")
         os.chmod(home.data / "collaboration-network-v1.json", 0o600)
+    for home in running:
         home.start(env=DIRECT)
 
 

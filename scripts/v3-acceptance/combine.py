@@ -100,10 +100,19 @@ def inspect(path, result):
         if row["ran"] not in (True, False) or (row.get("test_file") or row["state"] == "PASS") and \
                 not re.fullmatch(own, row.get("test_file") or ""):
             refuse(f"says that {row['check']} was tested by {row.get('test_file')}, not by a test of its path")
+        if row["ran"] and not (isinstance(row.get("helpers"), dict) and all(
+                name.startswith("scripts/") and ".." not in name and re.fullmatch(r"[0-9a-f]{64}", sha256 or "")
+                for name, sha256 in row["helpers"].items())):
+            refuse(f"does not say which helper files the test of {row['check']} used")
+        if row["state"] == "PASS" and SHARED not in row["helpers"]:
+            refuse(f"does not say which helper files the test of {row['check']} used: every test uses {SHARED}")
         kinds = row.get("outside")
         if kinds is not None and (row["state"] != "NO RESULT" or not isinstance(kinds, list) or not kinds or
                                   not set(kinds) <= set(run.OUTSIDE)):
             refuse(f"gives a reason outside Home for {row['check']} that nobody knows")
+        if kinds and any(isinstance(half, dict) and half.get("state") not in ("PASS", "NO RESULT")
+                         for half in (row.get("halves") or {}).values()):
+            refuse(f"would set {row['check']} aside although one half of it found something out")
         # Both halves or no result at all, and never a better word than the worse one of them.
         halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
         if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or
@@ -118,6 +127,7 @@ def inspect(path, result):
         refuse("has a PASS that its own runner did not count")
 
 
+SHARED = "scripts/v3-acceptance/v3home.py"
 GATE, BROWSER, BUDGETS = "scripts/perf-gate.py", "scripts/perf-gate-home.mjs", "elastos/perf-budgets.json"
 HELPER = "elastos-component-worker"
 
@@ -198,9 +208,12 @@ def main(argv=None):
                 # The same test on every system, and a shared one must be the file beside this script.
                 files, _ = run.test_files(row["path"], run.HERE, Path("/nowhere"))
                 known = [run.digest(files[0])] if len(files) == 1 else []
+                # A test that ended early used fewer files than one that passed, but never another version of one.
+                used = dict(row["helpers"], test=row["test_sha256"])
                 if row["test"] == "shared" and row["test_sha256"] not in known or \
-                        tests.setdefault(row["check"], row["test_sha256"]) != row["test_sha256"]:
-                    raise SystemExit(f"refused: {row['check']} was tested by another version of its test; run it again")
+                        any(tests.setdefault((row["check"], name), sha256) != sha256 for name, sha256 in used.items()):
+                    raise SystemExit(f"refused: {row['check']} was tested by another version of its test or of a helper "
+                                     "file; run it again")
             states = seen[row["check"]]
             if row["ran"]:
                 as_a_person = result["start"] == "home" and (
@@ -222,8 +235,11 @@ def main(argv=None):
     runner = all(same(commit, f"scripts/{name}", run.digest(run.HERE.parent / name)) for name in (
         "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-acceptance/combine.py",
         "v3-installed-binary-acceptance.sh"))
-    ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"])
-            for result in results for row in result["rows"] if row["ran"]}
+    # What a test asks is also in its helper files, so those must be the commit's own as well.
+    ours = {}
+    for row in (row for result in results for row in result["rows"] if row["ran"]):
+        ours[row["check"]] = ours.get(row["check"], True) and same(commit, row["test_file"], row["test_sha256"]) and \
+            all(same(commit, name, sha256) for name, sha256 in row["helpers"].items())
     seen["PERF-1"], notes = perf([json.loads(path.read_text()) for path in options.perf], commit)
     ours["PERF-1"] = True  # perf() compares it with the commit itself
     rows = []
@@ -260,7 +276,7 @@ def main(argv=None):
         lines.append("Not closed although it passes: " + (
             "this is not main's newest commit." if not on_main else
             "this runner is not the one on main." if not runner else
-            "the test that ran is not the one in this commit."))
+            "the test that ran, or a helper file of it, is not the one in this commit."))
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")

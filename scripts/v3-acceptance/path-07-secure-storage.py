@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -49,6 +50,8 @@ fn verdict(answer: Result<Vec<u8>, BusError>) -> String {
         Err(BusError::Denied(_)) => "refused".to_string(),
         // Home's own words when an app names somebody else's folder.
         Err(BusError::Internal(why)) if why.contains("must use Users/self") => "refused".to_string(),
+        Err(BusError::Internal(why)) if why == "UsersAI is not this principal's root area" => "refused".to_string(),
+        Err(BusError::Invalid(why)) if why == "ElastOS is not offered" => "refused".to_string(),
         Err(error) => format!("{error:?}").chars().take(160).collect(),
     }
 }
@@ -94,7 +97,9 @@ def ship_app(home):
                                         .replace("COPIES", str(COPIES)))
     edit_manifest(project, window_policy="single", asks=[
         {"resource": "localhost://Local/*", "actions": ["read", "write"]},
-        {"resource": "localhost://Users/*", "actions": ["read", "write"]}])
+        {"resource": "localhost://Users/*", "actions": ["read", "write"]},
+        {"resource": "localhost://UsersAI/*", "actions": ["read", "write"]},
+        {"resource": "localhost://ElastOS/*", "actions": ["read", "write"]}])
     home.build_app(project)
     shutil.copytree(project / "dist/bundle", home.data / "capsules" / APP)
     path = home.data / "components.json"
@@ -198,6 +203,44 @@ def saves_in_home_apps(home):
     assert words in [row.get("body") for row in reply.json["objects"]], f"Chat lost the message: {reply}"
 
 
+def home_apps_refuse(home, owners_root):
+    """A visitor opens Library and Chat, and saves there as their pages do. Every way is refused in Home's own words, and
+    nothing of it is on the disk. The same calls save on an ordinary Home: saves_in_home_apps() does that."""
+    library, own = home.open_app("library"), home.ok("/api/apps/home/state")["localhost_root"]
+    left = "left by a visitor"
+    data = base64.b64encode(left.encode()).decode()
+    asked = []
+    for root in (own, owners_root):
+        place = f"{root}/{NAME}"
+        asked += [("Library's write", library, "/api/provider/object/write", {"uri": place, "data": data, "mime": "text/plain"}),
+                  ("Library's new folder", library, "/api/provider/object/mkdir", {"uri": place}),
+                  ("Library's large upload", library, "/api/provider/object/upload/start",
+                   {"uri": place, "mime": "text/plain", "size_bytes": len(left)})]
+    for what, token, path, body in asked:
+        reply = home.app(path, body, token=token)
+        assert reply.status == 403 and reply.json["message"] == "Guests cannot save on this Home.", \
+            f"{what} by a visitor at {body['uri']} answered {reply}"
+    for root in (own, owners_root):
+        request = urllib.request.Request(
+            home.origin + f"/api/provider/object/upload?uri={urllib.parse.quote(f'{root}/{NAME}', safe='')}", method="PUT",
+            data=left.encode(), headers={"Origin": "null", "Sec-Fetch-Site": "cross-site", "content-type": "text/plain",
+                                         "x-elastos-home-token": library})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as reply:
+                status, words = reply.status, reply.read().decode(errors="replace")
+        except urllib.error.HTTPError as error:
+            status, words = error.code, error.read().decode(errors="replace")
+        assert status == 403 and "Guests cannot save on this Home." in words, f"Library's upload answered {status} {words}"
+    chat = home.open_app("chat-room")
+    for step, body in (("session/start", {}), ("objects/send", {
+            "request_id": f"chat-message:{os.urandom(16).hex()}", "body": left})):
+        reply = home.app(f"/api/apps/chat-room/{step}", body, token=chat)
+        assert reply.status == 403 and reply.json["message"] == "Guests cannot save on this Home.", \
+            f"Chat's {step} by a visitor answered {reply}"
+    for words in (left, data, NAME):
+        assert not on_disk(home, words), f"a refused save is on the disk: {on_disk(home, words)}"
+
+
 def save(home, word):
     """Save something in Home itself, as its page does, and read it back."""
     home.ok("/api/apps/home/state", {"layout": {"note": word}})
@@ -213,6 +256,7 @@ class People:
         home.enrol()
         # The owner's own protected file. No visit may change it.
         save(home, "the owner's note")
+        self.owners_root = home.ok("/api/apps/home/state")["localhost_root"]
         found = list((home.data / "Users").rglob("browser-state.json"))
         assert len(found) == 1, f"the owner's saved file is not where Home keeps it: {found}"
         self.kept, self.bytes = found[0], found[0].read_bytes()
@@ -292,7 +336,9 @@ with Case("SEC-ENC") as case:
 
         people.visit("Visitor")
         assert home.until(lambda: len(kept_files(home)) == 1, 60), "opening the app again left the earlier storage"
-        for place in (str(people.kept.relative_to(home.data)), f"Users/self/{NAME}"):
+        # The owner's file, a person's folder, an agent's folder, and Home's own: its sign-in record and a new file.
+        for place in (str(people.kept.relative_to(home.data)), f"Users/self/{NAME}", f"UsersAI/self/{NAME}",
+                      "ElastOS/System/Auth/auth-state.json", f"ElastOS/{NAME}"):
             tried = people.type_address(place)
             assert tried == f"{place}: read refused, write refused.", f"a visitor's app got outside: {tried}"
         files = kept_files(home)
@@ -305,6 +351,7 @@ with Case("SEC-ENC") as case:
             refused = home.post(path, body)
             assert refused.status == 403 and refused.json["message"] == "Guests cannot save on this Home.", \
                 f"a visitor's save at {path} answered {refused}"
+        home_apps_refuse(home, people.owners_root)
         home.ok("/api/auth/sessions/sign-out", {})
         home.until(lambda: not areas(home), 60)
         nothing_left("after sign-out")

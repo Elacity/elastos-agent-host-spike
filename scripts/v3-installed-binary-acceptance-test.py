@@ -437,7 +437,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             rows = [dict({"check": check, "path": numbers[check], "state": states.get(check) or "NOT CONNECTED",
                           "ran": states.get(check) is not None, "test": "branch", "start": changes.get("start") or "home",
                           "test_file": f"scripts/v3-acceptance/path-{numbers[check]:02d}-x.py",
-                          "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
+                          "test_sha256": "a", "helpers": {"scripts/v3-acceptance/v3home.py": "b" * 64}},
+                         **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
                 "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home", "build": "shipped",
@@ -448,6 +449,20 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         rows = {row["check"]: row["state"] for row in json.loads((self.root / "both.json").read_text())["rows"]} \
             if not done.returncode else {}
         return done, rows
+
+    def test_a_run_that_ended_early_names_fewer_helper_files(self):
+        home, page = "scripts/v3-acceptance/v3home.py", "scripts/page.mjs"
+        full, early = {home: "b" * 64, page: "c" * 64}, {home: "b" * 64}
+
+        def both(first, second, state="NO RESULT", **row):
+            return self.combine(("Linux-aarch64", {"CC-4": state}, {}, dict(row, helpers=first)),
+                                ("Darwin-arm64", {"CC-4": "PASS"}, {}, {"helpers": second}))
+        for used in (early, {}):  # one that found its port taken never started its test
+            with self.subTest(used):
+                done, rows = both(used, full, outside=["port"])
+                self.assertEqual((done.returncode, rows.get("CC-4")), (0, "NO RESULT"), done.stderr)
+        self.assertIn("another version of its test or of a helper", both(dict(early, **{page: "d" * 64}), full)[0].stderr)
+        self.assertIn("does not say which helper files", both({}, full, state="PASS")[0].stderr)
 
     def test_a_check_closes_only_when_all_three_systems_pass(self):
         checks = ("CORE-1", "BUS-1", "NS-1", "KIT-2", "CC-1", "CC-2")
@@ -560,6 +575,16 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 self.assertEqual(row["state"], state, self.private.read_text())
                 self.assertIn("WEB-1/B, with the test's own servers, proves", row["reason"])
                 self.assertEqual(set(row["halves"]), {"WEB-1", "WEB-1/B"})
+        # A reason outside Home in one half says nothing about the other half, which may have found something out.
+        def part(kind):
+            return USE.replace("import Case", "import Outside, Case") + 'with Case("WEB-1") as c:\n' + "".join(
+                f' with c.check("{name}") as proven:\n  home = install(c); home.run("version")\n  {what}\n'
+                for name, what in (("WEB-1", 'raise Outside("service", "down")'), ("WEB-1/B", kind)))
+        for what, wanted in ((good, ["service"]), ('raise Outside("tool", "none")', ["service", "tool"]), (bad, None),
+                             (slow, None), ('raise NotConnected("no")', None)):
+            with self.subTest(what):
+                row = self.table({"path-09-a.py": part(what)}, "--path", "9")[1]["WEB-1"]
+                self.assertEqual(row.get("outside"), wanted, self.private.read_text())
         # The table of three systems: a half that is missing, or a word that is better than the worse half, is refused.
         systems = ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")
 
@@ -582,6 +607,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                         ("a second half with an unknown start", {"start": "home"}, {"start": "somehow"}))}}.items():
             with self.subTest(name):
                 self.assertIn("refused", result[0].stderr)
+        aside = told("NO RESULT", "NO RESULT", "NOT CONNECTED", outside=["service"])
+        self.assertIn("would set WEB-1 aside", aside[0].stderr)
         halved = {"halves": {"CC-4": {"state": "PASS", "start": "home"}}}
         self.assertIn("refused", self.combine((systems[0], {"CC-4": "PASS"}, {}, halved))[0].stderr)
 
@@ -892,6 +919,24 @@ esac
             [sys.executable, str(self.run_py), "--out", str(self.root / "out")], capture_output=True, text=True,
             env=dict(os.environ, V3_BIN=str(self.root), V3_START="door")).stderr)
 
+    def test_only_another_program_on_the_port_is_a_reason_outside_home(self):
+        """A Home that an earlier test left on the port is Home's own fault, and so is a port that nobody can explain."""
+        holds = ("other = subprocess.Popen([sys.executable, '-c', 'import socket, sys, time; "
+                 "held = socket.create_server((\\'127.0.0.1\\', int(sys.argv[1]))); time.sleep(60)', "
+                 "str(v3home.PERSON_PORT){more}], cwd='/'); one.until(lambda: not v3home.port_is_free(v3home.PERSON_PORT), 30)"
+                 "{then}\n  try: one.start()\n  finally: other.kill(); other.wait()")
+        for name, more, then, wanted in (
+                ("another program", "", "", ["port"]),
+                ("a Home", ", 'home --browser'", "", None),
+                ("an update controller", ", '__update-controller'", "", None),
+                ("a Home of these tests", ", '/x/elastos-v3-acceptance/p2-x/home'", "", None),
+                ("nobody says who", "", "; v3home.listeners = lambda _: set()", None)):
+            with self.subTest(name):
+                state, _, private, _ = self.start(holds.format(more=more, then=then), "home")
+                self.assertEqual(state, "NO RESULT", private)
+                row, = [row for row in json.loads((self.root / "out/v3-acceptance.json").read_text())["rows"] if row["ran"]]
+                self.assertEqual(row.get("outside"), wanted, private)
+
     def test_the_start_is_told_for_each_check(self):
         """A second Home that one check needs says nothing about the others of its path."""
         text = USE + """with Case("CORE-2", "SEC-CON-2") as c:
@@ -1041,6 +1086,29 @@ esac
                         every(main="no-such-branch")):
             self.assertRegex(changed.stdout, r"CC-4 +passes on all 3 +PASS +PASS +PASS", changed.stderr)
             self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
+        # Neither does a helper file: one that is imported, also by another helper, or one that is started. The runner notes
+        # them while the test runs, and the result names them.
+        for name, text in (("named_words.py", 'from deeper_words import WORDS\n'), ("deeper_words.py", 'WORDS = "fine"\n')):
+            (test.parent / name).write_text(text)
+        (test.parent.parent / "a-page.mjs").write_text("// a page\n")
+        test.write_text("import subprocess, v3home\nfrom named_words import WORDS\n"
+                        "subprocess.run(['/bin/cat', str(v3home.ROOT / 'scripts/a-page.mjs')], stdout=subprocess.DEVNULL)\n"
+                        + used + 'proven(WORDS)\n')
+        self.save(tree)
+        done = every()
+        self.assertRegex(done.stdout, r"CC-4 +closed", done.stderr)
+        row, = [row for row in json.loads((self.root / "out/v3-acceptance.json").read_text())["rows"] if row["ran"]]
+        parts = {name: hashlib.sha256((tree / name).read_bytes()).hexdigest() for name in (
+            "scripts/a-page.mjs", "scripts/v3-acceptance/deeper_words.py", "scripts/v3-acceptance/named_words.py")}
+        self.assertEqual({name: row["helpers"].get(name) for name in parts}, parts)
+        for name in parts:
+            with self.subTest(name):
+                other = every(again=False, helpers=dict(row["helpers"], **{name: "a" * 64}))
+                self.assertRegex(other.stdout, r"CC-4 +passes on all 3", other.stderr)
+                self.assertIn("or a helper file of it, is not the one in this commit", other.stdout)
+        # Every test uses v3home.py, so a list without it, and an empty one, is no list.
+        for wrong in (None, {"scripts/a-page.mjs": None}, {"../a-page.mjs": "a" * 64}, {}, parts):
+            self.assertIn("does not say which helper files", every(again=False, helpers=wrong).stderr)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
         test.write_text(used + 'proven("better")\n')

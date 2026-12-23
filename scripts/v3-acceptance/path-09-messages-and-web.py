@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import v3home
-from v3home import ROOT, Case, NoResult, NotConnected, Outside, edit_manifest, sha
+from v3home import ROOT, Case, NoResult, NotConnected, Outside, edit_manifest, script, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
 WALLET_NEEDS = "/api/apps/wallet/web-access"
@@ -31,6 +31,7 @@ ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l
 KNOWN = {"base-mainnet": "0x4200000000000000000000000000000000000006", "btc-mainnet": ADDRESS["btc-mainnet"]}
 PUBLIC = {"base-mainnet": "https://mainnet.base.org", "btc-mainnet": "https://mempool.space/api",
           "items": "https://base.ela.city/api/2.0/graphql"}
+PUBLISHER = "https://elastos.elacitylabs.com"  # the web gateway of the ElastOS publisher, which says where to reach it
 
 
 class WebServer:
@@ -515,13 +516,109 @@ def public_balances(home, hosts):
     bitcoin_works()
 
 
+def public_gateway():
+    """Which publisher the real gateway speaks for, asked by this test itself: its node, and the ticket that reaches it."""
+    try:
+        with urllib.request.urlopen(PUBLISHER + "/.well-known/elastos/carrier-bootstrap.json?role=publisher", timeout=30) as reply:
+            told = json.load(reply)
+        assert re.fullmatch(r"[0-9a-f]{64}", told["node_id"])
+        return told["node_id"], told["ticket"].strip()
+    except OSError as error:
+        raise Outside("service", f"not proven: the public gateway at {PUBLISHER} gives no answer: {error}") from error
+    except (ValueError, LookupError, AssertionError) as error:
+        raise NoResult(f"not proven: the public gateway at {PUBLISHER} answers something else: {error}") from error
+
+
+def out_of_date(node):
+    """A ticket for the same publisher at an address where nobody answers, as an old installation may have it."""
+    ticket = {"endpoints": [{"id": node, "addrs": [{"Ip": "127.0.0.1:9"}]}]}
+    return base64.b32encode(json.dumps(ticket).encode()).decode().rstrip("=").lower()
+
+
+def trust_the_publisher(home):
+    """Before the first start: this Home's source is one whose publisher has the real gateway and has moved since."""
+    home.node, _ = public_gateway()
+    place = home.data / "sources.json"
+    trusted = json.loads(place.read_text())
+    trusted["sources"][0].update(gateways=[PUBLISHER], publisher_node_id=home.node, connect_ticket=out_of_date(home.node))
+    place.write_text(json.dumps(trusted))
+
+
+def real_gateway(home, allowed):
+    """A person opens a content link that only the publisher could have. Home does not reach the publisher, and its gateway
+    knows the new address. Home asks it only while the owner allows it, and tells the owner in Inbox what it would need."""
+    place, host = home.data / "sources.json", PUBLISHER.split("/")[2]
+
+    def ticket():
+        return json.loads(place.read_text())["sources"][0]["connect_ticket"]
+
+    def open_a_link():
+        """The link names content that nobody has, so each one is new and Home keeps no answer from before."""
+        content, began = script("holder-canary-fixture").raw_cid(os.urandom(32)), time.monotonic()
+        reply = home.get(f"/ipfs/{content}")
+        print(f"a link that only the publisher could have: {time.monotonic() - began:.0f} s, {reply}", file=sys.stderr)
+        assert reply.status >= 400, f"content that nobody has was found: {reply}"
+
+    def cards():
+        reply = home.app("/api/apps/inbox/summary", token=home.open_app("inbox"))
+        return [entry for entry in reply.json["notifications"]["entries"] if entry["kind"] == "carrier_www_refusal"]
+
+    def refused_again(when):
+        """A link opened now comes to Home's web gate, and the gate says no: Inbox has a new card that names the gateway.
+        Home asks for a new address only when it could not reach the publisher, so a person may have to try again."""
+        before, new = {card["id"] for card in cards()}, []
+
+        def tells():
+            open_a_link()
+            new[:] = [card for card in cards() if host in card["body"] and card["id"] not in before]
+            return new
+        home.until(tells, 120)
+        assert ticket() == old, f"Home asked a web gateway that its owner did not allow {when}"
+        assert new and "Open System > Models > Web access." in new[0]["body"], \
+            f"Home does not tell its owner about the gateway {when}: {cards()}"
+
+    old = out_of_date(home.node)
+    assert ticket() == old and not any(host in card["body"] for card in cards()), \
+        "the gateway was asked before anybody opened a link"
+    save_list(home, True, allowed)
+    refused_again("before the yes")
+
+    # What the gateway tells this test is what Home must have stored. It may give out a new ticket in between.
+    given = {public_gateway()[1]}
+
+    def refreshed():
+        open_a_link()
+        return ticket() != old
+    save_list(home, True, sorted([*allowed, host]))
+    learned = home.until(refreshed, 120)
+    given.add(public_gateway()[1])
+    assert learned, "the public gateway answers this test, but Home learns nothing from it after the owner's yes"
+    assert ticket() in given, "Home stored something else than the ticket that the publisher's gateway gives out"
+    padded = ticket().upper()
+    known = json.loads(base64.b32decode(padded + "=" * (-len(padded) % 8)))
+    assert {endpoint["id"] for endpoint in known["endpoints"]} == {home.node}, f"Home took a ticket for somebody else: {known}"
+
+    # Taken back: with the old ticket in place again, Home stays without the new one, although the gateway still answers.
+    save_list(home, True, allowed)
+    trusted = json.loads(place.read_text())
+    trusted["sources"][0]["connect_ticket"] = old
+    place.write_text(json.dumps(trusted))
+    refused_again("any more")
+    public_gateway()
+
+
 def web_access(case):
     """The half that says how Home was started: no setting and no address of this test, so Home has the real public ones."""
     stop_earlier(case)
     v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
-    home = case.home("public").install()
+    home = case.home("public")
+    # This Home looks for content that it does not have. A real kubo says so at once. The usual stand-in never answers,
+    # and the time in which Home asks the publisher would run out before.
+    home.kubo = "echo 'no kubo in this test' >&2; exit 1"
+    home.install()
     config = home.data / "config.toml"  # Marketplace shows other people's items only with protected content switched on
     config.write_text("protected_content = true\n" + config.read_text())
+    trust_the_publisher(home)
     home.start()
     home.enrol()
     open_apps(home)
@@ -534,9 +631,11 @@ def web_access(case):
         says_no(home, network, hosts[network])
     public_marketplace(home)
     public_balances(home, hosts)
+    real_gateway(home, [hosts["base-mainnet"]])
     return ("with the real public addresses Marketplace shows no item before the owner's yes and says why, a real item "
             "after Allow in a browser, and none once the yes is taken back; Bitcoin's real balance comes only while its "
-            "address is on the list, and Base goes on working without it")
+            "address is on the list, and Base goes on working without it; a content link makes Home ask the publisher's real "
+            "web gateway only while the owner allows it, and Inbox names it before")
 
 
 def own_servers(case):
@@ -600,15 +699,17 @@ def own_servers(case):
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
 
-    hosted = " over plain http; the encrypted model connection is set up on macOS only and was not tried here"
-    if sys.platform == "darwin":  # System sets up an online model on macOS only
+    mac = sys.platform == "darwin"  # System sets up an online model on macOS only
+    if mac:
         hosted_model(home, home.models, other)
-        hosted = " and an encrypted online model connection"
     updated_home_says_so_once(home)
     allow_from_marketplace(home, allowed)
+    if not mac:  # everything else was tried first, so a failure there is told and not hidden behind this
+        raise NotConnected("on Linux Home does not connect an online model yet, so nobody can show that the owner's list "
+                           "holds for it; all other steps of this half passed")
     return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and in a real browser the owner presses Allow in Marketplace, confirms with the passkey, and the item appears; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
-            f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
+            f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance and an encrypted online model connection")
 
 
 def ends_at_once(home, server, ask):
