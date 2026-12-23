@@ -80,6 +80,17 @@ class NoResult(Exception):
     """The test could not find out: a wait ran out, or the test itself broke. Never a verdict on the product."""
 
 
+class Outside(NoResult):
+    """No result for a reason that lies outside Home, one of a short list. Only such a run may be set aside when another
+    run of the same commit on the same system passes. Whatever may be Home's own doing is an ordinary NoResult: a wait
+    that ran out, a hang, a crash, a program that was left running."""
+    KINDS = ("port", "service", "tool")  # run.OUTSIDE says what each one means
+
+    def __init__(self, kind, why):
+        assert kind in self.KINDS, kind
+        super().__init__(f"[{kind}] {why}")
+
+
 class Case:
     """Collects one result for each check of a path and prints the lines the runner reads."""
 
@@ -115,6 +126,8 @@ class Case:
             self.say(check, "NOT CONNECTED", why)
         except AssertionError as wrong:
             self.say(check, "FAIL", wrong)
+        except Outside as why:
+            self.say(check, "NO RESULT", why)  # its first word names the kind, which the runner reads
         except Exception as error:  # noqa: BLE001 - a broken test or a wait that ran out still gets its row
             self.say(check, "NO RESULT", f"{type(error).__name__}: {error}")
         finally:
@@ -397,8 +410,13 @@ class Home:
             if not self.until(lambda: port_is_free(self.port), LIMIT):
                 rows = table_of_processes()
                 names = [rows.get(pid, (0, "a program of another user"))[1] for pid in listeners(self.port)]
-                raise NoResult(f"a person's start needs port {self.port}, and it is not free: "
-                               f"{names or 'nobody says who has it'}")
+                why = (f"a person's start needs port {self.port}, and it is not free: "
+                       f"{names or 'nobody says who has it'}")
+                # A Home of an earlier test that did not end is Home's own fault, and nobody may set that aside.
+                a_home = ("home --browser", "__update-controller", "elastos-v3-acceptance")
+                if not names or any(mark in name for name in names for mark in a_home):
+                    raise NoResult(why)
+                raise Outside("port", why)
         else:
             with contextlib.closing(socket.socket()) as probe:
                 probe.bind(("127.0.0.1", 0))
