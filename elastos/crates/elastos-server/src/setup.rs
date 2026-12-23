@@ -15581,7 +15581,7 @@ pub(crate) mod tests {
                 }}},
                 "kubo": {"platforms": {"linux-amd64": {
                     "release_path": "kubo", "install_path": "bin/kubo",
-                    "checksum": format!("sha256:{}", hex::encode(Sha256::digest(kubo))),
+                    "checksum": format!("sha256:{}", hex::encode(sha2::Sha256::digest(kubo))),
                     "cid": crate::installed_release::tests::raw_cid(kubo),
                     "size": kubo.len()
                 }}}

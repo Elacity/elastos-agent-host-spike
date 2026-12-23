@@ -358,17 +358,17 @@ pub(crate) fn may_install(
     data_dir: &Path,
     offer: &crate::marketplace_capsule_discovery::Listing,
 ) -> Result<()> {
-    let apps = list_installed_apps(data_dir)?;
+    let ledger = read_ledger(&shared_home_bundle_and_trust_dir(data_dir))?;
     let (did, name, cid) = (&offer.publisher_did, &offer.name, &offer.bundle_cid);
-    let taken = used_by_another(&apps, cid, did);
+    let taken = ledger.used_by_another(cid, did);
     ensure!(taken.is_none(), "installed_from_another_publisher");
     let here = |app: &InstalledAppRecord| {
         (&app.publisher_did, &app.app_name, &app.active_cid) == (did, name, cid)
     };
-    if apps.iter().any(here) {
+    if ledger.apps.iter().any(here) {
         return Ok(());
     }
-    fits(&apps, did, name, &offer.version)
+    fits(&ledger.apps, did, name, &offer.version)
 }
 
 /// A new version of a listed app is newer. A new app finds a place and a name

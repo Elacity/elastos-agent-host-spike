@@ -9296,8 +9296,7 @@ impl Runtime {
     }
 
     /// Ends every app without a row, as a Home lock does with the others.
-    #[cfg(unix)]
-    async fn stop_unlisted_apps(&self) -> bool {
+    pub async fn stop_unlisted_apps(&self) -> bool {
         let apps: Vec<_> = self.unlisted_apps().values().cloned().collect();
         let stops = apps.iter().map(|(provider, handle)| async move {
             let stopped = provider.stop(handle).await.is_ok();
@@ -12438,7 +12437,7 @@ pub(crate) mod tests {
             let (handle, _) = runtime
                 .start_local_with_signer(&folder, Vec::new(), Some(person), None, None)
                 .await?;
-            let asking = runtime.asking_app(&handle.id.0).await;
+            let asking = runtime.asking_app(&handle.id.0, "").await;
             assert_eq!(asking.app, "notes");
             assert_eq!(
                 asking.publisher_did,

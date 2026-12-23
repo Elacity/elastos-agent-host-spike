@@ -9687,7 +9687,7 @@ pub(crate) mod tests {
         assert!(
             admission
                 .into_parts()
-                .4
+                .5
                 .identity()
                 .1
                 .starts_with("did:key:z6Mk"),
@@ -11560,10 +11560,7 @@ pub(crate) mod tests {
             let entry = path.join(&manifest.entrypoint);
             let dep = fixture.data.join("capsules/dep/payload.bin");
             for replace in [false, true] {
-                let grants = grant_probe_requests(
-                    home.pending_store.clone(),
-                    home.capability_manager.clone(),
-                );
+                let grants = home.grant_probe_requests();
                 let pause = home.runtime.arm_live_run_await("before-epoch");
                 let mut launch = std::pin::pin!(home.launch_from(&path, &agent));
                 let answer = tokio::time::timeout(PROBE_HANG_BOUND, async {

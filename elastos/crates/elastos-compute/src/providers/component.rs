@@ -7009,199 +7009,198 @@ fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, g
     }
 }
 
-// The UI packages share frame and grant checks. The legacy package
-// alone has table, card and status-badge blocks.
+// The UI packages have the same blocks and share frame and grant checks.
 macro_rules! ui_blocks {
-    ($ui:ident, $($extra:tt)*) => {
-impl $ui::Host for ComponentState {}
-impl $ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
-    async fn present(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-        document: Vec<$ui::Block>,
-    ) -> V2Result<()> {
-        ComponentState::present_blocks(accessor, document, host_block).await
-    }
-}
+    ($ui:ident) => {
+        impl $ui::Host for ComponentState {}
+        impl $ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+            async fn present(
+                accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+                document: Vec<$ui::Block>,
+            ) -> V2Result<()> {
+                ComponentState::present_blocks(accessor, document, host_block).await
+            }
+        }
 
-fn host_block(block: $ui::Block) -> crate::providers::bus2_ui::Block {
-    use crate::providers::bus2_ui::{Block, FrameControl, Tab};
-    use $ui::Block as Guest;
-    match block {
-        Guest::Heading((level, spans)) => Block::Heading {
-            level,
-            spans: spans.into_iter().map(host_span).collect(),
-        },
-        Guest::Paragraph(spans) => Block::Paragraph {
-            spans: spans.into_iter().map(host_span).collect(),
-        },
-        Guest::CodeBlock(text) => Block::Code { text },
-        Guest::Quote(paragraphs) => Block::Quote {
-            paragraphs: paragraphs
-                .into_iter()
-                .map(|spans| spans.into_iter().map(host_span).collect())
-                .collect(),
-        },
-        Guest::List((ordered, items)) => Block::List {
-            ordered,
-            items: items.into_iter().map(host_item).collect(),
-        },
-        Guest::Choice(choice) => host_choice(choice),
-        $($extra)*
-        Guest::Tabs(tabs) => Block::Tabs {
-            tabs: tabs
-                .into_iter()
-                .map(|tab| Tab {
-                    spans: tab.label.into_iter().map(host_span).collect(),
-                    content: tab.content.into_iter().map(host_span).collect(),
-                    selection: tab.selection.map(|control| FrameControl {
-                        action: control.action,
-                        grant: control.grant,
+        fn host_block(block: $ui::Block) -> crate::providers::bus2_ui::Block {
+            use crate::providers::bus2_ui::{Block, FrameControl, Tab};
+            use $ui::Block as Guest;
+            match block {
+                Guest::Heading((level, spans)) => Block::Heading {
+                    level,
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::Paragraph(spans) => Block::Paragraph {
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::CodeBlock(text) => Block::Code { text },
+                Guest::Quote(paragraphs) => Block::Quote {
+                    paragraphs: paragraphs
+                        .into_iter()
+                        .map(|spans| spans.into_iter().map(host_span).collect())
+                        .collect(),
+                },
+                Guest::List((ordered, items)) => Block::List {
+                    ordered,
+                    items: items.into_iter().map(host_item).collect(),
+                },
+                Guest::Choice(choice) => host_choice(choice),
+                Guest::Table(table) => Block::Table(table.headers, table.rows),
+                Guest::Card(card) => Block::Card(card.title, card.body),
+                Guest::StatusBadge(badge) => Block::StatusBadge(badge.label, badge.state),
+                Guest::Tabs(tabs) => Block::Tabs {
+                    tabs: tabs
+                        .into_iter()
+                        .map(|tab| Tab {
+                            spans: tab.label.into_iter().map(host_span).collect(),
+                            content: tab.content.into_iter().map(host_span).collect(),
+                            selection: tab.selection.map(|control| FrameControl {
+                                action: control.action,
+                                grant: control.grant,
+                                disabled: false,
+                            }),
+                        })
+                        .collect(),
+                },
+                Guest::FilePickerIntent(button) => Block::FilePickerIntent {
+                    action: button.action,
+                    spans: button.label.into_iter().map(host_span).collect(),
+                    grant: button.grant,
+                    disabled: false,
+                },
+                Guest::ModalConfirm(confirm) => Block::ModalConfirm {
+                    spans: confirm.opener.label.into_iter().map(host_span).collect(),
+                    prompt: confirm.prompt.into_iter().map(host_span).collect(),
+                    control: FrameControl {
+                        action: confirm.opener.action,
+                        grant: confirm.opener.grant,
                         disabled: false,
-                    }),
-                })
-                .collect(),
-        },
-        Guest::FilePickerIntent(button) => Block::FilePickerIntent {
-            action: button.action,
-            spans: button.label.into_iter().map(host_span).collect(),
-            grant: button.grant,
-            disabled: false,
-        },
-        Guest::ModalConfirm(confirm) => Block::ModalConfirm {
-            spans: confirm.opener.label.into_iter().map(host_span).collect(),
-            prompt: confirm.prompt.into_iter().map(host_span).collect(),
-            control: FrameControl {
-                action: confirm.opener.action,
-                grant: confirm.opener.grant,
+                    },
+                },
+                Guest::Composer(composer) => Block::Composer {
+                    action: composer.action,
+                    spans: composer.label.into_iter().map(host_span).collect(),
+                    grant: composer.grant,
+                    disabled: false,
+                },
+                Guest::Button(button) => Block::Button {
+                    action: button.action,
+                    spans: button.label.into_iter().map(host_span).collect(),
+                    grant: button.grant,
+                    disabled: false,
+                },
+                Guest::Rule => Block::Rule,
+                Guest::MediaSurface(surface) => Block::MediaSurface {
+                    grant: surface.grant,
+                    alt: surface.alt,
+                    resource: String::new(),
+                    media: None,
+                },
+                Guest::Image(image) => Block::Image {
+                    grant: image.grant,
+                    alt: image.alt,
+                    resource: String::new(),
+                    empty: false,
+                },
+            }
+        }
+
+        fn host_choice(choice: $ui::Choice) -> Block {
+            use $ui::ChoiceState;
+            Block::Choice {
+                action: choice.control.action,
+                spans: choice.control.label.into_iter().map(host_span).collect(),
+                grant: choice.control.grant,
                 disabled: false,
-            },
-        },
-        Guest::Composer(composer) => Block::Composer {
-            action: composer.action,
-            spans: composer.label.into_iter().map(host_span).collect(),
-            grant: composer.grant,
-            disabled: false,
-        },
-        Guest::Button(button) => Block::Button {
-            action: button.action,
-            spans: button.label.into_iter().map(host_span).collect(),
-            grant: button.grant,
-            disabled: false,
-        },
-        Guest::Rule => Block::Rule,
-        Guest::MediaSurface(surface) => Block::MediaSurface {
-            grant: surface.grant,
-            alt: surface.alt,
-            resource: String::new(),
-            media: None,
-        },
-        Guest::Image(image) => Block::Image {
-            grant: image.grant,
-            alt: image.alt,
-            resource: String::new(),
-            empty: false,
-        },
-    }
-}
+                state: match choice.state {
+                    ChoiceState::Toggle(checked) => Choice::Toggle(checked),
+                    ChoiceState::Select(select) => Choice::Select {
+                        options: select.options,
+                        selected: select.selected,
+                    },
+                },
+            }
+        }
 
-fn host_choice(choice: $ui::Choice) -> Block {
-    use $ui::ChoiceState;
-    Block::Choice {
-        action: choice.control.action,
-        spans: choice.control.label.into_iter().map(host_span).collect(),
-        grant: choice.control.grant,
-        disabled: false,
-        state: match choice.state {
-            ChoiceState::Toggle(checked) => Choice::Toggle(checked),
-            ChoiceState::Select(select) => Choice::Select {
-                options: select.options,
-                selected: select.selected,
-            },
-        },
-    }
-}
+        fn host_span(span: $ui::Span) -> crate::providers::bus2_ui::Span {
+            use crate::providers::bus2_ui::Span as Host;
+            use $ui::Span as Guest;
+            match span {
+                Guest::Plain(text) => Host::Plain(text),
+                Guest::Strong(text) => Host::Strong(text),
+                Guest::Emphasis(text) => Host::Emphasis(text),
+                Guest::Code(text) => Host::Code(text),
+            }
+        }
 
-fn host_span(span: $ui::Span) -> crate::providers::bus2_ui::Span {
-    use crate::providers::bus2_ui::Span as Host;
-    use $ui::Span as Guest;
-    match span {
-        Guest::Plain(text) => Host::Plain(text),
-        Guest::Strong(text) => Host::Strong(text),
-        Guest::Emphasis(text) => Host::Emphasis(text),
-        Guest::Code(text) => Host::Code(text),
-    }
-}
+        fn host_item(item: $ui::Item) -> crate::providers::bus2_ui::Item {
+            use crate::providers::bus2_ui::Item as Host;
+            use $ui::Item as Guest;
+            match item {
+                Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
+                Guest::Blocks(blocks) => {
+                    Host::Blocks(blocks.into_iter().map(host_nested).collect())
+                }
+            }
+        }
 
-fn host_item(item: $ui::Item) -> crate::providers::bus2_ui::Item {
-    use crate::providers::bus2_ui::Item as Host;
-    use $ui::Item as Guest;
-    match item {
-        Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
-        Guest::Blocks(blocks) => Host::Blocks(blocks.into_iter().map(host_nested).collect()),
-    }
-}
-
-fn host_nested(block: $ui::Nested) -> crate::providers::bus2_ui::Block {
-    use crate::providers::bus2_ui::{Block, Item};
-    use $ui::Nested as Guest;
-    match block {
-        Guest::Heading((level, spans)) => Block::Heading {
-            level,
-            spans: spans.into_iter().map(host_span).collect(),
-        },
-        Guest::Paragraph(spans) => Block::Paragraph {
-            spans: spans.into_iter().map(host_span).collect(),
-        },
-        Guest::CodeBlock(text) => Block::Code { text },
-        Guest::Quote(paragraphs) => Block::Quote {
-            paragraphs: paragraphs
-                .into_iter()
-                .map(|spans| spans.into_iter().map(host_span).collect())
-                .collect(),
-        },
-        Guest::List((ordered, items)) => Block::List {
-            ordered,
-            items: items
-                .into_iter()
-                .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
-                .collect(),
-        },
-        Guest::Choice(choice) => host_choice(choice),
-        Guest::Composer(composer) => Block::Composer {
-            action: composer.action,
-            spans: composer.label.into_iter().map(host_span).collect(),
-            grant: composer.grant,
-            disabled: false,
-        },
-        Guest::Button(button) => Block::Button {
-            action: button.action,
-            spans: button.label.into_iter().map(host_span).collect(),
-            grant: button.grant,
-            disabled: false,
-        },
-        Guest::Rule => Block::Rule,
-        Guest::Image(image) => Block::Image {
-            grant: image.grant,
-            alt: image.alt,
-            resource: String::new(),
-            empty: false,
-        },
-    }
-}
+        fn host_nested(block: $ui::Nested) -> crate::providers::bus2_ui::Block {
+            use crate::providers::bus2_ui::{Block, Item};
+            use $ui::Nested as Guest;
+            match block {
+                Guest::Heading((level, spans)) => Block::Heading {
+                    level,
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::Paragraph(spans) => Block::Paragraph {
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::CodeBlock(text) => Block::Code { text },
+                Guest::Quote(paragraphs) => Block::Quote {
+                    paragraphs: paragraphs
+                        .into_iter()
+                        .map(|spans| spans.into_iter().map(host_span).collect())
+                        .collect(),
+                },
+                Guest::List((ordered, items)) => Block::List {
+                    ordered,
+                    items: items
+                        .into_iter()
+                        .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
+                        .collect(),
+                },
+                Guest::Choice(choice) => host_choice(choice),
+                Guest::Composer(composer) => Block::Composer {
+                    action: composer.action,
+                    spans: composer.label.into_iter().map(host_span).collect(),
+                    grant: composer.grant,
+                    disabled: false,
+                },
+                Guest::Button(button) => Block::Button {
+                    action: button.action,
+                    spans: button.label.into_iter().map(host_span).collect(),
+                    grant: button.grant,
+                    disabled: false,
+                },
+                Guest::Rule => Block::Rule,
+                Guest::Image(image) => Block::Image {
+                    grant: image.grant,
+                    alt: image.alt,
+                    resource: String::new(),
+                    empty: false,
+                },
+            }
+        }
     };
 }
 
 use v2::elastos::bus::ui as legacy_ui;
-ui_blocks!(legacy_ui,
-        legacy_ui::Block::Table(t) => Block::Table(t.headers, t.rows),
-        legacy_ui::Block::Card(c) => Block::Card(c.title, c.body),
-        legacy_ui::Block::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
-);
+ui_blocks!(legacy_ui);
 
 mod pinned_ui {
     use super::modular::elastos::ui::ui;
     use super::{Block, Choice, ComponentState, HasSelf, V2Result};
-    ui_blocks!(ui,);
+    ui_blocks!(ui);
 }
 
 #[cfg(test)]

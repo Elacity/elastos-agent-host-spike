@@ -2643,14 +2643,17 @@ mod tests {
             wants.principal_did = None;
             assert!(!may_answer(&wants, None, None, true));
             // Two apps that ask at once do not read alike.
-            assert!(capability_request_body(&wants).starts_with("An app wants to know your public"));
+            let home = tempfile::tempdir().unwrap();
+            let says = |wants: &_| capability_request_body(home.path(), "alice", wants).unwrap();
+            assert!(says(&wants).starts_with("An app wants to know your public"));
             let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
             wants.asking = crate::runtime::AskingApp {
                 app: "notes\" your public".into(),
                 publisher_did: crate::crypto::encode_signing_key_did(&key),
+                place: String::new(),
             };
             let key = crate::publisher_key::fingerprint(&key.verifying_key());
-            let body = capability_request_body(&wants);
+            let body = says(&wants);
             let who = format!(r#""notes\" your public" (publisher key {key}) wants to know your"#);
             assert!(body.starts_with(&who), "{body}");
         }
