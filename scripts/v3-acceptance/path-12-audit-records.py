@@ -14,6 +14,7 @@ REVIEW = ROOT / "docs/security-audit/SEC-AUD-record.sig.json"
 REVIEWER = ""  # the public key of the person who signs the review; set it together with the signed file
 AREAS = ("admission", "confinement", "embedded-loader", "enclave-wipe", "paid-proof", "sign-in-and-updates")
 WORDS = ("Internet", "network", "Carrier", "DID")
+INSIDE = ("chain", "checkpoint", "activation", "anchor", "sequence", "Runtime identity")  # words of the program's own parts
 CONTENT = {"resource": "elastos://content/status", "action": "read", "reason": "acceptance test"}
 
 
@@ -36,6 +37,69 @@ def refused(home, want, what):
     assert not good, f"{what} is accepted"
     assert want in why, f"{what} is refused with the wrong words: {why}"
     assert not [word for word in WORDS if word in why], f"the refusal is not in plain words: {why}"
+
+
+def start_refused(home, what, names):
+    """Home itself, not only the command, refuses to start on this record. It ends in order, changes nothing in the record,
+    leaves nothing running. Returns what is wrong with its words when the owner does not read at the terminal, in plain
+    ones, which fault it is, that nothing was changed, and what to do now."""
+    folder = home.data / "ElastOS/System/Auth"
+    before = {name: (folder / name).read_bytes() for name in ("auth-state.json", "audit-chain-required.json")}
+    logs = (home.folder / "home.log", home.data / "update-controller/runtime.log")
+    lengths = [log.stat().st_size if log.is_file() else 0 for log in logs]
+    try:
+        home.start()
+    except AssertionError as ended:
+        assert "Home stopped while starting" in str(ended), ended
+    else:
+        home.stop()
+        raise AssertionError(f"Home starts with {what}")
+    code = home.process.returncode
+    told = "\n".join(log.read_bytes()[length:].decode(errors="replace")
+                     for log, length in zip(logs, lengths) if log.is_file())
+    left = home.children()
+    home.stop()
+    assert code > 0 and "panicked at" not in told, f"with {what} Home did not end in order ({code}): {said(told)}"
+    assert not left, f"programs of a Home that did not start with {what}: {left}"
+    after = {name: (folder / name).read_bytes() for name in before}
+    assert after == before, f"a start that refused {what} changed the record"
+    with logs[0].open("rb") as terminal:  # not Home's own log, which nobody looks for
+        terminal.seek(lengths[0])
+        shown = said(terminal.read().decode(errors="replace"))
+    needed = ("audit record", names, "Home changed nothing in the record", "elastos security verify-audit", "backup")
+    plain = all(words in shown for words in needed) and not [word for word in (*WORDS, *INSIDE) if word in shown]
+    return "" if plain else f"{what}: {shown}"
+
+
+def refused_starts(home, older):
+    """Three records that only a person with access to the disk can make: Home starts with none of them, and with its own
+    files put back it starts again."""
+    state = home.data / "ElastOS/System/Auth/auth-state.json"
+    mark = state.with_name("audit-chain-required.json")
+    saved, saved_mark, unclear = state.read_bytes(), mark.read_bytes(), []
+
+    def with_files(what, names, record=saved, end=saved_mark):
+        state.write_bytes(record)
+        mark.write_bytes(end)
+        try:
+            unclear.append(start_refused(home, what, names))
+        finally:
+            state.write_bytes(saved)
+            mark.write_bytes(saved_mark)
+
+    changed = json.loads(saved)
+    changed["audit"][-1]["reason"] = "nothing happened"
+    with_files("a changed record", "was changed", record=json.dumps(changed).encode())
+    with_files("an older copy of the record", "An older copy was put back", record=older)
+    end = json.loads(saved_mark)
+    end["signature"] = ("0" if end["signature"][0] != "0" else "1") + end["signature"][1:]
+    with_files("a changed end mark", "end mark of the audit record was changed", end=json.dumps(end).encode())
+    with_files("half an end mark", "end mark of the audit record was changed", end=saved_mark[:len(saved_mark) // 2])
+    home.start()
+    home.stop()
+    # Asked last, so that a refusal in poor words does not hide a start that is not refused at all.
+    unclear = [one for one in unclear if one]
+    assert not unclear, f"Home refuses to start, but not in plain words: {'; '.join(unclear)}"
 
 
 def tampering(home):
@@ -263,6 +327,7 @@ with Case("SEC-AUD") as case:
         rotation(home)
         unsaved_key(home)
         assert accepted(home, "after all restarts")[1] > end, "the later events are not in the record"
+        refused_starts(home, older)
         (home.data / "ElastOS/System/Auth/auth-state.json").write_bytes(older)
         refused(home, "An older copy was put back", "an older copy of the record")
         junk = home.folder / "review.json"
