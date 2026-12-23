@@ -17541,7 +17541,7 @@ pub(crate) mod tests {
         let within = std::time::Duration::from_secs(60);
         let ((started, ended), (locked, at)) = tokio::time::timeout(within, both).await.unwrap();
         assert!(locked);
-        let why = started.unwrap_err().to_string();
+        let why = started.map(|_| ()).unwrap_err().to_string();
         assert!(why.contains("home_locked"), "{why}");
         let took = ended.duration_since(at);
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");

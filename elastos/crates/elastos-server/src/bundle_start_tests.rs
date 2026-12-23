@@ -5272,8 +5272,8 @@ async fn a_start_that_meets_a_home_lock_runs_nothing() {
             crate::HomeKeyVault::lock(&data);
         },
     );
-    let refusal = started.await.unwrap_err();
-    assert_eq!(refusal, BundleRefusal::StartFailed("home_locked".into()));
+    let refusal = started.await.map(|_| ()).unwrap_err().to_string();
+    assert!(refusal.contains("home_locked"), "{refusal}");
     assert_eq!(home.calls().len(), 1, "the program ran after the lock");
 }
 
