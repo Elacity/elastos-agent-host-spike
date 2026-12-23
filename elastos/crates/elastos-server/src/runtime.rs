@@ -13072,26 +13072,19 @@ pub(crate) mod tests {
         // The model path is not available in this journey: the fixture denies
         // the guest's model asks, so the guest falls back to its fixed
         // planner and still submits the plan it asked to submit.
-        let pending_store = fx.pending_store.clone();
-        let deny_model_asks = tokio::spawn(async move {
-            for _ in 0..500 {
-                if let Some(pending) = pending_store
-                    .list_pending()
-                    .await
-                    .into_iter()
-                    .find(|pending| pending.resource.as_str().starts_with("elastos://model/"))
-                {
-                    pending_store
-                        .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
-                        .await
-                        .unwrap();
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            panic!("the guest did not ask for a model grant");
-        });
-        deny_model_asks.await.unwrap();
+        let pending = next_pending(&fx.pending_store, &mut launch).await;
+        assert_eq!(
+            (pending.resource.as_str(), pending.action),
+            (
+                "localhost://model/offers",
+                elastos_runtime::capability::Action::Read
+            ),
+            "the guest asks for the models next"
+        );
+        fx.pending_store
+            .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
+            .await
+            .unwrap();
         // The guest now waits for the owner's decision on its plan. The owner
         // refuses it, which needs no passkey and has no document effect.
         let request_id = agent_host_plan_request(&fx).await;
@@ -13112,7 +13105,7 @@ pub(crate) mod tests {
                 (journal.clone(), elastos_runtime::capability::Action::Write),
                 (journal.clone(), elastos_runtime::capability::Action::Read),
                 (
-                    "elastos://inspect/submit_agent_plan".to_string(),
+                    "localhost://inspect/submit_agent_plan".to_string(),
                     elastos_runtime::capability::Action::Write,
                 ),
             ]
