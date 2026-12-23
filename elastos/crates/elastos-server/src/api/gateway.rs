@@ -2821,15 +2821,16 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     assert_eq!(refused, crate::app_install::NEEDS_HELPER);
     assert!(!a.join("marketplace-published-capsules.json").exists());
     // A publisher's Home without this rule offers it all the same.
-    let with_helper = crate::stage_cmd::bundle_cid(&app)?;
     let key = crate::publisher_key::open_publisher_key(a)?;
+    let signed = crate::publisher_key::sign_bundle(a, &app, None)?;
+    let with_helper = signed.cid;
     let slots = a.join("marketplace-published");
     fs::create_dir_all(slots.join(&with_helper))?;
-    for file in ["capsule.json", "app.component.wasm"] {
+    for file in ["capsule.json", "app.component.wasm", "record.json"] {
         fs::copy(app.join(file), slots.join(&with_helper).join(file))?;
     }
     let seal = slots.join(format!("{with_helper}.sig.json"));
-    crate::publisher_key::sign_bundle(a, &app, Some(&seal))?;
+    fs::copy(signed.signature_file, &seal)?;
     fs::write(app.join("capsule.json"), plain)?;
     let published = json!(publish()?);
     crate::carrier::record_published_bundle(a, &with_helper)?;
@@ -2880,7 +2881,11 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let seal: Value = serde_json::from_slice(&fs::read(&seal)?)?;
     helped["payload"]["detached_signature"] = seal["signature"].clone();
     let refused = call(&buyer, "/install", signed(helped)?, 400).await?;
-    assert_eq!(refused["message"], crate::app_install::NEEDS_HELPER);
+    assert_eq!(
+        refused["message"],
+        crate::app_install::NEEDS_HELPER,
+        "{refused}"
+    );
     // The publisher answers that this one is not offered any more.
     let mut ended = published.clone();
     ended["payload"]["bundle_cid"] = json!(pin);
@@ -2916,9 +2921,10 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
         fs::create_dir_all(&odd)?;
         fs::copy(app.join("capsule.json"), odd.join("capsule.json"))?;
         fs::write(odd.join("app.component.wasm"), bytes)?;
-        let odd_cid = crate::stage_cmd::bundle_cid(&odd)?;
+        let signed_odd = crate::publisher_key::sign_bundle(a, &odd, None)?;
+        let odd_cid = signed_odd.cid;
         let seal = slots.join(format!("{odd_cid}.sig.json"));
-        crate::publisher_key::sign_bundle(a, &odd, Some(&seal))?;
+        fs::copy(signed_odd.signature_file, &seal)?;
         fs::rename(&odd, slots.join(&odd_cid))?;
         crate::carrier::record_published_bundle(a, &odd_cid)?;
         let mut offer = published.clone();

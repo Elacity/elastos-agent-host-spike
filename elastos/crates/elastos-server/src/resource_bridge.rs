@@ -7655,11 +7655,14 @@ pub(crate) mod tests {
         {
             let missing = dir.join("missing Home");
             let _missing = crate::api::gateway::set_test_home_launch_auth_data_dir(&missing);
+            // Without its folder nobody can tell that this Home is open.
+            assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "home_locked");
+            assert!(!missing.exists());
+            std::fs::create_dir(&missing).unwrap();
             assert_eq!(
                 ask(&ctx, vec![7; 16]).await.unwrap_err(),
                 "access_unavailable"
             );
-            assert!(!missing.exists());
         }
         flip.await;
         assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "access_denied");
@@ -11356,10 +11359,12 @@ pub(crate) mod tests {
             (name, "write", person.clone(), exact),
         ];
         let odd = crate::principal_did::odd_spellings();
-        asked.extend(
-            odd.into_iter()
-                .map(|odd| (odd, "read", person.clone(), exact)),
-        );
+        asked.extend(odd.into_iter().map(|odd| {
+            // A name that no app may write at all is refused as such.
+            let spelled = elastos_common::localhost::canonical_resource_name(&odd);
+            let reason = spelled.err().unwrap_or(exact);
+            (odd, "read", person.clone(), reason)
+        }));
         for (resource, action, did, reason) in asked {
             let mut bridge = bridge_context();
             bridge.principal_did = did;
@@ -11402,8 +11407,13 @@ pub(crate) mod tests {
                 .unwrap();
             let why = answer["response"]["message"].as_str().unwrap_or_default();
             // A star over everything also covers people's folders.
-            let refused = why == "an agent knows its own identity and cannot ask for the person's"
-                || why.contains("localhost user area root");
+            let spelled = elastos_common::localhost::canonical_resource_name(&resource);
+            let own = match crate::principal_did::is_the_question(&resource) {
+                true => "an agent knows its own identity and cannot ask for the person's",
+                false => "an agent cannot ask for what is only about a person",
+            };
+            let refused =
+                why == spelled.err().unwrap_or(own) || why.contains("localhost user area root");
             assert!(refused, "{resource}: {answer}");
             assert!(pending.list_requests().await.is_empty(), "{resource}");
         }

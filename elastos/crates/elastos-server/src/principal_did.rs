@@ -217,7 +217,7 @@ pub(crate) fn odd_spellings() -> Vec<String> {
 /// function that checks a grant says which of them count.
 #[cfg(test)]
 fn odd_spellings_of(parts: [&str; 3]) -> Vec<String> {
-    let name = |scheme: &str| ResourceId::new(format!("{scheme}{}", parts.join("/")));
+    let name = parts.join("/");
     let mut found = std::collections::BTreeSet::new();
     for scheme in ["localhost://", "elastos://"] {
         for kept in 0..=parts.len() {
@@ -238,17 +238,16 @@ fn odd_spellings_of(parts: [&str; 3]) -> Vec<String> {
     found
         .into_iter()
         .filter(|odd| {
-            let asked = ResourceId::new(odd.clone());
-            (name("localhost://").matches(&asked) || name("elastos://").matches(&asked))
-                && name("localhost://").as_str() != odd
-                && name("elastos://").as_str() != odd
+            let exact = ["localhost://", "elastos://"].map(|scheme| format!("{scheme}{name}"));
+            covers(odd, &exact[0]) && !exact.contains(odd)
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{odd_spellings, odd_spellings_of, why_it_cannot_ask, Action};
+    use super::PERSON_IDENTITY_URI;
+    use super::{covers, odd_spellings, odd_spellings_of, why_it_cannot_ask, Action};
 
     #[test]
     fn a_persons_messages_have_one_name_and_one_action_each() {
@@ -298,14 +297,15 @@ mod tests {
         }
         let odd = odd_spellings();
         for named in [
-            "elastos://*",
-            "elastos:///*",
-            "elastos://./*",
             "elastos:///people/self/identity",
             "elastos://./people/*",
             "localhost://people/self/identity/",
         ] {
             assert!(odd.iter().any(|it| it == named), "{named} is not covered");
+        }
+        // A star over everything is about files and answers for no service.
+        for all in ["elastos://*", "elastos:///*", "localhost://./*"] {
+            assert!(!covers(all, PERSON_IDENTITY_URI), "{all}");
         }
         for odd in odd {
             for did in [person, None] {

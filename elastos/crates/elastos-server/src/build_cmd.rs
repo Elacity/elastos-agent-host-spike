@@ -1926,9 +1926,9 @@ exit 1
         fs::rename(&out, root.join("first")).unwrap();
         // An offline build signs the app's parts into it and scans them too.
         let part = project.join("modules/helper.wasm");
-        let bytes = b"\0asm\x01\0\0\0";
+        let bytes = real_part("helper");
         fs::create_dir(project.join("modules")).unwrap();
-        fs::write(&part, bytes).unwrap();
+        fs::write(&part, &bytes).unwrap();
         let seed = [7; 32];
         fs::write(root.join(KEY), seed).unwrap();
         let result = invoke(&image);
@@ -1943,7 +1943,7 @@ exit 1
         fs::rename(&out, root.join("second")).unwrap();
         // The build scans for the folder's real path. On a Mac /var is a link.
         let real = project.canonicalize().unwrap();
-        fs::write(&part, real.to_str().unwrap()).unwrap();
+        fs::write(&part, real_part(real.to_str().unwrap())).unwrap();
         refuse(&image, "module helper contains an unremapped host path");
         fs::remove_dir_all(project.join("modules")).unwrap();
         fs::remove_file(root.join(KEY)).unwrap();

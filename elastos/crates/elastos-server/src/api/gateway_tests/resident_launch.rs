@@ -39,6 +39,10 @@ async fn resident_route_child() {
     );
     let child = root.join("child");
     std::fs::create_dir_all(&child).unwrap();
+    // Home gives its open key to the Runtime that it starts.
+    if crate::home_key_custody::has_passphrase(&root) {
+        crate::HomeKeyVault::unlock_for_test(&root).unwrap();
+    }
     let runtime = Arc::new(Runtime::with_providers_and_component(
         Arc::new(LocalFSProvider::new(child.join("storage")).await.unwrap()),
         vec![],

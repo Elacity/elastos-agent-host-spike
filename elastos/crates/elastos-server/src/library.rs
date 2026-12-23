@@ -13975,6 +13975,7 @@ mod tests {
         use std::io::Write as _;
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkAppFoldersLibrary";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         let root = crate::auth::principal_localhost_root(principal_id);
