@@ -639,7 +639,6 @@ CLI_PHASES = ("old", "new", *CLI_REFUSALS, CLI_INSTALLER_CASE)
 CLI_SYSTEM_PHASE = "next"
 CLI_UNSIGNED_ROLLBACK = "unsigned-rollback"
 CLI_UNSIGNED_REFUSAL = "Missing signer_did in envelope"
-CLI_PRE_RECORDS_REFUSAL = "update required: this Home's release predates signed capsule records"
 CLI_DATA = "Library/Application Support/elastos" if sys.platform == "darwin" else ".local/share/elastos"
 # `home --browser` opens Home with `open` on Mac and `xdg-open` on Linux; the fixture's no-op replaces it.
 CLI_OPENER = "fixture-tools/" + ("open" if sys.platform == "darwin" else "xdg-open")
@@ -1414,7 +1413,11 @@ CLI_DID_SETUP = ("did-provider",)
 CLI_OPTIONAL_ON_PREVIOUS = (*CLI_DID_SETUP, "elastos-component-worker")
 CLI_BUNDLE_STORE = "capsules/by-cid"
 CLI_ARCHIVE_KEY = "ElastOS/System/Auth/recovery-archive.key.enc"
-CLI_V3_DATA = (CLI_ARCHIVE_KEY, "ElastOS/SystemServices/Wallet/wallet-key.hex",
+# The published release keeps the wallet key open. When the owner sets a passphrase it goes, and
+# the locked key takes its place.
+CLI_OPEN_WALLET_KEY = "ElastOS/SystemServices/Wallet/wallet-key.hex"
+CLI_WALLET_KEY = "ElastOS/SystemServices/Wallet/wallet-key.enc"
+CLI_V3_DATA = (CLI_ARCHIVE_KEY, CLI_WALLET_KEY,
                "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", CLI_BUNDLE_STORE)
 CLI_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 # A signed component app that asks for nothing and ends by itself.
@@ -2683,8 +2686,8 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                     manifest["holder"]["files"][CLI_DATA + "/ipfs-repo/" + relative] = add("repository/" + relative, path)
         # An app staged before the update: the signed app under another name. The
         # built Runtime names it, and the signature covers that name's bare bytes.
-        # Home itself wraps its recovery key after cutover.
-        _, wallet, revocations, agents, store = CLI_V3_DATA
+        # Home itself wraps its recovery key and its wallet key after cutover.
+        _, _, revocations, agents, store = CLI_V3_DATA
         folder = scratch / "earlier-app"
         shutil.copytree(CLI_SIGNED_APP, folder)
         described = cli_json(folder / "capsule.json")
@@ -2698,7 +2701,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             "schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signature})
         manifest["consumer"] = {"files": {"config/fixture.json": add("consumer/config.json", {"owner": "isolated local rehearsal" if local_rehearsal is not None else "isolated CI refusal test"}),
                                            # The wallet provider reads this key at every start; it never writes a key it can read.
-                                           wallet: add("consumer/wallet-key.hex", (secrets.token_hex(32) + "\n").encode()),
+                                           CLI_OPEN_WALLET_KEY: add("consumer/wallet-key.hex", (secrets.token_hex(32) + "\n").encode()),
                                            revocations: add("consumer/bundle-revocations.json", {
                                                "schema": "elastos.capsule.revocation-store/v1", "revocations": []}),
                                            agents: add("consumer/agent-records.json", {
@@ -3378,21 +3381,26 @@ def cli_legacy_installed_metadata(home_path):
 
 def cli_preserve(manifest, directory):
     groups = manifest["preserve"]
-    return {**groups, "data": groups["data"] + [p for p in CLI_V3_DATA if cli_path(directory, p).exists()]}
+    return {**groups, "data": groups["data"] + [p for p in (*CLI_V3_DATA, CLI_OPEN_WALLET_KEY)
+                                                       if cli_path(directory, p).exists()]}
 
 
 def cli_check_v3_data(before, current, *, cutover=False):
-    # Only the first signed cutover adds the archive key. Never re-baseline
-    # other files, or let two missing paths compare equal.
-    expected = dict(before)
+    # Only the first signed cutover adds the two locked keys, in place of the open wallet key.
+    # Never re-baseline other files, or let two missing paths compare equal.
+    locked, expected = (CLI_ARCHIVE_KEY, CLI_WALLET_KEY), dict(before)
     if cutover:
-        expected.setdefault(CLI_ARCHIVE_KEY, current.get(CLI_ARCHIVE_KEY))
+        for key in locked:
+            expected.setdefault(key, current.get(key))
     empty = hashlib.sha256(b"").hexdigest()
     verified = [path for path in CLI_V3_DATA if current.get(path) and current[path] == expected.get(path)
                 and empty not in current[path].values()]
     need(len(verified) == len(CLI_V3_DATA), "Home lost or changed v3 update data")
+    need((CLI_OPEN_WALLET_KEY in before) == cutover and CLI_OPEN_WALLET_KEY not in current,
+         "the open wallet key was not replaced exactly once, when the owner set the passphrase")
     if cutover:
-        before[CLI_ARCHIVE_KEY] = current[CLI_ARCHIVE_KEY]
+        before.pop(CLI_OPEN_WALLET_KEY)
+        before.update({key: current[key] for key in locked})
     return verified
 
 
@@ -3929,6 +3937,7 @@ def cli_check_user_data(proof, stages):
     need(set(proof) == required | {"localhost_file_sha256_matches"}, "Home user data checks are incomplete")
     for name in required:
         cli_check_data_row(name, proof[name])
+    need(len({proof[name]["wallet_account_sha256"] for name in required}) == 1, "Home wallet account changed")
     revision = proof["before"]["revision"]
     written = stages.get("post-update-item")
     need(all(proof[key]["revision"] == revision for key in required - {"undo"})
@@ -3937,10 +3946,18 @@ def cli_check_user_data(proof, stages):
          and written["revision"] == proof["undo"]["revision"], "Home preference revision changed")
 
 
+def cli_passphrase_undo_refusal(installed, version):
+    """What Undo says in a Home with a passphrase when that release has no signed app records."""
+    return (f"This Home cannot go back from {installed} to {version} with Undo. That version cannot open keys protected by a "
+            "Home passphrase, so your private files and wallet would not open. Nothing was changed. "
+            "(update required: this Home's release predates signed capsule records)")
+
+
 def cli_check_data_row(name, row):
     flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"}
-    need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "theme", "revision"}
+    need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "wallet_account_sha256", "theme", "revision"}
          and all(row[key] is True for key in flags) and row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256
+         and CLI_SHA256.test(row["wallet_account_sha256"])
          and row["theme"] == ("light" if name == "undo" else "auto")
          and type(row["revision"]) is int and row["revision"] > 0,
          "Home user data changed at " + name)
@@ -4503,6 +4520,20 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         need(refused["exit"] != 0 and "older than installed release" in processes.text("undo-plain-update", "stderr")
              + processes.text("undo-plain-update") and cli_home_snapshot(manifest, home_path) == before,
              "a plain update to the older release was not refused unchanged")
+        # Undo to that release would leave the owner's locked keys behind, so it changes nothing at all.
+        def everything():
+            return cli_rollback_release_snapshot(home_path, (binary.parent, directory))
+
+        kept = everything()
+        sentence = cli_passphrase_undo_refusal(manifest[CLI_SYSTEM_PHASE]["version"], manifest["old"]["version"])
+        closed = command("undo-closed-home", ["update", "--rollback-to", head("old"), "--yes"])
+        need(closed["exit"] == 1 and closed["timed_out"] is False and sentence in
+             (processes.text("undo-closed-home", "stderr") + processes.text("undo-closed-home")),
+             "Undo to a release that cannot open this Home's keys was not refused in plain words"
+             + cli_ci_stderr_detail(processes, manifest, "undo-closed-home", "Undo"))
+        after = everything()
+        changed = sorted(path for path in kept.keys() | after.keys() if kept.get(path) != after.get(path))
+        need(not changed, "a refused Undo changed " + ", ".join(changed[:5]))
         publish("new")
         rollback = command("undo-rollback", ["update", "--rollback-to", head("new"), "--yes"])
         need(cli_success(processes, "undo-rollback", rollback) and "Rollback plan" in processes.text("undo-rollback"),
@@ -4547,12 +4578,15 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
             return {**result, "version": manifest["old"]["version"], "head_cid": head(phase),
                     "boundary": boundary, "release_files_unchanged": True, "home_kept": True}
 
-        legacy = refused_rollback("old", "undo-pre-records", CLI_PRE_RECORDS_REFUSAL)
+        legacy = refused_rollback("old", "undo-pre-records", cli_passphrase_undo_refusal(
+            manifest["new"]["version"], manifest["old"]["version"]))
         unsigned = refused_rollback(CLI_UNSIGNED_ROLLBACK, "undo-unsigned-rollback", CLI_UNSIGNED_REFUSAL)
         return {"status": "passed", "from": manifest[CLI_SYSTEM_PHASE]["version"],
                 "version": manifest["new"]["version"], "head_cid": head("new"),
                 "refused_plain_update": {"boundary": "older than installed release", **refused}, "rollback": rollback,
                 "refused_pre_records": legacy, "refused_unsigned_rollback": unsigned,
+                "refused_closed_home": {**closed, "version": manifest["old"]["version"], "head_cid": head("old"),
+                                        "boundary": sentence, "home_files_unchanged": True},
                 "readiness": {key: ready[key] for key in ("generation", "controller_sha256", "authenticated_health")},
                 "user_data": {"before_update": sorted(relative for group in before["preserved"].values() for relative in group),
                               "after_update": ["state/written-after-update", CLI_BUNDLE_STORE + "/" + protections["admission"]["cid"]]},
@@ -5338,6 +5372,7 @@ def cli_ties(result):
                **{"paths.m2-discovery.checks." + case: "m2-" + case for case in ("check", "apply", "repeat", "repeat-noop", *seeds)},
                **{"paths.m2-discovery.checks." + case + "-check": "m2-check-" + case for case in ("wrong-signer-head", "wrong-signer-release")},
                "~.undo.refused_plain_update": "undo-plain-update", "~.undo.rollback": "undo-rollback",
+               "~.undo.refused_closed_home": "undo-closed-home",
                "~.undo.refused_pre_records": "undo-pre-records", "~.undo.refused_unsigned_rollback": "undo-unsigned-rollback"}
     # The lock of a Home names the installer's own child until an update of that Home takes it.
     installed = {"m1": ("m1-install", "m1-setup", "m1-version", "main-identity", "m2-check"),
@@ -5359,6 +5394,9 @@ def cli_ties(result):
         ("the program of the pinned release", ["build.old.sha256", "old.binary_sha256", "~.controller_sha256"]),
         ("the program of the new release", ["build.new.sha256", "new.binary_sha256", "~.undo.readiness.controller_sha256"]),
         ("the preference before the update", [before, *("~.user_data_zero_loss." + name + ".revision" for name in ("rollback", "cutover", "next"))]),
+        ("the wallet account", ["~.user_data_zero_loss." + name + ".wallet_account_sha256"
+                                for name in ("before", "rollback", "cutover", "next", "undo")]),
+        ("the pinned release that Undo was given", ["~.undo.refused_pre_records.head_cid", "~.undo.refused_closed_home.head_cid"]),
         ("the preference after the update", [after, "~.undo.account.written.revision", "~.undo.account.after_undo.revision",
                                              "~.user_data_zero_loss.undo.revision"]),
         ("the System Home before and after each crash", ["crash_rollback." + name + "." + key for name in ("staging", "automatic", "cold")
@@ -5414,7 +5452,7 @@ def cli_good_result(result, target, next_version):
     crash = result["crash_rollback"]
     waiting = [name for name in ("staging", "cli") if crash[name]["recovery"] == "offline"]
     refused = {*("m1-" + case for case in CLI_REFUSALS), *("m2-" + case for case in (*CLI_REFUSALS, CLI_INSTALLER_CASE)),
-               "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", "undo-plain-update", "undo-pre-records",
+               "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", "undo-plain-update", "undo-closed-home", "undo-pre-records",
                "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed",
                *(name + end for name in waiting for end in ("-pending", "-offline"))}
     ends = {**dict.fromkeys(refused, 1), "rollback-home-start": -9, "staging-restored": -9, "cli-interrupt": -9}
@@ -5454,7 +5492,7 @@ def cli_good_result(result, target, next_version):
     system = home["system"]
     revision = cli_rule("a saved revision", lambda value: value > 0, int)
     data = {name: {**dict.fromkeys(("same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"), True),
-                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "theme": "light" if name == "undo" else "auto", "revision": revision}
+                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "wallet_account_sha256": CLI_SHA256, "theme": "light" if name == "undo" else "auto", "revision": revision}
             for name in ("before", "rollback", "cutover", "next", "undo")}
     later = {"theme": "light", "revision": cli_rule("a later revision", lambda value: value > home["user_data_zero_loss"]["before"]["revision"], int)}
     older = {"version": old, "head_cid": CLI_CID, "release_files_unchanged": True, "home_kept": True}
@@ -5561,7 +5599,9 @@ def cli_good_result(result, target, next_version):
             "undo": {
                 "status": "passed", "from": next_version, "version": target, "head_cid": CLI_CID,
                 "refused_plain_update": reply("undo-plain-update", boundary="older than installed release"), "rollback": reply("undo-rollback"),
-                "refused_pre_records": reply("undo-pre-records", boundary=CLI_PRE_RECORDS_REFUSAL, **older),
+                "refused_closed_home": reply("undo-closed-home", boundary=cli_passphrase_undo_refusal(next_version, old), version=old,
+                                             head_cid=CLI_CID, home_files_unchanged=True),
+                "refused_pre_records": reply("undo-pre-records", boundary=cli_passphrase_undo_refusal(target, old), **older),
                 "refused_unsigned_rollback": reply("undo-unsigned-rollback", boundary=CLI_UNSIGNED_REFUSAL, **older),
                 "readiness": {"generation": CLI_GENERATION, "controller_sha256": CLI_SHA256, "authenticated_health": True},
                 "user_data": {"before_update": sorted(("capsules/sentinel", "config", "fixture-tools", "state", *CLI_V3_DATA)),
@@ -5664,7 +5704,8 @@ def cli_judge_result(result, platform):
          and undo["refused_plain_update"]["exit"] != 0 and undo["refused_plain_update"].get("timed_out") is False
          and undo["rollback"]["exit"] == 0,
          "the explicit Undo between releases with signed records did not pass")
-    for key, boundary in (("refused_pre_records", CLI_PRE_RECORDS_REFUSAL), ("refused_unsigned_rollback", CLI_UNSIGNED_REFUSAL)):
+    for key, boundary in (("refused_pre_records", cli_passphrase_undo_refusal(target, previous["version"])),
+                          ("refused_unsigned_rollback", CLI_UNSIGNED_REFUSAL)):
         refusal = undo.get(key)
         need(isinstance(refusal, dict) and type(refusal.get("exit")) is int and refusal["exit"] != 0
              and refusal.get("timed_out") is False and refusal.get("version") == previous["version"]

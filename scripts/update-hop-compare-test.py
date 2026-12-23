@@ -2234,6 +2234,7 @@ class CliFixtureTests(unittest.TestCase):
         home, directory, *_ = self.initial_home_fixture()
         self.manifest["preserve"]["support"] = ["fixture-tools"]
         for relative in ("ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.hex",
+                         "ElastOS/SystemServices/Wallet/wallet-key.enc",
                          "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json",
                          "capsules/by-cid/example/nested/note: 🐚"):
             with self.subTest(relative=relative):
@@ -2269,9 +2270,25 @@ class CliFixtureTests(unittest.TestCase):
         def snapshot():
             return observer.cli_home_snapshot(self.manifest, home)["preserved"]["data"]
         before = snapshot()
-        before.pop(observer.CLI_V3_DATA[0])
+        for key in observer.CLI_V3_DATA[:2]:
+            before.pop(key)
+        # The passphrase replaces the open wallet key, exactly once.
+        with self.assertRaisesRegex(ValueError, "open wallet key"):
+            observer.cli_check_v3_data(dict(before), snapshot(), cutover=True)
+        opened = directory / observer.CLI_OPEN_WALLET_KEY
+        opened.write_bytes(b"fixture")
+        before[observer.CLI_OPEN_WALLET_KEY] = snapshot()[observer.CLI_OPEN_WALLET_KEY]
+        with self.assertRaisesRegex(ValueError, "open wallet key"):
+            observer.cli_check_v3_data(dict(before), snapshot(), cutover=True)
+        opened.unlink()
+        with self.assertRaisesRegex(ValueError, "^Home lost or changed v3 update data$"):
+            observer.cli_check_v3_data(dict(before), snapshot())
         observer.cli_check_v3_data(before, snapshot(), cutover=True)
         self.assertEqual(before, snapshot())
+        opened.write_bytes(b"fixture")
+        with self.assertRaisesRegex(ValueError, "open wallet key"):
+            observer.cli_check_v3_data(before, snapshot())
+        opened.unlink()
         for path in paths:
             for fault in ("changed", "empty", "absent"):
                 with self.subTest(path=path, fault=fault):
@@ -2285,7 +2302,7 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(observer.cli_check_v3_data(before, snapshot()), list(observer.CLI_V3_DATA))
         incomplete = dict(before)
         incomplete.pop(observer.CLI_ARCHIVE_KEY)
-        incomplete.pop(observer.CLI_V3_DATA[1])
+        incomplete.pop(observer.CLI_V3_DATA[2])
         with self.assertRaisesRegex(ValueError, "^Home lost or changed v3 update data$"):
             observer.cli_check_v3_data(incomplete, snapshot(), cutover=True)
         self.assertNotIn(observer.CLI_ARCHIVE_KEY, incomplete)
@@ -3040,9 +3057,10 @@ class CliFixtureTests(unittest.TestCase):
     def test_v3_generation_and_admission_bind_the_target_to_the_build(self):
         generated, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
         old = observer.cli_support_view(manifest, "old")["consumer"]["files"]
-        self.assertNotIn(observer.CLI_V3_DATA[0], old)  # Home wraps its own recovery key after cutover.
-        self.assertRegex((generated / old[observer.CLI_V3_DATA[1]]).read_text(), r"\A[0-9a-f]{64}\n\Z")
-        for path in observer.CLI_V3_DATA[1:4]:
+        for path in observer.CLI_V3_DATA[:2]:  # Home locks its own keys after cutover.
+            self.assertNotIn(path, old)
+        self.assertRegex((generated / old[observer.CLI_OPEN_WALLET_KEY]).read_text(), r"\A[0-9a-f]{64}\n\Z")
+        for path in (observer.CLI_OPEN_WALLET_KEY, *observer.CLI_V3_DATA[2:4]):
             self.assertIn(path, old)
             self.assertGreater((generated / old[path]).stat().st_size, 0)
         bundle = "capsules/by-cid/bafyearlierapp"
@@ -3762,6 +3780,9 @@ class CliFixtureTests(unittest.TestCase):
             journal.unlink()
             self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
 
+    # What the pretend Home's one account comes to; its fields are in the page test below.
+    WALLET_ACCOUNT = hashlib.sha256(b'["wallet:one","eip155:20","0xowner",5]').hexdigest()
+
     def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored",
                    rehearsal=False):
         """A good result with every record a run writes, spelled out here and not taken
@@ -3786,7 +3807,7 @@ class CliFixtureTests(unittest.TestCase):
                   *("seed-" + case for case in seeds), *("seed-version-" + case for case in seeds), *("seed-" + case + "-identity" for case in seeds),
                   *(("ubuntu-install", "ubuntu-version", "ubuntu-identity", "ubuntu-update", "ubuntu-updated-version") if linux else ())]
         ones = [*("m1-" + case for case in refused), *("m2-" + case for case in seeds), "m2-check-wrong-signer-head", "m2-check-wrong-signer-release",
-                "undo-plain-update", "undo-pre-records", "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed", "cli-pending", "cli-offline",
+                "undo-plain-update", "undo-closed-home", "undo-pre-records", "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed", "cli-pending", "cli-offline",
                 *(("staging-pending", "staging-offline") if staging == "offline" else ())]
         killed = ["rollback-home-start", "staging-restored", "cli-interrupt"]
         others = ["holder-kubo-init", "holder-identity", "holder-2", "holder-9", "cli-crash-home", "cli-system", "cli-restored", "previous-did",
@@ -3835,7 +3856,7 @@ class CliFixtureTests(unittest.TestCase):
         command = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
         flags = {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True, "root_encrypted": True, "sentinels_match": True}
         document = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
-        data = {name: {**flags, "localhost_file_sha256": document, "theme": "auto", "revision": 1} for name in ("before", "rollback", "cutover", "next", "undo")}
+        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "theme": "auto", "revision": 1} for name in ("before", "rollback", "cutover", "next", "undo")}
         data["undo"].update(theme="light", revision=2)
         data["localhost_file_sha256_matches"] = True
         crash = {"snapshot_sha256_matches": True, "user_data_preserved": True,
@@ -3850,8 +3871,11 @@ class CliFixtureTests(unittest.TestCase):
         if staging == "offline":
             crash["staging"].update(pending_hint=True)
         older = {"version": pinned, "release_files_unchanged": True, "home_kept": True}
-        app, v3_data = "bafybeifixture", ["ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.hex",
+        app, v3_data = "bafybeifixture", ["ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.enc",
                                           "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", "capsules/by-cid"]
+        kept_keys = ("This Home cannot go back from {} to {} with Undo. That version cannot open keys protected by a Home passphrase, "
+                     "so your private files and wallet would not open. Nothing was changed. "
+                     "(update required: this Home's release predates signed capsule records)")
         controller = pids["cold-restored"]
         home = {
             "status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home", "authenticated_health": True,
@@ -3889,8 +3913,9 @@ class CliFixtureTests(unittest.TestCase):
             "undo": {
                 "status": "passed", "version": new, "from": following, "head_cid": "bafybeinew", "rollback": reply("undo-rollback"),
                 "refused_plain_update": reply("undo-plain-update", boundary="older than installed release"),
-                "refused_pre_records": reply("undo-pre-records", **older, head_cid="bafybeipublished",
-                                             boundary="update required: this Home's release predates signed capsule records"),
+                "refused_closed_home": reply("undo-closed-home", version=pinned, head_cid="bafybeipublished", home_files_unchanged=True,
+                                             boundary=kept_keys.format(following, pinned)),
+                "refused_pre_records": reply("undo-pre-records", **older, head_cid="bafybeipublished", boundary=kept_keys.format(new, pinned)),
                 "refused_unsigned_rollback": reply("undo-unsigned-rollback", **older, head_cid="bafybeiunsigned", boundary="Missing signer_did in envelope"),
                 "readiness": {"generation": "9" * 32, "controller_sha256": "b" * 64, "authenticated_health": True},
                 "user_data": {"before_update": sorted(["capsules/sentinel", "config", "fixture-tools", "state", *v3_data]),
@@ -4049,7 +4074,7 @@ class CliFixtureTests(unittest.TestCase):
                 for path in paths:
                     value = observer.cli_at(good, path)
                     refused(path, value + 100000 if isinstance(value, int) else {"commit": "f" * 40, "tree": "f" * 40} if isinstance(value, dict)
-                            else "f" * 64 if len(value) == 64 else value + "-other", name)
+                            else "f" * 64 if len(value) == 64 else value + ("other" if value.startswith("baf") else "-other"), name)
             for name, paths in different:
                 self.assertGreater(len(paths), 1, name)
                 for path in paths:
@@ -4683,6 +4708,8 @@ import check from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const request_id = "a".repeat(32);
+const HOME_PASSPHRASE = "the phrase of the page test";
+const openHomeKeys = async () => {};
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
 let now, approvals, opens, verified, readyAt, dropAt, stage, nextFrom = 4;
@@ -4741,6 +4768,7 @@ function journeyStates() {
     offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
     offer("next"), updated("3.0.1"), offer("next")];
 }
+let locked = false, wallets = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
 const readSystemUpdateState = () => states.length === 1 ? states[0] : states.shift();
 const capsuleFrameForTarget = () => missing() ? null : ({locator: selector => ({evaluate: async () => {
@@ -4766,6 +4794,7 @@ function browserApi(_, token, path, opts) {
   if (path === "/api/auth/home/unlock") {
     check.equal(opts.body.passphrase, phrase);
     unlocks++;
+    locked = false;
     return {ok: true, body: {locked: corrupt === "unlock", kek_backend: "passphrase-argon2id"}};
   }
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
@@ -4804,6 +4833,19 @@ async function checkSystemRecoveryExport(_, frame, user, bind) {
   return {download_deleted: true, virtual_step_up_checked: true};
 }
 async function fetch(path, options) {
+  if (path === "http://localhost:8090/api/apps/system/wallet/managed") {
+    check.deepEqual([options.method, options.redirect, options.headers.origin, options.headers["sec-fetch-site"]],
+      ["POST", "error", "null", "cross-site"]);
+    check.equal(options.headers["x-elastos-home-token"], "library");
+    check.deepEqual(JSON.parse(options.body), {chain_namespace: "eip155:20"});
+    if (locked && corrupt !== "wallet_open") return Response.json({code: "home_locked"}, {status: 423});
+    wallets++;
+    if (rows.before && corrupt === "wallet_closed") return Response.json({available: false, accounts: []});
+    const account = {account_id: "wallet:one", chain_namespace: "eip155:20", address: "0xowner", linked_at: 5};
+    if (rows.before && corrupt === "wallet_changed") account.address = "0xother";
+    const second = rows.before && corrupt === "wallet_second" ? [{...account, address: "0xother"}] : [];
+    return Response.json({available: true, accounts: [account, ...second]});
+  }
   if (String(path).startsWith("http://localhost:8090/api/")) {
     check.equal(options.redirect, "error");
     const body = JSON.parse(options.body);
@@ -4820,7 +4862,8 @@ async function fetch(path, options) {
     }
     check(path.endsWith("/wrap-keys"));
     check.equal(options.headers["x-elastos-home-token"], "fixture-grant");
-    phrase = body.passphrase;
+    check.equal(body.recovery_kit_saved, true);
+    [phrase, locked] = [body.passphrase, true];
     return Response.json({locked: corrupt !== "wrap", kek_backend: "passphrase-argon2id"});
   }
   check.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
@@ -4833,7 +4876,10 @@ async function fetch(path, options) {
 }
 const registration = /^Home did not register the terminal request$/;
 const delivery = /^Home did not deliver the approved terminal grant$/;
-const failures = {wrap: /^Home did not wrap its recovery key$/, unlock: /^Home did not unlock at cutover$/,
+const failures = {wallet_changed: /^Home changed the wallet account at rollback$/,
+  wallet_closed: /^Home did not show its one wallet account at rollback$/,
+  wallet_second: /^Home did not show its one wallet account at rollback$/,
+  wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^Home did not unlock at cutover$/,
   request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
   id: registration, pending: registration, claim: delivery, delivery, grant: delivery,
   profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
@@ -4846,7 +4892,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
-  [phrase, approved, unlocks] = [null, false, 0];
+  [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   states = journeyStates();
   if (!retry) states.splice(2, 1);
@@ -4856,6 +4902,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     await run;
     check.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
     check.equal(unlocks, retry ? 4 : 0);
+    check.equal(wallets, retry ? 12 : 8);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     if (retry) console.log(JSON.stringify(rows));
   }
@@ -4931,7 +4978,7 @@ for (const mode of ["cli", "system"]) {
   [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   process.env.HOME_VIRTUAL_AUTH_CRASH = mode;
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = "1";
-  [phrase, approved, unlocks] = [null, false, 0];
+  [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
   [reads, writes, rows, appearance, doc, recoveryExports, corrupt] = [0, 0, {}, null, null, 0, null];
   const first = offer("new", "2.0.2", "3.0.0");
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first),
@@ -5055,6 +5102,12 @@ for (const mode of ["cli", "system"]) {
                   "published System installed another release": lambda value: home(value)["system"]["published_system"].update(to="0.8.0-alpha.10"),
                   "Undo to another release": lambda value: home(value)["undo"].update(version="0.8.0-alpha.7"),
                   "Undo from another release": lambda value: home(value)["undo"].update(**{"from": "0.8.0-alpha.9"}),
+                  "closed Home's refusal skipped": lambda value: home(value)["undo"].pop("refused_closed_home"),
+                  "closed Home's rollback applied": lambda value: home(value)["undo"]["refused_closed_home"].update(exit=0),
+                  "closed Home's files changed": lambda value: home(value)["undo"]["refused_closed_home"].update(home_files_unchanged=False),
+                  "closed Home's refusal says something else": lambda value: home(value)["undo"]["refused_closed_home"].update(boundary="busy"),
+                  "another wallet account after the update": lambda value: home(value)["user_data_zero_loss"]["next"].update(
+                      wallet_account_sha256="c" * 64),
                   "pre-records rollback skipped": lambda value: home(value)["undo"].pop("refused_pre_records"),
                   "pre-records rollback applied": lambda value: home(value)["undo"]["refused_pre_records"].update(exit=0),
                   "pre-records rollback timed out": lambda value: home(value)["undo"]["refused_pre_records"].update(timed_out=True),

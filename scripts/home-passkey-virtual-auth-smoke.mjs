@@ -42,6 +42,8 @@ const HEADLESS = process.env.HOME_VIRTUAL_AUTH_HEADED !== "1";
 const PRESERVE_PROFILE = process.env.HOME_VIRTUAL_AUTH_PRESERVE_PROFILE === "1";
 const CLEANUP_PASSKEY = process.env.HOME_VIRTUAL_AUTH_CLEANUP !== "0";
 const INCLUDE_BROWSER = process.env.HOME_VIRTUAL_AUTH_BROWSER === "1";
+// What the owner of a test Home types to lock and unlock it.
+const HOME_PASSPHRASE = "virtual passkey Home phrase";
 const CHECK_BROWSER_VIEWER_PREFLIGHT = process.env.HOME_VIRTUAL_AUTH_BROWSER_VIEWER_PREFLIGHT === "1";
 const CHECK_BROWSER_EMPTY_CLOSE = process.env.HOME_VIRTUAL_AUTH_BROWSER_EMPTY_CLOSE === "1";
 const CHECK_APP_MATRIX = process.env.HOME_VIRTUAL_AUTH_APP_MATRIX === "1";
@@ -4437,6 +4439,17 @@ async function checkUpdateDocument(page, root, create) {
   return sha;
 }
 
+// Ask System's wallet route the way its sealed page does. The first request
+// makes the built-in account, and every later one finds it.
+async function systemWallet(token) {
+  const response = await fetch("http://localhost:8090/api/apps/system/wallet/managed", {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
+    headers: { origin: "null", "sec-fetch-site": "cross-site", "content-type": "application/json", "x-elastos-home-token": token },
+    body: JSON.stringify({ chain_namespace: "eip155:20" }),
+  });
+  return { status: response.status, body: await response.json().catch(() => null) };
+}
+
 // Use the installed Home's terminal approval flow in the isolated hop. Only
 // the virtual owner can approve this request. Keep all key material in memory.
 async function wrapUpdateRecoveryKey(page, passphrase) {
@@ -4464,7 +4477,7 @@ async function wrapUpdateRecoveryKey(page, passphrase) {
   });
   assert(claim.request_id === request_id && claim.status === "delivered" && claim.grant,
     "Home did not deliver the approved terminal grant");
-  const wrapped = await post("auth/home/wrap-keys", { passphrase }, { "x-elastos-home-token": claim.grant });
+  const wrapped = await post("auth/home/wrap-keys", { passphrase, recovery_kit_saved: true }, { "x-elastos-home-token": claim.grant });
   assert(wrapped.locked === true && wrapped.kek_backend === "passphrase-argon2id", "Home did not wrap its recovery key");
 }
 
@@ -4529,7 +4542,7 @@ async function checkSystemUpdate(page, passkey) {
     // Home asks the virtual authenticator for the owner's step-up proof.
     await frame.locator("#runtime-update-apply").evaluate((button) => button.click());
   };
-  let same_passkey, same_principal, binding, root, preference;
+  let same_passkey, same_principal, binding, root, preference, wallet_account_sha256;
   const sameAccount = async (message) => {
     const refreshed = await refreshCurrentHomeToken(page);
     assert(refreshed.ok && refreshed.homeToken, message, { status: refreshed.status });
@@ -4593,12 +4606,25 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
-  const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? randomUUID() : null;
+  const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? HOME_PASSPHRASE : null;
   const unlock = async (name, token) => {
     const result = await browserApi(page, token, "/api/auth/home/unlock",
       { method: "POST", body: { passphrase }, timeoutMs: 30_000 });
     assert(result.ok && result.body?.locked === false && result.body.kek_backend === "passphrase-argon2id",
       "Home did not unlock at " + name);
+  };
+  // The account made on the published release is the only one, at every stage.
+  const checkWallet = async (name, frame) => {
+    const token = await frame.evaluate(() => new URLSearchParams(location.hash.slice(1)).get("home_token"));
+    const { status, body } = await systemWallet(token);
+    const [account, ...others] = body?.accounts || [];
+    assert(status === 200 && body.available === true && account?.address && !others.length,
+      `Home did not show its one wallet account at ${name}`, { status });
+    const found = createHash("sha256").update(JSON.stringify(
+      [account.account_id, account.chain_namespace, account.address, account.linked_at])).digest("hex");
+    wallet_account_sha256 ??= found;
+    assert(found === wallet_account_sha256, `Home changed the wallet account at ${name}`);
+    return token;
   };
   const checkData = async (name, token) => {
     const initial = name === "before";
@@ -4629,6 +4655,8 @@ async function checkSystemUpdate(page, passkey) {
     };
     if (!initial) await protectedRoot();
     const system = await openDesktopAppWindow(page, "system");
+    // Before the export, so that the first Recovery Kit is newer than the account.
+    const systemToken = await checkWallet(name, system);
     const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, material) => {
       if (initial) [root, binding] = [currentRoot, material];
       // Only this in-memory binding holds the original recovery material.
@@ -4645,11 +4673,14 @@ async function checkSystemUpdate(page, passkey) {
       await page.reload({ waitUntil: "domcontentloaded" });
       await waitForSignedHome(page, 60_000);
       await wrapUpdateRecoveryKey(page, passphrase);
+      const closed = await systemWallet(systemToken);
+      assert(closed.status === 423 && closed.body?.code === "home_locked",
+        "a locked Home did not refuse its wallet", { status: closed.status });
       await unlock(name, await sameAccount("Home lost the account while wrapping the recovery key"));
     }
-    await openDesktopAppWindow(page, "system");
+    await checkWallet(name, await openDesktopAppWindow(page, "system"));
     shownFrame = null;
-    record("data-" + name, { ...preference, localhost_file_sha256: sha, same_passkey,
+    record("data-" + name, { ...preference, localhost_file_sha256: sha, wallet_account_sha256, same_passkey,
       same_principal, recovery_binding_matches, root_encrypted });
     return summary;
   };
