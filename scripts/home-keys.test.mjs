@@ -9,7 +9,7 @@ const types = { js: "text/javascript", mjs: "text/javascript", css: "text/css", 
 // The real Home page against the few routes it asks for keys. `home` is the
 // state those routes answer from, and `asked` lists each key change.
 async function openPage(browser, home, device = {}) {
-  const context = await browser.newContext({ serviceWorkers: "block", ...device });
+  const context = await browser.newContext(device);
   const page = await context.newPage();
   const asked = [], errors = [];
   page.on("pageerror", error => errors.push(error.message));
