@@ -945,10 +945,11 @@ esac
   ended = v3home.subprocess.Popen(["/bin/sh", "-c", "sleep 47 & exit 1"], start_new_session=True)
   ended.wait()
   one.process, one.way = ended, "home"
-  left = one.children()
-  assert [command.split() for _, command in left] == [["sleep", "47"]], left
+  told = lambda: [command.split() for _, command in one.children()]
+  assert one.until(lambda: told() == [["sleep", "47"]], 20), one.children()  # the shell may still be becoming it
+  helper = one.children()[0][0]
   one.stop()
-  assert left[0][0] not in v3home.table_of_processes()""")
+  assert one.until(lambda: helper not in v3home.table_of_processes(), 20), "the helper is still there" """)
         self.assertEqual(state, "PASS", private)
 
     def test_one_path_at_a_time_has_the_persons_port(self):
