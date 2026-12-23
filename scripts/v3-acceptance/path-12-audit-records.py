@@ -5,15 +5,21 @@ tampers with the saved files the way a person with access to the disk could, and
 refused. Then it rotates the permission key and shows that an earlier permission no longer works.
 """
 import json
+import os
 import urllib.error
 import urllib.request
 
+import grants
+import v3home
 from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, Reply, said
+
+v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "inbox", "wallet", "wallet-walletconnect")))
 
 REVIEW = ROOT / "docs/security-audit/SEC-AUD-record.sig.json"
 REVIEWER = ""  # the public key of the person who signs the review; set it together with the signed file
 AREAS = ("admission", "confinement", "embedded-loader", "enclave-wipe", "paid-proof", "sign-in-and-updates")
 WORDS = ("Internet", "network", "Carrier", "DID")
+INSIDE = ("chain", "checkpoint", "activation", "anchor", "sequence", "Runtime identity")  # words of the program's own parts
 CONTENT = {"resource": "elastos://content/status", "action": "read", "reason": "acceptance test"}
 
 
@@ -36,6 +42,69 @@ def refused(home, want, what):
     assert not good, f"{what} is accepted"
     assert want in why, f"{what} is refused with the wrong words: {why}"
     assert not [word for word in WORDS if word in why], f"the refusal is not in plain words: {why}"
+
+
+def start_refused(home, what, names):
+    """Home itself, not only the command, refuses to start on this record. It ends in order, changes nothing in the record,
+    leaves nothing running. Returns what is wrong with its words when the owner does not read at the terminal, in plain
+    ones, which fault it is, that nothing was changed, and what to do now."""
+    folder = home.data / "ElastOS/System/Auth"
+    before = {name: (folder / name).read_bytes() for name in ("auth-state.json", "audit-chain-required.json")}
+    logs = (home.folder / "home.log", home.data / "update-controller/runtime.log")
+    lengths = [log.stat().st_size if log.is_file() else 0 for log in logs]
+    try:
+        home.start()
+    except AssertionError as ended:
+        assert "Home stopped while starting" in str(ended), ended
+    else:
+        home.stop()
+        raise AssertionError(f"Home starts with {what}")
+    code = home.process.returncode
+    told = "\n".join(log.read_bytes()[length:].decode(errors="replace")
+                     for log, length in zip(logs, lengths) if log.is_file())
+    left = home.children()
+    home.stop()
+    assert code > 0 and "panicked at" not in told, f"with {what} Home did not end in order ({code}): {said(told)}"
+    assert not left, f"programs of a Home that did not start with {what}: {left}"
+    after = {name: (folder / name).read_bytes() for name in before}
+    assert after == before, f"a start that refused {what} changed the record"
+    with logs[0].open("rb") as terminal:  # not Home's own log, which nobody looks for
+        terminal.seek(lengths[0])
+        shown = said(terminal.read().decode(errors="replace"))
+    needed = ("audit record", names, "Home changed nothing in the record", "elastos security verify-audit", "backup")
+    plain = all(words in shown for words in needed) and not [word for word in (*WORDS, *INSIDE) if word in shown]
+    return "" if plain else f"{what}: {shown}"
+
+
+def refused_starts(home, older):
+    """Four records that only a person with access to the disk can make: Home starts with none of them, and with its own
+    files put back it starts again."""
+    state = home.data / "ElastOS/System/Auth/auth-state.json"
+    mark = state.with_name("audit-chain-required.json")
+    saved, saved_mark, unclear = state.read_bytes(), mark.read_bytes(), []
+
+    def with_files(what, names, record=saved, end=saved_mark):
+        state.write_bytes(record)
+        mark.write_bytes(end)
+        try:
+            unclear.append(start_refused(home, what, names))
+        finally:
+            state.write_bytes(saved)
+            mark.write_bytes(saved_mark)
+
+    changed = json.loads(saved)
+    changed["audit"][-1]["reason"] = "nothing happened"
+    with_files("a changed record", "was changed", record=json.dumps(changed).encode())
+    with_files("an older copy of the record", "An older copy was put back", record=older)
+    end = json.loads(saved_mark)
+    end["signature"] = ("0" if end["signature"][0] != "0" else "1") + end["signature"][1:]
+    with_files("a changed end mark", "end mark of the audit record was changed", end=json.dumps(end).encode())
+    with_files("half an end mark", "end mark of the audit record was changed", end=saved_mark[:len(saved_mark) // 2])
+    home.start()
+    home.stop()
+    # Asked last, so that a refusal in poor words does not hide a start that is not refused at all.
+    unclear = [one for one in unclear if one]
+    assert not unclear, f"Home refuses to start, but not in plain words: {'; '.join(unclear)}"
 
 
 def tampering(home):
@@ -137,11 +206,123 @@ class Runtime:
 NO_ID = "this is not an id that an app was given"
 
 
+def with_connector(home):
+    """The settings that a release brings for WalletConnect. The project's name is this test's own: nothing connects."""
+    pinned = json.loads((ROOT / "capsules/wallet-walletconnect/vendor/adapter.json").read_text())
+    (home.data / "capsules/wallet-walletconnect/vendor/connector.json").write_text(json.dumps({
+        "schema": "elastos.walletconnect.connector/v1", "project_id": "acceptance-test",
+        **{key: pinned[key] for key in ("sdk_package", "sdk_version", "sdk_sha256")}}))
+
+
+class LastingPermission:
+    """The owner's yes in Inbox that WalletConnect may be used on this Home. Home keeps the grant itself, signed with its
+    permission key, over every restart, and checks it again at each use. The use here saves one value of the connector on
+    this Home: it asks for exactly this permission and connects to nothing."""
+    PAGE = "/api/apps/wallet-walletconnect"
+
+    def __init__(self, home):
+        self.home = home
+
+    def sign_in(self):
+        """After a restart the owner signs in again; the test's Home has the same passkey."""
+        begin = self.home.ok("/api/auth/passkey/authenticate/begin", {}, token="")
+        done = self.home.ok("/api/auth/passkey/authenticate/complete", {
+            "ceremony_id": begin["ceremony_id"],
+            "response": self.home.passkey.sign(begin["options"]["publicKey"], self.home.origin)}, token="")
+        self.home.token, self.home.system_token = done["home_token"], done["system_token"]
+        if self.home.opener:  # the next start opens the keys with the session that is good now
+            self.home.opener = self.home.token, self.home.jar
+
+    def answer(self, verb, operation):
+        inbox = self.home.open_app("inbox")
+        asked = self.home.app(f"{self.PAGE}/internet", token=inbox)
+        assert asked.status == 200 and asked.json.get("request"), f"Inbox has nothing to answer: {asked}"
+        proof = self.home.step_up(operation, asked.json["request"], app_token=inbox)
+        done = self.home.app("/api/apps/inbox/actions", {
+            "action_id": f"walletconnect-internet-{verb}:{asked.json['request']['id']}", "step_up_token": proof}, token=inbox)
+        assert done.status == 200, f"the owner cannot answer in Inbox: {done}"
+
+    def give(self):
+        """Wallet's connector asks, and the owner says yes in Inbox with the passkey."""
+        asked = self.home.app(f"{self.PAGE}/internet", {"action": "request"}, token=self.home.open_app("system"))
+        assert asked.status == 200 and asked.json["status"] == "requested", f"the connector cannot ask: {asked}"
+        self.answer("allow", "walletconnect.internet.grant")
+
+    def take_back(self):
+        self.answer("turn-off", "walletconnect.internet.revoke")
+
+    def works(self):
+        """Whether Home allows it now. Anything else than its yes or its own no is neither."""
+        page = self.home.open_app("wallet-walletconnect")
+        config = self.home.app(f"{self.PAGE}/wallet/config", token=page)
+        assert config.status == 200, f"the connector's page gets no settings: {config}"
+        # The page reads this number first and sends it along; each clearing of the connector's store raises it.
+        number = config.json["walletconnect"]["storage_revision"]
+        reply = self.home.app(f"{self.PAGE}/storage", {"key": "acceptance", "value": "test"}, token=page,
+                              headers={"If-Match": number})
+        off = reply.status == 403 and "walletconnect_internet_off" in reply.text
+        assert off or reply.status == 200, f"the connector's page answers something else: {reply}"
+        return not off
+
+
+def lasting_permission(home):
+    """The owner's lasting yes survives a restart. Only the key rotation ends it, and the owner can give it again."""
+    kept = LastingPermission(home)
+    home.start()
+    kept.sign_in()
+    assert not kept.works(), "WalletConnect may be used before the owner's yes"
+    kept.give()
+    assert kept.works(), "the owner's yes does not work"
+    home.stop()
+    home.start()
+    kept.sign_in()
+    assert kept.works(), "a plain restart ended the owner's lasting yes"
+    home.stop()
+    # Another permission key in place of Home's own, and nothing else changed. The revocation numbers stay, so only the
+    # key can be the reason why Home refuses the kept yes. With its own key back, Home takes it again.
+    key, numbers = home.data / "signing_key", {path: path.read_bytes() for path in home.data.rglob("capability_store/epoch")}
+    own = key.read_bytes()
+    key.write_bytes(os.urandom(len(own)))
+    try:
+        home.start()
+        kept.sign_in()
+        assert not kept.works(), "a permission signed with another key works"
+        home.stop()
+    finally:
+        key.write_bytes(own)
+    assert {path: path.read_bytes() for path in home.data.rglob("capability_store/epoch")} == numbers, \
+        "a revocation number changed, so the refusal may have had another reason"
+    home.start()
+    kept.sign_in()
+    assert kept.works(), "the owner's yes does not work with Home's own key back in place"
+    # That is two reasons at once: the signature, and who the permission says has issued it. So each of them alone, in the
+    # permission that Home keeps, with Home's own key and everything else as it was.
+    place = home.data / "ElastOS/SystemServices/WalletConnect/internet.json"
+    saved = place.read_bytes()
+    record = json.loads(saved)
+    for fault, permission in grants.with_one_fault(record["capability"], own).items():
+        place.write_text(json.dumps(dict(record, capability=permission)))
+        try:
+            assert not kept.works(), f"a permission works that is {fault}"
+        finally:
+            place.write_bytes(saved)
+        assert kept.works(), f"the owner's yes does not work after a permission was refused that is {fault}"
+    home.stop()
+    yield kept
+    home.start()
+    kept.sign_in()
+    assert not kept.works(), "the owner's yes from before the rotation still works"
+    kept.take_back()
+    kept.give()
+    assert kept.works(), "the owner cannot give the permission again after the rotation"
+    home.stop()
+
+
 def rotation(home):
-    """`elastos emergency rotate` gives every part of Home a new key and a higher revocation number, and records it.
-    A program holds only an id of its permission, and Home forgets all ids when it stops. So a permission never outlives
-    a restart, with or without a rotation, and no request from outside can show which key once signed it. That an old
-    key's signature is refused is a test of the Runtime itself."""
+    """A permission given before a key rotation is refused after the restart, because of the rotation. An app's own
+    permission ends with every restart, so what shows the rotation is a yes of the owner that Home keeps."""
+    kept = lasting_permission(home)
+    next(kept)
     runtime = Runtime(home)
     program = runtime.session("client")
     permission = runtime.grant(program)
@@ -156,12 +337,19 @@ def rotation(home):
         f"a permission with an older revocation number is not refused for it: {old}"
     permission = runtime.grant(program)
     runtime.works(program, permission, "a permission with the new revocation number")
+    # The same Runtime can still open this id, so here the grant itself is judged: it is another program's.
+    taken = runtime.use(runtime.session("client"), permission)
+    assert taken.status == 403 and "wrong capsule" in taken.text, \
+        f"a permission of another program is not refused as somebody else's: {taken}"
+    runtime.works(program, permission, "a permission that another program tried")
     home.stop()
-    # After a plain restart the id opens nothing any more. A new permission works, so the key itself is unharmed.
+    # An app holds a sealed id and not the grant, so what it kept opens nothing after any restart. A new permission works,
+    # so the key itself is unharmed.
     runtime = Runtime(home)
     program = runtime.session("client")
     plain = runtime.use(program, permission)
-    assert plain.status == 403 and NO_ID in plain.text, f"a permission outlived a restart: {plain}"
+    assert plain.status == 403 and NO_ID in plain.text, \
+        f"an app's permission from before a restart is not refused as unknown: {plain}"
     runtime.works(program, runtime.grant(program), "a new permission after a plain restart")
     home.stop()
     keys = {path: path.read_bytes() for path in home.data.rglob("signing_key")}
@@ -185,9 +373,11 @@ def rotation(home):
     runtime = Runtime(home)
     program = runtime.session("client")
     old = runtime.use(program, permission)
-    assert old.status == 403 and NO_ID in old.text, f"a permission from before the rotation is not refused: {old}"
+    assert old.status == 403 and NO_ID in old.text, \
+        f"an app's permission from before the rotation is not refused as unknown: {old}"
     runtime.works(program, runtime.grant(program), "a new permission after the rotation")
     home.stop()
+    next(kept, None)  # the owner's lasting yes, which a plain restart kept
 
 
 def unsaved_key(home):
@@ -247,7 +437,7 @@ def changed_review(home):
 
 with Case("SEC-AUD") as case:
     with case.check("SEC-AUD") as proven:
-        home = case.home().install()
+        home = case.home().install(with_connector)
         if not home.has_command("security", "verify-audit"):
             raise NotConnected("the installed program has no `elastos security verify-audit`, so nobody can check the "
                                "signed audit record")
@@ -270,6 +460,7 @@ with Case("SEC-AUD") as case:
         rotation(home)
         unsaved_key(home)
         assert accepted(home, "after all restarts")[1] > end, "the later events are not in the record"
+        refused_starts(home, older)
         (home.data / "ElastOS/System/Auth/auth-state.json").write_bytes(older)
         refused(home, "An older copy was put back", "an older copy of the record")
         junk = home.folder / "review.json"

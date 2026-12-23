@@ -88,13 +88,26 @@ fn verify_principal_roots_ready_and_report(data_dir: &std::path::Path) -> anyhow
     Ok(())
 }
 
+/// The refusal of the start check in the words of `elastos security verify-audit`,
+/// when the audit record is what is wrong. It is refused either way.
+fn audit_refusal(data_dir: &std::path::Path, error: anyhow::Error) -> anyhow::Error {
+    #[cfg(unix)]
+    if let Some(refusal) = crate::auth::reads::start_refusal(data_dir) {
+        tracing::debug!("the start check refused the audit record: {error:#}");
+        return anyhow::anyhow!(refusal);
+    }
+    let _ = data_dir;
+    error
+}
+
 /// One read of a refused prepare, then both start checks. The server calls
 /// [`verify_auth_audit_after_prepare`] again because that entry also loads auth.
 pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
     if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
         return Ok(());
     }
-    crate::auth::verify_auth_audit_chain_ready(data_dir)?;
+    crate::auth::verify_auth_audit_chain_ready(data_dir)
+        .map_err(|error| audit_refusal(data_dir, error))?;
     verify_principal_roots_ready_and_report(data_dir)?;
     #[cfg(unix)]
     if cfg!(feature = "passphrase-unlock")
@@ -107,7 +120,8 @@ pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<
 
 pub fn verify_auth_audit_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
     if !crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
-        crate::auth::verify_auth_audit_chain_ready(data_dir)?;
+        crate::auth::verify_auth_audit_chain_ready(data_dir)
+            .map_err(|error| audit_refusal(data_dir, error))?;
     }
     Ok(())
 }

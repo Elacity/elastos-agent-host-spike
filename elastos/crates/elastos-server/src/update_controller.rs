@@ -2055,11 +2055,22 @@ impl Controller {
             .await
         }
         .await
-        .with_context(|| {
-            format!(
+        .map_err(|error| {
+            // The person at this terminal cannot see what Home wrote to its log.
+            // A Home that was never launched, or still runs, has refused nothing.
+            #[cfg(unix)]
+            if let Some(refusal) = self
+                .child
+                .as_ref()
+                .and_then(|child| child.observed_exit().ok().flatten())
+                .and_then(|_| crate::auth::reads::start_refusal(&self.receipt.data_dir))
+            {
+                return anyhow::anyhow!(refusal);
+            }
+            error.context(format!(
                 "Home could not start. Check the startup log at {} before starting Home again.",
                 self.directory.join(RUNTIME_LOG).display()
-            )
+            ))
         })?;
         self.publish_ready_result()?;
         println!("Home: http://localhost:{BROWSER_HOME_PORT}/home/");
