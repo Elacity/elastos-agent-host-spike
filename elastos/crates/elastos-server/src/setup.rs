@@ -4906,8 +4906,41 @@ struct SupportUpdate<'a> {
     metadata: bool,
 }
 
+/// The program that `ipfs-provider` starts. Home starts only the signed one.
+const STORAGE_ENGINE: &str = "kubo";
+
+/// Earlier versions also took this program from another place on the computer.
+/// Where `ipfs-provider` is installed without it, the stored content would not
+/// open any more, so an update brings it.
+fn storage_waits_for(
+    data_dir: &Path,
+    installed: &ComponentsManifest,
+    name: &str,
+    platform: &str,
+) -> bool {
+    const PROVIDER: &str = "ipfs-provider";
+    name == STORAGE_ENGINE
+        && installed.external.get(PROVIDER).is_some_and(|provider| {
+            let info = resolve_platform_info(provider, platform);
+            let state =
+                component_install_state_for_name(installed, data_dir, PROVIDER, provider, info);
+            !matches!(state, InstallState::Missing)
+        })
+}
+
+/// What to do when the storage program did not arrive.
+fn storage_engine_advice(name: &str, error: anyhow::Error) -> anyhow::Error {
+    if name != STORAGE_ENGINE {
+        return error;
+    }
+    error.context(
+        "The update could not get kubo, the program that keeps the files this Home stores and shares. Your files are still there. Check that this computer is online, then run `elastos update` again.",
+    )
+}
+
 /// The one decision every update path uses: on a Home installation, support the
-/// new Home profile requires is installed when missing; installed support is
+/// new Home profile requires is installed when missing, and so is the storage
+/// program of an installed `ipfs-provider`; installed support is
 /// refreshed when its signed description changed, and archive metadata once more
 /// when it lacks the executable record. When both releases list capsule records,
 /// a changed record also replaces its archive. Components without this platform are skipped.
@@ -4933,7 +4966,8 @@ fn plan_update_support<'a>(
             && new
                 .profiles
                 .get("home")
-                .is_some_and(|profile| profile.components.contains(name));
+                .is_some_and(|profile| profile.components.contains(name))
+            || storage_waits_for(data_dir, old, name, platform);
         let state = component_install_state_for_name(
             old,
             data_dir,
@@ -5320,7 +5354,9 @@ async fn refresh_support(
                 set_local_copy_permissions(&source, &dest)?;
             } else {
                 let row = records.next.row(name, info)?;
-                download_component(data_dir, &row, &dest, carrier_context).await?;
+                download_component(data_dir, &row, &dest, carrier_context)
+                    .await
+                    .map_err(|error| storage_engine_advice(name, error))?;
                 write_cache_metadata(new_manifest, Some(info), platform, name, &dest)?;
             }
             record_installed_capsule_folder(data_dir, &dest);
@@ -5985,7 +6021,9 @@ pub(crate) async fn stage_planned_update_support(
         let name = row.name();
         let info = row.info();
         println!("  Downloading {name} ({})…", relative.display());
-        let bytes = fetch_admitted_row(fetch, &row, &mut *owner).await?;
+        let bytes = fetch_admitted_row(fetch, &row, &mut *owner)
+            .await
+            .map_err(|error| storage_engine_advice(name, error))?;
         let dest = stage.path().join(&relative);
         if let Some(component) = component {
             if info.extract_path.is_some() {
@@ -15446,6 +15484,59 @@ pub(crate) mod tests {
         assert!(!data_dir.join("bin/optional-tool").exists());
         assert!(!data_dir.join("bin/other-platform").exists());
         assert!(crate::api::browser_capsules::installed_home_document(data_dir).is_none());
+    }
+
+    /// A Home that was set up to store files only has `ipfs-provider` and no
+    /// Home pages. An update brings the signed kubo there, and nowhere else.
+    #[tokio::test]
+    async fn an_update_brings_kubo_wherever_ipfs_provider_is_installed() {
+        for installed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path();
+            let component = |name: &str| {
+                let source = data_dir.join(format!("source-{name}"));
+                fs::write(&source, format!("{name}-binary")).unwrap();
+                serde_json::json!({"platforms": {"linux-amd64": {
+                    "strategy": "local-copy",
+                    "source": source.to_string_lossy(),
+                    "install_path": format!("bin/{name}")
+                }}})
+            };
+            let manifest = serde_json::json!({
+                "external": {
+                    "ipfs-provider": component("ipfs-provider"), "kubo": component("kubo")
+                },
+                "capsules": {},
+                "profiles": {}
+            });
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            fs::write(data_dir.join("components.json"), &bytes).unwrap();
+            fs::create_dir_all(data_dir.join("bin")).unwrap();
+            if installed {
+                fs::write(data_dir.join("bin/ipfs-provider"), b"ipfs-provider-binary").unwrap();
+            }
+            let brought = refresh_installed_components_for_update(
+                data_dir,
+                Some(&bytes),
+                &bytes,
+                "linux-amd64",
+                &pinned_update(&bytes),
+            )
+            .await
+            .unwrap();
+            let expected: &[&str] = if installed { &["kubo"] } else { &[] };
+            assert_eq!(brought, expected);
+            assert_eq!(data_dir.join("bin/kubo").exists(), installed);
+        }
+    }
+
+    #[test]
+    fn a_person_is_told_what_to_do_when_kubo_does_not_arrive() {
+        let told = storage_engine_advice("kubo", anyhow::anyhow!("no source")).to_string();
+        assert!(told.contains("Your files are still there"), "{told}");
+        assert!(told.contains("run `elastos update` again"), "{told}");
+        let other = storage_engine_advice("shell", anyhow::anyhow!("no source"));
+        assert_eq!(other.to_string(), "no source");
     }
 
     #[tokio::test]
