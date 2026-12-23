@@ -15022,6 +15022,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Nobody could answer for the folders of several people, so the app hears
+    /// that at once and no request waits.
+    #[tokio::test]
+    async fn capability_request_refuses_the_folders_of_several_people_before_pending() {
+        for person in [None, Some("person:local:active".to_string())] {
+            let mut ctx = bridge_context();
+            ctx.principal_id = person;
+            ctx.manifest_capabilities = any_action(vec!["localhost://Users/*".to_string()]);
+            for resource in ["localhost://Users/*", "localhost://Users//./*"] {
+                let request = serde_json::json!({
+                    "type": "request_capability", "resource": resource, "action": "read",
+                });
+                let line = serde_json::json!({"id": 44, "request": request}).to_string();
+                let asked = handle_request(&line, &Some(ctx.clone()));
+                let within = std::time::Duration::from_secs(10);
+                let answer = tokio::time::timeout(within, asked).await.unwrap().unwrap();
+                assert_eq!(answer["response"]["code"], "denied", "{answer}");
+                assert_eq!(
+                    answer["response"]["message"],
+                    "an app can ask for the folder of one person only, not for several at once"
+                );
+                assert!(ctx.pending_store.list_pending().await.is_empty());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn resource_invoke_refuses_user_area_roots_with_a_grant() {
         let mut ctx = bridge_context();

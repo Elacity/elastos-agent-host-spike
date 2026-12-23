@@ -170,14 +170,19 @@ pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
     }
 }
 
-/// Why an app cannot ask for this. A right on that list has one name and one
-/// action, so that the person always reads it as what it is. The question is
-/// put to them, so there has to be somebody with an identity.
+/// Why an app cannot ask for this. A request that reaches into the folders of
+/// several people has nobody who could answer it for all of them. A right on
+/// that list has one name and one action, so that the person always reads it as
+/// what it is. The question is put to them, so there has to be somebody with an
+/// identity.
 pub(crate) fn why_it_cannot_ask(
     resource: &str,
     action: Action,
     did: Option<&str>,
 ) -> Option<&'static str> {
+    if belongs(resource) == Belongs::ToNobody {
+        return Some("an app can ask for the folder of one person only, not for several at once");
+    }
     let (name, only) = only_about_the_person(resource)?;
     if canonicalize_resource_uri(resource) != name || action != only {
         return Some("a right that is only about the person is asked by its exact name and action");
@@ -309,8 +314,15 @@ mod tests {
                 assert!(refused.contains("exact name"), "{odd}: {refused}");
             }
         }
+        for several in ["localhost://Users/*", "elastos://Users//./*"] {
+            for did in [person, None] {
+                let refused = why_it_cannot_ask(several, Action::Read, did).unwrap();
+                assert!(refused.contains("one person only"), "{several}: {refused}");
+            }
+        }
         for unrelated in [
             "localhost://people/self/identity/more",
+            "localhost://Users/a11ce/Documents/*",
             "elastos://people",
             "elastos://content/*",
             "localhost://Users/self/Documents/*",

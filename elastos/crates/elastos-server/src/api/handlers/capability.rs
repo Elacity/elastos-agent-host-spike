@@ -1263,6 +1263,30 @@ mod tests {
         }
     }
 
+    /// Nobody could answer for the folders of several people.
+    #[tokio::test]
+    async fn a_request_for_the_folders_of_several_people_is_refused_at_once() {
+        for resource in ["localhost://Users/*", "elastos://Users/*"] {
+            let state = test_state();
+            let result = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "read".into(),
+                    reason: "fixture".into(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(result.status, "denied", "{resource}");
+            assert!(result.request_id.is_none());
+            assert!(result.reason.unwrap().contains("one person only"));
+            assert!(state.pending_store.list_pending().await.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn ns1_plan_aliases_share_only_the_same_pending_session_and_action() {
         for (first, second) in [("localhost", "elastos"), ("elastos", "localhost")] {
