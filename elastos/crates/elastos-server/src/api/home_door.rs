@@ -532,10 +532,10 @@ fn may_see(record: &Launch, principal_id: &str, resource: &str) -> bool {
     use crate::principal_did::{belongs, Belongs};
     let openers = record.context.principal_id() == principal_id;
     match belongs(resource) {
-        Belongs::ToFolder(_) => true,
-        Belongs::ToTheHome => openers || !resource.starts_with(MESSAGING),
-        Belongs::ToTheAsker => openers,
-        Belongs::ToNobody => false,
+        Belongs::Folder(_) => true,
+        Belongs::Home => openers || !resource.starts_with(MESSAGING),
+        Belongs::Asker => openers,
+        Belongs::Nobody => false,
     }
 }
 

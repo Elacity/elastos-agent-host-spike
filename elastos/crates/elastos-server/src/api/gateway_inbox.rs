@@ -827,10 +827,10 @@ fn may_answer(
 ) -> bool {
     use crate::principal_did::{belongs, Belongs};
     match belongs(&ask.resource) {
-        Belongs::ToTheAsker => viewer.is_some() && ask.principal_did.as_deref() == viewer,
-        Belongs::ToFolder(name) => folder == Some(name),
-        Belongs::ToNobody => false,
-        Belongs::ToTheHome => admin,
+        Belongs::Asker => viewer.is_some() && ask.principal_did.as_deref() == viewer,
+        Belongs::Folder(name) => folder == Some(name),
+        Belongs::Nobody => false,
+        Belongs::Home => admin,
     }
 }
 
@@ -879,15 +879,15 @@ fn append_waiting(
 ) {
     use crate::principal_did::{belongs, Belongs};
     let (title, waits) = match belongs(&ask.resource) {
-        Belongs::ToTheHome => (
+        Belongs::Home => (
             "Waiting for the owner",
             "asks for something that belongs to this Home. The owner of this Home has to allow it.",
         ),
-        Belongs::ToFolder(_) => (
+        Belongs::Folder(_) => (
             "Waiting for another person",
             "asks for files of another person on this Home. That person has to allow it.",
         ),
-        Belongs::ToTheAsker | Belongs::ToNobody => return,
+        Belongs::Asker | Belongs::Nobody => return,
     };
     notifications.unread_count += 1;
     notifications.entries.push(HomeNotificationEntrySummary {

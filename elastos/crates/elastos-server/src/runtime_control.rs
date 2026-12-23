@@ -1403,12 +1403,13 @@ pub async fn home_locks_or_ends(data_dir: &Path) -> anyhow::Error {
 }
 
 /// Whether this Home has a passphrase. This process never opens its keys, so
-/// they look locked here for as long as the passphrase exists.
+/// they look locked here for as long as the passphrase exists. A computer that
+/// has no Home yet has no passphrase either.
 async fn only_home_knows_whether_it_is_open(home: &Path) -> bool {
     let home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || crate::shared_files::home_is_locked(&home))
-        .await
-        .unwrap_or(true)
+    let locked =
+        move || home.try_exists().unwrap_or(true) && crate::shared_files::home_is_locked(&home);
+    tokio::task::spawn_blocking(locked).await.unwrap_or(true)
 }
 
 async fn running_home(home: &Path) -> Option<RuntimeCoords> {

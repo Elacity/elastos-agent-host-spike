@@ -17518,10 +17518,12 @@ pub(crate) mod tests {
             .configure_capsule_admission(dir.path(), &[], true)
             .await
             .unwrap();
-        let folder = dir.path().join("spin");
+        let folder = dir.path().join("busy");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("capsule.json"), component_manifest_json("spin")).unwrap();
-        std::fs::write(folder.join("app.component.wasm"), spin_component()).unwrap();
+        std::fs::write(folder.join("capsule.json"), component_manifest_json("busy")).unwrap();
+        let busy = include_str!("../../../tests/fixtures/components/v1-long-running.wat");
+        let busy = wat::parse_str(busy).unwrap();
+        std::fs::write(folder.join("app.component.wasm"), busy).unwrap();
         let start = async {
             let started = runtime.run_local(&folder, Vec::new()).await;
             (started, std::time::Instant::now())

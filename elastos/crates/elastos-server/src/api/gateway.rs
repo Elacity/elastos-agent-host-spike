@@ -2558,6 +2558,7 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text.contains("agent plan is approved by its owner")
         || text.contains("not signed by its agent")
         || text.contains("only the person who opened this app")
+        || text.contains("only the person whose files or identity this is")
     {
         StatusCode::FORBIDDEN
     } else if profile_required.is_some()

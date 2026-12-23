@@ -73,6 +73,7 @@ mod app_catalog {
     use elastos_server::app_catalog::{
         publish_catalog_app, publish_catalog_revocation, verify_catalog_envelope, AppCatalogPayload,
     };
+    use elastos_server::publisher_key::sign_bundle;
     use elastos_server::stage_cmd::bundle_cid;
 
     #[test]
@@ -110,9 +111,10 @@ mod app_catalog {
         let home = home.path();
         assert_isolated_home(home);
         let app = folder(home, MANIFEST);
-        let cid = bundle_cid(&app)?;
         let published = command(home, &["catalog", "publish", app.to_str().unwrap()]);
         assert!(published.status.success(), "{}", text(&published));
+        // Publishing signs the folder, and the record that this adds counts.
+        let cid = bundle_cid(&app)?;
         let missing = command(home, &["catalog", "revoke", &cid]);
         assert_eq!(missing.status.code(), Some(2), "{}", text(&missing));
         assert!(text(&missing).contains("--reason"));
@@ -145,7 +147,9 @@ mod app_catalog {
         let home = tempfile::tempdir()?;
         let data = home.path();
         let app = folder(data, MANIFEST);
-        let cid = bundle_cid(&app)?;
+        // Publishing would add the same signed record to the folder.
+        let signed = data.join("signature.json");
+        let cid = sign_bundle(data, &app, Some(&signed))?.cid;
         // Withdraw before the first publish so this archive has never existed.
         publish_catalog_revocation(data, &cid, "Withdrawn")?;
         let artifacts = publisher_artifacts_path(data);
@@ -556,7 +560,6 @@ fn a_command_that_replaces_home_says_that_a_passphrase_keeps_it_out() {
     let shown = String::from_utf8(configured.stdout).unwrap();
     let config = shown.trim().strip_prefix("Set dev_mode in ").unwrap();
     let data_dir = Path::new(config).parent().unwrap();
-    give_it_a_passphrase(data_dir);
     let folder = |name: &str, manifest: serde_json::Value| {
         let folder = home.path().join(name);
         fs::create_dir_all(&folder).unwrap();
@@ -576,6 +579,11 @@ fn a_command_that_replaces_home_says_that_a_passphrase_keeps_it_out() {
     machine["entrypoint"] = serde_json::json!("index.html");
     let machine = folder("machine", machine);
     let app = bundle_named(home.path(), "app", MANIFEST);
+    for signed in [&machine, &app] {
+        let signed = command(home.path(), &["sign-bundle", signed.to_str().unwrap()]);
+        assert!(signed.status.success(), "{}", text(&signed));
+    }
+    give_it_a_passphrase(data_dir);
     let run = "`elastos run` opens no data folder on a Home with a passphrase.";
     let serve = "`elastos serve` starts no app on a Home with a passphrase.";
     for (args, says) in [
@@ -598,11 +606,7 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
     let key = SigningKey::from_bytes(&[95; 32]);
     let (home, data_dir) = trusted_home(&key);
     let bundle = bundle_named(home.path(), "busy", &manifest_named("busy", None));
-    let busy = COMPONENT.replace(
-        "(result i32) (i32.const 0)",
-        "(result i32) (loop $again (br $again)) (i32.const 0)",
-    );
-    assert_ne!(busy, COMPONENT);
+    let busy = include_str!("../../../tests/fixtures/components/v1-long-running.wat");
     let program = wat::parse_str(busy).unwrap();
     fs::write(bundle.join("my-app.component.wasm"), program).unwrap();
     let staged = stage_signed(home.path(), &bundle, &key);
@@ -631,7 +635,7 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
                 .spawn()
                 .unwrap();
             // Longer than Home is left alone between two questions.
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(3));
             assert!(app.try_wait().unwrap().is_none(), "{form:?} ended early");
             match answer {
                 Some(answer) => *open.lock().unwrap() = answer,
@@ -760,7 +764,7 @@ fn sign_bundle_writes_a_module_record_the_home_admits() {
     let verifying = VerifyingKey::from_bytes(&key).unwrap();
     let checked = verifying.verify_strict(&digest.finalize(), &record_signature);
     assert!(checked.is_ok(), "the record signature does not verify");
-    trust_key(home, &key);
+    install_worker(&trust_key(home, &key), true);
     let staged = command(
         home,
         &[

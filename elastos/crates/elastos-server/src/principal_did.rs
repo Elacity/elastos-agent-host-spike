@@ -136,20 +136,20 @@ pub(crate) fn only_about_the_person(asked: &str) -> Option<(&'static str, Action
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Belongs<'a> {
     /// To the person whose app asks.
-    ToTheAsker,
+    Asker,
     /// To the person whose folder this is, by the folder's name.
-    ToFolder(&'a str),
+    Folder(&'a str),
     /// To nobody: it reaches into the folders of more than one person.
-    ToNobody,
+    Nobody,
     /// To the administrators of this Home.
-    ToTheHome,
+    Home,
 }
 
 /// Decides that for `asked`. The files of a person are theirs alone, also when
 /// the app that asks for them was opened by somebody else.
 pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
     if only_about_the_person(asked).is_some() {
-        return Belongs::ToTheAsker;
+        return Belongs::Asker;
     }
     let mut parts = ["localhost://", "elastos://"]
         .into_iter()
@@ -158,15 +158,15 @@ pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
         .split('/')
         .filter(|part| !matches!(*part, "" | "."));
     if parts.next() != Some("Users") {
-        return Belongs::ToTheHome;
+        return Belongs::Home;
     }
     match parts.next() {
         // A session that runs for nobody has no such folder.
-        Some("self") if parts.all(|part| part != "..") => Belongs::ToTheAsker,
+        Some("self") if parts.all(|part| part != "..") => Belongs::Asker,
         Some(folder) if !matches!(folder, "*" | "..") && parts.all(|part| part != "..") => {
-            Belongs::ToFolder(folder)
+            Belongs::Folder(folder)
         }
-        _ => Belongs::ToNobody,
+        _ => Belongs::Nobody,
     }
 }
 
@@ -180,7 +180,7 @@ pub(crate) fn why_it_cannot_ask(
     action: Action,
     did: Option<&str>,
 ) -> Option<&'static str> {
-    if belongs(resource) == Belongs::ToNobody {
+    if belongs(resource) == Belongs::Nobody {
         return Some("an app can ask for the folder of one person only, not for several at once");
     }
     let (name, only) = only_about_the_person(resource)?;
