@@ -554,47 +554,68 @@ def real_gateway(home, allowed):
 
     def open_a_link():
         """The link names content that nobody has, so each one is new and Home keeps no answer from before."""
-        content = script("holder-canary-fixture").raw_cid(os.urandom(32))
+        content, began = script("holder-canary-fixture").raw_cid(os.urandom(32)), time.monotonic()
         reply = home.get(f"/ipfs/{content}")
+        print(f"a link that only the publisher could have: {time.monotonic() - began:.0f} s, {reply}", file=sys.stderr)
         assert reply.status >= 400, f"content that nobody has was found: {reply}"
 
     def cards():
         reply = home.app("/api/apps/inbox/summary", token=home.open_app("inbox"))
-        return [entry["body"] for entry in reply.json["notifications"]["entries"] if entry["kind"] == "carrier_www_refusal"]
+        return [entry for entry in reply.json["notifications"]["entries"] if entry["kind"] == "carrier_www_refusal"]
+
+    def refused_again(when):
+        """A link opened now comes to Home's web gate, and the gate says no: Inbox has a new card that names the gateway.
+        Home asks for a new address only when it could not reach the publisher, so a person may have to try again."""
+        before, new = {card["id"] for card in cards()}, []
+
+        def tells():
+            open_a_link()
+            new[:] = [card for card in cards() if host in card["body"] and card["id"] not in before]
+            return new
+        home.until(tells, 120)
+        assert ticket() == old, f"Home asked a web gateway that its owner did not allow {when}"
+        assert new and "Open System > Models > Web access." in new[0]["body"], \
+            f"Home does not tell its owner about the gateway {when}: {cards()}"
 
     old = out_of_date(home.node)
-    assert ticket() == old and not any(host in card for card in cards()), "the gateway was asked before anybody opened a link"
+    assert ticket() == old and not any(host in card["body"] for card in cards()), \
+        "the gateway was asked before anybody opened a link"
     save_list(home, True, allowed)
-    open_a_link()
-    assert ticket() == old, "Home asked a web gateway that its owner did not allow"
-    told = [card for card in cards() if host in card]
-    assert told and "Open System > Models > Web access." in told[0], f"Home does not tell its owner about the gateway: {cards()}"
+    refused_again("before the yes")
+
+    # What the gateway tells this test is what Home must have stored. It may give out a new ticket in between.
+    given = {public_gateway()[1]}
 
     def refreshed():
         open_a_link()
         return ticket() != old
     save_list(home, True, sorted([*allowed, host]))
-    if not home.until(refreshed, 120):
-        public_gateway()
-        raise AssertionError("the public gateway answers this test, but Home learns nothing from it after the owner's yes")
+    learned = home.until(refreshed, 120)
+    given.add(public_gateway()[1])
+    assert learned, "the public gateway answers this test, but Home learns nothing from it after the owner's yes"
+    assert ticket() in given, "Home stored something else than the ticket that the publisher's gateway gives out"
     padded = ticket().upper()
     known = json.loads(base64.b32decode(padded + "=" * (-len(padded) % 8)))
     assert {endpoint["id"] for endpoint in known["endpoints"]} == {home.node}, f"Home took a ticket for somebody else: {known}"
 
-    # Taken back: with the old ticket in place again, Home stays without the new one.
+    # Taken back: with the old ticket in place again, Home stays without the new one, although the gateway still answers.
     save_list(home, True, allowed)
     trusted = json.loads(place.read_text())
     trusted["sources"][0]["connect_ticket"] = old
     place.write_text(json.dumps(trusted))
-    open_a_link()
-    assert ticket() == old, "Home asked the web gateway after its owner took the yes back"
+    refused_again("any more")
+    public_gateway()
 
 
 def web_access(case):
     """The half that says how Home was started: no setting and no address of this test, so Home has the real public ones."""
     stop_earlier(case)
     v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
-    home = case.home("public").install()
+    home = case.home("public")
+    # This Home looks for content that it does not have. A real kubo says so at once. The usual stand-in never answers,
+    # and the time in which Home asks the publisher would run out before.
+    home.kubo = "echo 'no kubo in this test' >&2; exit 1"
+    home.install()
     config = home.data / "config.toml"  # Marketplace shows other people's items only with protected content switched on
     config.write_text("protected_content = true\n" + config.read_text())
     trust_the_publisher(home)

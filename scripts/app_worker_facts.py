@@ -177,7 +177,8 @@ def targets(home, owners_file, other_program):
     """The files that the harness itself can open, so that a refusal says something about the worker."""
     read = {"read this Home's device key": home / "identity/device.key",
             "read this Home's sign-in record": home / "ElastOS/System/Auth/auth-state.json",
-            "read the owner's file": Path(owners_file), "read another app's program": Path(other_program)}
+            "read the owner's file": Path(os.path.realpath(owners_file)),
+            "read another app's program": Path(os.path.realpath(other_program))}
     for name, path in read.items():
         try:
             path.read_bytes()

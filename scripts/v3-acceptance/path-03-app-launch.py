@@ -13,6 +13,7 @@ import runpy
 import shutil
 import signal
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 
@@ -219,8 +220,9 @@ with Case("CORE-3") as case:
         compiler, running = prepared.split()
         assert not compiler and len(running) == 1, "Documents was prepared, and is compiled again when it opens"
         # The second app pins its interfaces one by one, the first names a whole contract.
-        proven("each app runs in its own confined worker under elastos gateway; killing one app's worker "
+        proven("each app runs in its own confined worker; killing one app's worker "
                "ends that app only, and the other app still answers a press. An app is compiled by a worker of its "
                "own that ends: at the press when it was opened too early, once for the same app, and before the press "
                "for Documents, which then starts from the prepared program. Seen: " + facts["report"](seen)
-               + "; both workers are refused: " + denied)
+               + ("; the system says that both workers may not: " if sys.platform == "darwin" else
+                  "; tried in both workers, and refused: ") + denied)
