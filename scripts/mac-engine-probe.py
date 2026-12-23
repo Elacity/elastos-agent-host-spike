@@ -59,7 +59,40 @@ def box(engine, weight, unix):
         *(f'(allow file-read-metadata (literal "{folder}"))' for folder in folders)]) + "\n"
 
 
-def measure(engine, weight, work, name, device, boxed):
+CACHE = Path(os.path.realpath(subprocess.check_output(["getconf", "DARWIN_USER_CACHE_DIR"], text=True).strip()))
+
+
+class Folder:
+    """One start's own graphics folder, with the three rules and the one entry of engine_plan.rs."""
+
+    def __init__(self, kept=None):
+        self.path = Path(tempfile.mkdtemp(prefix="elastos-engine-", dir=CACHE))
+        self.code = self.path / "com.apple.metal"
+        shutil.copytree(kept, self.code) if kept else self.code.mkdir(mode=0o700)
+        self.entry = {"DIRHELPER_USER_DIR_SUFFIX": self.path.name}
+        self.rules = "\n".join([
+            '(allow mach-lookup (global-name "com.apple.bsd.dirhelper"))',
+            f'(allow file-read-metadata (literal "/var") (literal "{self.path}"))',
+            f'(allow file-read* file-write-create file-write-data file-write-unlink (subpath "{self.code}"))']) + "\n"
+
+    def files(self):
+        return {str(f.relative_to(self.code)): f.stat().st_size for f in sorted(self.code.rglob("*")) if f.is_file()}
+
+
+def make(engine, weight, work):
+    """The boxed engine compiles its graphics code and ends: no model, no socket, no prompt."""
+    folder, rules = Folder(), work / "make.sb"
+    text = box(engine, weight, Path("/private/tmp/none/engine.sock"))
+    closed = [line for line in text.splitlines() if str(weight) not in line and "engine.sock" not in line]
+    rules.write_text("\n".join(closed) + "\n" + folder.rules)
+    began = time.monotonic()
+    ended = subprocess.run(["/usr/bin/sandbox-exec", "-f", str(rules), str(engine), "--list-devices"], env=folder.entry,
+                           cwd="/", capture_output=True, timeout=LIMIT)
+    return folder, {"name": "make", "seconds": round(time.monotonic() - began, 1), "status": ended.returncode,
+                    "files": folder.files()}
+
+
+def measure(engine, weight, work, name, device, boxed, kept=None):
     # A Unix socket path is short, so its folder lives directly in /private/tmp.
     folder = Path(tempfile.mkdtemp(prefix="probe-", dir="/private/tmp"))
     unix, log = folder / "engine.sock", work / f"{name}.log"
@@ -69,11 +102,11 @@ def measure(engine, weight, work, name, device, boxed):
                "--threads", threads, "--threads-batch", threads, *device, "--alias", "probe"]
     if boxed:
         rules = work / f"{name}.sb"
-        rules.write_text(box(engine, weight, unix))
+        rules.write_text(box(engine, weight, unix) + (kept.rules if kept else ""))
         command = ["/usr/bin/sandbox-exec", "-f", str(rules), *command]
     row, began = {"name": name, "boxed": boxed, "device": device}, time.monotonic()
     with open(log, "wb") as output:
-        child = subprocess.Popen(command, env={}, cwd="/", stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+        child = subprocess.Popen(command, env=kept.entry if kept else {}, cwd="/", stdin=subprocess.DEVNULL, stdout=output, stderr=output)
         try:
             while "ready_seconds" not in row:
                 if child.poll() is not None or time.monotonic() - began > LIMIT:
@@ -118,15 +151,19 @@ def main():
     record = {"machine": {name: system(name) for name in
                           ("kern.hv_vmm_present", "hw.ncpu", "hw.memsize", "machdep.cpu.brand_string", "kern.osproductversion")},
               "rows": []}
+    def add(row):
+        record["rows"].append(row)
+        print(json.dumps(row), flush=True)
+    add(measure(engine, model, work, "as-today", PROCESSOR, True))
+    kept, made = make(engine, model, work)
+    add(made)
     for turn in (1, 2):
-        for name, device, boxed in (("graphics-free", GPU, False), ("graphics-boxed", GPU, True),
-                                    ("processor-free", PROCESSOR, False), ("processor-boxed", PROCESSOR, True)):
-            record["rows"].append(measure(engine, model, work, f"{name}-{turn}", device, boxed))
-            print(json.dumps(record["rows"][-1]), flush=True)
+        for name, device in (("kept-processor", PROCESSOR), ("kept-graphics", GPU)):
+            add(measure(engine, model, work, f"{name}-{turn}", device, True, Folder(kept.code)))
     out.write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record["machine"]))
-    fits = [row.get("fits_120_seconds") for row in record["rows"] if row["name"].startswith("processor-boxed")]
-    return 0 if fits == [True, True] else 1
+    warm = [row.get("ready_seconds", 999) for row in record["rows"] if row["name"].startswith("kept-processor")]
+    return 0 if max(warm) < 3 else 1
 
 
 if __name__ == "__main__":

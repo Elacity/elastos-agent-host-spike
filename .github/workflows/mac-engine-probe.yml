@@ -1,11 +1,11 @@
 name: mac engine probe
 
 # Not for merging: a one-off measurement on GitHub's Mac. It runs only when its own
-# branch is pushed. "speed" times the pinned engine four ways; "box" runs the
-# real box step on this branch's build, which source-home-macos does only after a merge.
+# branch is pushed. It starts the pinned engine in its box with and without kept
+# graphics code, to see whether macOS 15 uses that code as macOS 27 does.
 on:
   push:
-    branches: [claude/mac-engine-probe]
+    branches: [claude/mac-engine-probe2]
 
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - name: fetch the pinned engine and model
         timeout-minutes: 10
-        run: &fetch |
+        run: |
           set -euo pipefail
           python3 - > "$RUNNER_TEMP/engine.txt" <<'PY'
           import json
@@ -33,7 +33,7 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/engine.tar.gz" "$url"
           echo "$sha  $RUNNER_TEMP/engine.tar.gz" | shasum -a 256 -c -
           scripts/pinned-model-consumer-proof.sh "$RUNNER_TEMP/model-inputs" --fetch --check-inputs
-      - name: time the engine four ways
+      - name: time the starts with and without kept graphics code
         timeout-minutes: 25
         run: |
           python3 scripts/mac-engine-probe.py "$RUNNER_TEMP/engine.tar.gz" \
@@ -45,51 +45,3 @@ jobs:
           path: ${{ runner.temp }}/speed.json
           retention-days: 7
 
-  box:
-    name: box
-    runs-on: macos-15
-    timeout-minutes: 150
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
-      CARGO_INCREMENTAL: '0'
-      # Only the link time differs from a release: no features, no test hooks.
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
-      - name: the launch line's own test
-        working-directory: elastos
-        run: |
-          set -o pipefail
-          cargo test --locked -p elastos-common --lib a_virtual_mac_runs_the_engine_on_its_processor 2>&1 | tee launch.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed;' launch.log
-      - name: build the release binaries
-        timeout-minutes: 110
-        run: |
-          set -euo pipefail
-          (cd elastos && for package in elastos-server:elastos localhost-provider:localhost-provider shell:shell \
-              elastos-bundle-identity:bundle-cid; do
-            cargo build --locked --release -p "${package%%:*}" --bin "${package##*:}"
-          done)
-          export CARGO_TARGET_DIR="$PWD/elastos/target"
-          for name in did-provider model-provider; do
-            cargo build --locked --release --manifest-path "capsules/$name/Cargo.toml" --bin "$name"
-          done
-      - name: fetch the pinned engine and model
-        timeout-minutes: 10
-        run: *fetch
-      - name: prove the box, unchanged
-        timeout-minutes: 15
-        run: |
-          bash scripts/ci-engine-box.sh elastos/target/release "$RUNNER_TEMP/engine.tar.gz" \
-            "$RUNNER_TEMP/model-inputs/inputs/SmolLM2-135M-Instruct-Q8_0.gguf" "$RUNNER_TEMP/engine-box"
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        if: always()
-        with:
-          name: mac-engine-box
-          path: ${{ runner.temp }}/engine-box/*.json
-          retention-days: 7
-          if-no-files-found: ignore
