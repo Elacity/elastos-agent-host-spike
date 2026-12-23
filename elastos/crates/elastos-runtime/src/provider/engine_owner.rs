@@ -466,7 +466,7 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
 fn engine_args(offer: &Offer, socket: &std::path::Path) -> Result<Vec<CString>, String> {
     offer
         .settings
-        .arguments(&offer.weight.path, socket, &offer.alias)
+        .launch_arguments(&offer.weight.path, socket, &offer.alias)
         .iter()
         .map(|arg| {
             CString::new(arg.as_bytes())

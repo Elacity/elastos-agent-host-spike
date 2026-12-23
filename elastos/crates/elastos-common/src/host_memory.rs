@@ -465,6 +465,30 @@ fn macos_host_memory() -> io::Result<HostMemory> {
     })
 }
 
+/// Whether this macOS runs inside a virtual machine (`kern.hv_vmm_present` is 1).
+/// An unreadable answer counts as a real Mac, the ordinary case.
+#[cfg(target_os = "macos")]
+pub(crate) fn in_virtual_mac() -> bool {
+    let mut present: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&present);
+    // SAFETY: the sysctl is an int and `len` is its size.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.hv_vmm_present".as_ptr(),
+            (&mut present as *mut libc::c_int).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    read == 0 && len == std::mem::size_of_val(&present) && present == 1
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn in_virtual_mac() -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 fn macos_memory_pressure() -> MemoryPressure {
     let mut level: libc::c_int = 0;
