@@ -5,6 +5,7 @@ tampers with the saved files the way a person with access to the disk could, and
 refused. Then it rotates the permission key and shows that an earlier permission no longer works.
 """
 import json
+import os
 import urllib.error
 import urllib.request
 
@@ -272,6 +273,24 @@ def lasting_permission(home):
     home.start()
     kept.sign_in()
     assert kept.works(), "a plain restart ended the owner's lasting yes"
+    home.stop()
+    # Another permission key in place of Home's own, and nothing else changed. The revocation numbers stay, so only the
+    # signature of the kept yes can be the reason why Home refuses it. With its own key back, Home takes it again.
+    key, numbers = home.data / "signing_key", {path: path.read_bytes() for path in home.data.rglob("capability_store/epoch")}
+    own = key.read_bytes()
+    key.write_bytes(os.urandom(len(own)))
+    try:
+        home.start()
+        kept.sign_in()
+        assert not kept.works(), "a permission signed with another key works"
+        home.stop()
+    finally:
+        key.write_bytes(own)
+    assert {path: path.read_bytes() for path in home.data.rglob("capability_store/epoch")} == numbers, \
+        "a revocation number changed, so the refusal may have had another reason"
+    home.start()
+    kept.sign_in()
+    assert kept.works(), "the owner's yes does not work with Home's own key back in place"
     home.stop()
     yield kept
     home.start()
