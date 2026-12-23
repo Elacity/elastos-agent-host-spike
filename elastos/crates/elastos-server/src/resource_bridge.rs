@@ -15029,8 +15029,16 @@ pub(crate) mod tests {
         for person in [None, Some("person:local:active".to_string())] {
             let mut ctx = bridge_context();
             ctx.principal_id = person;
-            ctx.manifest_capabilities = any_action(vec!["localhost://Users/*".to_string()]);
-            for resource in ["localhost://Users/*", "localhost://Users//./*"] {
+            ctx.manifest_capabilities = any_action(vec![
+                "localhost://Users/*".to_string(),
+                "elastos://Users/*".to_string(),
+            ]);
+            // The Bus itself knows no `localhost://Users` but the person's own.
+            for (resource, code) in [
+                ("localhost://Users/*", "principal_context_required"),
+                ("localhost://Users//./*", "principal_context_required"),
+                ("elastos://Users/*", "denied"),
+            ] {
                 let request = serde_json::json!({
                     "type": "request_capability", "resource": resource, "action": "read",
                 });
@@ -15038,11 +15046,13 @@ pub(crate) mod tests {
                 let asked = handle_request(&line, &Some(ctx.clone()));
                 let within = std::time::Duration::from_secs(10);
                 let answer = tokio::time::timeout(within, asked).await.unwrap().unwrap();
-                assert_eq!(answer["response"]["code"], "denied", "{answer}");
-                assert_eq!(
-                    answer["response"]["message"],
-                    "an app can ask for the folder of one person only, not for several at once"
-                );
+                assert_eq!(answer["response"]["code"], code, "{answer}");
+                if code == "denied" {
+                    assert_eq!(
+                        answer["response"]["message"],
+                        "an app can ask for the folder of one person only, not for several at once"
+                    );
+                }
                 assert!(ctx.pending_store.list_pending().await.is_empty());
             }
         }
