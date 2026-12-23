@@ -234,6 +234,11 @@ def browser_log_tail(path, roots=()):
             if size > BROWSER_LOG_TAIL_BYTES:
                 source.seek(-BROWSER_LOG_TAIL_BYTES, os.SEEK_END)
             data = source.read(BROWSER_LOG_TAIL_BYTES)
+            if size > BROWSER_LOG_TAIL_BYTES:
+                # The seek can land mid-line, after the leading slash of a path
+                # or after a secret key. Drop that cut first line before redaction.
+                _, sep, data = data.partition(b"\n")
+                data = data if sep else b""
     except OSError:
         return []
     lines = data.decode("utf-8", "replace").splitlines()[-BROWSER_LOG_TAIL_LINES:]

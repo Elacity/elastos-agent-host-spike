@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Receipt guards for the installed two-Home journey; no Runtime or browser mocks."""
+"""Receipt guards for the installed two-Home journey."""
+import base64
 import contextlib
 import copy
 import io
@@ -755,6 +756,126 @@ class TwoHomeReceiptTests(unittest.TestCase):
             self.assertNotIn(secret, kept[0])
             self.assertNotIn(home, kept[0])
             self.assertEqual(tail(root/'missing.private.log', [str(root)]), [])
+            # A seek of the last 4096 bytes can land after the leading slash of a
+            # private path. That cut first line is thrown away before redaction.
+            reason = 'Error: Community restart_b from a at b deadline'
+            cut = 'Users/ci-person/secret-home/runtime.private.log'
+            rest = (reason + '\n' + f'attach {secret} from {home}/runtime.private.log\n'
+                    + '{"stage":"exchange_restart_b","status":"failed"}\n')
+            window = (cut + '\n' + rest).encode()
+            self.assertLess(len(window), limit_bytes)
+            window = window + b'kept line after the cut\n'
+            window = window + b'x' * (limit_bytes - len(window))
+            log.write_bytes(b'earlier line\n/' + window)
+            kept = tail(log, [str(root)])
+            joined = '\n'.join(kept)
+            self.assertEqual(kept[0], reason)
+            self.assertNotIn(cut, joined)
+            self.assertNotIn(secret, joined)
+            self.assertNotIn(home, joined)
+            self.assertIn(reason, joined)
+            self.assertIn('exchange_restart_b', joined)
+            self.assertIn('kept line after the cut', joined)
+            ordinary = 'Home a: ready for Community posts'
+            log.write_text(ordinary + '\n')
+            self.assertEqual(tail(log, [str(root)]), [ordinary])
+
+    def test_two_home_messages_saves_the_redacted_browser_log_tail_when_the_browser_fails(self):
+        function = JOURNEY['two_home_messages']
+        identity = self.identity()
+        secret = 'tok_abcd1234efgh5678ijkl9012mnop3456'
+        reason = 'Error: Community restart_b from a at b deadline'
+        limit_bytes = JOURNEY['BROWSER_LOG_TAIL_BYTES']
+
+        def ticket(owner, topology=None, name=None):
+            payload = json.dumps({'endpoints': [{'id': 'ab'*32, 'addrs': [{'Ip': owner.carrier}]}]}).encode()
+            return base64.b32encode(payload).decode().rstrip('=').lower()
+
+        def fresh(home, data, destination, include_engine=True):
+            destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+            copied = destination / data.relative_to(home)
+            (copied / 'bin').mkdir(parents=True)
+            (copied / 'bin/elastos').write_bytes(b'fixture')
+            (copied / 'config.toml').write_text('dev_mode = true\n')
+            return copied
+
+        real_run = JOURNEY['subprocess'].run
+        real_popen = JOURNEY['subprocess'].Popen
+
+        def configure(command, *arguments, **options):
+            if isinstance(command, (list, tuple)) and len(command) > 1 and command[1] == 'collaboration-config':
+                if '--output' in command:
+                    Path(command[command.index('--output') + 1]).write_text('{}\n')
+                return mock.Mock(returncode=0)
+            return real_run(command, *arguments, **options)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            home, node_home = base/'homes', base/'node'
+            (home/'data').mkdir(parents=True)
+            (node_home/'data').mkdir(parents=True)
+            build = JOURNEY['InstalledBuild']('home', home, home/'data', home, identity)
+            node = JOURNEY['InstalledBuild']('node', node_home, node_home/'data', node_home, identity)
+            evidence, root = base/'evidence', base/'fixture'
+            cut = 'Users/ci-person/secret-home/runtime.private.log'
+            rest = (reason + '\n'
+                    + f'attach {secret} from {root}/browser.private.log\n'
+                    + f'path {home}/runtime.private.log\n'
+                    + f'path {node_home}/runtime.private.log\n'
+                    + '{"stage":"exchange_restart_b","status":"failed"}\n')
+            window = (cut + '\n' + rest).encode()
+            self.assertLess(len(window), limit_bytes)
+            window = window + b'x' * (limit_bytes - len(window))
+            log_bytes = b'earlier line\n/' + window
+            next_pid = [100]
+
+            def launch_or_fail(command, *arguments, **kwargs):
+                child = mock.Mock()
+                if command and command[0] == 'node':
+                    log = kwargs.get('stdout')
+                    log.write(log_bytes)
+                    log.flush()
+                    Path(command[4]).joinpath('two-home-ui.json').write_text('{}\n')
+                    child.poll.return_value = 1
+                    child.returncode = 1
+                    child.pid = 4242
+                    return child
+                if command and len(command) > 1 and command[1] == 'gateway':
+                    next_pid[0] += 1
+                    child.poll.return_value = None
+                    child.returncode = None
+                    child.pid = next_pid[0]
+                    return child
+                return real_popen(command, *arguments, **kwargs)
+
+            with mock.patch.dict(JOURNEY['fresh_fixture'].__globals__, {
+                    'require_disk_space': lambda *_args, **_kw: {},
+                    'fresh_fixture': fresh,
+                    'installed_message_identity': lambda *_args, **_kw: identity,
+                    'sign_fixture_install': lambda *_args, **_kw: None,
+                    'wait_healthy': lambda *_args, **_kw: None,
+                    'carrier_ticket': ticket,
+                    'cleanup_runtime': lambda *_args, **_kw: {'status': 'passed'},
+                    'stop_message_processes': lambda *_args, **_kw: None,
+                    'digest': lambda *_args, **_kw: 'a'*64}), \
+                    mock.patch.object(JOURNEY['subprocess'], 'Popen', side_effect=launch_or_fail), \
+                    mock.patch.object(JOURNEY['subprocess'], 'run', side_effect=configure):
+                with self.assertRaisesRegex(AssertionError, 'installed two-Home browser journey failed'):
+                    function(build, evidence, fixture_root=root, node_build=node)
+            self.assertFalse(root.exists())
+            receipt = json.loads((evidence/'installed-journeys.json').read_text())
+            tail = receipt['browser_log_tail']
+            joined = '\n'.join(tail)
+            self.assertTrue(tail)
+            self.assertEqual(tail[0], reason)
+            self.assertIn(reason, joined)
+            self.assertIn('exchange_restart_b', joined)
+            self.assertNotIn(secret, joined)
+            self.assertNotIn(str(root), joined)
+            self.assertNotIn(str(home), joined)
+            self.assertNotIn(str(node_home), joined)
+            self.assertNotIn(cut, joined)
+            self.assertEqual(receipt['failure']['message'], 'installed two-Home browser journey failed')
 
     def test_two_home_messages_keeps_the_browser_log_tail_on_the_receipt(self):
         source = (ROOT/'scripts/ci-installed-journeys.py').read_text()
