@@ -1692,6 +1692,38 @@ mod tests {
         }
     }
 
+    const REFILL_LIMIT: Duration = Duration::from_millis(400);
+    const REFILL_DELAYS: [Duration; 2] = [Duration::from_millis(280), Duration::from_millis(240)];
+
+    /// A run says nothing when its threads stood still for so long that the
+    /// times it was made for were not kept. It is made again then.
+    fn undisturbed<T>(run: impl FnMut() -> Option<T>) -> T {
+        std::iter::repeat_with(run)
+            .take(20)
+            .flatten()
+            .next()
+            .expect("no run in twenty kept its times")
+    }
+
+    /// Three frames, of which the second and third are complete only after a
+    /// refill. Each comes inside its own time, though both waits together do
+    /// not.
+    fn assert_refills_keep_their_time(mut run: impl FnMut() -> Vec<(FrameOutcome, Duration)>) {
+        let frames: Vec<_> = undisturbed(|| {
+            let ended = run();
+            let second = ended[1].1;
+            // The third frame's first byte came at the end of the second read.
+            let third = (ended[2].1 - ended[0].1).saturating_sub(REFILL_DELAYS[0]);
+            let kept = second < REFILL_LIMIT && third < REFILL_LIMIT;
+            kept.then(|| ended.into_iter().map(|(frame, _)| frame).collect())
+        });
+        let wanted = [b"{\"id\":1}", b"{\"id\":2}", b"{\"id\":3}"];
+        assert_eq!(
+            frames,
+            wanted.map(|frame| FrameOutcome::Frame(frame.to_vec()))
+        );
+    }
+
     #[test]
     fn bounded_line_sync_refill_keeps_first_observation() {
         struct Chunks {
@@ -1720,35 +1752,24 @@ mod tests {
             }
         }
         let policy = FramePolicy {
-            frame_timeout: Duration::from_millis(400),
+            frame_timeout: REFILL_LIMIT,
             idle_policy: IdlePolicy::WaitWithoutDeadline,
             ..payload_policy()
         };
-        let mut reader = SyncFrameReader::new(Chunks {
-            parts: vec![
-                b"{\"id\":1}\n{\"id\":2".to_vec(),
-                b"}\n{\"id\":3".to_vec(),
-                b"}\n".to_vec(),
-            ],
-            delays: vec![
-                Duration::ZERO,
-                Duration::from_millis(280),
-                Duration::from_millis(240),
-            ],
-            index: 0,
+        assert_refills_keep_their_time(|| {
+            let start = std::time::Instant::now();
+            let mut reader = SyncFrameReader::new(Chunks {
+                parts: vec![
+                    b"{\"id\":1}\n{\"id\":2".to_vec(),
+                    b"}\n{\"id\":3".to_vec(),
+                    b"}\n".to_vec(),
+                ],
+                delays: vec![Duration::ZERO, REFILL_DELAYS[0], REFILL_DELAYS[1]],
+                index: 0,
+            });
+            let next = |_| (reader.next_frame(&policy), start.elapsed());
+            (0..3).map(next).collect()
         });
-        match reader.next_frame(&policy) {
-            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
-            other => panic!("frame 1: {other:?}"),
-        }
-        match reader.next_frame(&policy) {
-            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":2}"),
-            other => panic!("frame 2 after refill: {other:?}"),
-        }
-        match reader.next_frame(&policy) {
-            FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":3}"),
-            other => panic!("frame 3 kept refill time: {other:?}"),
-        }
     }
 
     #[test]
@@ -1773,12 +1794,14 @@ mod tests {
             frame_timeout: Duration::from_millis(200),
             ..payload_policy()
         };
-        let start = std::time::Instant::now();
-        let mut reader = SyncFrameReader::new(Trickle { sent: 0 });
-        assert_eq!(reader.next_frame(&policy), FrameOutcome::Timeout);
-        let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        undisturbed(|| {
+            let start = std::time::Instant::now();
+            let mut reader = SyncFrameReader::new(Trickle { sent: 0 });
+            assert_eq!(reader.next_frame(&policy), FrameOutcome::Timeout);
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+            (elapsed < Duration::from_millis(500)).then_some(())
+        });
     }
 
     #[test]
@@ -1995,37 +2018,30 @@ mod tests {
                 Poll::Ready(Ok(n))
             }
         }
-        block_on(async {
-            let policy = FramePolicy {
-                frame_timeout: Duration::from_millis(400),
-                idle_policy: IdlePolicy::WaitWithoutDeadline,
-                ..payload_policy()
-            };
-            let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(Chunks {
-                parts: vec![
-                    b"{\"id\":1}\n{\"id\":2".to_vec(),
-                    b"}\n{\"id\":3".to_vec(),
-                    b"}\n".to_vec(),
-                ],
-                delays: vec![
-                    Duration::ZERO,
-                    Duration::from_millis(280),
-                    Duration::from_millis(240),
-                ],
-                index: 0,
-            });
-            match reader.next_frame::<StdAsyncRt>(&policy).await {
-                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":1}"),
-                other => panic!("async frame 1: {other:?}"),
-            }
-            match reader.next_frame::<StdAsyncRt>(&policy).await {
-                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":2}"),
-                other => panic!("async frame 2 after refill: {other:?}"),
-            }
-            match reader.next_frame::<StdAsyncRt>(&policy).await {
-                FrameOutcome::Frame(frame) => assert_eq!(frame, b"{\"id\":3}"),
-                other => panic!("async frame 3 kept refill time: {other:?}"),
-            }
+        let policy = FramePolicy {
+            frame_timeout: REFILL_LIMIT,
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            ..payload_policy()
+        };
+        assert_refills_keep_their_time(|| {
+            block_on(async {
+                let start = std::time::Instant::now();
+                let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(Chunks {
+                    parts: vec![
+                        b"{\"id\":1}\n{\"id\":2".to_vec(),
+                        b"}\n{\"id\":3".to_vec(),
+                        b"}\n".to_vec(),
+                    ],
+                    delays: vec![Duration::ZERO, REFILL_DELAYS[0], REFILL_DELAYS[1]],
+                    index: 0,
+                });
+                let mut ended = Vec::new();
+                for _ in 0..3 {
+                    let frame = reader.next_frame::<StdAsyncRt>(&policy).await;
+                    ended.push((frame, start.elapsed()));
+                }
+                ended
+            })
         });
     }
 
@@ -2078,21 +2094,21 @@ mod tests {
                 Poll::Ready(Ok(1))
             }
         }
-        block_on(async {
-            let policy = FramePolicy {
-                frame_timeout: Duration::from_millis(200),
-                idle_policy: IdlePolicy::WaitWithoutDeadline,
-                ..payload_policy()
-            };
+        let policy = FramePolicy {
+            frame_timeout: Duration::from_millis(200),
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            ..payload_policy()
+        };
+        undisturbed(|| {
             let start = std::time::Instant::now();
             let mut reader = AsyncFrameReader::<_, std::time::Instant>::new(ReadySlow { sent: 0 });
             assert_eq!(
-                reader.next_frame::<StdAsyncRt>(&policy).await,
+                block_on(reader.next_frame::<StdAsyncRt>(&policy)),
                 FrameOutcome::Timeout
             );
             let elapsed = start.elapsed();
             assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
-            assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+            (elapsed < Duration::from_millis(500)).then_some(())
         });
     }
 
@@ -2151,6 +2167,7 @@ mod tests {
             trigger: Option<mpsc::Sender<()>>,
             wakeups: Arc<AtomicUsize>,
             would_blocks_after_wakeup: Arc<AtomicUsize>,
+            read_after_wakeup: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
             just_woke: bool,
         }
 
@@ -2159,6 +2176,7 @@ mod tests {
                 let result = self.fd.read(buf);
                 if self.just_woke {
                     self.just_woke = false;
+                    *self.read_after_wakeup.lock().unwrap() = Some(std::time::Instant::now());
                     if let Err(ref error) = result {
                         if error.kind() == io::ErrorKind::WouldBlock {
                             self.would_blocks_after_wakeup
@@ -2191,78 +2209,99 @@ mod tests {
             }
         }
 
-        let (read, mut write) = std::io::pipe().unwrap();
-        let drain = NonBlockingFd::new(read.try_clone().unwrap()).unwrap();
-        let fd = NonBlockingFd::new(read).unwrap();
-        let (trigger_tx, trigger_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let wakeups = Arc::new(AtomicUsize::new(0));
-        let would_blocks = Arc::new(AtomicUsize::new(0));
-        let feeder = std::thread::spawn(move || {
-            if trigger_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
-                std::thread::sleep(Duration::from_millis(200));
-                let _ = write.write_all(b"x");
+        struct Race {
+            outcome: FrameOutcome,
+            took: Duration,
+            /// When each part was about to be written.
+            fed: Vec<Duration>,
+            read_after_wakeup: Option<Duration>,
+            wakeups: usize,
+            would_blocks: usize,
+        }
+        // Reads one frame. From its first wait on the pipe gets each part
+        // after a pause, and it stays open.
+        fn race(policy: &FramePolicy, parts: Vec<(Duration, &'static [u8])>) -> Race {
+            let (read, mut write) = std::io::pipe().unwrap();
+            let drain = NonBlockingFd::new(read.try_clone().unwrap()).unwrap();
+            let fd = NonBlockingFd::new(read).unwrap();
+            let (trigger_tx, trigger_rx) = mpsc::channel();
+            let wakeups = Arc::new(AtomicUsize::new(0));
+            let would_blocks = Arc::new(AtomicUsize::new(0));
+            let read_after_wakeup = Arc::default();
+            let start = std::time::Instant::now();
+            let feeder = std::thread::spawn(move || {
+                let mut fed = Vec::new();
+                if trigger_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    for (pause, part) in parts {
+                        std::thread::sleep(pause);
+                        fed.push(start.elapsed());
+                        let _ = write.write_all(part);
+                    }
+                }
+                (fed, write)
+            });
+            let mut reader = SyncFrameReader::new(ReadinessRacePipe {
+                fd,
+                drain,
+                trigger: Some(trigger_tx),
+                wakeups: wakeups.clone(),
+                would_blocks_after_wakeup: would_blocks.clone(),
+                read_after_wakeup: Arc::clone(&read_after_wakeup),
+                just_woke: false,
+            });
+            let outcome = reader.next_frame(policy);
+            let took = start.elapsed();
+            drop(reader);
+            let (fed, _write) = feeder.join().unwrap();
+            let read_at = *read_after_wakeup.lock().unwrap();
+            Race {
+                outcome,
+                took,
+                fed,
+                read_after_wakeup: read_at.map(|at| at - start),
+                wakeups: wakeups.load(Ordering::SeqCst),
+                would_blocks: would_blocks.load(Ordering::SeqCst),
             }
-            let _ = done_rx.recv_timeout(Duration::from_secs(2));
-            drop(write);
-        });
+        }
+
         let policy = FramePolicy {
             frame_timeout: Duration::from_millis(400),
             idle_policy: IdlePolicy::UseFrameDeadline,
             ..payload_policy()
         };
-        let start = std::time::Instant::now();
-        let mut reader = SyncFrameReader::new(ReadinessRacePipe {
-            fd,
-            drain,
-            trigger: Some(trigger_tx),
-            wakeups: wakeups.clone(),
-            would_blocks_after_wakeup: would_blocks.clone(),
-            just_woke: false,
+        // The wakeup after 200 ms does not start the 400 ms again: that would
+        // take 600 ms every time.
+        let ended = undisturbed(|| {
+            let ended = race(&policy, vec![(Duration::from_millis(200), b"x")]);
+            assert_eq!(ended.outcome, FrameOutcome::Timeout);
+            assert!(ended.took >= Duration::from_millis(400), "{:?}", ended.took);
+            let kept = ended.fed[0] < Duration::from_millis(300)
+                && ended.took < Duration::from_millis(560);
+            kept.then_some(ended)
         });
-        assert_eq!(reader.next_frame(&policy), FrameOutcome::Timeout);
-        let elapsed = start.elapsed();
-        let _ = done_tx.send(());
-        drop(reader);
-        feeder.join().unwrap();
-        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
-        assert_eq!(would_blocks.load(Ordering::SeqCst), 1);
-        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(560), "{elapsed:?}");
+        assert_eq!((ended.wakeups, ended.would_blocks), (1, 1));
 
         // After a synthetic readiness wakeup + WouldBlock, a real frame
         // arriving before the deadline must still complete cleanly.
-        let (read, mut write) = std::io::pipe().unwrap();
-        let drain = NonBlockingFd::new(read.try_clone().unwrap()).unwrap();
-        let fd = NonBlockingFd::new(read).unwrap();
-        let (trigger_tx, trigger_rx) = mpsc::channel();
-        let wakeups = Arc::new(AtomicUsize::new(0));
-        let would_blocks = Arc::new(AtomicUsize::new(0));
-        let feeder = std::thread::spawn(move || {
-            if trigger_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = write.write_all(b"x");
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = write.write_all(b"{\"ok\":true}\n");
-            }
-            drop(write);
-        });
-        let mut reader = SyncFrameReader::new(ReadinessRacePipe {
-            fd,
-            drain,
-            trigger: Some(trigger_tx),
-            wakeups: wakeups.clone(),
-            would_blocks_after_wakeup: would_blocks.clone(),
-            just_woke: false,
+        let ended = undisturbed(|| {
+            let ended = race(
+                &policy,
+                vec![
+                    (Duration::from_millis(50), b"x"),
+                    (Duration::from_millis(50), b"{\"ok\":true}\n"),
+                ],
+            );
+            // The read after the wakeup has to come before the frame does.
+            let read = ended.read_after_wakeup;
+            let kept =
+                ended.took < Duration::from_millis(400) && read.is_some_and(|at| at < ended.fed[1]);
+            kept.then_some(ended)
         });
         assert_eq!(
-            reader.next_frame(&policy),
+            ended.outcome,
             FrameOutcome::Frame(b"{\"ok\":true}".to_vec())
         );
-        drop(reader);
-        feeder.join().unwrap();
-        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
-        assert_eq!(would_blocks.load(Ordering::SeqCst), 1);
+        assert_eq!((ended.wakeups, ended.would_blocks), (1, 1));
     }
 
     #[test]
