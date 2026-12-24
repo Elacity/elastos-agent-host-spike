@@ -4856,12 +4856,14 @@ const currentPasskey = () => {
   if (opens && corrupt === "after_open") return {...passkey, proof_binding_id: "other"};
   return reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
 };
+// Two pages that never let a question end: one loads itself again each time, one gives no answer.
+const endless = () => ["reloads", "never_answers"].includes(corrupt);
 const endedByLoad = () =>
   new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation");
 const refreshCurrentHomeToken = () => {
   if (cutOff) {
     // The page loads itself again under the look. This load is not counted yet.
-    [cutOff, loading, uncounted] = [false, true, 2];
+    [cutOff, loading, uncounted] = [corrupt === "reloads", true, 2];
     throw endedByLoad();
   }
   check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
@@ -4902,7 +4904,8 @@ const page = { url: () => moved() ? otherUrl : homeUrl,
   on: (event, listener) => { check.equal(event, "framenavigated"); navigated = listener; },
   mainFrame: () => page, evaluate: async () => {
     // The same load ends the first question about it too. The new page answers the next one.
-    if (uncounted && --uncounted) throw endedByLoad();
+    if (endless()) check((now += 1000) < 100_000, "asked without end");
+    if (uncounted && (corrupt === "never_answers" || --uncounted)) throw endedByLoad();
     if (loading) navigated(page);
     return homeUrl;
   },
@@ -5062,6 +5065,8 @@ const failures = {wallet_changed: /^Home changed the wallet account at rollback$
   wallet_second: /^Home did not show its one wallet account at rollback$/,
   wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
   stays_open: /^Home did not refuse its apps before the owner unlocked it at fresh-start$/,
+  reloads: /^the page of a locked Home loaded itself again and again for 60s$/,
+  never_answers: /^page\.evaluate: Execution context was destroyed/,
   publisher: /87cb-1b77/,
   summary_open: /^Home did not refuse its apps before the owner unlocked it at cutover$/,
   request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
@@ -5079,12 +5084,16 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
   [newPage, reloaded, nextLocked, later, refusals, trusted] = [false, false, false, 0, 0, []];
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
+  [loading, cutOff, uncounted, aborted] = [false, false, 0, false];
   states = journeyStates();
   if (!retry) states.splice(2, 1);
   else states.splice(4, 0, ...updaterStates());
   delete files["updated.json"];
   const run = checkSystemUpdate(page, passkey);
-  if (corrupt) await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
+  if (corrupt) {
+    await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
+    check(!endless() || now < 100_000, "the journey asked a page without end");
+  }
   else {
     await run;
     check.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);

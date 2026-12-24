@@ -54,6 +54,7 @@ struct ClosureExtras<'a> {
     bin_only_provider: bool,
     storage_provider: bool,
     home_profile: bool,
+    model_catalog: Option<&'a [u8]>,
 }
 
 /// As `signed_closure_with_seed`, with a signed `install_path` replaced for each
@@ -181,6 +182,13 @@ fn signed_closure_with_paths(
     });
     if extras.home_profile {
         components["profiles"]["home"] = components["profiles"]["fixture"].clone();
+    }
+    if let Some(catalogue) = extras.model_catalog {
+        let publisher = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+        components["model_catalog"] = serde_json::json!({
+            "head_cid": catalog_head_cid(catalogue).unwrap(),
+            "publisher_dids": [crate::crypto::encode_signing_key_did(&publisher)],
+        });
     }
     for (name, component) in components["external"].as_object_mut().unwrap() {
         let metadata = component.get("capsule_metadata").cloned();
@@ -2996,6 +3004,51 @@ async fn kept_overlay_refuses_a_revoked_release_member() {
     check().await.unwrap();
     let cid = revoke_release_member(&home.data, &records.next, "root");
     let error = check().await.unwrap_err().to_string();
+    assert!(
+        error.contains("bundle_revoked") && error.contains(&cid),
+        "{error}"
+    );
+}
+
+/// The look after an update sees what is wrong beside the apps' own files. It
+/// makes each refusal that a repair makes.
+#[tokio::test]
+async fn a_look_checks_the_catalogue_the_archives_and_each_kept_app() {
+    let catalogue = b"the catalogue that this release names";
+    let app = pack_manifest(&closure_manifest("home", &[]), &[("payload.bin", b"home")]);
+    let (home, admission, _) = signed_closure_with_paths(
+        &[("home".into(), app.clone())],
+        &[],
+        &[],
+        None,
+        &[],
+        &[],
+        ClosureExtras {
+            model_catalog: Some(catalogue),
+            ..Default::default()
+        },
+    );
+    place_signed_route_fixture(&home.data, &admission, "home", &app);
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let look = || installed_support_is_whole(&home.data, &binary, &source);
+
+    let file = home.data.join(MODEL_CATALOG_FILE);
+    assert!(!look().await.unwrap(), "missed the absent catalogue");
+    fs::write(&file, b"the catalogue of the release before").unwrap();
+    assert!(!look().await.unwrap(), "missed the other catalogue");
+    fs::write(&file, catalogue).unwrap();
+    assert!(look().await.unwrap());
+
+    let stray = home.data.join("capsules/.archives/folder");
+    fs::create_dir(&stray).unwrap();
+    let error = look().await.unwrap_err().to_string();
+    assert!(error.contains("holds a non-file"), "{error}");
+    fs::remove_dir(&stray).unwrap();
+    assert!(look().await.unwrap());
+
+    let cid = revoke_release_member(&home.data, &admission, "home");
+    let error = look().await.unwrap_err().to_string();
     assert!(
         error.contains("bundle_revoked") && error.contains(&cid),
         "{error}"

@@ -126,7 +126,8 @@ pub(crate) struct GatewayListeners {
 /// open socket until it runs its own code, and a port stays in use while any
 /// copy listens. So on Linux Home stops the listening itself when it stops, in
 /// every copy, and its next start gets the port at once. Dropped after Home's
-/// own copy. A socket that cannot be duplicated here goes without this aid.
+/// own copy. A socket that cannot be duplicated here goes without this aid: Home
+/// starts all the same, and its log says so.
 /// On a Mac a program gets no copy at all, see [`keep_from_new_programs`].
 #[cfg(target_os = "linux")]
 struct OpenPorts(Vec<std::os::fd::OwnedFd>);
@@ -135,10 +136,16 @@ struct OpenPorts(Vec<std::os::fd::OwnedFd>);
 impl OpenPorts {
     fn of(listeners: &[TcpListener]) -> Self {
         use std::os::fd::AsFd as _;
-        let copies = listeners
-            .iter()
-            .filter_map(|open| open.as_fd().try_clone_to_owned().ok());
-        Self(copies.collect())
+        let copy = |open: &TcpListener| {
+            let copy = open.as_fd().try_clone_to_owned();
+            copy.inspect_err(|error| {
+                tracing::warn!(
+                    "Home's port may stay in use for a moment after Home stops: {error}"
+                );
+            })
+            .ok()
+        };
+        Self(listeners.iter().filter_map(copy).collect())
     }
 }
 
@@ -911,6 +918,55 @@ mod trusted_gateway_tests {
         .unwrap();
         std::net::TcpListener::bind(address).unwrap();
         drop(copy);
+    }
+
+    /// Home can have no room for one more open file. It starts all the same,
+    /// without the second handle on its port, and that port answers. In a
+    /// process of its own, whose limit no other test meets.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_home_without_room_for_a_second_handle_keeps_its_port_open() {
+        const CHILD: &str = "ELASTOS_TEST_PORT_WITHOUT_A_SECOND_HANDLE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let bound = bind_gateway("127.0.0.1:0").await.unwrap();
+        let address = bound.listeners[0].local_addr().unwrap();
+        let second = OpenPorts::of(&bound.listeners);
+        assert_eq!(second.0.len(), 1);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: these calls only read and write the structs we own.
+        let refused = unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            let full = libc::rlimit {
+                rlim_cur: 0,
+                ..limit
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &full), 0);
+            let refused = OpenPorts::of(&bound.listeners);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            refused
+        };
+        assert!(refused.0.is_empty(), "there was room for a second handle");
+        drop(refused);
+        std::net::TcpStream::connect(address).unwrap();
+        // The handle that Home could keep does close the port.
+        drop(second);
+        std::net::TcpStream::connect(address).unwrap_err();
     }
 
     /// The same with a real program: it has begun and does not run its own code

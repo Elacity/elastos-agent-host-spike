@@ -1600,9 +1600,9 @@ pub(crate) async fn repair_signed_archives_after_cutover(
     // Most updates leave nothing to repair, and finding that out reads every
     // installed program. So look before taking the gate: pages open meanwhile.
     // A look that finds a whole installation keeps the installation lock until
-    // the gate is taken, so nobody changes in between what it found. Any other
-    // answer is only a reason to repair, and the repair checks all of it again.
-    // Nobody waits for that lock while holding the gate: each attempt is short.
+    // the gate is taken, so nobody changes in between what it found. After any
+    // other look the repair checks all of it again under the gate. The order
+    // above cannot block this: an attempt at that lock never waits for it.
     #[cfg(unix)]
     let (_cutover_write, whole) = {
         let canonical = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
@@ -1634,15 +1634,16 @@ fn schedule_signed_archive_repair_after_cutover(
         cutover: Arc::default(),
         native_refused: false,
     });
+    // A second start is planned within the repair's budget or not in this
+    // run: a later one would outlast the wait of an open System window.
+    let until = tokio::time::Instant::now() + signed_archive_repair_budget();
     #[cfg(unix)]
     {
-        // A second start is planned within the repair's budget or not in this
-        // run: a later one would outlast the wait of an open System window.
-        let until = tokio::time::Instant::now() + signed_archive_repair_budget();
         home_restart().unsettled = Some((data.clone(), until));
     }
     tokio::spawn(async move {
-        let repaired = repair_signed_archives_beside_home(data.clone(), binary, source).await;
+        let repaired =
+            repair_signed_archives_beside_home(data.clone(), binary, source, until).await;
         let mut state = home_restart();
         if let Err(error) = repaired {
             state.boot.take_if(|boot| boot.data == data);
@@ -1657,41 +1658,29 @@ fn schedule_signed_archive_repair_after_cutover(
 }
 
 /// Repair reads and hashes every installed program without a pause. On a thread
-/// that answers requests, all of Home would stand still meanwhile, so it gets a
-/// thread of its own once the journal is gone. Home can stop until then at once.
+/// that answers requests, all of Home would stand still meanwhile, so it has a
+/// thread of its own. A Home that stops drops this future, and the repair then
+/// ends where it waits next: for the updater, a lock, a page or a download.
 async fn repair_signed_archives_beside_home(
     data: PathBuf,
     binary: PathBuf,
     source: TrustedSource,
+    deadline: tokio::time::Instant,
 ) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + signed_archive_repair_budget();
-    while crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
-        if tokio::time::Instant::now() >= deadline {
-            bail!("{SIGNED_ARCHIVE_REPAIR_STOPPED}");
-        }
-        tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
-    }
+    let (_home, home_stopped) = tokio::sync::oneshot::channel::<()>();
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        runtime.block_on(repair_signed_archives_when_journal_clears(
-            &data, &binary, &source,
-        ))
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = home_stopped => Ok(()),
+                repaired = repair_signed_archives_until(&data, &binary, &source, deadline) => {
+                    repaired
+                }
+            }
+        })
     })
     .await?
-}
-
-async fn repair_signed_archives_when_journal_clears(
-    data: &Path,
-    binary: &Path,
-    source: &TrustedSource,
-) -> Result<()> {
-    repair_signed_archives_until(
-        data,
-        binary,
-        source,
-        tokio::time::Instant::now() + signed_archive_repair_budget(),
-    )
-    .await
 }
 
 async fn repair_signed_archives_until(
