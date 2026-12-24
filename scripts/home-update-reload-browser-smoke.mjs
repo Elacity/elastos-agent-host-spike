@@ -98,7 +98,10 @@ async function api(req, res, url) {
     res.end();
     return;
   }
-  if (route === "POST /api/auth/sessions/refresh") return json(res, { home_token: "fixture-home-token" });
+  // As Runtime answers: a refresh without its person and session counts as another person,
+  // and Home then drops a window that is just opening.
+  if (route === "POST /api/auth/sessions/refresh") return json(res, { home_token: "fixture-home-token",
+    principal_id: principal, session_id: "fixture-session", proof_binding_id: "fixture-proof" });
   // No admin passkey here, so Home does not ask for its passphrase.
   if (route === "GET /api/auth/passkeys") return json(res, { passkeys: [] });
   if (route === "GET /api/apps/home/summary") { counts.summary += 1; return json(res, summary()); }
@@ -210,6 +213,7 @@ async function assertNoBar(page, label) {
 }
 
 async function assertOneBar(page, label) {
+  await bar(page).waitFor({ state: "visible" });
   assert.equal(await page.locator("#home-update-bar").count(), 1, `${label}: one bar`);
   assert.equal(await bar(page).isVisible(), true, `${label}: the bar shows`);
   assert.equal((await bar(page).locator("p").textContent()).trim(), BAR_TEXT, label);

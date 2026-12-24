@@ -4353,8 +4353,21 @@ fn fixture_clock_advances_once_for_the_matching_generation() {
     assert_eq!(clock.now() - started, Duration::from_secs(45));
 }
 
+/// A copy of this program that a test starts itself. `cp` writes it, for the
+/// reason that `write_from_child` names.
+pub(crate) fn copy_of_this_program(to: &Path) {
+    let this = std::env::current_exe().unwrap();
+    let copied = std::process::Command::new("/bin/cp")
+        .arg(&this)
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    fs::set_permissions(to, fs::metadata(this).unwrap().permissions()).unwrap();
+}
+
 /// Wait for an OS/file condition without making elapsed real time the assertion.
-async fn wait_for_fixture(description: &str, mut ready: impl FnMut() -> bool) {
+pub(super) async fn wait_for_fixture(description: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + FIXTURE_READY_TIMEOUT;
     while !ready() {
         assert!(
@@ -11202,16 +11215,24 @@ fn progress_plan_writes_at_most_once_per_second() {
     let fixture = PrivateFixture::new();
     let mut controller = download_progress_controller(&fixture);
     controller.request = Some(choice_fixture().1);
+    // The test says when the last write was, however slow the disk is.
+    let written_at = |controller: &Controller, at: Option<std::time::Instant>| {
+        let mut meter = controller.download_meter.lock().unwrap();
+        assert!(meter.last_write.is_some(), "a write notes its time");
+        meter.last_write = Some(at.unwrap());
+    };
+    let now = std::time::Instant::now;
     controller.download_plan(250, Some(1000)).unwrap();
     let path = fixture.directory.join(DOWNLOAD_PROGRESS);
     let before = fs::read(&path).unwrap();
+    written_at(&controller, now().checked_add(Duration::from_secs(3600)));
     controller.download_plan(500, Some(1000)).unwrap();
     assert_eq!(
         fs::read(&path).unwrap(),
         before,
         "rapid plan writes are coalesced"
     );
-    std::thread::sleep(Duration::from_millis(1050));
+    written_at(&controller, now().checked_sub(Duration::from_secs(1)));
     controller.download_plan(750, Some(1000)).unwrap();
     let progress: DownloadProgress = read_private_json(&path).unwrap();
     assert_eq!(progress.completed_bytes, 750);
@@ -11564,7 +11585,7 @@ async fn check_cutover_restart(case: Cutover) {
     let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let root = tempfile::tempdir().unwrap();
         let runtime = root.path().join("runtime");
-        fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+        copy_of_this_program(&runtime);
         let mut fixture = Fixture::bound_to(&runtime);
         install_signed_localhost_provider(&mut fixture);
         let mut child = std::process::Command::new(&runtime)
@@ -11750,7 +11771,7 @@ async fn check_update_settles(case: Unsettled) {
     let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let root = tempfile::tempdir().unwrap();
         let runtime = root.path().join("runtime");
-        fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+        copy_of_this_program(&runtime);
         let mut fixture = Fixture::bound_to(&runtime);
         install_signed_localhost_provider(&mut fixture);
         let status = std::process::Command::new(&runtime)
@@ -12815,8 +12836,11 @@ async fn controller_home_serves_while_the_journal_is_pending() {
     .unwrap();
     write_private(&data.join("readiness-port"), &port).unwrap();
     tokio::task::yield_now().await;
+    // The test reads the file as soon as it is there, so it comes whole.
     let ready = PathBuf::from(std::env::var("HOME").unwrap()).join("home-ready");
-    fs::write(&ready, format!("{generation}\n{expected}\n")).unwrap();
+    let written = ready.with_extension("new");
+    fs::write(&written, format!("{generation}\n{expected}\n")).unwrap();
+    fs::rename(written, ready).unwrap();
     let _archives = archives;
     std::future::pending::<()>().await;
 }
@@ -12841,7 +12865,7 @@ async fn controller_wait_ready_reads_home_while_signed_archive_repair_waits_on_t
         home_capsule_archive(),
     );
     let runtime = root.join("runtime-under-test");
-    fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
+    copy_of_this_program(&runtime);
     fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
     let runtime = fs::canonicalize(&runtime).unwrap();
     resign_installed_runtime(&home.data, &runtime);

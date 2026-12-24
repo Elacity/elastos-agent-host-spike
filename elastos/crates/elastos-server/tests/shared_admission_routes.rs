@@ -48,6 +48,10 @@ use sha2::{Digest as _, Sha256};
 
 #[path = "fixtures/app_worker.rs"]
 mod app_worker;
+#[path = "fixtures/copied_program.rs"]
+mod copied_program;
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -187,8 +191,7 @@ impl Home {
         let root = fs::canonicalize(dir.path()).unwrap();
         let program = root.join("elastos");
         // Cargo can hard-link its output; an installed Runtime has one name.
-        fs::copy(elastos_program(), &program).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        copied_program::copy_program(&elastos_program(), &program, 0o755);
         let data = if cfg!(target_os = "macos") {
             root.join("Library/Application Support/elastos")
         } else {
@@ -983,22 +986,36 @@ fn an_http_launch_is_held_to_the_same_checks() {
         ]))
         .finish(|| false);
     assert!(ok, "the signed member did not stage:\n{text}");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut serve = home.spawn(&args(["serve", "--addr", &format!("127.0.0.1:{port}")]));
+    let port = held_port::HeldPort::new();
+    let mut serve = home.spawn(&args(["serve", "--addr", &port.addr().to_string()]));
     let coords = home.data.join("runtime-coords.json");
     let client = tokio::runtime::Runtime::new().unwrap();
-    let launch = || {
+    let opened = || {
         client.block_on(async {
             use elastos_server::runtime_control::{attach_to_runtime, read_runtime_coords};
-            let coords = read_runtime_coords(&coords).await.unwrap();
-            let token = attach_to_runtime(&coords).await.unwrap().shell_token;
+            let coords = read_runtime_coords(&coords).await?;
+            let token = attach_to_runtime(&coords).await.ok()?.shell_token;
+            Some((coords.api_url, token))
+        })
+    };
+    // Home keeps its address and this session while it runs, so nothing below
+    // looks for Home again: that has a limit of two seconds for each answer.
+    let deadline = Instant::now() + LIMIT;
+    let (api, token) = loop {
+        if let Some(opened) = opened() {
+            break opened;
+        }
+        assert!(
+            serve.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "Home did not open"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let launch = || {
+        client.block_on(async {
             let answer = elastos_server::tls_provider::reqwest_client()
-                .post(format!("{}/api/capsules", coords.api_url))
-                .bearer_auth(token)
+                .post(format!("{api}/api/capsules"))
+                .bearer_auth(&token)
                 .json(&json!({"path": folder}))
                 .send()
                 .await
@@ -1007,23 +1024,6 @@ fn an_http_launch_is_held_to_the_same_checks() {
             (ok, answer.text().await.unwrap())
         })
     };
-    let ready = || {
-        client.block_on(async {
-            use elastos_server::runtime_control::{attach_to_runtime, read_runtime_coords};
-            match read_runtime_coords(&coords).await {
-                Some(coords) => attach_to_runtime(&coords).await.is_ok(),
-                None => false,
-            }
-        })
-    };
-    let deadline = Instant::now() + LIMIT;
-    while !ready() {
-        assert!(
-            serve.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-            "Home did not open"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
 
     // The answer says that the app is starting. Its row says how it ended.
     let ran = || {
@@ -1034,12 +1034,9 @@ fn an_http_launch_is_held_to_the_same_checks() {
         let deadline = Instant::now() + LIMIT;
         loop {
             let row = client.block_on(async {
-                use elastos_server::runtime_control::{attach_to_runtime, read_runtime_coords};
-                let coords = read_runtime_coords(&coords).await.unwrap();
-                let token = attach_to_runtime(&coords).await.unwrap().shell_token;
                 let answer = elastos_server::tls_provider::reqwest_client()
-                    .get(format!("{}/api/capsules", coords.api_url))
-                    .bearer_auth(token)
+                    .get(format!("{api}/api/capsules"))
+                    .bearer_auth(&token)
                     .send()
                     .await
                     .unwrap();
@@ -1097,11 +1094,9 @@ fn an_http_launch_is_held_to_the_same_checks() {
 fn a_page_is_refused_before_it_is_served() {
     let home = Home::with_providers(&CHILD_PROVIDERS[..1]);
     let folder = home.data.join("capsules/page");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // One port for all the starts below, also while none of them listens.
+    let held = held_port::HeldPort::new();
+    let port = held.addr().port();
     let answered = std::cell::Cell::new(false);
     let answers = || {
         use std::io::Write as _;

@@ -272,7 +272,7 @@ async fn remote_engine_launch_response(
         .store(missing_launch_status, SeqCst);
     let launch = json!({"op":"launch","principal_id":grant.requester_principal_id,
         "grant_id":grant.grant_id,"page_id":page_id,"lifecycle_generation":generation});
-    let result = tokio::time::timeout(Duration::from_secs(2), call(launch))
+    let result = timeout_in_home_time(Duration::from_secs(2), call(launch))
         .await
         .expect("invoke must wake after the detached launch worker completes");
     assert_eq!(
@@ -610,14 +610,14 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
     let race_base = json!({"op":"launch","principal_id":grant.requester_principal_id,"grant_id":grant.grant_id,"page_id":race_page,"lifecycle_generation":generation});
     let before = provider.calls.lock().await.len();
     let mut launching = tokio::spawn(call(race_base.clone()));
-    tokio::time::timeout(Duration::from_secs(2), launch_pause.entered.notified())
+    timeout_in_home_time(Duration::from_secs(2), launch_pause.entered.notified())
         .await
         .unwrap();
     let mut cancel = race_base;
     cancel["op"] = json!("close_page");
     cancel["cancel_preparation"] = json!(true);
     let cancelling = tokio::spawn(call(cancel));
-    tokio::time::timeout(Duration::from_secs(2), cancel_pause.entered.notified())
+    timeout_in_home_time(Duration::from_secs(2), cancel_pause.entered.notified())
         .await
         .unwrap();
     launch_pause.resume.notify_one();
@@ -626,7 +626,7 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
         .iter()
         .any(|r| r["op"] == "launch");
     cancel_pause.resume.notify_one();
-    let cancelled = tokio::time::timeout(Duration::from_secs(2), cancelling)
+    let cancelled = timeout_in_home_time(Duration::from_secs(2), cancelling)
         .await
         .unwrap()
         .unwrap()
@@ -1435,7 +1435,7 @@ async fn remote_launch_refuses_a_selection_changed_after_prepare() {
     .unwrap();
     let launch = json!({"op":"launch","principal_id":grant.requester_principal_id,
         "grant_id":grant.grant_id,"page_id":page_id,"lifecycle_generation":generation});
-    let result = tokio::time::timeout(Duration::from_secs(2), call(launch))
+    let result = timeout_in_home_time(Duration::from_secs(2), call(launch))
         .await
         .expect("invoke must wake after the detached launch worker completes");
     let value = result.expect("remote launch returns the Engine refusal");

@@ -580,6 +580,28 @@ int main(void) {
         assert_eq!(pipe_end_counts(&ids), [0, 0]);
     }
 
+    /// Runs `work` while the clock that its time limits read stands still. Then
+    /// only what it waits for can end it. `INIT_TIMEOUT` of real time names a
+    /// wait that has no end.
+    async fn with_the_clock_stopped<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::time::pause();
+        let end = std::time::Instant::now() + INIT_TIMEOUT;
+        let mut work = std::pin::pin!(work);
+        let done = std::future::poll_fn(|cx| {
+            let done = work.as_mut().poll(cx);
+            assert!(
+                done.is_ready() || std::time::Instant::now() < end,
+                "the program neither answered nor ended"
+            );
+            // A runtime with nothing to do would move a stopped clock on.
+            cx.waker().wake_by_ref();
+            done
+        })
+        .await;
+        tokio::time::resume();
+        done
+    }
+
     // Native replacement rows also prove ownership of the failed child and the
     // macOS copy. They require sandbox-exec on Mac or Landlock/seccomp on Linux.
     async fn native_ready_failure(body: &str, expected: &str) {
@@ -633,10 +655,15 @@ int main(void) {
         .unwrap()
         .expect("the replacement must execute under its OS fence before the Ready fault");
         assert_eq!(&booted, b"B");
-        let error = bridge
-            .worker_ready(Duration::from_millis(100))
-            .await
-            .unwrap_err();
+        // Only the silent program may meet the limit. The others answer or end
+        // when they get a processor.
+        let ready = bridge.worker_ready(Duration::from_millis(100));
+        let error = if expected == "timed out" {
+            ready.await
+        } else {
+            with_the_clock_stopped(ready).await
+        }
+        .unwrap_err();
         assert!(
             matches!(&error, BridgeError::InitFailed(detail) if detail.contains(expected)),
             "{error}"

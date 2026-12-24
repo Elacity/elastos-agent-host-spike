@@ -9,6 +9,7 @@ bytes. Capture those separately with a request/hash receipt; this test never fet
 import argparse
 import base64
 import copy
+import errno
 import fcntl
 import getpass
 import hashlib
@@ -22,6 +23,7 @@ from pathlib import Path
 import platform
 import re
 import shlex
+import shutil
 import signal
 import ssl
 import subprocess
@@ -464,8 +466,22 @@ class ShellTests(unittest.TestCase):
         started, real_popen = [], subprocess.Popen
 
         def record(*args, **kwargs):
-            started.append(real_popen(*args, **kwargs))
-            return started[-1]
+            child = real_popen(*args, **kwargs)
+            started.append(child)
+            communicate = child.communicate
+
+            def after_the_sleeper_started(script=None, timeout=None):
+                # The time limit under test begins when the script stands still.
+                if script is not None:
+                    child.stdin.write(script)
+                    child.stdin.close()
+                    child.stdin = None
+                    while not pid_file.exists() and child.poll() is None:
+                        time.sleep(0.01)
+                return communicate(timeout=timeout)
+
+            child.communicate = after_the_sleeper_started
+            return child
 
         threads = set(threading.enumerate())
         with tempfile.TemporaryDirectory(prefix="installer-terminal-") as directory:
@@ -773,7 +789,19 @@ class CompletionTests(unittest.TestCase):
                     while proc.poll() is None and time.monotonic() < deadline:
                         if select.select([master], [], [], 0.1)[0]:
                             chunks.append(os.read(master, 65536))
-                    output = b"".join(chunks).decode(errors="replace")
+                    # The last words can still be on their way when the program has
+                    # ended. They come before this mark, which nobody else writes.
+                    mark = b"\x1eend of output\x1e"
+                    if proc.poll() is not None:
+                        try:
+                            os.write(slave, mark)
+                        except OSError as error:
+                            # macOS lets a program end only when its terminal has been read, and then closes it.
+                            self.assertEqual((platform.system(), error.errno), ("Darwin", errno.EIO))
+                        else:
+                            while mark not in b"".join(chunks) and select.select([master], [], [], 5)[0]:
+                                chunks.append(os.read(master, 65536))
+                    output = b"".join(chunks).replace(mark, b"").decode(errors="replace")
                     if proc.poll() is None:
                         timeouts.stop_subprocess(proc)
                         raise timeouts.SubprocessTimeoutError(
@@ -2247,7 +2275,7 @@ class NativeProcessTests(unittest.TestCase):
         # A private link to native cat blocks opening a FIFO named 'serve'.
         # Keep the system-signed binary intact on macOS, and exercise real
         # command/UID/start checks without starting Runtime.
-        self.binary.symlink_to("/bin/cat")
+        self.binary.symlink_to(self.native_program("cat"))
         os.mkfifo(self.root / "serve", 0o600)
         self.child = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -2260,6 +2288,16 @@ class NativeProcessTests(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.coords = self.data / "runtime-coords.json"
         self.write_coords(self.coords, self.child.pid)
+
+    def native_program(self, name):
+        # The installer also knows a Runtime by the file that its link leads to. All runs of this test on one
+        # machine share /bin/sh, so one would take the processes of another for its own. Linux runs a copy as well.
+        if platform.system() != "Linux":
+            return Path("/bin", name)
+        copy = self.root / f"native-{name}"
+        if not copy.exists():
+            shutil.copy2(os.path.realpath(Path("/bin", name)), copy)
+        return copy
 
     def tearDown(self):
         for child in [self.child, *self.extra_children]:
@@ -2287,11 +2325,24 @@ class NativeProcessTests(unittest.TestCase):
                                     "binary_sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest()}))
         path.chmod(0o600)
 
+    def wait_until_cat_reads(self, fifo):
+        """A shell tells the number of its child as soon as it has forked. The child still has the shell's
+        command then. It is cat, with the command that it keeps, once it has opened its FIFO to read."""
+        deadline = time.monotonic() + timeouts.scaled_timeout(HANG_GUARD_SECONDS)
+        while True:
+            try:
+                self.addCleanup(os.close, os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                return
+            except OSError as error:
+                self.assertEqual(error.errno, errno.ENXIO)
+                self.assertLess(time.monotonic(), deadline, "the descendant did not open its FIFO")
+                time.sleep(0.01)
+
     def start_descendant_fixture(self, stops_child):
         self.child.terminate()
         timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS)
         self.binary.unlink()
-        self.binary.symlink_to("/bin/sh")
+        self.binary.symlink_to(self.native_program("sh"))
         script = self.root / "serve"
         script.unlink()
         hold = self.root / "descendant-hold"
@@ -2305,6 +2356,7 @@ class NativeProcessTests(unittest.TestCase):
                                       stderr=subprocess.DEVNULL, text=True)
         pid = int(self.child.stdout.readline())
         self.child.stdout.close()
+        self.wait_until_cat_reads(hold)
         snapshot = PROCESSES["process_snapshot"](pid)
         self.assertIsNotNone(snapshot)
         self.fixture_descendants.append((pid, snapshot))
@@ -2340,7 +2392,7 @@ class NativeProcessTests(unittest.TestCase):
         timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS)
         self.coords.unlink()
         self.binary.unlink()
-        self.binary.symlink_to("/bin/sh")
+        self.binary.symlink_to(self.native_program("sh"))
         selected = self.binary
         if linked:
             alias = self.root / "linked-bin"
@@ -2369,6 +2421,7 @@ class NativeProcessTests(unittest.TestCase):
         self.extra_children.append(controller)
         host, home_child = map(int, controller.stdout.readline().split())
         controller.stdout.close()
+        self.wait_until_cat_reads(scripts / "home-hold")
         host_snapshot = PROCESSES["process_snapshot"](host)
         self.assertTrue(PROCESSES["matches_command"](host_snapshot, host_binary, ("home --browser",)))
         self.fixture_descendants.append((host, host_snapshot))

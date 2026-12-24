@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -132,9 +131,7 @@ class InstalledHome(unittest.TestCase):
         self.cli("stage-bundle", self.folder, "--signature", proof)
 
     def serve(self):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        port = load("fixture_port").own_port()
         log = open(self.home / "serve.log", "wb")
         self.addCleanup(log.close)
         self.host = subprocess.Popen(
@@ -268,8 +265,9 @@ class InstalledHome(unittest.TestCase):
         self.assertEqual(self.app(second["id"])["status"], "running")
         self.assertEqual(set(self.workers()), {other})
         self.assertEqual(self.http("DELETE", f"/api/capsules/{second['id']}")[0] // 100, 2)
-        until("the stopped app", lambda: other not in self.workers())
-        self.assertEqual(self.app(second["id"])["status"], "stopped")
+        # Home says so after the process has ended, so both are waited for.
+        until("the stopped app", lambda: other not in self.workers()
+              and self.app(second["id"])["status"] == "stopped")
         self.assertEqual(self.workers(), {})
 
     def test_an_app_runs_in_its_own_key_free_process(self):

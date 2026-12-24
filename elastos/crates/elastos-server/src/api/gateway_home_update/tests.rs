@@ -394,7 +394,9 @@ async fn completed_check(
                 .await
             {
                 UpdateCheckSnapshot::Completed(check) => return check.map(|check| *check),
-                UpdateCheckSnapshot::Checking => tokio::task::yield_now().await,
+                UpdateCheckSnapshot::Checking => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await
+                }
             }
         }
     })
@@ -402,7 +404,8 @@ async fn completed_check(
     .expect("local update worker did not finish")
 }
 
-#[tokio::test]
+// The clock is paused: it does not count the time that a slow machine takes.
+#[tokio::test(start_paused = true)]
 async fn system_update_cache_returns_pending_then_completed_without_duplicate_workers() {
     let mut cache = UpdateCheckCache::default();
     let key = cache_key("policy-a");
@@ -797,7 +800,8 @@ async fn system_update_summary_refuses_invalid_installed_version_with_local_repa
     assert_update_stays_unqueued(dir.path());
 }
 
-#[tokio::test]
+// The clock is paused: it does not count the time that a slow machine takes.
+#[tokio::test(start_paused = true)]
 async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue_eligibility() {
     let dir = tempfile::tempdir().unwrap();
     let _state = test_state(dir.path());
@@ -872,7 +876,7 @@ async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue
             if summary["checking"] == false {
                 break summary;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
@@ -1042,7 +1046,8 @@ async fn system_update_guest_summary_skips_discovery_and_keeps_owner_check_unsta
     observed.await.unwrap();
 }
 
-#[tokio::test]
+// The clock is paused: it does not count the time that a slow machine takes.
+#[tokio::test(start_paused = true)]
 async fn system_get_summary_returns_offline_update_state_without_waiting_for_carrier() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
@@ -1070,7 +1075,7 @@ async fn system_get_summary_returns_offline_update_state_without_waiting_for_car
                 assert_eq!(summary["runtime_update"]["can_apply"], false);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await

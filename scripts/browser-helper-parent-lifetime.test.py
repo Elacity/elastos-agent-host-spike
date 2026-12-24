@@ -36,7 +36,8 @@ def worker(directory, spawn_only=False, provider=False, inherited=False):
         helper.write_text(f"""import fs from 'node:fs';
 import {{watchParentPipe}} from '{ROOT}/scripts/browser-vm-control-service.mjs';
 watchParentPipe(() => {{ fs.writeFileSync('{directory}/clean-stop', 'clean'); process.exit(0); }}, 1000);
-fs.writeFileSync('{directory}/helper.pid', String(process.pid));
+fs.writeFileSync('{directory}/helper.pid.new', String(process.pid));
+fs.renameSync('{directory}/helper.pid.new', '{directory}/helper.pid');
 setInterval(() => {{}}, 1000);
 """)
         service.write_text(f'#!/bin/sh\nexec "{node}" "{helper}"\n')
@@ -83,7 +84,9 @@ startLocalVmControlService({{controlSocket:'{directory}/control.sock', dataDir:'
         pid = ready["control_status"]["pid"]
     # The transient engine launcher has exited; the adapter still owns the helper.
     assert alive(pid), "control service stopped before its owner"
-    (directory / "ready.json").write_text(json.dumps({"helper": pid}))
+    # Whoever waits for the file reads it at once, so it appears whole.
+    (directory / "ready.json.new").write_text(json.dumps({"helper": pid}))
+    os.replace(directory / "ready.json.new", directory / "ready.json")
     if inherited:
         os.read(reader, 1)
     elif provider:

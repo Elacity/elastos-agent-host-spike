@@ -51,6 +51,52 @@ fn gateway_router(state: GatewayState) -> Router {
     )
 }
 
+/// Home's clock stands still while this lives, however slow the machine is. What
+/// happens then happens by its own event, not by one of Home's later looks, and
+/// a limit of the test counts Home's time and not the machine's. When the event
+/// does not come in 20 s, the clock goes on and the limit runs out as usual.
+struct StillClock(std::sync::mpsc::Sender<()>);
+
+impl StillClock {
+    fn new() -> Self {
+        tokio::time::pause();
+        let (until, held) = std::sync::mpsc::channel();
+        // Tokio does not move a paused clock while blocking work runs.
+        tokio::task::spawn_blocking(move || held.recv_timeout(std::time::Duration::from_secs(20)));
+        Self(until)
+    }
+}
+
+impl Drop for StillClock {
+    fn drop(&mut self) {
+        tokio::time::resume();
+        let _ = self.0.send(());
+    }
+}
+
+/// `timeout`, with the limit in Home's time. See [`StillClock`].
+async fn timeout_in_home_time<F: std::future::Future>(
+    limit: std::time::Duration,
+    event: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let _still = StillClock::new();
+    tokio::time::timeout(limit, event).await
+}
+
+/// Whether `there` comes true while Home's clock stands still.
+async fn comes_without_a_later_look(there: impl AsyncFn() -> bool) -> bool {
+    let _still = StillClock::new();
+    let start = std::time::Instant::now();
+    while !there().await {
+        if start.elapsed() > std::time::Duration::from_secs(20) {
+            return false;
+        }
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        tokio::task::spawn_blocking(pause).await.unwrap();
+    }
+    true
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launch_refuses_installed_capsule_without_signed_records() {

@@ -159,7 +159,7 @@ jobs:
         env:
           CALLERS_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          [[ -z "$CALLERS_BASE" ]] || git fetch --no-tags --depth=1 origin "$CALLERS_BASE"
+          [[ -z "$CALLERS_BASE" ]] || python3 -I scripts/repeat-download.py --limit 120 --total 400 git fetch --no-tags --depth=1 origin "$CALLERS_BASE"
           ./scripts/test-source-gate.sh callers
 
   # cancel-on-failure cannot run for a fork pull request (its token cannot cancel), so
@@ -648,7 +648,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
       - name: install wasm-capsule lab toolchain
-        run: rustup toolchain install 1.91.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+        run: python3 -I scripts/repeat-download.py rustup toolchain install 1.91.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
       - name: grant-binding gate
         working-directory: lab/grant-binding
         run: |
@@ -936,7 +936,8 @@ jobs:
           # Match the hermetic build's choice of local image store.
           engine=docker
           command -v docker >/dev/null || engine=podman
-          "$engine" pull --platform=linux/amd64 "$image"
+          python3 -I scripts/repeat-download.py --limit 600 --total 1800 \
+            "$engine" pull --platform=linux/amd64 "$image"
       - name: build the starter app and compare with the Mac Studio receipt (not a live macOS build)
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/cc2-target"
@@ -1018,7 +1019,11 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/files" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/lima" "$RUNNER_TEMP/docker"
           cd "$RUNNER_TEMP/files"
-          get() { curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$1" "$2"; }
+          # A broken connection is fetched again. The checks below run once, after every fetch.
+          get() {
+            curl --fail --silent --show-error --location --proto '=https' --connect-timeout 20 --max-time 600 \
+              --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 1200 --output "$1" "$2"
+          }
           get colima https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64
           get lima.tar.gz https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz
           get docker.tgz https://download.docker.com/mac/static/stable/x86_64/docker-29.10.2.tgz
@@ -1045,7 +1050,7 @@ jobs:
             echo "::error::Expected a digest-pinned builder_image in builder-pin.json"
             exit 1
           fi
-          docker pull --platform=linux/amd64 "$image"
+          python3 -I scripts/repeat-download.py --limit 900 --total 1800 docker pull --platform=linux/amd64 "$image"
       # This run's own artifact: the script also refuses a receipt from any other run.
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
@@ -1256,7 +1261,7 @@ jobs:
         run: |
           # 1.60 fixes ZIP extraction hanging on Node 26 (Playwright #40747).
           # Hosted system libraries come from scripts/ci-apt-prerequisites.sh above.
-          npm install --prefix "${RUNNER_TEMP}/content-sandbox-browser" --no-save --package-lock=false playwright@1.60.0
+          python3 -I scripts/repeat-download.py npm install --prefix "${RUNNER_TEMP}/content-sandbox-browser" --no-save --package-lock=false playwright@1.60.0
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install chromium
             "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install webkit
@@ -1544,12 +1549,12 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           # Hosted just and system libraries come from scripts/ci-apt-prerequisites.sh above.
-          npm ci --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --prefix elastos/tools/browser-playwright-engine
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium webkit
           else
-            sudo apt-get update
-            sudo apt-get install -y just
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y just
             npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
           fi
       - name: verify Playwright system library parity
@@ -1784,6 +1789,7 @@ jobs:
             upstream:
               - '.github/workflows/ci.yml'
               - 'scripts/release-host-prerequisites.sh'
+              - 'scripts/repeat-download.py'
               - 'scripts/release-upstream-assets.py'
               - 'scripts/release-upstream-input.py'
               - 'scripts/release-upstream-recipes.json'
@@ -2217,7 +2223,7 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
@@ -2315,7 +2321,7 @@ jobs:
           # from the upstream repository instead of origin. The empty
           # extraheader drops the checkout's token for this one fetch, so the
           # public read sends no credentials; nothing is pushed.
-          git -c http.https://github.com/.extraheader= fetch --no-tags --depth 1 \
+          python3 -I scripts/repeat-download.py git -c http.https://github.com/.extraheader= fetch --no-tags --depth 1 \
             https://github.com/elastos/elastos-runtime.git \
             "refs/tags/$CI_MIXED_VERSION_TAG:refs/tags/$CI_MIXED_VERSION_TAG"
           git worktree add --detach "$RUNNER_TEMP/released-tree" "refs/tags/$CI_MIXED_VERSION_TAG"
@@ -2618,7 +2624,7 @@ jobs:
           df -Pk . | awk 'NR == 2 { if ($4 < 16 * 1024 * 1024) exit 1 }'
       - name: install host prerequisites
         timeout-minutes: 15
-        run: brew install e2fsprogs coturn ffmpeg
+        run: python3 -I scripts/repeat-download.py --limit 600 brew install e2fsprogs coturn ffmpeg
       - name: source-home into isolated MAC_TEST_HOME
         env:
           ELASTOS_COLLABORATION_STARTUP_MODE: isolated
@@ -2663,7 +2669,7 @@ jobs:
       - name: prepare installed Home browser
         timeout-minutes: 5
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py --limit 90 --total 200 npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
           echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
@@ -3007,7 +3013,7 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
@@ -3256,7 +3262,7 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell

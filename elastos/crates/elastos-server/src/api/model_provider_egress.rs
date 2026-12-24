@@ -3530,7 +3530,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn carrier_www_handle_refuses_before_inbox_and_after_waiting() -> anyhow::Result<()> {
         let f = undecided_text_fixture((), 8080);
         let home = f.dir.path();
@@ -3612,7 +3612,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn carrier_www_waits_for_end_before_lookup() -> anyhow::Result<()> {
         let f = text_fixture((), 8080);
         let home = f.dir.path();
@@ -3638,7 +3638,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn carrier_www_end_can_drain_during_lookup() -> anyhow::Result<()> {
         let f = text_fixture((), 8080);
         let home = f.dir.path();
@@ -3714,7 +3714,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn carrier_www_notices_downstream_close() -> anyhow::Result<()> {
         let (mut broker, peer) = UnixStream::pair()?;
         use tokio::time::timeout;

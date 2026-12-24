@@ -2856,13 +2856,8 @@ async fn held_attach_server(
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !done() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}"));
+    let done = comes_without_a_later_look(async || done()).await;
+    assert!(done, "{what}");
 }
 
 /// A window that waits on another window's mint in flight is recorded too:

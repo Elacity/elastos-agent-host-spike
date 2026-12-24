@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -218,7 +219,8 @@ class MacFacts(unittest.TestCase):
             self.assertIn(child.pid, BOX["macos_children"](os.getpid()))
             self.assertEqual(BOX["macos_children"](child.pid), [])
             child.kill()
-            time.sleep(.2)
+            # Wait for its end and leave it there: P_PID, WEXITED | WNOWAIT. Python's own waitid is new on macOS.
+            self.assertEqual(ctypes.CDLL(None).waitid(1, child.pid, ctypes.create_string_buffer(256), 0x4 | 0x20), 0)
             with self.assertRaises(ProcessLookupError):  # it has ended, though nobody has collected it yet
                 BOX["identity"](child.pid)
         finally:
@@ -479,31 +481,55 @@ class OneRule(unittest.TestCase):
             BOX["stop_clean"](server, "a", "b")
         server.child.terminate.assert_not_called()
 
-    def refuse(self, processes, wait=.05, terminal=None):
+    def refuse(self, processes, watch=BOX["EngineWatch"], while_home_answers=lambda: None):
         server = mock.Mock(data=Path("/x"))
         server.call.return_value = (200, None)
         def finish(_):
-            time.sleep(wait)
-            return terminal or {"status": "failed", "error": "AppArmor refuses user namespaces"}
+            while_home_answers()
+            return {"status": "failed", "error": "AppArmor refuses user namespaces"}
         server.finish.side_effect = finish
-        self.globals(engine_processes=processes)
+        self.globals(engine_processes=processes, EngineWatch=watch)
         return BOX["refuse_without_namespaces"](server)
 
     def test_a_refusal_counts_only_when_the_process_list_was_read(self):
-        def slow(_):
+        # The looks wait for each other here. How busy the machine is decides nothing.
+        looks, go_on = threading.Semaphore(0), threading.Event()
+        class Watch(BOX["EngineWatch"]):
+            prompted = False
+            def saw(self, after, before=float("inf")):
+                if before != float("inf"):
+                    return super().saw(after, before)
+                go_on.set()
+                deadline = time.monotonic() + 20
+                while not super().saw(after):
+                    if time.monotonic() > deadline:
+                        return False
+                    time.sleep(.001)
+                if not self.prompted:
+                    self.prompted = True  # the prompt comes next
+                    go_on.clear()
+                return True
+        def seen(_):
+            looks.release()
             time.sleep(.002)
             return []
-        receipt = self.refuse(slow)
+        def until_one_whole_look():
+            # The first look may have begun before the prompt. The second did not, and it has ended when the third is there.
+            while looks.acquire(blocking=False):
+                pass
+            for _ in range(3):
+                self.assertTrue(looks.acquire(timeout=20))
+        receipt = self.refuse(seen, Watch, until_one_whole_look)
         self.assertEqual((receipt["counts"][BOX["ABSENT"]], receipt["names_apparmor"]), ([6, 6], True))
         with self.assertRaisesRegex(Unsure, "PermissionError|was not read"):
             self.refuse(mock.Mock(side_effect=PermissionError()))
-        def slower(_):
-            time.sleep(.03)
+        def held(_):
+            go_on.wait(20)  # a look that began while Home answered ends only after the answer
             return []
         with self.assertRaisesRegex(Unsure, "not seen: no engine while Home answered"):
-            self.refuse(slower, wait=0)
+            self.refuse(held, Watch)
         with self.assertRaisesRegex(BoxError, "an engine ran without"):
-            self.refuse(mock.Mock(side_effect=[[], [], ["llama"]] + [[]] * 9999))
+            self.refuse(mock.Mock(side_effect=[[], [], ["llama"]] + [[]] * 9999), Watch)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt rules are the macOS question")

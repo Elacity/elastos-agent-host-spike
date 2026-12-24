@@ -4869,8 +4869,7 @@ pub(crate) fn install_supervisor_capsules_with_externals(
         .unwrap();
         if let Some(binary) = carrier_binary {
             let path = dir.join(name);
-            fs::write(&path, binary).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_from_child(&path, binary, 0o755);
         } else if !dir.join("rootfs.ext4").exists() {
             fs::write(dir.join("rootfs.ext4"), b"fixture rootfs").unwrap();
         }

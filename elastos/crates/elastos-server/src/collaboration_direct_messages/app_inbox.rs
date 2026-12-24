@@ -1027,6 +1027,9 @@ mod tests {
     #[tokio::test]
     async fn a_send_without_an_answer_is_not_called_a_failure() {
         let (_root, a, _b) = crate::did_route_resolver::tests::contacts::crossed_pair().await;
+        // From here the waits below end in the order of their lengths, also
+        // when this thread gets the processor late.
+        tokio::time::pause();
         let direct = a.service.direct_message_service();
         let wait = Duration::from_millis(100);
         let sent = |id: &str| {

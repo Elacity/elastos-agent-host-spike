@@ -2527,13 +2527,17 @@ async fn r18_tick_prunes_closed_deferred_while_launch_is_pending() {
     actor_barrier(&owner).await;
     assert_eq!(Arc::strong_count(&b), baseline + 1);
     drop(done);
-    tokio::time::timeout(Duration::from_millis(100), async {
-        while Arc::strong_count(&b) != baseline {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("tick retained a closed deferred ensure");
+    // The test moves the clock, so a machine that stands still has no part in it.
+    tokio::time::pause();
+    let closed = Instant::now();
+    while Arc::strong_count(&b) != baseline {
+        assert!(
+            closed.elapsed() < Duration::from_millis(100),
+            "tick retained a closed deferred ensure"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    tokio::time::resume();
     drop(gate);
     owner.release(None).await.unwrap();
     assert!(first.await.unwrap().is_err());

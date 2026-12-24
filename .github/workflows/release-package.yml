@@ -90,9 +90,18 @@ jobs:
           [[ "$INSTALL_VERSION" =~ $version && "$UPDATE_VERSION" =~ $version && "$INSTALL_VERSION" != "$UPDATE_VERSION" ]] \
             || { echo 'Two different SemVer versions are required' >&2; exit 1; }
           repo="repos/$GITHUB_REPOSITORY"
-          tree=$(gh api "$repo/git/commits/$SOURCE_COMMIT" --jq .tree.sha)
+          # Nothing is checked out here yet, so the repeat stands in this step.
+          ask() {
+            local try answer
+            for try in 1 2 3 4 5; do
+              if answer=$(timeout 60 gh api "$@"); then printf '%s\n' "$answer"; return; fi
+              (( try == 5 )) || sleep 5
+            done
+            return 1
+          }
+          tree=$(ask "$repo/git/commits/$SOURCE_COMMIT" --jq .tree.sha)
           [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || { echo 'Source tree must be a full SHA' >&2; exit 1; }
-          on_develop=$(gh api "$repo/compare/$SOURCE_COMMIT...develop" --jq '.status == "ahead" or .status == "identical"')
+          on_develop=$(ask "$repo/compare/$SOURCE_COMMIT...develop" --jq '.status == "ahead" or .status == "identical"')
           [[ "$on_develop" == true ]] || { echo 'Source must be a commit on develop' >&2; exit 1; }
           # Preparation may run beside CI. Publication still requires green CI
           # for this exact source and the release acceptance gate.
@@ -337,9 +346,10 @@ jobs:
       - name: install engine build tools
         working-directory: /tmp
         run: |
-          apt-get update -qq
+          apt=(apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30)
+          "${apt[@]}" update -qq
           read -r -a tools <<< "$ENGINE_BUILD_TOOLS"
-          apt-get install -y -qq --no-install-recommends "${tools[@]}"
+          "${apt[@]}" install -y -qq --no-install-recommends "${tools[@]}"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_commit }}
@@ -572,7 +582,13 @@ jobs:
           sudo install -d -m 755 -o "$(id -u)" -g "$(id -g)" "$SEED_SOURCE_ROOT"
           cd "$SEED_SOURCE_ROOT"
           git init -q
-          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$SOURCE_COMMIT"
+          # Nothing is checked out here yet, so the repeat stands in this step. The commit and
+          # its tree are compared once, after the fetch.
+          for try in 1 2 3 4 5; do
+            timeout 180 git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$SOURCE_COMMIT" && break
+            (( try < 5 )) || exit 1
+            sleep 5
+          done
           git checkout -q --detach FETCH_HEAD
           [[ "$(git rev-parse HEAD)/$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_COMMIT/$SOURCE_TREE" ]]
           [[ ! -e "$SEED_TARGET" ]]

@@ -98,6 +98,10 @@ async function fixture() {
   return {...server,state,async close(){state.releases.splice(0).forEach(r=>r());await server.close();}};
 }
 
+// The card can have the focus from System's start while Home's own request to
+// show it is still on its way. Whoever leaves the card first waits for its end.
+const systemRequestEnded = gui => gui.waitForFunction(()=>![...fixture.core.shellState.windows.values()].some(entry=>entry.systemRequest));
+
 const screenshots = process.env.UPDATE_NOTICE_SCREENSHOTS;
 async function screen(page,name,wording=false) {
   if(!screenshots || (process.env.UPDATE_NOTICE_WORDING_ONLY && !wording))return;
@@ -143,13 +147,15 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
       await gui.evaluate(()=>refreshFixture());await badge.waitFor({state:"hidden"});
       await screen(page,`${theme}-inbox-read`);
       await inbox.getByRole("button",{name:"Open System",exact:true}).click();
+      await page.waitForFunction(()=>messages.some(m=>m?.type==="home:open-target"));
       assert.deepEqual(await page.evaluate(()=>messages.filter(m=>m.type==="home:open-target").at(-1)).then(m=>({target:m.target,query:m.query})), {target:"system",query:{settings:"about",focus:"update"}});
       const system=gui.frameLocator('iframe.window-frame[title="System"]');
       await system.locator("#runtime-update").waitFor();
       await system.locator("#update-background-choice").waitFor();
       await system.getByRole("button",{name:"Update and restart Home",exact:true}).waitFor();
       assert.equal(await system.locator("#update-background-message").textContent(),copy("ON_TEXT"));
-      await system.locator("#runtime-update").evaluate(node=>{if(document.activeElement!==node)throw new Error("update card did not receive focus");});
+      await system.locator("#runtime-update:focus").waitFor(); // The update card receives focus.
+      await systemRequestEnded(gui);
       await system.locator("#update-background").evaluate(node=>{
         const button=document.querySelector('#runtime-update-apply');
         assertLayout(node, button);
@@ -176,7 +182,8 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
       await inbox.getByRole("button",{name:"Open System",exact:true}).click();
       await system.locator("#runtime-update").waitFor();
       assert.equal(await gui.locator('iframe.window-frame[title="System"]').count(),1);
-      await system.locator("#runtime-update").evaluate(node=>{if(document.activeElement!==node)throw new Error("existing card did not receive focus");});
+      await system.locator("#runtime-update:focus").waitFor(); // The existing card receives focus.
+      await systemRequestEnded(gui);
       await screen(page,`${theme}-system-already-open`);
       // Control Centre uses its real This device handler, both with System
       // open and with a fresh window. About keeps its ordinary focus.
@@ -185,7 +192,10 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
           const entry=[...fixture.core.shellState.windows.values()].find(e=>e.targetId==='system');
           fixture.windows.closeWindow(entry.id);
         });
-        else await system.locator("button[data-settings=account]").click();
+        else {
+          await system.locator("button[data-settings=account]").click();
+          await system.locator('#runtime-update:focus').waitFor({state:'detached'});
+        }
         await page.waitForTimeout(800); // Home suppresses repeated launch gestures.
         await gui.locator('#control-centre-this-device').evaluate(node=>node.click());
         await system.locator('#runtime-update').waitFor();
@@ -217,12 +227,13 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
       await inbox.getByRole('button',{name:'Open System',exact:true}).click();
       const system=gui.frameLocator('iframe.window-frame[title="System"]');
       await system.locator('#runtime-update').waitFor();
-      await system.locator('#runtime-update').evaluate(node=>{
-        if(document.activeElement!==node)throw new Error('phone entry did not focus update');
-      });
+      await system.locator('#runtime-update:focus').waitFor(); // The phone entry focuses the update.
+      await systemRequestEnded(gui);
       await gui.waitForFunction(()=>[...document.querySelectorAll('.window-traffic-lights img')].every(img=>img.complete&&img.naturalWidth>0));
       await screen(phone,'phone-system-from-entry');
       await system.locator('button[data-settings=account]').evaluate(node=>node.click());
+      // A card that was hidden keeps the focus until the next frame is drawn.
+      await system.locator('#runtime-update:focus').waitFor({state:'detached'});
       await gui.locator('#control-centre-this-device').evaluate(node=>node.click());
       await system.locator('#runtime-update').waitFor();
       await system.locator('#runtime-update').evaluate(node=>{

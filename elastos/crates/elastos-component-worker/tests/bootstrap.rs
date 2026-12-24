@@ -39,7 +39,7 @@ async fn checked_worker_reaches_ready_without_provider_init() {
         base_path: "planted-private-config".into(),
         ..Default::default()
     };
-    let _start = STARTS.read().await;
+    let start = STARTS.read().await;
     let worker = ProviderBridge::spawn_path_allow(
         "elastos-component-worker",
         &authority,
@@ -49,8 +49,11 @@ async fn checked_worker_reaches_ready_without_provider_init() {
     )
     .await
     .unwrap();
+    drop(start);
     // S1 settles cleanly on EOF, without sending a provider Shutdown.
+    let no_start = STARTS.write().await;
     worker.bridge().shutdown().await.unwrap();
+    drop(no_start);
     worker.bridge().shutdown().await.unwrap();
 }
 
@@ -75,6 +78,12 @@ async fn checked_worker_replacement_is_refused() {
     )
     .await
     .is_err());
+}
+
+/// Closes a pipe whose loss the worker has to see within a time limit.
+async fn close_pipe(input: tokio::process::ChildStdin) {
+    let _no_start = STARTS.write().await;
+    drop(input);
 }
 
 /// Read while a child starts: until it runs its own program it holds a copy of
@@ -222,7 +231,7 @@ async fn worker_loads_multiple_chunks_after_ready() {
             "seq": 1, "total": 2, "digest": digest,
         })
     );
-    drop(input);
+    close_pipe(input).await;
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
             .await
@@ -307,7 +316,9 @@ async fn checked_worker_exchanges_load_through_the_confined_pipe() {
             "seq": 1, "total": 1, "digest": digest,
         })
     );
+    let no_start = STARTS.write().await;
     channel.shutdown().await.unwrap();
+    drop(no_start);
     let n = tokio::time::timeout(std::time::Duration::from_secs(2), channel.read(&mut [0]))
         .await
         .unwrap()
@@ -398,7 +409,7 @@ async fn worker_refuses_eof_after_an_incomplete_load() {
         load_frame(0, 2, &hex::encode(Sha256::digest(b"aa"))),
     )
     .await;
-    drop(input);
+    close_pipe(input).await;
     let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
         .await
         .unwrap()
@@ -1099,8 +1110,7 @@ async fn an_apps_end_does_not_pass_what_home_sent_before_it() {
                     send_app(&mut input, &json!({"revoked_all": {}})).await;
                 }
                 if last == "lost pipe" {
-                    let _no_start = STARTS.write().await;
-                    drop(input);
+                    close_pipe(input).await;
                     return None;
                 }
                 write_load(&mut input, run).await;
@@ -1214,8 +1224,7 @@ async fn worker_loses_pipe_while_home_lives() {
             if stops {
                 write_load(&mut input, stop).await;
             }
-            let _no_start = STARTS.write().await;
-            drop(input);
+            close_pipe(input).await;
         })
         .await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {

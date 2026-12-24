@@ -86,6 +86,9 @@ class SubprocessTimeoutTests(unittest.TestCase):
             def record(*args, **kwargs):
                 child = real_popen(*args, **kwargs)
                 children.append(child)
+                # The time limit under test begins when the grandchild is there.
+                while not pid_file.exists() and child.poll() is None:
+                    time.sleep(0.01)
                 return child
 
             with mock.patch.object(subprocess, "Popen", record):

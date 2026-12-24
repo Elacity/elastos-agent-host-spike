@@ -3747,7 +3747,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn leave_and_cancellation_stop_owned_direct_attempts() {
         let a = Fixture::new();
         let b = peer_fixture(&a);
@@ -3771,7 +3771,7 @@ mod tests {
         let task = tokio::spawn(async move { running.retry_outgoing_once(NOW).await });
         tokio::time::timeout(Duration::from_secs(1), async {
             while plane.active.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -3780,7 +3780,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         tokio::time::timeout(Duration::from_secs(1), async {
             while plane.active.load(Ordering::SeqCst) != 0 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import * as journey from "./ci-installed-home-failure.mjs";
 
 const { assertJourneyEqual, checkModelAvailability, journeyFailurePlace, observeModelRequests, publicJourneyFailure, showModelDetail } = journey;
@@ -252,6 +253,15 @@ test("lifecycle subchecks locate the blocked UI phase without disclosing launch 
   for (const subcheck of [secret, "reply_display", "constructor", "toString", "__proto__"]) {
     assert.deepEqual(publicJourneyFailure({ name: "TimeoutError", message: secret }, "finite_resource_lifecycle", subcheck),
       { failure_stage: "finite_resource_lifecycle", failure: "timeout" });
+  }
+});
+
+test("a failure names each stage that the journey can stand in", () => {
+  const source = readFileSync(new URL("./ci-installed-home-journey.mjs", import.meta.url), "utf8");
+  const stages = new Set(Array.from(source.matchAll(/\bstage = "([a-z_]+)"/g), found => found[1]));
+  assert(stages.has("home_lock") && stages.has("journey"));
+  for (const stage of stages) {
+    assert.deepEqual(publicJourneyFailure({ name: "Error" }, stage, null), { failure_stage: stage, failure: "journey_failed" });
   }
 });
 

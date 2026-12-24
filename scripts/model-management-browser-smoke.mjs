@@ -199,6 +199,9 @@ try {
         assert.equal(await frame.locator("#store-sections .store-section-head").count(), 0, `${title} omits the repeated section heading`);
       }
     }
+    // System shows its tabs before its modules listen; a press before that is lost.
+    // This field is filled by System's first answer from Home.
+    if (app === "system") await frame.locator('[data-field="source-installed-version"]').filter({ hasText: /./ }).waitFor({ state: "attached" });
     await frame.getByRole("button", { name: "Models", exact: true }).click({ timeout: 3000 });
     if (app === "marketplace") {
       await frame.locator(`[data-action="model-detail"][data-app="model:${cid}"]`).waitFor();
@@ -425,10 +428,13 @@ try {
       await refreshModels();
       await frame.getByRole("button", { name: stop, exact: true }).waitFor();
       const usesBeforeRetentionRace = calls.filter(c => c.method === "content.use").length;
-      const statusesBeforeRetentionRace = calls.filter(c => c.method === "content.status").length;
-      let releaseRetention;
+      let releaseRetention, statusesBeforeRetentionRace;
       const retentionReceived = new Promise(resolveRetention => {
-        delayRetention = (reply, output) => { releaseRetention = reply; resolveRetention(output); };
+        delayRetention = (reply, output) => {
+          // The poll of a running preparation may still come before the click.
+          statusesBeforeRetentionRace = calls.filter(c => c.method === "content.status").length;
+          releaseRetention = reply; resolveRetention(output);
+        };
       });
       // Click does not wait for the checked state while the test holds the ack.
       await frame.getByRole("checkbox", { name: "Keep on this device" }).click();
@@ -466,6 +472,21 @@ try {
       assert.equal(await frame.locator(".technical-details li", { hasText: "Remove in System → Models" }).count(), 0, "Remove is named under Available actions");
       assert.equal(await frame.locator(".modal-body li", { hasText: "Remove in System → Models" }).count(), 1);
     }
+    // When the window has just grown, the browser can still give the pointer to
+    // the page around the app, and a press there is lost. Move it until the app sees it.
+    const pointerReachesApp = async (x, y) => {
+      const seen = await frame.locator("html").evaluateHandle(() => {
+        const pointer = { seen: false };
+        addEventListener("pointermove", () => { pointer.seen = true; }, { capture: true, once: true });
+        return pointer;
+      });
+      for (const deadline = Date.now() + 30_000; !await seen.evaluate(pointer => pointer.seen);) {
+        assert.ok(Date.now() < deadline, "the pointer reaches the app after the window has grown");
+        await page.mouse.move(x, y);
+        await page.mouse.move(x + 1, y);
+      }
+      await seen.dispose();
+    };
     const bounds = async () => {
       assert.equal(await frame.locator("html").evaluate(n => n.scrollWidth <= n.clientWidth + 1), true, `${app} page clips`);
       assert.equal(await frame.locator("[data-model-management]").evaluate(n => n.scrollWidth <= n.clientWidth + 1), true, `${app} model view clips`);
@@ -482,6 +503,7 @@ try {
     if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${app}-models-light.png` });
     await frame.locator("html").evaluate(node => node.dataset.elTheme = "dark");
     await page.setViewportSize({ width: 1100, height: 800 });
+    await pointerReachesApp(1000, 600);
     phase = "unprepared"; kept = false;
     await refreshModels();
     await frame.getByRole("button", { name: acquire, exact: true }).waitFor();

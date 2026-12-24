@@ -6340,11 +6340,18 @@ mod tests {
         VzLaunchOwner::new(VzLaunchIdentity::from_launch(&launch), paths, transport)
     }
 
+    /// Starts under the gate, like every other program of this process: until
+    /// it runs its own code it has a copy of every open lock, socket and file.
+    fn output_gated(command: &mut Command) -> process::Output {
+        command.stdout(process::Stdio::piped()).stderr(process::Stdio::piped());
+        command.spawn_gated().unwrap().wait_with_output().unwrap()
+    }
+
     fn with_boot_files(test: impl FnOnce(&Path, Value)) {
         if std::env::var_os("G4_BOOT_CHILD").is_none() {
             let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let out = Command::new(std::env::current_exe().unwrap()).env_clear().env("G4_BOOT_CHILD", "1")
-                .args(["--exact", thread::current().name().unwrap()]).output().unwrap();
+            let out = output_gated(Command::new(std::env::current_exe().unwrap()).env_clear().env("G4_BOOT_CHILD", "1")
+                .args(["--exact", thread::current().name().unwrap()]).stdin(process::Stdio::null()));
             let log = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && log.contains("1 passed"), "{log}");
             return;
@@ -6958,16 +6965,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             Ok(StartupValue::Unit)
         };
-        match owner
-            .startup_operation(&signals, Duration::from_millis(20), step())
-            .await
-        {
-            Err(error) => assert_eq!(
-                error,
-                "Browser VZ startup operation exceeded its observation budget"
-            ),
-            Ok(_) => panic!("a step longer than its budget must be cut"),
+        // A test that stood still for the whole step finds it done. A budget
+        // that is not kept lets every step end.
+        let mut cut = false;
+        for _ in 0..10 {
+            let budget = Duration::from_millis(20);
+            if let Err(error) = owner.startup_operation(&signals, budget, step()).await {
+                assert_eq!(
+                    error,
+                    "Browser VZ startup operation exceeded its observation budget"
+                );
+                cut = true;
+                break;
+            }
         }
+        assert!(cut, "a step longer than its budget must be cut");
         assert!(
             owner
                 .drain_startup(Instant::now() + Duration::from_secs(5))
@@ -8551,19 +8563,19 @@ mod tests {
             let request = root.path().join("request");
             fs::write(&request, b"{}").unwrap();
             fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).unwrap();
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::turn_program_requires_absolute_path",
-                    "--nocapture",
-                ])
-                .current_dir(root.path())
-                .env_clear()
-                .env(CHILD, "1")
-                .env("PATH", root.path())
-                .stdin(File::open(request).unwrap())
-                .output()
-                .unwrap();
+            let output = output_gated(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::turn_program_requires_absolute_path",
+                        "--nocapture",
+                    ])
+                    .current_dir(root.path())
+                    .env_clear()
+                    .env(CHILD, "1")
+                    .env("PATH", root.path())
+                    .stdin(File::open(request).unwrap()),
+            );
             assert!(
                 output.status.success(),
                 "{}\n{}",

@@ -16,7 +16,6 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader},
-    net::TcpListener,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -26,6 +25,8 @@ use std::{
 
 #[path = "fixtures/app_worker.rs"]
 mod app_worker;
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 fn isolated(mut cmd: Command, home: &Path) -> Command {
     cmd.env("HOME", home)
@@ -65,14 +66,6 @@ fn run(cmd: &mut Command) -> Result<Value> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice(&output.stdout)?)
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 struct Held {
@@ -246,9 +239,9 @@ fn app_folder(dir: &Path, name: &str, version: &str, extra: Value) -> Result<Pat
 }
 
 fn start_gateway(home: &Path, dir: &Path) -> Result<Held> {
-    let port = free_port();
+    // Home takes a free port and says which.
     let mut cmd = elastos(home);
-    cmd.args(["gateway", "--addr", &format!("127.0.0.1:{port}")])
+    cmd.args(["gateway", "--addr", "127.0.0.1:0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1405,8 +1398,9 @@ async fn gateway_restart_ends_a_revoked_bundle_left_by_an_earlier_gateway() -> R
         fs::copy(dir.join(name), child_data.join(name))?;
     }
     app_worker::install_binary(&child_data);
+    let port = held_port::HeldPort::new();
     let mut child = elastos(&child_home)
-        .args(["serve", "--addr", &format!("127.0.0.1:{}", free_port())])
+        .args(["serve", "--addr", &port.addr().to_string()])
         .env("XDG_DATA_HOME", &child_share)
         .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
         .env("ELASTOS_CAPSULE_BIN_DIR", dir.join("bin"))

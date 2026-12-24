@@ -2629,7 +2629,8 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
     assert_eq!(close.status(), StatusCode::OK);
 }
 
-#[tokio::test]
+// The clock is paused: it does not count the time that a slow machine takes.
+#[tokio::test(start_paused = true)]
 async fn test_browser_async_open_rejects_second_owner_for_same_browser_instance() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());

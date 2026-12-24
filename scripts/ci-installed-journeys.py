@@ -30,6 +30,7 @@ TIMING = runpy.run_path(str(Path(__file__).with_name("ci-installed-model-timing.
 UPSTREAM = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.py")))
 BOX = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py")))
 SIGNING = runpy.run_path(str(Path(__file__).with_name("holder-canary-fixture.py")))
+PORTS = runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))
 APP_WORKER = "elastos-component-worker"
 # Run as root. It answers with numbers, so the machine's language does not matter,
 # and with the path it saw even if the process ends right after.
@@ -1506,9 +1507,8 @@ def cleanup_runtime(child, data, allow_group=True):
 
 
 def free_port(kind=socket.SOCK_STREAM):
-    with socket.socket(socket.AF_INET, kind) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    """The number is this journey's own until it ends, also while a Home is stopped."""
+    return PORTS["own_port"](kind)
 
 
 def wait_healthy(child, address, label, stop=None, evidence=None, probe=None):

@@ -12,7 +12,7 @@ const permissionText = 'Allow WalletConnect to use the internet?';
 const turnedOff = 'Internet access for WalletConnect is off.';
 // API and passkey responses are fixtures. All app markup, scripts, CSS and SDK are real.
 test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{timeout:240000},async t=>{
-  let permissionPosts=0,holdApprovalList=false,releaseApprovalList,approvalListHeld,holdConnectionStatus=false,releaseConnectionStatus,connectionStatusHeld;
+  let permissionPosts=0,holdApprovalList=false,releaseApprovalList,approvalListHeld,holdConnectionStatus=false,releaseConnectionStatus,connectionStatusHeld,drawnApprovals;
   let status='off',requestId=0,issuedAt=Math.floor(Date.now()/1000),passkeys=0,failSummary=false,keys={},verified=0,completions=0,approvalRequests=[];
   const consent=()=>({status,request:['requested','granted'].includes(status)?{id:String(requestId),issued_at:issuedAt,text:'Fixture consent'}:null});
   const actions=[];
@@ -27,10 +27,10 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
       window.events=[];addEventListener('message',e=>{events.push(e.data.type);if(e.data.type==='elastos.home.passkey-step-up.request/v1'){fetch('/passkey',{method:'POST'});e.source.postMessage({type:'elastos.home.passkey-step-up.result/v1',requestId:e.data.requestId,stepUpToken:'fixture-step-up'},location.origin);}
       if(e.data.type==='home:open-target'){if(e.data.target==='inbox'){inbox.src='/apps/inbox/?home_origin='+encodeURIComponent(location.origin)+'#home_token=fixture-inbox';inbox.style.display='block';}else if(e.data.target==='wallet-walletconnect'){inbox.style.display='none';wallet.contentWindow.focus();}}});</script>`);return;}
       if(path==='/passkey'){passkeys++;json({});return;}
-      if(path==='/api/apps/wallet-walletconnect/internet'){if(req.method==='GET'&&holdConnectionStatus){holdConnectionStatus=false;const snapshot=consent();releaseConnectionStatus=()=>json(snapshot);connectionStatusHeld();return;}if(req.method==='POST')permissionPosts++;if(req.method==='POST'&&status!=='granted'&&status!=='requested'){status='requested';requestId++;issuedAt=Math.floor(Date.now()/1000);}json(consent());return;}
+      if(path==='/api/apps/wallet-walletconnect/internet'){if(req.method==='GET'&&holdConnectionStatus){holdConnectionStatus=false;const snapshot=consent();releaseConnectionStatus=()=>json(snapshot);connectionStatusHeld();return;}if(req.method==='POST'){permissionPosts++;drawnApprovals=undefined;}if(req.method==='POST'&&status!=='granted'&&status!=='requested'){status='requested';requestId++;issuedAt=Math.floor(Date.now()/1000);}json(consent());return;}
       if(path==='/api/apps/wallet-walletconnect/wallet/config'){json({walletconnect:{project_id:'fixture-project',storage_revision:'"0"'}});return;}
       if(path.endsWith('/wallet/accounts')){if(failSummary){res.writeHead(500);res.end();}else json({accounts:verified?[{address:'0x'+'12'.repeat(20),chain_namespace:'eip155:20',connector_id:'wallet-walletconnect',capsule_id:'browser',proof_type:'siwe'}]:[]});return;}
-      if(path.endsWith('/wallet/approvals')){const summary={approval_requests:approvalRequests.filter(r=>r.status==='pending'||r.status==='approved'&&r.intent==='transaction_intent')};if(holdApprovalList){holdApprovalList=false;const snapshot=structuredClone(summary);releaseApprovalList=()=>json(snapshot);approvalListHeld();return;}json(summary);return;}
+      if(path.endsWith('/wallet/approvals')){const summary={approval_requests:drawnApprovals||approvalRequests.filter(r=>r.status==='pending'||r.status==='approved'&&r.intent==='transaction_intent')};if(holdApprovalList){holdApprovalList=false;const snapshot=structuredClone(summary);releaseApprovalList=()=>json(snapshot);approvalListHeld();return;}json(summary);return;}
       if(path.includes('/wallet/approvals/')&&path.endsWith('/complete')){const approvalId=decodeURIComponent(path.split('/').at(-2));const request=approvalRequests.find(r=>r.request_id===approvalId);if(request?.status!=='approved'){json({},409);return;}let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw||'{}');if(body.declined){request.status='rejected';request.wallet_outcome='declined';json({receipt_status:'declined'});return;}request.status='completed';completions++;json({});return;}
       if(path.includes('/wallet/approvals/')&&path.endsWith('/approve')){const approvalId=decodeURIComponent(path.split('/').at(-2));const request=approvalRequests.find(r=>r.request_id===approvalId);if(request?.status!=='pending'){json({},409);return;}request.status='approved';json({handoff:{request_id:request.request_id,intent:request.intent,transaction:{from:'0x'+'12'.repeat(20),chainId:'0x14',to:'0x'+'78'.repeat(20),value:'0x1'},payload_hash:'0x'+'34'.repeat(32),signer:'0x'+'12'.repeat(20),signature_type:'personal_sign',message:'Fixture review'},binding:{payload_hash:'0x'+'34'.repeat(32),chain_namespace:'eip155:20',expires_at:Math.floor(Date.now()/1000)+600}});return;}
       if(path.endsWith('/api/auth/evm/challenge')){json({message:'Fixture ownership',expires_at:Math.floor(Date.now()/1000)+600});return;}
@@ -56,6 +56,7 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
     const errors=[];page.on('pageerror',error=>{errors.push(error.message);if(process.env.WALLETCONNECT_ERROR_DIAGNOSTICS)console.error(JSON.stringify({message:error.message,stack:error.stack}));});
     await page.addInitScript(()=>{
       window.fixtureIntervals=[];window.fixtureIntervalIDs=[];window.fixtureClosing=false;window.fixturePendingFetches=0;
+      window.fixturePresses=[];window.addEventListener('click',event=>window.fixturePresses.push(event.target.closest?.('[data-action]')?.dataset.action),true);
       const listeners=[],add=window.addEventListener.bind(window),remove=window.removeEventListener.bind(window);
       window.addEventListener=(type,listener,options)=>{if(['focus','message','online','offline'].includes(type)){if(window.fixtureClosing)return;listeners.push({type,listener,options});}return add(type,listener,options);};
       window.fixtureStopInputs=()=>{for(const row of listeners)remove(row.type,row.listener,row.options);listeners.length=0;};
@@ -83,6 +84,8 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
       while(Date.now()<end){
         await page.evaluate(()=>inbox.style.display='none');
         const control=wallet.locator(`[data-action="${action}"]:visible`).first();
+        // A press can arrive although the driver's wait for it runs out. The page knows; a second try would then press Cancel.
+        const earlier=await walletFrame.evaluate(()=>window.fixturePresses.length);
         try{
           if(await control.count()){await control.click({timeout:750});return;}
           if(action==='send-request'&&await wallet.locator('[data-action=view-requests]:visible').count()){
@@ -93,7 +96,10 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
           const back=wallet.locator('[data-action=back-to-connection]:visible').first();
           if(await back.count())await back.click({timeout:750});
           else {const cancel=wallet.locator('[data-action=cancel]:visible');if(await cancel.count())await cancel.click({timeout:750});}
-        }catch(error){if(error.name!=='TimeoutError')throw error;}
+        }catch(error){
+          if(error.name!=='TimeoutError')throw error;
+          if((await walletFrame.evaluate(from=>window.fixturePresses.slice(from),earlier)).includes(action))return;
+        }
         await page.waitForTimeout(25);
       }
       assert.fail(`Visible ${action} recovery was unavailable: ${await wallet.locator('main').innerText()}`);
@@ -107,6 +113,8 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
     await wallet.locator('[data-focus=outcome]').filter({hasText:permissionText}).waitFor();
     assert.equal(await initialWalletFrame.evaluate(()=>window.fixtureIntervals.at(-1)),1000,'pending permission polls each second');
     assert.equal(await wallet.locator('[data-focus=outcome]').getAttribute('aria-live'),'polite');
+    // theme() writes into every window, so Inbox has to be there.
+    await inbox.locator('#entry-detail').getByRole('button',{name:"Don't allow",exact:true}).waitFor();
     await theme('dark');await shot('r4-r5-permission-dark');
     await page.evaluate(()=>inbox.style.display='none');await shot('r4-waiting-dark');await page.evaluate(()=>inbox.style.display='block');
     await theme('light');await shot('r4-r5-permission-light');
@@ -156,7 +164,9 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
     await walletFrame.evaluate(()=>{window.setTimeout=window.r14NativeTimeout;});
     await invoke('connect');
     await wallet.locator('.connection-qr').waitFor({timeout:20000});
-    await page.evaluate(()=>{inbox.style.display='block';inbox.contentWindow.location.reload();});
+    // Until the new page is there, a press still lands in the old one.
+    const inboxFrame=page.frames().find(frame=>frame.url().includes('/apps/inbox/'));
+    await Promise.all([inboxFrame.waitForNavigation({waitUntil:'load'}),page.evaluate(()=>{inbox.style.display='block';inbox.contentWindow.location.reload();})]);
     const turnOff=inbox.locator('#entry-detail').getByRole('button',{name:'Turn off internet access',exact:true});await turnOff.click();
     const dialog=inbox.locator('#walletconnect-internet-confirm');await dialog.waitFor();
     assert.equal(await dialog.locator(':focus').textContent(),'Cancel');
@@ -267,6 +277,8 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
         await wallet.locator('[data-state=internet-pending] [data-action=inbox]:enabled,[data-state=request-internet-pending] [data-action=inbox]:enabled').waitFor();
         requestId++; // A later grant of the earlier entry cannot match this new request.
       } else {
+        // The connect action still reads the status once at its end. The poll after it is the one that clears the action.
+        await walletFrame.waitForFunction(()=>window.fixturePendingFetches===0);
         status=reason;
         await page.waitForResponse(async response=>response.url().endsWith('/api/apps/wallet-walletconnect/internet')&&response.request().method()==='GET'&&(await response.json()).status===reason);
       }
@@ -318,6 +330,8 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
         // Clicking that real control must still read the canonical record.
         approvalRequests=[freshRequest(scope==='transaction'?'transaction_intent':'browser_personal_sign')];await reload();
         const stale=wallet.locator('[data-wallet-request-sign="approval-fixture"]');await stale.waitFor();
+        // The window reads Home again by itself. Until the press it reads the list it has drawn.
+        drawnApprovals=structuredClone(approvalRequests);
         approvalRequests[0].status='approved';delete approvalRequests[0].wallet_outcome;const posts=permissionPosts,beforeCompletions=completions;
         await stale.click();
         await wallet.locator(scope==='transaction'?'[data-state=transaction-wallet-error]':'[data-state=request-unavailable]').waitFor();
@@ -336,7 +350,7 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
       }
       // A rendered request can become unsupported before its Send is clicked.
       approvalRequests=[freshRequest()];await reload();const stale=wallet.locator('[data-wallet-request-sign="approval-fixture"]');await stale.waitFor();
-      approvalRequests[0].chain_namespace=chain;await stale.click();
+      drawnApprovals=structuredClone(approvalRequests);approvalRequests[0].chain_namespace=chain;await stale.click();
       await wallet.locator(key==='unsupported'?'[data-state=request-unsendable]':'[data-state=request-new-connection]').waitFor();
       assert.equal(approvalRequests[0].status,'pending','the network guard leaves the request available for rejection in Wallet');
       for(const value of ['dark','light']){await theme(value);await shot(`r16-${key}-${value}`);}

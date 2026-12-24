@@ -57,7 +57,8 @@ pub(super) async fn prove_enclave_shutdown(
     );
     let ready_deadline = std::time::Instant::now() + ready_limit;
     loop {
-        let ready = report.join("host-ready").is_file();
+        // The host makes this file and then writes its address into it.
+        let ready = std::fs::read(report.join("host-ready")).is_ok_and(|said| !said.is_empty());
         let activated = report.join("enclave-activated").is_file();
         if ready && activated {
             break;

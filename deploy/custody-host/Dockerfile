@@ -43,8 +43,8 @@ ARG TARGETARCH
 # (also build-time only; the runtime stage gets just the extracted binary).
 # python3 + openssl sign this image's harness release (see the signing step
 # after the components.json stamp); neither reaches the runtime stage.
-RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends jq curl python3 openssl \
+RUN apt-get -o Acquire::Retries=5 update -qq \
+    && apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends jq curl python3 openssl \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep this verified input layer before source-dependent builds, so the

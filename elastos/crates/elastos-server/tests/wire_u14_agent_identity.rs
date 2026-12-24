@@ -33,6 +33,8 @@ use sha2::{Digest, Sha256};
 #[path = "fixtures/app_worker.rs"]
 mod app_worker;
 use app_worker::{worker_binary, WORKER};
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 const SUBMIT: &str = "elastos://inspect/submit_agent_plan";
 /// The one name under which Home asks the owner.
@@ -71,13 +73,6 @@ fn home_data_dir(home_root: &Path) -> PathBuf {
     {
         home_root.join(".local/share/elastos")
     }
-}
-
-fn free_loopback_addr() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("ephemeral local addr");
-    drop(listener);
-    addr.to_string()
 }
 
 fn raw_cid(bytes: &[u8]) -> String {
@@ -677,7 +672,9 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     std::fs::create_dir_all(&data_dir).unwrap();
 
     std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let addr = free_loopback_addr();
+    // The owner's passkey belongs to this address, so it is known before Home starts.
+    let port = held_port::HeldPort::new();
+    let addr = port.addr().to_string();
     let origin = format!("http://localhost:{}", addr.rsplit_once(':').unwrap().1);
     let (device_key, device_did) = elastos_identity::load_or_create_did(&data_dir).unwrap();
     let now = now_ts();

@@ -240,6 +240,12 @@ pub(crate) fn home_key_router(
     (router, tasks)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set when a command was handed to a worker, for a test on one thread.
+    static HANDED_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 async fn home_security(
     State((dir, registry, owner_signs, active)): State<HomeKeyRoute>,
     axum::extract::Path(action): axum::extract::Path<String>,
@@ -256,7 +262,7 @@ async fn home_security(
         .await;
     #[cfg(unix)]
     let permit = crate::wallet_key_custody::KDF.acquire().await;
-    tokio::task::spawn_blocking(move || {
+    let work = tokio::task::spawn_blocking(move || {
         let _active = active;
         if owner_signs
             && action != "status"
@@ -274,30 +280,32 @@ async fn home_security(
             drop(registry);
             home_security_command(dir, action, phrase, Some(&cancel))
         }
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Home could not finish the security command.".to_string(),
-        )
-    })?
-    .map(|open| {
-        #[cfg(unix)]
-        let wallet_closed = open
-            .then(|| crate::wallet_key_custody::closed_reason(&home))
-            .flatten()
-            .map(str::to_owned);
-        #[cfg(not(unix))]
-        let wallet_closed = {
-            drop(home);
-            None
-        };
-        Json(LocalHomeState {
-            open,
-            wallet_closed,
+    });
+    #[cfg(test)]
+    HANDED_OVER.set(true);
+    work.await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Home could not finish the security command.".to_string(),
+            )
+        })?
+        .map(|open| {
+            #[cfg(unix)]
+            let wallet_closed = open
+                .then(|| crate::wallet_key_custody::closed_reason(&home))
+                .flatten()
+                .map(str::to_owned);
+            #[cfg(not(unix))]
+            let wallet_closed = {
+                drop(home);
+                None
+            };
+            Json(LocalHomeState {
+                open,
+                wallet_closed,
+            })
         })
-    })
 }
 
 /// What a local command reads back. An open Home can have a closed wallet.
@@ -1460,15 +1468,20 @@ mod tests {
                 .header("Authorization", format!("Bearer {}", shell.token))
                 .body(Body::empty())
                 .unwrap();
+            let slots = crate::wallet_key_custody::KDF
+                .acquire_many(2)
+                .await
+                .unwrap();
             // The single worker stays occupied for at most 5 s. Give the
             // completed listener 100 ms to return early, then release the lock job.
             let (release, held) = std::sync::mpsc::sync_channel(1);
             let blocker =
                 tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(5)));
-            {
-                let mut pending = Box::pin(app.oneshot(request));
-                assert!(futures_util::poll!(&mut pending).is_pending());
-            }
+            HANDED_OVER.set(false);
+            crate::api::home_lock_gateway::detach(app.oneshot(request), slots, || {
+                HANDED_OVER.get()
+            })
+            .await;
             let mut drain = Box::pin(control.drain());
             let early = tokio::time::timeout(Duration::from_millis(100), &mut drain).await;
             release.send(()).unwrap();

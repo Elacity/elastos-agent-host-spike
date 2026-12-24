@@ -3332,7 +3332,10 @@ async fn a_hostile_frame_stops_reading_past_the_bound() {
     let owner = passkey_authority(dir.path());
     write_frame_coords(dir.path(), &api_url, "stall-secret");
     let app = gateway_router(test_state(dir.path()));
-    let started = std::time::Instant::now();
+    // A read past the bound waits for the 30 s of this server or for Home's own
+    // limit. Neither can end while the clock stands still.
+    let _still = StillClock::new();
+    let started = tokio::time::Instant::now();
     let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
@@ -3853,24 +3856,18 @@ async fn a_hanging_attach_for_one_principal_does_not_delay_another() {
     let shells = super::super::gateway_home_system::testing_frame_shell;
     let url = api_url.clone();
     let first = tokio::spawn(async move { shells(&url, "hang-secret", "person:local:p1").await });
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !armed.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("p1 did not reach its attach");
+    let reached =
+        comes_without_a_later_look(async || armed.load(std::sync::atomic::Ordering::SeqCst)).await;
+    assert!(reached, "p1 did not reach its attach");
     let url = api_url.clone();
     let second = tokio::spawn(async move { shells(&url, "hang-secret", "person:local:p1").await });
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while super::super::gateway_home_system::frame_flight_waits() == 0 {
-            tokio::task::yield_now().await;
-        }
+    let shared = comes_without_a_later_look(async || {
+        super::super::gateway_home_system::frame_flight_waits() > 0
     })
-    .await
-    .expect("the second p1 poll did not share the attach");
-    let started = std::time::Instant::now();
-    let other = tokio::time::timeout(
+    .await;
+    assert!(shared, "the second p1 poll did not share the attach");
+    let started = tokio::time::Instant::now();
+    let other = timeout_in_home_time(
         std::time::Duration::from_millis(500),
         super::super::gateway_home_system::testing_frame_shell(
             &api_url,
@@ -3934,14 +3931,9 @@ async fn an_aborted_attach_drops_its_flight_and_the_next_poll_gets_the_frame() {
         axum::serve(listener, app).await.unwrap();
     });
     let count = super::super::gateway_home_system::frame_flight_count;
-    async fn until(mut ready: impl FnMut() -> bool) {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async move {
-            while !ready() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("timed out");
+    async fn until(ready: impl Fn() -> bool) {
+        let ready = comes_without_a_later_look(async || ready()).await;
+        assert!(ready, "timed out");
     }
     let url = api_url.clone();
     let leader = tokio::spawn(async move {
@@ -4798,9 +4790,20 @@ async fn test_home_cli_terminal_delayed_body_policy_switch_refuses_spawn() {
     }
 }
 
+/// The open terminals belong to the process, as in a Home. A gateway that stops
+/// closes them all, and other tests stop gateways here. So a test that keeps a
+/// terminal open runs in a process of its own; this is true there.
+#[cfg(unix)]
+fn with_its_own_terminals() -> bool {
+    crate::binaries::run_isolated(std::thread::current().name().unwrap())
+}
+
 #[tokio::test]
 #[cfg(unix)]
 async fn test_home_cli_terminal_developer_mode_policy_matrix() {
+    if !with_its_own_terminals() {
+        return;
+    }
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
     let fixture = tempfile::tempdir().unwrap();
     let marker = fixture.path().join("terminal-started");
@@ -5064,6 +5067,9 @@ async fn test_home_cli_terminal_defaults_off_and_malformed_settings_fail_closed(
 #[tokio::test]
 #[cfg(unix)]
 async fn test_home_cli_terminal_stream_requires_cli_launch_token() {
+    if !with_its_own_terminals() {
+        return;
+    }
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();

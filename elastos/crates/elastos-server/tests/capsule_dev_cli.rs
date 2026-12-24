@@ -209,13 +209,25 @@ fn preview_runs_without_the_private_key_and_removes_its_store() {
         .no_proxy()
         .build()
         .unwrap();
-    let frame: Value = client
-        .get(format!("{url}/api/dev/frame"))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert!(frame["revision"].as_u64().unwrap() > 0, "{frame}");
+    // The command says its address after five seconds also when the app has
+    // not drawn yet, so ask until the first screen is there.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let frame: Value = client
+            .get(format!("{url}/api/dev/frame"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        if frame["revision"].as_u64().unwrap() > 0 {
+            break;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{frame}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // SAFETY: `child` was not waited for, so its id still names it.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);

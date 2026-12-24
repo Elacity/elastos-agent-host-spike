@@ -3099,14 +3099,16 @@ JSON
                 .is_err());
                 done.send(digests).unwrap();
             });
-            let independent = finished.recv_timeout(Duration::from_millis(500));
-            release.send(()).unwrap();
-            hashing.join().unwrap().unwrap();
-            other.join().unwrap();
+            // The first Home hashes until this test lets it go, or for the five
+            // seconds above. A second Home that waited for it is done after that.
+            let independent = finished.recv();
+            let still_hashing = release.send(()).is_ok();
             assert!(
-                independent.is_ok(),
+                independent.is_ok() && still_hashing,
                 "one Home held another Home's admission: {independent:?}"
             );
+            hashing.join().unwrap().unwrap();
+            other.join().unwrap();
         });
     }
 
@@ -3363,10 +3365,14 @@ JSON
             );
             std::thread::yield_now();
         }
-        let stopped = tokio::time::timeout(Duration::from_millis(500), worker.shutdown()).await;
-        release.send(()).unwrap();
+        worker.shutdown().await;
+        // A shutdown that waited for the foreground hash is back only when that
+        // one gave up after its five seconds, and nobody is there to let go.
+        assert!(
+            release.send(()).is_ok(),
+            "shutdown waited for another worker's hash"
+        );
         foreground.join().unwrap().unwrap();
-        assert!(stopped.is_ok(), "shutdown waited for another worker's hash");
     }
 
     #[cfg(target_os = "linux")]

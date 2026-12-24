@@ -127,7 +127,9 @@ fetch_pinned() {
     need_cmd curl
     if [[ ! -f "$dest" ]]; then
         echo "[pinned-model-proof] downloading $(basename "$dest")"
-        curl -fsSL --retry 3 -o "${dest}.partial" "$url"
+        # The files differ in size by a factor of 40, so a try ends when it stands still, not by the clock.
+        curl -fsSL --connect-timeout 20 --speed-time 60 --speed-limit 10000 \
+            --retry 5 --retry-all-errors --retry-delay 5 -o "${dest}.partial" "$url"
         mv -f -- "${dest}.partial" "$dest"
     fi
     chmod 0400 "$dest"

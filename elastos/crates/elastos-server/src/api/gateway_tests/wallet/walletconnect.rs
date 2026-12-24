@@ -1605,8 +1605,21 @@ async fn walletconnect_caps_unadmitted_opaque_sockets_and_recovers() {
     for socket in &mut sockets {
         socket.close(None).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let (mut recovered, _) = connect_async(request).await.unwrap();
+    // A place is free when the gateway has seen the other end close.
+    let (mut recovered, _) = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match connect_async(request.clone()).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(r))
+                    if r.status() == StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                connected => break connected.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("the closed sockets still hold every place");
     recovered.close(None).await.unwrap();
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
 }

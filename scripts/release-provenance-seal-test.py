@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -152,6 +153,32 @@ class SealTests(unittest.TestCase):
         (self.package / 'elastos').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'payload differs'):
             M.seal(self.package, self.root / 'changed', SOURCE, 'seed', ('1.2.3', '1.2.4'), PRODUCER)
+
+    def test_github_is_asked_again_and_the_file_starts_anew(self):
+        def answers(*plan):
+            plan = iter(plan)
+
+            def run(command, timeout, stdout, stderr):
+                self.assertEqual(command, ['gh', 'api', '--hostname', 'github.com', '/artifact'])
+                body, status = next(plan)
+                if status is None:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if stdout is not subprocess.PIPE:
+                    stdout.write(body)
+                    stdout.flush()
+                return subprocess.CompletedProcess(command, status, body, b'connection reset by peer')
+            return mock.patch.object(M.subprocess, 'run', side_effect=run)
+
+        with mock.patch.object(M.time, 'sleep') as sleep, mock.patch.object(M.sys, 'stderr', io.StringIO()):
+            with (self.root / 'zip').open('xb') as target, answers((b'half of a longer answer', 1), (b'', None), (b'whole', 0)) as run:
+                self.assertEqual(M.github('/artifact', 600, target).returncode, 0)
+            self.assertEqual(((self.root / 'zip').read_bytes(), run.call_count, sleep.call_count), (b'whole', 3, 2))
+            with answers(*[(b'', 1)] * 9) as run, self.assertRaisesRegex(ValueError, 'authority unavailable'):
+                M.api('/artifact')
+            self.assertEqual(run.call_count, 5)
+            with answers(*[(b'', None)] * 9) as run, self.assertRaises(subprocess.TimeoutExpired):
+                M.github('/artifact', 30)
+            self.assertEqual(run.call_count, 5)
 
     def test_workflow_attestation_authority_is_only_on_fresh_w_jobs(self):
         text = (ROOT.parent / '.github/workflows/release-package.yml').read_text()

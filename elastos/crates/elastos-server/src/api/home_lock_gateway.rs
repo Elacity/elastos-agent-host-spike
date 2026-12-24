@@ -21,6 +21,13 @@ use zeroize::Zeroizing;
 pub(crate) struct KeyTasks(tokio::sync::watch::Sender<bool>);
 
 impl KeyTasks {
+    /// Whether a change was handed to a worker, which then runs it even
+    /// when its request goes away.
+    #[cfg(all(test, feature = "passphrase-unlock"))]
+    pub(crate) fn admitted(&self) -> bool {
+        self.0.receiver_count() > 0
+    }
+
     async fn run(&self, change: impl FnOnce() -> Response + Send + 'static) -> Response {
         // Subscribe before checking shutdown so every admitted task is counted.
         let active = self.0.subscribe();
@@ -45,6 +52,27 @@ impl KeyTasks {
         self.0.send_replace(true);
         self.0.closed().await;
         wallet::lock_home_wallet(dir, registry).await
+    }
+}
+
+/// Poll `request` until its change is `admitted`, and then let it go. Tests
+/// share the slots of the key calculation, so `slots` holds both at first:
+/// before the change has one, letting go would only cancel it.
+#[cfg(all(test, feature = "passphrase-unlock"))]
+pub(crate) async fn detach<T: std::fmt::Debug>(
+    request: impl std::future::Future<Output = T>,
+    slots: tokio::sync::SemaphorePermit<'_>,
+    admitted: impl Fn() -> bool,
+) {
+    let mut request = std::pin::pin!(request);
+    assert!(futures_util::poll!(&mut request).is_pending());
+    assert!(!admitted(), "both slots were taken");
+    drop(slots);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !admitted() {
+        assert!(futures_util::poll!(&mut request).is_pending());
+        assert!(std::time::Instant::now() < limit, "the change never began");
+        tokio::task::yield_now().await;
     }
 }
 
@@ -737,12 +765,4 @@ fn home_unlock_wipes_passphrase_on_late_rejection() {
         r#"{"passphrase":"test Home passphrase","zzz_unknown":0}"#,
         1,
     );
-}
-
-#[cfg(all(test, feature = "passphrase-unlock"))]
-pub(super) mod test_hooks {
-    /// How many accepted changes have not ended yet.
-    pub(in crate::api) fn active(tasks: &super::KeyTasks) -> usize {
-        tasks.0.receiver_count()
-    }
 }

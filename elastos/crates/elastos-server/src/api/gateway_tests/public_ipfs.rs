@@ -570,17 +570,25 @@ async fn public_lock_acquisition_never_blocks_the_runtime() {
         }
     });
 
-    let before = ticks.load(Ordering::SeqCst);
     let refused = acquire_public_state_lock(&data_dir, Duration::from_millis(300))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), PublicMetadataErrorCode::NotReady);
-    // The one runtime thread kept running the holder while the second
-    // acquisition waited.
-    assert!(
-        ticks.load(Ordering::SeqCst) >= before + 10,
-        "the holder did not run while the lock was polled"
-    );
+    // The one runtime thread keeps running the holder while the second
+    // acquisition waits. A slow machine may need long for these ticks.
+    let before = ticks.load(Ordering::SeqCst);
+    let ran = async {
+        while ticks.load(Ordering::SeqCst) < before + 10 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = ran => {}
+        _ = acquire_public_state_lock(&data_dir, STATE_LOCK_BUDGET) => {
+            panic!("the holder did not run while the lock was polled");
+        }
+    }
 
     release.store(true, Ordering::SeqCst);
     holder.await.unwrap();

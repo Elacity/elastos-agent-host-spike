@@ -2538,15 +2538,18 @@ class ReleasePolicyTests(unittest.TestCase):
 
             def check(daemon_env, step_env=()):
                 # macOS hides the environment of platform binaries such as sleep.
-                daemon = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                          env={**base, **daemon_env}) if daemon_env is not None else None
+                daemon = subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(30)"],
+                                          env={**base, **daemon_env}, stdout=subprocess.PIPE) if daemon_env is not None else None
                 try:
+                    if daemon:  # the system shows its environment once the program runs
+                        daemon.stdout.readline()
                     return subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, timeout=10,
                                           env={**base, **dict(step_env), "DAEMON": str(daemon.pid) if daemon else ""}).returncode
                 finally:
                     if daemon:
                         daemon.kill()
                         daemon.wait()
+                        daemon.stdout.close()
 
             daemon = {"SCCACHE_DIR": str(root / "objects")}
             self.assertEqual(check(daemon), 0)
@@ -2883,7 +2886,7 @@ class ReleasePolicyTests(unittest.TestCase):
         for entry in ("scripts/release-upstream-input.py", "scripts/release-upstream-recipes.json",
                       "scripts/browser-upstream-build.py", "scripts/build/licenses/libcap-LICENSE.txt",
                       "scripts/build/crosvm-lifecycle-fds.patch",
-                      "scripts/release-host-prerequisites.sh", ".github/workflows/ci.yml"):
+                      "scripts/release-host-prerequisites.sh", "scripts/repeat-download.py", ".github/workflows/ci.yml"):
             with self.subTest(removed=entry):
                 self.assertIn(entry, upstream)
                 with self.assertRaisesRegex(AssertionError, "release-upstream-assets filter misses inputs: .*" + re.escape(entry)):
@@ -2964,7 +2967,8 @@ class ReleasePolicyTests(unittest.TestCase):
         for step in (libraries, browser):
             self.assertEqual(field(step, "continue-on-error"), "true")
         engine = "elastos/tools/browser-playwright-engine"
-        for line in (f"npm ci --ignore-scripts --prefix {engine}", f"npx --prefix {engine} playwright install chromium"):
+        for line in (f"python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix {engine}",
+                     f"npx --prefix {engine} playwright install chromium"):
             self.assertIn(f"          {line}\n", browser)
             self.assertIn(line, SOURCE)
         self.assertIn(f'"ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/{engine}/node_modules/playwright/index.mjs"', browser)
@@ -3640,6 +3644,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(callers, "CALLERS_BASE"),
                          "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}")
         self.assertIn('        run: |\n          [[ -z "$CALLERS_BASE" ]] || '
+                      'python3 -I scripts/repeat-download.py --limit 120 --total 400 '
                       'git fetch --no-tags --depth=1 origin "$CALLERS_BASE"\n', callers)
         self.assertIn('scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}\n', SOURCE_GATE)
         self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
@@ -3762,8 +3767,12 @@ class ReleasePolicyTests(unittest.TestCase):
             root = Path(directory)
             pin = root / "tools/capsule-builder/builder-pin.json"
             pin.parent.mkdir(parents=True)
-            # Only jq and recording shims are on PATH, even on a host with Docker.
+            # Only jq, the script that repeats a broken pull and recording shims are on PATH, even on a host with Docker.
             (root / "jq").symlink_to(shutil.which("jq"))
+            (root / "python3").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
+            (root / "python3").chmod(0o700)
+            (root / "scripts").mkdir()
+            shutil.copyfile(REPO / "scripts/repeat-download.py", root / "scripts/repeat-download.py")
             for engine in ("podman", "docker"):
                 shim = root / engine
                 shim.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$@" >> calls\n')

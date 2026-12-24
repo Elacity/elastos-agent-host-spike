@@ -93,6 +93,19 @@ async function fixture(t, direct = false, { startFault = null, communityHistory 
       if (document.documentElement?.outerHTML.includes(secret)) window.sessionStartSecretLeaks.push(true);
     }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
   }, serverSecret);
+  await page.addInitScript(() => {
+    // Requests whose answer this window has not read to its end.
+    window.openRequests = 0;
+    const track = promise => { window.openRequests++; return promise.finally(() => { window.openRequests--; }); };
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = (...args) => track(nativeFetch(...args).then(response => {
+      for (const kind of ["json", "text", "arrayBuffer"]) {
+        const read = response[kind].bind(response);
+        response[kind] = () => track(read());
+      }
+      return response;
+    }));
+  });
   page.on("pageerror", error => state.errors.push(error.message));
   await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await page.clock.install({ time: new Date(0) });
@@ -105,12 +118,25 @@ async function fixture(t, direct = false, { startFault = null, communityHistory 
   if (direct) await frame.getByText("Kept history", { exact: true }).waitFor();
   else await frame.waitForSelector('body[data-room-session-active="true"]', { state: "attached", timeout: 10000 });
   await frame.locator("#message-input").fill("Keep this draft");
+  // Real HTTP between virtual timer ticks: wait until both windows have read
+  // every answer. An answer can start the next request through the other
+  // window, so both must be quiet twice. Then Chat draws.
+  const settled = async () => {
+    for (let quiet = 0; quiet < 2;) {
+      const open = await Promise.all([page.mainFrame(), frame].map(target => target.evaluate(() => new Promise(resolve => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => resolve(window.openRequests);
+        channel.port2.postMessage(null);
+      }))));
+      quiet = open.some(Boolean) ? 0 : quiet + 1;
+    }
+    await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
   const tick = async (count = 1) => {
     for (let i = 0; i < count; i++) {
       state.now += 1;
       await page.clock.runFor(1100);
-      // Let real HTTP requests settle between virtual timer ticks.
-      await new Promise(resolve => setTimeout(resolve, 40));
+      await settled();
     }
   };
   await tick(2);

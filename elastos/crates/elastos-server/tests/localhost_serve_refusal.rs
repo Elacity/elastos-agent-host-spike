@@ -9,13 +9,15 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 const STUB: &[u8] = b"localhost-provider-stub\n";
 const STUB_SHA256: &str = "fe4d4ae6392aba6ebd7b7b954f970c4f96b28335d86da2aa1eff3dfa1bfe0dcf";
@@ -24,6 +26,8 @@ struct Serve {
     child: Child,
     output: Arc<Mutex<String>>,
     data: PathBuf,
+    /// The port that `elastos serve` was told. The gateway finds its own.
+    _port: Option<held_port::HeldPort>,
 }
 
 impl Drop for Serve {
@@ -106,6 +110,7 @@ mod web1 {
             child,
             data,
             output: Arc::default(),
+            _port: None,
         };
         // Startup has 60 s to publish the bound port or exit with a refusal.
         // Serve::drop kills the whole group on any error or timeout.
@@ -526,10 +531,8 @@ fn start_serve(root: &Path) -> (Serve, String) {
     std::fs::write(&secret, b"private").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let addr = format!("127.0.0.1:{port}");
+    let port = held_port::HeldPort::new();
+    let addr = port.addr().to_string();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_elastos"))
         .args([
@@ -555,6 +558,7 @@ fn start_serve(root: &Path) -> (Serve, String) {
         child,
         output,
         data: data.clone(),
+        _port: Some(port),
     };
 
     let deadline = Instant::now() + Duration::from_secs(180);

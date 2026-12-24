@@ -1306,9 +1306,11 @@ async fn a_full_installed_list_still_lets_the_owner_remove_an_app() -> Result<()
     Ok(())
 }
 
+/// Without a time the other process holds the lock until its input ends: when
+/// the test stops it, or is gone itself.
 fn hold_signature_lock_in_another_process(
     data: &Path,
-    hold_ms: u64,
+    hold: Option<std::time::Duration>,
 ) -> Result<std::process::Child> {
     const CHILD: &str = "ELASTOS_TEST_STAGE_LOCK_HOME";
     const HOLD: &str = "ELASTOS_TEST_STAGE_LOCK_MS";
@@ -1320,7 +1322,10 @@ fn hold_signature_lock_in_another_process(
             .truncate(false)
             .open(Path::new(&path).join(".provider-bundle.lock"))?;
         file.lock()?;
-        std::thread::sleep(std::time::Duration::from_millis(ms.parse()?));
+        match ms.parse() {
+            Ok(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            Err(_) => drop(std::io::copy(&mut std::io::stdin(), &mut std::io::sink())),
+        }
         std::process::exit(0);
     }
     let mut child = std::process::Command::new(std::env::current_exe()?)
@@ -1330,7 +1335,11 @@ fn hold_signature_lock_in_another_process(
             "--nocapture",
         ])
         .env(CHILD, data)
-        .env(HOLD, hold_ms.to_string())
+        .env(
+            HOLD,
+            hold.map_or("until told".into(), |hold| hold.as_millis().to_string()),
+        )
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
@@ -1364,7 +1373,7 @@ impl Drop for KillChild {
 async fn stage_bundle_waits_for_the_signature_lock() -> Result<()> {
     const CHILD: &str = "ELASTOS_TEST_STAGE_LOCK_HOME";
     if std::env::var_os(CHILD).is_some() {
-        let _ = hold_signature_lock_in_another_process(Path::new(""), 0)?;
+        let _ = hold_signature_lock_in_another_process(Path::new(""), None)?;
         return Ok(());
     }
     let publisher = tempfile::tempdir()?;
@@ -1375,7 +1384,8 @@ async fn stage_bundle_waits_for_the_signature_lock() -> Result<()> {
     let folder = remote.join("wait-helper");
     write_component(&folder, "wait-helper", "0.1.0", false, None)?;
     let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
-    let mut child = KillChild(hold_signature_lock_in_another_process(data, 800)?);
+    let hold = Some(std::time::Duration::from_millis(800));
+    let mut child = KillChild(hold_signature_lock_in_another_process(data, hold)?);
     stage_bundle(&rt, data, &folder, &signed.signature_file).await?;
     let _ = child.0.wait();
     Ok(())
@@ -1386,7 +1396,7 @@ async fn stage_bundle_waits_for_the_signature_lock() -> Result<()> {
 async fn stage_bundle_refuses_when_the_signature_lock_stays_busy() -> Result<()> {
     const CHILD: &str = "ELASTOS_TEST_STAGE_LOCK_HOME";
     if std::env::var_os(CHILD).is_some() {
-        let _ = hold_signature_lock_in_another_process(Path::new(""), 0)?;
+        let _ = hold_signature_lock_in_another_process(Path::new(""), None)?;
         return Ok(());
     }
     let publisher = tempfile::tempdir()?;
@@ -1397,7 +1407,7 @@ async fn stage_bundle_refuses_when_the_signature_lock_stays_busy() -> Result<()>
     let folder = remote.join("busy-helper");
     write_component(&folder, "busy-helper", "0.1.0", false, None)?;
     let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
-    let mut child = KillChild(hold_signature_lock_in_another_process(data, 12_000)?);
+    let mut child = KillChild(hold_signature_lock_in_another_process(data, None)?);
     let started = std::time::Instant::now();
     let err = stage_bundle(&rt, data, &folder, &signed.signature_file)
         .await
