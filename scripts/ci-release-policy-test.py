@@ -2538,15 +2538,18 @@ class ReleasePolicyTests(unittest.TestCase):
 
             def check(daemon_env, step_env=()):
                 # macOS hides the environment of platform binaries such as sleep.
-                daemon = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                          env={**base, **daemon_env}) if daemon_env is not None else None
+                daemon = subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(30)"],
+                                          env={**base, **daemon_env}, stdout=subprocess.PIPE) if daemon_env is not None else None
                 try:
+                    if daemon:  # the system shows its environment once the program runs
+                        daemon.stdout.readline()
                     return subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, timeout=10,
                                           env={**base, **dict(step_env), "DAEMON": str(daemon.pid) if daemon else ""}).returncode
                 finally:
                     if daemon:
                         daemon.kill()
                         daemon.wait()
+                        daemon.stdout.close()
 
             daemon = {"SCCACHE_DIR": str(root / "objects")}
             self.assertEqual(check(daemon), 0)
