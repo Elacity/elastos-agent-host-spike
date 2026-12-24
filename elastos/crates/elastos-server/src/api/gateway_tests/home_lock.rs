@@ -996,27 +996,14 @@ fn shutdown_waits_for_a_detached_unlock_before_the_final_lock() {
         .unwrap();
 
     runtime.block_on(async {
-        use crate::api::home_lock_gateway::test_hooks::active;
+        let slots = crate::wallet_key_custody::KDF
+            .acquire_many(2)
+            .await
+            .unwrap();
         let (release, held) = tokio::sync::oneshot::channel();
         let blocker = tokio::task::spawn_blocking(move || held.blocking_recv().unwrap());
-        {
-            // Other changes use both key derivation slots, so this one waits.
-            let slots = crate::wallet_key_custody::KDF
-                .acquire_many(2)
-                .await
-                .unwrap();
-            let mut request = Box::pin(app.oneshot(request));
-            assert!(futures_util::poll!(&mut request).is_pending());
-            assert_eq!(active(&tasks), 0);
-            drop(slots);
-            // The request goes away once its change is accepted, and no sooner.
-            let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while active(&tasks) == 0 {
-                assert!(futures_util::poll!(&mut request).is_pending());
-                assert!(std::time::Instant::now() < limit, "the unlock never began");
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        }
+        crate::api::home_lock_gateway::detach(app.oneshot(request), slots, || tasks.admitted())
+            .await;
         let mut shutdown = Box::pin(tasks.lock_on_shutdown(dir, None));
         let finished_early = futures_util::poll!(&mut shutdown).is_ready();
         release.send(()).unwrap();
