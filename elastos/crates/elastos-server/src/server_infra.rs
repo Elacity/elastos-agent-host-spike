@@ -4586,15 +4586,14 @@ fn main() {
             ),
         );
         let secret = "fence-r15-attach".to_string();
-        // Home's server binds inside `start_server_with_sessions`. Take a free
-        // port, drop the probe, and hand that address to the production start.
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        // Take a free port and hand the open listener to the production start,
+        // so that no other program can get the port in between.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap_or_else(|error| panic!("http smoke bind: {error}"));
-        let addr = probe
+        let addr = listener
             .local_addr()
             .unwrap_or_else(|error| panic!("http smoke addr: {error}"));
-        drop(probe);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(api::server::start_server_with_sessions(
             api::server::ServerConfig {
@@ -4618,7 +4617,7 @@ fn main() {
                 attach_secret: Some(secret.clone()),
                 host_helpers: Vec::new(),
                 agents_only: false,
-                listener: None,
+                listener: Some(listener),
             },
         ));
         ready_rx
@@ -11605,6 +11604,18 @@ fn main() {
         .await
     }
 
+    /// Waits until the running check has ended, and says whether it waited for
+    /// an update on the way: it told so, or a tick of the paused clock passed.
+    /// The file work before that takes as long as the disk needs.
+    async fn localhost_check_ends(started: tokio::time::Instant) -> bool {
+        let LocalhostCheckTask { mut waiting, task } =
+            LOCALHOST_CHECK_TASK.with(|slot| slot.borrow_mut().take().unwrap());
+        localhost_check_signal(Duration::from_secs(10), SignalWait::Spin, task)
+            .await
+            .unwrap();
+        waiting.recv().await.is_some() || started.elapsed() >= LOCALHOST_UPDATE_TICK
+    }
+
     #[tokio::test(start_paused = true)]
     async fn waiting_for_file_work_keeps_the_update_retry_clock_fixed() {
         let root = TempDir::new().unwrap();
@@ -13432,7 +13443,7 @@ fn main() {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_copied_or_damaged_receipt_or_a_dead_request_turns_local_apps_on() {
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x32; 32];
@@ -13476,26 +13487,17 @@ fn main() {
                 "{kind} looked like an update"
             );
             let registry = Arc::new(provider::ProviderRegistry::new());
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             lc_check(&registry, data, &device_key, None).await;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let refusal = elastos_server::local_apps::local_apps_refusal(data);
-                assert_ne!(
-                    refusal.as_deref(),
-                    Some(pending),
-                    "{kind} used the update sentence"
-                );
-                if refusal.is_none() && registry.get("localhost").await.is_none() {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "{kind} left local apps off");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            assert!(
-                started.elapsed() < LOCALHOST_UPDATE_TICK,
-                "{kind} waited for a tick"
+            assert!(!localhost_check_ends(started).await, "{kind} waited");
+            let refusal = elastos_server::local_apps::local_apps_refusal(data);
+            assert_ne!(
+                refusal.as_deref(),
+                Some(pending),
+                "{kind} used the update sentence"
             );
+            assert!(refusal.is_none(), "{kind} left local apps off: {refusal:?}");
+            assert!(registry.get("localhost").await.is_none(), "{kind}");
             assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
             assert_current_marker(data, &device_key);
         }
@@ -13555,7 +13557,7 @@ fn main() {
         assert_current_marker(data, &device_key);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn roots_are_made_when_the_update_clears_before_the_first_tick() {
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x34; 32];
@@ -13586,19 +13588,18 @@ fn main() {
             fs::remove_file(path).unwrap();
         }
         let registry = Arc::new(provider::ProviderRegistry::new());
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         lc_check(&registry, root.path(), &device_key, None).await;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while elastos_server::local_apps::local_apps_refusal(root.path()).is_some()
-            || registry.get("localhost").await.is_some()
-        {
-            assert!(Instant::now() < deadline, "local apps stayed off");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         assert!(
-            started.elapsed() < LOCALHOST_UPDATE_TICK,
+            !localhost_check_ends(started).await,
             "the first tick waited"
         );
+        assert_eq!(
+            elastos_server::local_apps::local_apps_refusal(root.path()),
+            None,
+            "local apps stayed off"
+        );
+        assert!(registry.get("localhost").await.is_none());
         for name in [
             "AppCapsules",
             "ElastOS",

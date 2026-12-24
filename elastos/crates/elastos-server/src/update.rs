@@ -6335,13 +6335,8 @@ mod tests {
             .is_some());
         let selected_binary = binary.clone();
         let selected_data = data.clone();
-        let release_host = tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let release_host = async move {
             while std::fs::read(&selected_binary).unwrap() != executable {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "default apply never activated the binary while host was online"
-                );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             // Keep the host active briefly after activation so apply must wait.
@@ -6361,17 +6356,22 @@ mod tests {
             .unwrap();
             assert_eq!(head["payload"]["version"], "0.7.0");
             drop(host);
-        });
-        let result = apply_signed_fixture_with_mode(
+        };
+        let apply = apply_signed_fixture_with_mode(
             &data,
             &source,
             executable,
             components,
             ApplyMode::Normal,
-        )
-        .await;
-        release_host.await.unwrap();
-        result.unwrap();
+        );
+        tokio::pin!(apply);
+        // An apply that never activates the binary, or does not wait for the
+        // host, ends first.
+        tokio::select! {
+            ended = &mut apply => panic!("apply ended while the host was online: {ended:?}"),
+            () = release_host => {}
+        }
+        apply.await.unwrap();
         assert!(crate::host_lock::active_host_process(&data)
             .unwrap()
             .is_none());

@@ -346,31 +346,69 @@ pub(crate) fn watch_parent() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::wait_for_fixture;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
 
-    async fn wait_for_file(path: &Path) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !path.exists() {
+    /// The child makes the file, or it ends and the test with it. How long a
+    /// busy machine takes to start it is not what these tests ask.
+    async fn wait_for_file(path: &Path, child: &OwnedChild) {
+        wait_for_fixture("child did not become ready", || {
+            let ended = child.observed_exit().unwrap();
             assert!(
-                tokio::time::Instant::now() < deadline,
-                "child did not become ready"
+                ended.is_none(),
+                "child ended before it was ready: {ended:?}"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            path.exists()
+        })
+        .await;
     }
 
     async fn wait_for_exit(child: &OwnedChild) -> ExitStatus {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(status) = child.observed_exit().unwrap() {
-                return status;
+        wait_for_fixture("child did not exit", || {
+            child.observed_exit().unwrap().is_some()
+        })
+        .await;
+        child.observed_exit().unwrap().unwrap()
+    }
+
+    /// Stops a child that ignores TERM inside 30 ms of grace and 200 ms after
+    /// it. The clock of these limits stands still while the kernel ends the
+    /// group, so they count what Home does and not what the machine does.
+    async fn stop_inside_limits(child: &mut OwnedChild) {
+        let (grace, reap) = (Duration::from_millis(30), Duration::from_millis(200));
+        let pid = child.pid();
+        tokio::time::pause();
+        {
+            let stop = child.stop_with_limits(grace, reap);
+            let stop = tokio::time::timeout(Duration::from_millis(500), stop);
+            tokio::pin!(stop);
+            assert!(futures_util::poll!(&mut stop).is_pending());
+            assert!(observe_exit(pid).unwrap().is_none(), "TERM ended it");
+            tokio::time::advance(grace).await;
+            // The grace is over, so this turn sends the kill.
+            let mut stopped = futures_util::poll!(&mut stop);
+            if stopped.is_pending() {
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while observe_exit(pid).unwrap().is_none()
+                    || !group_descendants(pid).unwrap().is_empty()
+                {
+                    assert!(std::time::Instant::now() < end, "the kill did not come");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
-            assert!(tokio::time::Instant::now() < deadline, "child did not exit");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            while stopped.is_pending() {
+                tokio::time::advance(Duration::from_millis(1)).await;
+                stopped = futures_util::poll!(&mut stop);
+            }
+            let std::task::Poll::Ready(stopped) = stopped else {
+                unreachable!()
+            };
+            stopped.unwrap().unwrap();
         }
+        tokio::time::resume();
     }
 
     #[cfg(target_os = "macos")]
@@ -412,7 +450,7 @@ mod tests {
         let mut other_command = Command::new("sleep");
         other_command.arg("60");
         let mut other = OwnedChild::spawn(&mut other_command).unwrap();
-        wait_for_file(&ready).await;
+        wait_for_file(&ready, &child).await;
         child.stop().await.unwrap();
         assert!(generation_gone(pid, &birth).unwrap());
         assert_eq!(
@@ -437,14 +475,8 @@ mod tests {
             .arg(&ready);
         let mut child = OwnedChild::spawn(&mut command).unwrap();
         let pid = child.pid();
-        wait_for_file(&ready).await;
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            child.stop_with_limits(Duration::from_millis(30), Duration::from_millis(200)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        wait_for_file(&ready, &child).await;
+        stop_inside_limits(&mut child).await;
         assert_eq!(
             child.observed_exit().unwrap().unwrap().signal(),
             Some(libc::SIGKILL)
@@ -670,7 +702,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut child = OwnedChild::spawn(&mut command).unwrap();
-        wait_for_file(&ready).await;
+        wait_for_file(&ready, &child).await;
         child.parent_lifetime.take();
         assert!(wait_for_exit(&child).await.success());
         let pid = child.pid();
@@ -700,13 +732,10 @@ mod tests {
             ])
             .arg(&helper_ready);
         let mut helper = OwnedChild::spawn(&mut helper_command).unwrap();
-        wait_for_file(&helper_ready).await;
+        wait_for_file(&helper_ready, &helper).await;
         std::fs::write(&ready, b"ready").unwrap();
         terminate.recv().await;
         // Mirrors gateway shutdown: the leader drains its separate owned groups.
-        helper
-            .stop_with_limits(Duration::from_millis(30), Duration::from_millis(200))
-            .await
-            .unwrap();
+        stop_inside_limits(&mut helper).await;
     }
 }
