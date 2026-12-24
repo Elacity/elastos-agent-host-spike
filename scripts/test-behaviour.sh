@@ -4,8 +4,6 @@
 #   test-behaviour.sh inputs  installs the pinned Browser and wallet test inputs (network)
 #   test-behaviour.sh         runs the suite offline; the spec reporter ends
 #                             with the failing tests by name
-#   test-behaviour.sh file F  runs the one test file F the same way; in the merge queue
-#                             scripts/repeat-failed-test.py uses it to repeat a failure
 # The completion supervisor prints "Node test guard:" messages for missing
 # results, early exits and timeouts, with the file and first unfinished test.
 # Its closing PASS means exit 0: every file completed and every test reported.
@@ -61,8 +59,4 @@ if ! installed "$browser" playwright 1.60.0 || ! installed "$core" playwright-co
 fi
 export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
-if [ "${1:-}" = file ]; then
-  [ "$#" -eq 2 ] || { echo "usage: $0 file FILE" >&2; exit 2; }
-  exec node scripts/run-node-tests.mjs "$2"
-fi
 exec node scripts/run-node-tests.mjs elastos/esp/projections.test.mjs scripts/*.test.mjs scripts/build/*.test.mjs scripts/lib/*.test.mjs capsules/*/browser/*.test.mjs capsules/*/browser/src/*.test.mjs scripts/home-frame-choice-headless-smoke.mjs scripts/home-fixture-contracts-smoke.mjs scripts/home-owner-enrollment-smoke.mjs scripts/gba-save-conflict-smoke.mjs scripts/assistant-shell-smoke.mjs scripts/model-preparation-failure-smoke.mjs scripts/model-management-browser-smoke.mjs scripts/assistant-message-copy-browser-smoke.mjs scripts/assistant-reply-layout-browser-smoke.mjs scripts/assistant-follow-input-browser-smoke.mjs scripts/home-update-reload-browser-smoke.mjs scripts/browser-text-select-smoke.mjs scripts/wallet-product-layout-smoke.mjs scripts/wallet-connectors-uiux-layout-smoke.mjs scripts/wallet-inbox-account-consent-smoke.mjs scripts/wallet-connector-transaction-smoke.mjs

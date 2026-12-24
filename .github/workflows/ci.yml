@@ -246,22 +246,14 @@ jobs:
           inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
           python3 -I scripts/ci-playwright-deps-check.py "${inputs}/browser/node_modules/.bin/playwright" chromium
           python3 -I scripts/ci-playwright-deps-check.py --node "${inputs}/core/node_modules/node/bin/node" "${inputs}/core/node_modules/playwright-core/cli.js" chromium
-      # In the merge queue the file of a failed page test runs once more, alone. See cargo test below.
       - name: JavaScript behavior tests
-        run: python3 -I scripts/repeat-failed-test.py ./scripts/test-behaviour.sh
+        run: ./scripts/test-behaviour.sh
       - name: Browser startup status screenshots
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: browser-startup-status
           path: ${{ runner.temp }}/browser-status-screenshots/
-          if-no-files-found: ignore
-      - name: save the list of repeated tests
-        if: always() && github.event_name == 'merge_group'
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        with:
-          name: repeated-tests-${{ github.job }}
-          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
           if-no-files-found: ignore
 
   # Every tracked Cargo.lock against the current RustSec database. Reviewed
