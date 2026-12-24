@@ -29,10 +29,18 @@ const canonical = file => {
 const key = data => JSON.stringify([data.testId, data.name, data.line, data.column, data.nesting]);
 const label = data => data ? `${data.name.slice(0, 160)}${data.line ? ` (${data.line}:${data.column})` : ""}` : "<file setup or open handles>";
 const reporter = fileURLToPath(new URL("./lib/node-test-events.mjs", import.meta.url));
+// scripts/repeat-failed-test.py asks for a list of the results. Tests that start
+// this supervisor themselves must not write to it, so no child inherits the name.
+const report = process.env.NODE_TEST_GUARD_REPORT;
+delete process.env.NODE_TEST_GUARD_REPORT;
+const results = [];
+let counts;
 const scratch = mkdtempSync(join(tmpdir(), "node-test-guard-"));
 const starts = join(scratch, "starts.jsonl");
 writeFileSync(starts, "", { mode: 0o600 });
-const env = { ...process.env, NODE_TEST_GUARD_STARTS: starts };
+const browsers = join(scratch, "browsers.jsonl");
+writeFileSync(browsers, "", { mode: 0o600 });
+const env = { ...process.env, NODE_TEST_GUARD_STARTS: starts, NODE_TEST_GUARD_BROWSERS: browsers };
 delete env.NODE_TEST_CONTEXT;
 const worker = spawnOwnedTestWorker([
   "--test", "--test-concurrency=1", `--import=${reporter}`, `--test-timeout=${timeout}`, "--test-reporter=spec", "--test-reporter-destination=stdout",
@@ -40,6 +48,7 @@ const worker = spawnOwnedTestWorker([
 ], { env, stdio: ["ignore", "inherit", "inherit", "pipe"] });
 const { child } = worker;
 let failed = false;
+let incomplete = false; // something other than a test's own verdict failed the run
 let stopping = false;
 let summary = false;
 function lastStarted(file, state) {
@@ -50,6 +59,7 @@ function lastStarted(file, state) {
 const startup = setTimeout(() => { fail("runner startup timed out"); stop(); }, timeout);
 function fail(message) {
   failed = true;
+  incomplete = true;
   console.error(`Node test guard: ${message}`);
 }
 function stop() {
@@ -91,16 +101,46 @@ function arm(file, state) {
   }
   state.timer = setTimeout(check, inactivityTimeout);
 }
+// A test's result comes after the results of its subtests, so each parent adds its name to them.
+function record(type, data, failure, file) {
+  const outcome = type === "test:fail" ? "failed" : data.skip !== undefined ? "skipped" : "passed";
+  for (const child of results) {
+    if (child.file === file && child.top > data.nesting) {
+      child.path.unshift(data.name);
+      child.top = data.nesting;
+    }
+  }
+  results.push({ file, path: [data.name], top: data.nesting, line: data.line, column: data.column, outcome,
+    todo: data.todo !== undefined, suite: data.details?.type === "suite", failure });
+}
+function writeReport(code) {
+  const pages = new Set(readFileSync(browsers, "utf8").split("\n").filter(Boolean).map(JSON.parse)
+    .map(({ name, file }) => JSON.stringify([canonical(file), name])));
+  const failures = results.filter(result => result.outcome === "failed" && !result.todo);
+  const counted = failures.filter(result => !result.suite).length;
+  writeFileSync(report, `${JSON.stringify({
+    // The tests' verdicts are the whole story: nothing was cut off, and Node counts the same failures.
+    complete: !incomplete && code === (failures.length ? 1 : 0) && counts !== undefined && counted === counts.failed + counts.cancelled,
+    files: [...files].filter(([, state]) => state.required).map(([file]) => file),
+    tests: results.map(({ file, path, line, column, outcome, failure }) => ({ file, path, line, column, outcome, ...failure,
+      browser: path.some(name => pages.has(JSON.stringify([file, name]))) })).filter((_, at) => !results[at].todo),
+  })}\n`);
+}
 const lines = createInterface({ input: child.stdio[3] });
 lines.on("line", line => {
   try {
-    const { type, data } = JSON.parse(line);
+    const { type, data, failure } = JSON.parse(line);
+    if (type === "worker:relaunch-limit") {
+      fail("too many Browser relaunches");
+      return;
+    }
     if (type === "worker:signal") {
       fail(`Node process ended by ${data.signal}`);
       return;
     }
     if (type === "test:summary" && !data.file) {
       summary = true;
+      counts = data.counts;
       if (!data.success) failed = true;
       return;
     }
@@ -120,6 +160,7 @@ lines.on("line", line => {
       state.pending.set(key(data), data);
     } else if (!wrapper && (type === "test:pass" || type === "test:fail")) {
       state.pending.delete(key(data));
+      if (report) record(type, data, failure, file);
       if (type === "test:fail" && !data.todo) failed = true;
     }
     if (!wrapper && type === "test:dequeue") state.last = data;
@@ -128,6 +169,8 @@ lines.on("line", line => {
       // Completion is execution-ordered; the child summary can arrive later
       // from Node's per-file declaration-order buffer. Keep the timer retired.
       state.closed = true;
+      const { exitCode, signal } = data.details?.error ?? {};
+      if (signal || exitCode > 1) incomplete = true; // Failed tests end a file with 1; this is a crash.
       clearTimeout(state.timer);
       clearTimeout(state.upperTimer);
     }
@@ -152,6 +195,10 @@ child.on("close", (code, signal) => {
   }
   if (!summary) fail("run summary missing");
   if (signal) fail(`runner killed by ${signal}`);
+  if (report) {
+    try { writeReport(code); }
+    catch (error) { fail(`the list of results could not be written: ${error.message}`); }
+  }
   rmSync(scratch, { recursive: true, force: true });
   process.exitCode = failed || code !== 0 ? 1 : 0;
 });

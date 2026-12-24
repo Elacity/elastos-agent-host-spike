@@ -1848,7 +1848,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("        run: |\n" + join, named("lab-standin", "generated Bus v2 scaffold journey"))
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lab-standin") if step.startswith("name: ")]
         self.assertLess(order.index(cap), order.index("generated Bus v2 scaffold journey"))
-        self.assertEqual(order[-2:], [report, remove])
+        self.assertEqual(order[-3:], [report, remove, "save the list of repeated tests"])
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)

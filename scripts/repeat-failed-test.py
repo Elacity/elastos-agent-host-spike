@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Run a `cargo test` command; in the merge queue repeat a failed test once, alone, and name it.
+"""Run a test command; in the merge queue repeat a failed test once, alone, and name it.
 
     python3 -I scripts/repeat-failed-test.py cargo test ...
+    python3 -I scripts/repeat-failed-test.py ./scripts/test-behaviour.sh
 
 Outside the merge queue this only starts the command: same process, same output, same
 result. In the merge queue it passes the output through live and returns the command's
-result, with one exception: every failed test was named by libtest, the job has had at
-most MOST_FAILURES failed tests so far, none of them is on the NEVER list, and each one
-passes when it runs once more by itself. Whatever is not clearly that case keeps the
-first result.
+result, with one exception: every failed test was named by libtest or by the behaviour
+suite's own list, the job has had at most MOST_FAILURES failed tests so far, none of them
+is on the NEVER list, and each one passes when it runs once more by itself. Whatever is
+not clearly that case keeps the first result.
+
+In the behaviour suite the test file is what runs once more, and only a page test may be
+repeated: one that started a browser itself. All other tests there, among them every rule
+about the repository's own text, give one answer.
 
 A repeat always leaves three traces, the first of them before it starts: a warning with
 the test's name, a table in the job summary, and repeated-tests/repeated-tests.json in
@@ -22,6 +27,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -31,7 +37,8 @@ LAST_LINES = 15
 CARGO_TEST_FAILED = 101
 
 # Tests that are never repeated: (group, reason, pattern in the test's full name).
-# A command that runs in lab/ is refused as a whole, whatever its tests are called.
+# A command that runs in lab/ is refused as a whole, whatever its tests are called. Only the
+# tests of NOT_PLANTED are ordinary ones that start real programs and wait for them.
 NEVER = (
     ("red team and planted faults", "one miss means that a planted fault can go unnoticed",
      r"red_?team|plant(?:s|ed)?(?![a-z])|falsif"),
@@ -41,6 +48,12 @@ NEVER = (
     ("cargo audit", "it is a verdict about known faults in dependencies", r"cargo_?audit|rustsec|advisor(?:y|ies)"),
 )
 NEVER_FOLDER = ("lab", "red team and planted faults", "the lab proves that planted faults are found")
+NOT_PLANTED = "lab/agent-conformance"
+# Page tests also break a page on purpose and expect that to be seen.
+NEVER_PAGE = (("red team and planted faults", "it expects a fault that was put in on purpose",
+               r"mutat|sabotag|broken|(?<![a-z])breaks?(?![a-z])|oracle|launch-recovery"),)
+PAGE_COMMAND = ["./scripts/test-behaviour.sh"]
+PAGE_REPORT = "NODE_TEST_GUARD_REPORT"  # where scripts/run-node-tests.mjs writes its list
 
 # The arguments this script understands. With any other one there is no repeat.
 CARGO_FLAGS = {"--workspace", "--locked", "--offline", "--frozen", "--lib", "--release", "--no-fail-fast",
@@ -162,15 +175,16 @@ def failures(output, result, cargo):
     return [failure for program, section in failed for failure in failed_in(program, section)]
 
 
-def never(name):
+def never(name, rules=NEVER):
     """Why this test may not be repeated, or None."""
-    return next((f"{group}: {reason}" for group, reason, pattern in NEVER if re.search(pattern, name, re.I)), None)
+    return next((f"{group}: {reason}" for group, reason, pattern in rules if re.search(pattern, name, re.I)), None)
 
 
 def never_here(cargo):
     folder, group, reason = NEVER_FOLDER
     manifest = next((option[1] for option in cargo if option[0] == "--manifest-path"), ".")
-    if REPO / folder in (Path(manifest).resolve(), *Path(manifest).resolve().parents):
+    here = (Path(manifest).resolve(), *Path(manifest).resolve().parents)
+    if REPO / folder in here and REPO / NOT_PLANTED not in here:
         raise KeepResult(f"never repeated ({group}: {reason})")
 
 
@@ -188,12 +202,13 @@ class Child:
         if self.process is not None and self.process.returncode is None:
             self.process.send_signal(number)
 
-    def run(self, command):
+    def run(self, command, **more):
         """The result and the output, or None for output that was not complete."""
         if self.stopped:
             return 128 + self.stopped, None
         # One pipe keeps Cargo's lines (stderr) and the tests' lines (stdout) in their order.
-        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment())
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        env={**environment(), **more})
         if self.stopped:
             self.process.send_signal(self.stopped)
         parts, broken = [], []
@@ -325,34 +340,126 @@ def repeat_passed(result, output, failure):
             and sum(line.startswith((title + "... ", title + "- should panic ... ")) for line in lines) == 1)
 
 
-def judge_and_repeat(child, command, result, output):
+class CargoTests:
+    """`cargo test ...`: libtest names the failed tests in the output, and each runs alone."""
+
+    def __init__(self, child, command):
+        self.child, self.command = child, command
+
+    def first(self):
+        return self.child.run(self.command)
+
+    def failures(self, result, output):
+        if output is None:
+            raise KeepResult("its output is not complete")
+        self.cargo, self.options = split_arguments(self.command[2:])
+        never_here(self.cargo)
+        return failures(output, result, self.cargo)
+
+    def never(self, failure):
+        return never(failure.name) or never(Path(failure.program).name)
+
+    def repeats(self, found):
+        """For each repeat: the failed tests it settles, and whether they passed."""
+        for failure in found:
+            again = repeat_command(self.command[0], self.cargo, self.options, failure)
+            yield [failure], repeat_passed(*self.child.run(again), failure)
+
+
+class PageTests:
+    """The behaviour suite: its supervisor writes a list of results, and a failed test's file runs alone."""
+
+    def __init__(self, child, command):
+        self.child, self.command = child, command
+
+    def run(self, command):
+        """The result, and the supervisor's list or None."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "results.json"
+            result, _ = self.child.run(command, **{PAGE_REPORT: str(path)})
+            try:
+                return result, json.loads(path.read_text())
+            except (OSError, ValueError):
+                return result, None
+
+    def first(self):
+        return self.run(self.command)
+
+    def failures(self, result, report):
+        if result != 1:
+            raise KeepResult(f"the command ended with {result}, which is not a failed test")
+        if report is None:
+            raise KeepResult("there is no readable list of results")
+        if report["complete"] is not True:
+            raise KeepResult("the run was cut off, or something else than a named test failed")
+        found, self.tests = [], {}
+        for test in report["tests"]:
+            # A parent that failed only because of its subtests is not one more failure.
+            if test["outcome"] != "failed" or test["type"] == "subtestsFailed":
+                continue
+            file = os.path.relpath(test["file"], os.path.realpath("."))
+            name = f"{file}: {' > '.join(test['path'])}"
+            if test["file"] not in report["files"] or file.startswith(".."):
+                raise KeepResult(f"{name} is not in one of the files that the suite runs")
+            if test["type"] != "testCodeFailure":
+                raise KeepResult(f"{name} did not fail by itself ({test['type']}): a crash or a timeout is not repeated")
+            failure = Failure(name, file, test["text"].rstrip().split("\n")[-LAST_LINES:])
+            if failure.name in self.tests:
+                raise KeepResult(f"two failed tests are called {name}")
+            self.tests[failure.name] = test
+            found.append(failure)
+        if not found:
+            raise KeepResult("no failed test was named")
+        return found
+
+    def never(self, failure):
+        reason = never(failure.name, NEVER + NEVER_PAGE)
+        if reason is None and self.tests[failure.name]["browser"] is not True:
+            reason = "not a page test: it started no browser itself, as a rule about the repository's text"
+        return reason
+
+    def repeats(self, found):
+        for file in dict.fromkeys(failure.program for failure in found):
+            here = [failure for failure in found if failure.program == file]
+            result, report = self.run([*self.command, "file", file])
+            yield here, result == 0 and self.passed(report, [self.tests[failure.name] for failure in here])
+
+    @staticmethod
+    def passed(report, tests):
+        """This one file ran to its end without a failure, and each of the tests passed; a skip is no pass."""
+        def place(test):
+            return test["file"], test["path"], test["line"], test["column"]
+        return (report is not None and report["complete"] is True and report["files"] == [tests[0]["file"]]
+                and all(test["outcome"] != "failed" for test in report["tests"])
+                and all({again["outcome"] for again in report["tests"] if place(again) == place(test)} == {"passed"}
+                        for test in tests))
+
+
+def judge_and_repeat(tests, command, result, output):
     """True when every failed test passed alone. Raises KeepResult when nothing may be repeated."""
     job = Job()
     earlier = job.closed
     job.save(closed=True)  # until every repeat has passed
     if earlier:
         raise KeepResult("this job already has a failure that counts")
-    if output is None:
-        raise KeepResult("its output is not complete")
-    cargo, options = split_arguments(command[2:])
-    never_here(cargo)
-    found = failures(output, result, cargo)
+    found = tests.failures(result, output)
     job.failed += len(found)
     job.save(closed=True)
     if job.failed > MOST_FAILURES:
         raise KeepResult(f"{job.failed} tests failed in this job, and at most {MOST_FAILURES} may be repeated")
     for failure in found:
-        reason = never(failure.name)
+        reason = tests.never(failure)
         if reason:
             raise KeepResult(f"{failure.name} is never repeated ({reason})")
     entries = job.announce(found, " ".join(command))
-    for failure, entry in zip(found, entries):
-        passed = repeat_passed(*child.run(repeat_command(command[0], cargo, options, failure)), failure)
-        job.settle(entry, passed)
-        say(f"\nrepeat-failed-test: {failure.name}: the repeat {entry['repeat']}")
+    for settled, passed in tests.repeats(found):
+        for failure in settled:
+            entry = entries[found.index(failure)]
+            job.settle(entry, passed)
+            say(f"\nrepeat-failed-test: {failure.name}: the repeat {entry['repeat']}")
         if not passed:
             return False
-    if child.stopped:
+    if tests.child.stopped:
         return False
     job.save(closed=False)
     return True
@@ -365,17 +472,22 @@ def main(args):
         if os.path.realpath(program) == wanted:
             become([program, *args[3:]])
         return 0
-    if len(args) < 2 or os.path.basename(args[0]) != "cargo" or args[1] != "test":
-        print("usage: repeat-failed-test.py cargo test ...", file=sys.stderr)
+    if args == PAGE_COMMAND:
+        kind = PageTests
+    elif len(args) >= 2 and os.path.basename(args[0]) == "cargo" and args[1] == "test":
+        kind = CargoTests
+    else:
+        print(f"usage: repeat-failed-test.py cargo test ... | {PAGE_COMMAND[0]}", file=sys.stderr)
         return 2
     if os.environ.get("GITHUB_EVENT_NAME") != "merge_group":
         become(args)
     child = Child()
-    result, output = child.run(args)
+    tests = kind(child, args)
+    result, output = tests.first()
     if result == 0 or child.stopped:
         return result
     try:
-        if judge_and_repeat(child, args, result, output):
+        if judge_and_repeat(tests, args, result, output):
             return 0
         say("repeat-failed-test: the first result stays: a repeat did not pass")
     except KeepResult as reason:

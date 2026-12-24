@@ -58,8 +58,17 @@ export function startupCrashSignal(error) {
     ? "unreported (browser closed)" : null;
 }
 
+// For the report of scripts/run-node-tests.mjs: a page test is one that started a browser itself.
+function noteBrowserTest() {
+  const { name, file } = currentTest.getStore() ?? {};
+  if (name && file && process.env.NODE_TEST_GUARD_BROWSERS) {
+    appendFileSync(process.env.NODE_TEST_GUARD_BROWSERS, `${JSON.stringify({ name, file })}\n`);
+  }
+}
+
 async function launch(browserType, options, site) {
   trackStandalone();
+  noteBrowserTest();
   try {
     // Only this promise is retried. All context, page and product work belongs
     // to the caller, after the returned browser has escaped this boundary.
@@ -95,8 +104,11 @@ export function withBrowserLaunchRecovery(playwright, { platform = process.platf
           new Error().stack?.split("\n").find(line => line.includes(".mjs:") && !line.includes("browser-launch-recovery.mjs:")) ?? process.argv[1]);
         // Persistent launch creates its first context/page internally. Its
         // rejected promise cannot prove that they never existed: preserve it.
-        if (method === "launchPersistentContext") return async (userDataDir, options) => browserType.launchPersistentContext(userDataDir,
-          webkitMacOSLaunchOptions(browserType, options, { platform, cacheRoot }));
+        if (method === "launchPersistentContext") return async (userDataDir, options) => {
+          noteBrowserTest();
+          return browserType.launchPersistentContext(userDataDir,
+            webkitMacOSLaunchOptions(browserType, options, { platform, cacheRoot }));
+        };
         const value = Reflect.get(browserType, method);
         return typeof value === "function" ? value.bind(browserType) : value;
       } }));

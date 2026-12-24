@@ -246,14 +246,22 @@ jobs:
           inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
           python3 -I scripts/ci-playwright-deps-check.py "${inputs}/browser/node_modules/.bin/playwright" chromium
           python3 -I scripts/ci-playwright-deps-check.py --node "${inputs}/core/node_modules/node/bin/node" "${inputs}/core/node_modules/playwright-core/cli.js" chromium
+      # In the merge queue the file of a failed page test runs once more, alone. See cargo test below.
       - name: JavaScript behavior tests
-        run: ./scripts/test-behaviour.sh
+        run: python3 -I scripts/repeat-failed-test.py ./scripts/test-behaviour.sh
       - name: Browser startup status screenshots
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: browser-startup-status
           path: ${{ runner.temp }}/browser-status-screenshots/
+          if-no-files-found: ignore
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
           if-no-files-found: ignore
 
   # Every tracked Cargo.lock against the current RustSec database. Reviewed
@@ -711,8 +719,8 @@ jobs:
       - name: stand-in contract journeys
         working-directory: lab/agent-conformance
         run: |
-          cargo test --locked --lib
-          cargo test --locked --test standin_contract
+          python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --lib
+          python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test standin_contract
       # A14's receipt contract. demo.sh itself needs an installed Runtime binary
       # and data folder, then runs run.sh against them; that path stays out of
       # this job. tests/demo-gates.sh is the dry run that needs no installed
@@ -792,7 +800,7 @@ jobs:
         run: test -x /usr/sbin/lsof || sudo ln -s "$(command -v lsof)" /usr/sbin/lsof
       - name: stand-in effects journeys
         working-directory: lab/agent-conformance
-        run: cargo test --locked --test effects standin_
+        run: python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test effects standin_
       - name: stand-in sibling rule falsifier rows
         working-directory: lab/agent-conformance
         run: |
@@ -830,6 +838,13 @@ jobs:
           if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
           sudo rm -f /ci-swapfile
           df -h /
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   lab-operator-effects-macos:
     name: lab-operator-effects-macos
@@ -857,7 +872,7 @@ jobs:
             two_instances_overlap_with_separate_grants
           do
             log="${RUNNER_TEMP}/operator-effects-${name}.log"
-            cargo test --locked --test effects "$name" -- --exact | tee "$log"
+            python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test effects "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test, was skipped or failed"; exit 1; }
             if grep -qF 'SKIPPED ' "$log"; then
@@ -865,6 +880,13 @@ jobs:
               exit 1
             fi
           done
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   lab-wasm-capsule:
     name: lab-wasm-capsule

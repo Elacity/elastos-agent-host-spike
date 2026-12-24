@@ -85,7 +85,7 @@ test("existing Browser CI step runs the Linux network tests", () => {
   assert.match(ci, /run: \.\/scripts\/test-source-gate\.sh release/);
   assert.match(sourceGate, /python3 scripts\/browser-vm-linux-network\.test\.py/);
   assert.doesNotMatch(ci, /python3 scripts\/browser-vm-linux-network\.test\.py/);
-  assert.match(ci, /run: \.\/scripts\/test-behaviour\.sh/);
+  assert.match(ci, /run: python3 -I scripts\/repeat-failed-test\.py \.\/scripts\/test-behaviour\.sh\n/);
 });
 
 test("crosvm command consumes the prepared TAP and addresses", () => {
