@@ -70,7 +70,7 @@ trap cleanup EXIT
 src=$work/source
 git init -q "$src"
 git -C "$src" remote add origin https://github.com/ggml-org/llama.cpp.git
-git -C "$src" fetch --quiet --depth=1 origin "$commit"
+python3 -I "$(dirname "$0")/../repeat-download.py" git -C "$src" fetch --quiet --depth=1 origin "$commit"
 git -C "$src" checkout --quiet --detach FETCH_HEAD
 [[ $(git -C "$src" rev-parse HEAD) == "$commit" ]]
 export SOURCE_DATE_EPOCH
@@ -150,7 +150,7 @@ env -i PATH=/usr/bin:/bin "$bundle/llama-server" --version > "$out/engine-versio
 
 # CI fetches one small fixture once; the archive contains only the engine.
 curl --fail --location --proto '=https' --proto-redir '=https' \
-  --retry 2 --connect-timeout 20 --max-time 300 \
+  --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 600 --connect-timeout 20 --max-time 300 \
   "https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/$fixture_revision/SmolLM2-135M-Instruct-Q8_0.gguf" \
   -o "$work/smollm2.gguf"
 printf '%s  %s\n' "$fixture_sha" "$work/smollm2.gguf" | sha256sum -c -
