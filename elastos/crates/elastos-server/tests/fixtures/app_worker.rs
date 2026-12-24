@@ -4,6 +4,10 @@ use std::path::Path;
 use std::process::Command;
 use std::{fs, sync::OnceLock};
 
+#[path = "write_from_child.rs"]
+mod write_from_child;
+pub(crate) use write_from_child::write_from_child;
+
 pub const WORKER: &str = "elastos-component-worker";
 
 /// A server-only test run builds it here.
@@ -38,8 +42,7 @@ pub fn install_binary(data: &Path) -> serde_json::Value {
     let worker = data.join("bin").join(WORKER);
     fs::create_dir_all(worker.parent().unwrap()).unwrap();
     fs::set_permissions(worker.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(&worker, worker_binary()).unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    write_from_child(&worker, worker_binary(), 0o700);
     use sha2::{Digest, Sha256};
     let checksum = format!("sha256:{:x}", Sha256::digest(worker_binary()));
     let path = format!("bin/{WORKER}");

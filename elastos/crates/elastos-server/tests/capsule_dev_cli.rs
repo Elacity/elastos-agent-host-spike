@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -102,8 +103,9 @@ impl Developer {
         fs::create_dir(&program).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
         let elastos = program.join("elastos");
-        fs::copy(env!("CARGO_BIN_EXE_elastos"), &elastos).unwrap();
-        fs::set_permissions(&elastos, fs::Permissions::from_mode(0o700)).unwrap();
+        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+        let bytes = BYTES.get_or_init(|| fs::read(env!("CARGO_BIN_EXE_elastos")).unwrap());
+        app_worker::write_from_child(&elastos, bytes, 0o700);
         elastos
     }
 
@@ -297,9 +299,7 @@ fn preview_refuses_a_worker_whose_bytes_differ() {
     let developer = Developer::without_trusted_source();
     developer.sign();
     let elastos = developer.program_copy();
-    let worker = elastos.parent().unwrap().join(app_worker::WORKER);
-    fs::write(&worker, app_worker::worker_binary()).unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    place_beside_worker(&elastos);
     let installed = developer.data_dir().join("bin").join(app_worker::WORKER);
     fs::write(&installed, b"not the worker of this program").unwrap();
     fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
@@ -360,12 +360,9 @@ fn start_preview(developer: &Developer, elastos: &Path) {
     assert!(child.wait().unwrap().success());
 }
 
-fn place_beside_worker(elastos: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
+fn place_beside_worker(elastos: &Path) {
     let worker = elastos.parent().unwrap().join(app_worker::WORKER);
-    fs::write(&worker, app_worker::worker_binary()).unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
-    worker
+    app_worker::write_from_child(&worker, app_worker::worker_binary(), 0o700);
 }
 
 #[test]
