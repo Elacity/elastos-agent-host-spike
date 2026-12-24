@@ -680,20 +680,22 @@ try {
     const box = await room.locator("#agent-harness-stream").boundingBox();
     assert.ok(box && box.width > 40 && box.height > 200, `the transcript can show a scrollbar: ${JSON.stringify(box)}`);
     await page.mouse.move(box.x + box.width - 40, box.y + box.height / 2);
-    await page.mouse.wheel(0, -40);
     // The reply's last words can still grow the transcript, so a position read
     // before the wheel says nothing. The reader has left the end when follow is off.
-    await frame.waitForFunction(() => {
+    const leftTheEnd = () => frame.waitForFunction(() => {
       const scroller = document.querySelector("#agent-harness-stream");
       return !scroller.classList.contains("is-follow-bottom")
         && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 10;
     }, null, { timeout: 5000 });
-    await room.locator("[data-agent-jump-latest]").click();
-    await frame.waitForFunction(() => {
+    const backAtTheEnd = () => frame.waitForFunction(() => {
       const scroller = document.querySelector("#agent-harness-stream");
       return scroller.classList.contains("is-follow-bottom")
         && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 8;
     }, null, { timeout: 5000 });
+    await page.mouse.wheel(0, -40);
+    await leftTheEnd();
+    await room.locator("[data-agent-jump-latest]").click();
+    await backAtTheEnd();
     thumbDrag = {
       // The native overlay thumb is inset from the outer edge of the scrollport.
       x: Math.round(box.x + box.width - 6),
@@ -718,6 +720,12 @@ try {
     // fade. Rest the pointer on the thumb now, before them. A hover is neither
     // a pointerdown nor a scroll, so sampling still starts with the drag.
     await page.mouse.move(thumbDrag.x, thumbDrag.startY);
+    // It can have faded before the pointer came. Scroll once more under the
+    // pointer, away from the end and back: the thumb shows again and stays.
+    await page.mouse.wheel(0, -40);
+    await leftTheEnd();
+    await page.mouse.wheel(0, 80);
+    await backAtTheEnd();
   }, { sampleOnInput: true });
   await frame.evaluate(() => {
     const scroller = document.querySelector("#agent-harness-stream");
