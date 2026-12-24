@@ -69,7 +69,7 @@ def reached():
 
 
 # A loop that is there to repeat, not one over different files.
-REPEATS = re.compile(r"^(?:for try in 1 2 3 4 5; do|while true; do|while \(\( done_polls < 2 \)\); do)$")
+REPEATS = re.compile(r"^(?:for try in 1 2 3 4 5; do|while true; do|while \(\( quiet_polls < 2 \)\); do)$")
 
 
 def shell_lines(text):
