@@ -703,15 +703,7 @@ pub(crate) static MARKETPLACE_DIGESTS: std::sync::OnceLock<(
 pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
     let mut file = open_regular(path, false)?;
     let before = file.metadata()?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buffer[..n]);
-    }
+    let digest = program_sha256(&mut file)?;
     let after = file.metadata()?;
     anyhow::ensure!(
         before.len() == after.len() && before.modified()? == after.modified()?,
@@ -723,7 +715,27 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
             reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    Ok((hex::encode(digest.finalize()), after.len()))
+    Ok((digest, after.len()))
+}
+
+/// SHA-256 of an installed program, from the library that serves Home's TLS. It
+/// uses the processor's own SHA-256 instructions, which `sha2` uses on Intel but
+/// not on ARM. There the Runtime's program, which Home reads for each app page it
+/// checks, took ten times as long.
+pub(crate) fn program_sha256(program: &mut impl Read) -> std::io::Result<String> {
+    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
+    let mut digest = match suite {
+        rustls::SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider.start(),
+        rustls::SupportedCipherSuite::Tls12(suite) => suite.common.hash_provider.start(),
+    };
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = program.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hex::encode(digest.finish()));
+        }
+        digest.update(&buffer[..read]);
+    }
 }
 
 fn stage_inventory(stage: &Path) -> Result<BTreeSet<String>> {

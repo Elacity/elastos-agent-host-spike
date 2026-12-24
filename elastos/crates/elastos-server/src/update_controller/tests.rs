@@ -12496,6 +12496,106 @@ async fn the_home_page_opens_while_the_update_that_started_home_ends() {
     assert_eq!(refused, (axum::http::StatusCode::NOT_FOUND, Vec::new()));
 }
 
+/// After an update Home looks at every installed component. That takes seconds
+/// on a slow machine, and nothing may need a repair. Home answers meanwhile, and
+/// its page opens. This test has one thread for Home's answers and the look
+/// stands still until both came, so a look on that thread or a page that waits
+/// for it ends the look without them.
+#[tokio::test]
+async fn home_answers_and_opens_its_page_while_it_looks_at_its_apps_after_an_update() {
+    const CHILD: &str = "ELASTOS_TEST_HOME_OPENS_DURING_REPAIR";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let data = fs::canonicalize(&home.data).unwrap();
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let journal = InstallTransaction::pending_recovery_path(&binary).unwrap();
+    fs::write(&journal, b"{}").unwrap();
+
+    let (looks, looking) = tokio::sync::oneshot::channel();
+    let (answers, answered) = std::sync::mpsc::channel();
+    let (ends, ended) = tokio::sync::oneshot::channel();
+    crate::setup::during_next_installed_support_check(&data, move || {
+        looks.send(()).unwrap();
+        // The answers that Home gave while this thread stood still.
+        let wait = Duration::from_secs(20);
+        let answers: Vec<&str> = (0..2)
+            .map_while(|_| answered.recv_timeout(wait).ok())
+            .collect();
+        ends.send(answers).unwrap();
+    });
+    schedule_signed_archive_repair_after_cutover(data.clone(), binary, source);
+    fs::remove_file(journal).unwrap();
+    looking.await.unwrap();
+    assert!(signed_archive_repair_pending(&data));
+    // Neither is answered in time if the look has this thread or the page waits.
+    let health = page_of(&data, "/healthz").await.0;
+    let _ = answers.send("health");
+    let page = page_of(&data, "/home/").await;
+    let _ = answers.send("the page");
+    assert_eq!(ended.await.unwrap(), ["health", "the page"]);
+    assert_eq!(health, axum::http::StatusCode::OK);
+    assert_eq!(
+        page,
+        (
+            axum::http::StatusCode::OK,
+            b"<!doctype html><p>Home</p>".to_vec()
+        )
+    );
+    wait_for_fixture("the repair did not end", || {
+        !signed_archive_repair_pending(&data)
+    })
+    .await;
+    assert!(!home_update_unsettled(&data));
+}
+
+/// The look before a repair finds each thing that a repair would change.
+#[tokio::test]
+async fn a_look_finds_what_a_repair_would_change() {
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let data = fs::canonicalize(&home.data).unwrap();
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let whole = || installed_support_is_whole(&data, &binary, &source);
+    assert!(whole().await.unwrap());
+
+    // An interrupted replacement left its folder beside the app.
+    let leftover = data.join("capsules/.home.elastos-replace");
+    fs::create_dir(&leftover).unwrap();
+    assert!(!whole().await.unwrap());
+    fs::remove_dir(&leftover).unwrap();
+    assert!(whole().await.unwrap());
+
+    // The writer that changes these files now decides, not the look.
+    let writer = crate::install_transaction::InstallationGuard::acquire(binary.parent().unwrap());
+    let busy = whole().await.unwrap_err();
+    assert!(signed_archive_repair_should_wait(&busy), "{busy:#}");
+    drop(writer);
+
+    // The updater of an earlier release keeps no archive of the app.
+    take_home_archive(&data);
+    assert!(!whole().await.unwrap());
+}
+
 /// Repair writes `capsules/` while RestartArchives still owns the cutover gate.
 /// A reader on that gate must stall the rewrite, or admission can observe a
 /// half-written folder and return 404.

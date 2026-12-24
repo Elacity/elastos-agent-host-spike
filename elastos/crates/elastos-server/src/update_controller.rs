@@ -1421,8 +1421,8 @@ pub(crate) fn signed_archive_cutover_gate(data: &Path) -> Option<Arc<tokio::sync
     gate.or_else(|| crate::release_closure::RestartArchives::cutover_gate(data))
 }
 
-/// Admission waits for repair when the journal has cleared and there are
-/// no private archives to serve.
+/// An app that admission refuses waits for repair when the journal has cleared
+/// and there are no private archives to serve.
 ///
 /// A scheduled repair stores its runtime. While that runtime's journal remains,
 /// repair is polling and Home must answer GET /home/. After the journal clears,
@@ -1595,15 +1595,23 @@ pub(crate) async fn repair_signed_archives_after_cutover(
     // across the support rewrite so a reader cannot observe a half-written
     // capsules tree. The gate wait lasts until the current holder finishes;
     // the installation lock wait is the flock inside repair_installed_support.
+    //
+    // Most updates leave nothing to repair, and finding that out reads every
+    // installed program. So look before taking the gate: pages open meanwhile.
     #[cfg(unix)]
-    let _cutover_write = {
+    let (_cutover_write, whole) = {
         let canonical = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
         match signed_archive_cutover_gate(&canonical) {
-            Some(gate) => Some(gate.write_owned().await),
-            None => None,
+            Some(gate) => {
+                let whole = installed_support_is_whole(data, binary, source).await?;
+                (Some(gate.write_owned().await), whole)
+            }
+            None => (None, false),
         }
     };
-    let repaired = repair_installed_support(data, binary, source).await?;
+    #[cfg(not(unix))]
+    let whole = false;
+    let repaired = !whole && repair_installed_support(data, binary, source).await?;
     let boot = home_restart().boot.take_if(|boot| boot.data == data);
     Ok(repaired || boot.is_some_and(|boot| boot.native_refused))
 }
@@ -1629,7 +1637,7 @@ fn schedule_signed_archive_repair_after_cutover(
         home_restart().unsettled = Some((data.clone(), until));
     }
     tokio::spawn(async move {
-        let repaired = repair_signed_archives_when_journal_clears(&data, &binary, &source).await;
+        let repaired = repair_signed_archives_beside_home(data.clone(), binary, source).await;
         let mut state = home_restart();
         if let Err(error) = repaired {
             state.boot.take_if(|boot| boot.data == data);
@@ -1641,6 +1649,30 @@ fn schedule_signed_archive_repair_after_cutover(
             state.unsettled = None;
         }
     });
+}
+
+/// Repair reads and hashes every installed program without a pause. On a thread
+/// that answers requests, all of Home would stand still meanwhile, so it gets a
+/// thread of its own once the journal is gone. Home can stop until then at once.
+async fn repair_signed_archives_beside_home(
+    data: PathBuf,
+    binary: PathBuf,
+    source: TrustedSource,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + signed_archive_repair_budget();
+    while crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("{SIGNED_ARCHIVE_REPAIR_STOPPED}");
+        }
+        tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+    }
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(repair_signed_archives_when_journal_clears(
+            &data, &binary, &source,
+        ))
+    })
+    .await?
 }
 
 async fn repair_signed_archives_when_journal_clears(
@@ -1836,6 +1868,21 @@ async fn repair_installed_support(
         crate::setup::FirstPartyCarrierContext::Runtime,
     )
     .await
+}
+
+/// True when [`repair_installed_support`] would change nothing.
+#[cfg(unix)]
+async fn installed_support_is_whole(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<bool> {
+    let _writer = crate::install_transaction::InstallationGuard::acquire(
+        binary
+            .parent()
+            .context("installed Runtime parent missing")?,
+    )?;
+    crate::setup::installed_support_is_whole(data, binary, source).await
 }
 
 /// System Update and Undo admit the installed release only after repairing its own
@@ -3038,16 +3085,7 @@ fn controller_file_digest(path: &Path) -> Result<Option<String>> {
             && metadata.mode() & 0o7777 == 0o700,
         "Retained controller file is unsafe."
     );
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let length = file.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        digest.update(&buffer[..length]);
-    }
-    Ok(Some(hex::encode(digest.finalize())))
+    Ok(Some(crate::installed_release::program_sha256(&mut file)?))
 }
 
 #[cfg(windows)]

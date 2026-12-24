@@ -3783,11 +3783,17 @@ def cli_home_response(url, limit, payload=None, token=None):
     if token is not None:
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(url, data=None if payload is None else json.dumps(payload).encode(), headers=headers)
-    with opener.open(request, timeout=2) as response:
-        need(response.status == 200, "Home readiness response refused")
-        raw = response.read(limit + 1)
-        need(len(raw) <= limit, "Home readiness response exceeds its bound")
-        return raw
+    try:
+        with opener.open(request, timeout=2) as response:
+            need(response.status == 200, "Home readiness response refused")
+            raw = response.read(limit + 1)
+    except OSError as error:
+        # Python's own words are "timed out", without a name for who or what.
+        if isinstance(getattr(error, "reason", error), TimeoutError):
+            raise ValueError("Home did not answer " + urllib.parse.urlsplit(url).path + " within 2 s") from error
+        raise
+    need(len(raw) <= limit, "Home readiness response exceeds its bound")
+    return raw
 
 
 def cli_home_snapshot(manifest, home_path):

@@ -2636,3 +2636,30 @@ fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
         crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
     assert!(error.to_string().contains("signed digest"), "{error:#}");
 }
+
+/// The faster digest is the same one, for every length around its buffer.
+#[test]
+fn a_program_has_the_same_sha256_from_the_faster_library() {
+    let bytes: Vec<u8> = (0..3 * 64 * 1024 + 1)
+        .map(|index: u32| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let buffer = 64 * 1024;
+    for length in [
+        0,
+        1,
+        55,
+        56,
+        64,
+        buffer - 1,
+        buffer,
+        buffer + 1,
+        bytes.len(),
+    ] {
+        let program = &bytes[..length];
+        assert_eq!(
+            program_sha256(&mut &program[..]).unwrap(),
+            hex::encode(Sha256::digest(program)),
+            "{length} bytes"
+        );
+    }
+}
