@@ -1,0 +1,97 @@
+[1m[92m     Running[0m unittests src/lib.rs (/home/runner/slot1/_work/elastos-agent-host-spike/elastos-agent-host-spike/target-build/debug/deps/elastos_server-4e3fbedd7e0f28d0)
+
+running 51 tests
+test installed_release::tests::installed_host_only_shell_refuses_a_capsule_folder_symlink ... ok
+test installed_release::tests::installed_host_only_shell_refuses_a_capsule_path_through_a_home_alias ... ok
+test installed_release::tests::a_controller_opened_home_admits_native_providers_after_the_update_journal_clears ... FAILED
+test installed_release::tests::installed_native_provider_refuses_foreign_bundle_signature ... ok
+test installed_release::tests::home_admission_does_not_depend_on_the_catalogue_that_local_ai_verifies ... ok
+test setup::tests::setup_refuses_a_support_folder_or_the_catalogue_as_an_install_path ... ok
+test setup::tests::setup_refuses_an_install_path_outside_the_support_folders_before_it_writes ... ok
+test setup::tests::setup_refuses_capsule_metadata_that_is_the_whole_capsules_folder ... ok
+
+running 1 test
+test setup::tests::support_archive_rollback_restores_bytes_and_private_modes ...   Checksum verified (sha256)
+test setup::tests::terminal_update_installs_signed_home_profile_support_before_the_first_home_document ... ok
+test setup::tests::test_component_install_state ... ok
+test setup::tests::test_component_install_state_detects_local_copy_checksum_mismatch ... ok
+test setup::tests::test_component_install_state_detects_stale_checksum ... ok
+test setup::tests::test_component_install_state_detects_stale_extracted_bundle_metadata ... ok
+test setup::tests::test_current_checkout_manifest_content_matches_expected_profiles ... ok
+test setup::tests::test_missing_managed_media_tools_fail_before_first_component_install_effect ... ok
+test setup::tests::test_missing_manifest_message_mentions_source_checkout ... ok
+test setup::tests::test_missing_trusted_source_error_mentions_source_add ... ok
+test setup::tests::test_non_media_selection_has_no_media_prerequisite_effect ... ok
+test setup::tests::test_refresh_installed_components_for_update_refreshes_changed_local_copy ... ok
+  Checksum verified (sha256)
+test setup::tests::test_refresh_installed_components_for_update_refreshes_stale_alias_platform ... ok
+test setup::tests::test_resolve_components_with_profile ... ok
+test setup::tests::test_resolve_platform_info_accepts_release_platform_alias ... ok
+test setup::tests::test_resolve_unknown_component ... ok
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9082 filtered out; finished in 0.06s
+
+test setup::tests::test_write_installed_manifest_preserves_kubo_receipt_platform_fields ... ok
+test setup::tests::test_write_installed_manifest_stamps_local_copy_checksum ... ok
+test setup::tests::unsupported_model_host_skips_engine_without_aborting_setup ... 
+running 1 test
+ok
+test setup::tests::support_archive_rollback_restores_bytes_and_private_modes ... test setup::tests::test_write_installed_manifest_preserves_source_home_fields ... ok
+test setup::tests::update_refresh_preserves_manifest_bytes_without_asset_changes ... ok
+test setup::tests::validate_capsule_package_identity_accepts_direct_asset_metadata ... ok
+  Checksum verified (sha256)
+test setup::tests::verified_local_model_engine_accepts_a_nested_binary_path ... ok
+test setup::tests::verified_local_model_engine_rejects_group_writable_parents_without_chmod ... ok
+  Checksum verified (sha256)
+test shares::tests::test_verify_release_envelope_tampered ... ok
+  Checksum verified (sha256)
+test sources::tests::file_pins_require_canonical_content_identity_and_bounded_bytes ... ok
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9082 filtered out; finished in 0.04s
+
+test sources::tests::retrust_accepts_new_public_signature_and_refuses_old_anchor_before_signature_check ... ok
+test sources::tests::retrust_accepts_only_exact_public_did_confirmation ... ok
+
+running 1 test
+test setup::tests::support_archive_rollback_restores_bytes_and_private_modes ... test sources::tests::system_channel_choice_cli_preserves_other_settings_and_rejects_retired_destination ... ok
+test sources::tests::test_validate_release_channel_accepts_supported_channels ... ok
+test sources::tests::test_validate_release_channel_rejects_unknown_channels ... ok
+  Checksum verified (sha256)
+test stage_cmd::tests::a_refused_signature_stages_nothing_whatever_dev_mode_says ... ok
+test stage_cmd::tests::stage_distinguishes_bad_pinned_slot_paths_from_missing_slots ... ok
+  Checksum verified (sha256)
+test stage_cmd::tests::stage_refuses_unpinned_requirements_without_creating_the_store ... ok
+test stage_cmd::tests::stage_refuses_one_changed_byte_in_the_root_or_its_pinned_slot ... ok
+test setup::tests::unchanged_update_binds_a_missing_archive_executable_record_once ... ok
+test stage_cmd::tests::staging_again_with_another_trusted_key_replaces_the_signature_and_leaves_the_files ... ok
+test stage_cmd::tests::staging_leaves_lifecycle_free_during_walk_and_verification ... ok
+test stage_cmd::tests::the_name_a_publisher_signs_is_the_recorded_cid_under_the_same_limits ... ok
+test stage_cmd::tests::staging_writes_the_checked_bytes_read_only_with_the_signature_beside ... ok
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9082 filtered out; finished in 0.04s
+
+test setup::tests::support_archive_rollback_restores_bytes_and_private_modes ... ok
+test start_census_tests::backend_command_names_its_unchecked_payload_gate ... ok
+test setup::release_closure_tests::browser_admission_serves_an_app_while_home_saves_its_own_state ... ok
+test stage_cmd::tests::the_walk_at_staging_is_under_the_four_limits ... ok
+
+failures:
+
+---- installed_release::tests::a_controller_opened_home_admits_native_providers_after_the_update_journal_clears stdout ----
+
+thread 'installed_release::tests::a_controller_opened_home_admits_native_providers_after_the_update_journal_clears' (108926) panicked at crates/elastos-server/src/installed_release/tests.rs:751:10:
+called `Result::unwrap()` on an `Err` value: Os { code: 26, kind: ExecutableFileBusy, message: "Text file busy" }
+
+
+failures:
+    installed_release::tests::a_controller_opened_home_admits_native_providers_after_the_update_journal_clears
+
+test result: FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 715.84s
+
+[1m[91merror[0m: test failed, to rerun pass `-p elastos-server --lib`
+
+[1m[91merror[0m: 1 target failed:
+    `-p elastos-server --lib`

@@ -16,6 +16,9 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts/repeat-failed-test.py"
+# Lines of a real job log, with only the counts changed: 50 passed and 1 failed, three times a test that ran its own program
+# again, and four results that stand apart from their names.
+SPLIT = REPO / "scripts/fixtures/repeat-failed-test-split-result.txt"
 JOBS = ("lab-standin", "lab-operator-effects-macos", "test-elastos", "test-elastos-agents", "test-capsules")
 
 
@@ -29,7 +32,8 @@ def load():
 
 # A libtest program. Its folder holds tests.json, {name: [what each run does]}; the last
 # entry goes on for ever. Every start is written to starts.jsonl. "say:..." fails with that
-# text as the test's own output; "beside:..." passes, and a program it started writes the text.
+# text as the test's own output; "beside:..." passes, and a program it started writes the text;
+# "split:..." passes too, and the text falls between its name and its "ok".
 PROGRAM = r'''#!@PYTHON@
 import json, os, signal, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -59,6 +63,10 @@ for name in chosen:
     if does.startswith("beside:"):
         say(does[7:])
         does = "ok"
+    if does.startswith("split:"):
+        sys.stdout.write("test %s ... " % name)
+        say(does[6:] + "ok")
+        continue
     say("test %s ... %s" % (name, "ok" if does == "ok" else "FAILED"))
     if does != "ok":
         failed.append(name)
@@ -311,9 +319,12 @@ class RepeatFailedTestTest(unittest.TestCase):
                  "error: 1 target failed:\n    `-p one --lib`\n")
         self.assertEqual([(one.name, one.program, one.last_lines) for one in script.failures(whole, 101, cargo)],
                          [("a", "target/debug/deps/one-0a1b", ["no"])])
+        # The two steps in which libtest writes a result, and another program's line between them.
+        self.assertEqual(script.failures(whole.replace("test d ... ok", "test d ... that\nok"), 101, cargo), script.failures(whole, 101, cargo))
         for old, new in (("running 4", "running 5"), ("2 passed", "3 passed"), ("1 failed;", "2 failed;"), ("1 ignored", "0 ignored"),
                          ("0 measured", "1 measured"), ("test d ... ok\n", ""), ("test d ... ok", "test d ... FAILED"),
-                         ("test d ... ok", "test b ... ok"), ("test d ... ok", "test d ... that\nok"),
+                         ("test d ... ok", "test b ... ok"), ("test d ... ok", "test d ... that\nthat ok"),
+                         ("test d ... ok", "test d ... that\nFAILED"), ("test d ... ok", "test a ... that\nok"),
                          ("    a\n", "    d\n"), ("    a\n", "    a\n    d\n"), ("---- a", "---- d"), ("\nno\n", "\n---- a stdout ----\n"),
                          ("failures:\n\n----", "failures:\nwords\n----"),
                          ("1 target failed", "2 targets failed"), ("    `-p one --lib`", "    `-p two --lib`"),
@@ -351,6 +362,66 @@ class RepeatFailedTestTest(unittest.TestCase):
                     left.unlink(missing_ok=True)
                 (self.root / "programs/one/tests.json").write_text(json.dumps({"a": ["fail", "ok"], "b": [f"beside:{beside}", "ok"]}))
                 self.assert_kept(self.run_script(*ALL), "the first result stays: ")
+
+    def test_a_result_that_stands_apart_from_its_name(self):
+        script = load()
+        cargo = [("--workspace",), ("--no-fail-fast",)]
+        whole = SPLIT.read_text()
+        failed = "installed_release::tests::a_controller_opened_home_admits_native_providers_after_the_update_journal_clears"
+        found, = script.failures(whole, 101, cargo)
+        self.assertEqual((found.name, found.files), (failed, ("src/lib.rs", "crates/elastos-server/src/installed_release/tests.rs")))
+        self.assertIn("ExecutableFileBusy", found.last_lines[-1])
+        self.assertIsNone(script.never_failure(found, [("--manifest-path", str(REPO / "elastos/Cargo.toml"))]))
+        again = "test setup::tests::support_archive_rollback_restores_bytes_and_private_modes ... "
+        cut = "test setup::tests::unsupported_model_host_skips_engine_without_aborting_setup ... "
+        plain = "test setup::tests::test_component_install_state ... ok\n"
+        last = "test stage_cmd::tests::the_walk_at_staging_is_under_the_four_limits ... "
+        ended = "\nok\n\ntest result: ok. 1 passed"
+        for name, old, new in (
+                ("a lost result", f"{cut}\nrunning 1 test\nok\n", f"{cut}\nrunning 1 test\n"),
+                ("a lost result of an inner run", ended, "\n\ntest result: ok. 1 passed"),
+                ("a lost result, and an ok after the summary", ended, "\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\nok\nold: "),
+                ("a lost result at the end", f"{last}ok\n", f"{last}words\n"),
+                ("a lost result, and an ok in the list of failures", f"{last}ok\n\nfailures:\n", f"{last}words\n\nfailures:\nok\n"),
+                ("nothing after a name", whole[whole.index(f"{last}ok"):], f"{last}words"),
+                ("two open names", plain, f"{cut}words\nok\n{plain}"),
+                ("two open names in one line", f"{again}test setup", f"{again}{cut}test setup"),
+                ("two open names, and a whole result", f"{again}test setup", f"{cut}words\n{again}test setup"),
+                ("a FAILED in place of ok", ended, ended.replace("ok", "FAILED", 1)),
+                ("a FAILED before the ok", ended, f"\nFAILED{ended}"),
+                ("a FAILED in the line of the name", f"{again}  Checksum", f"{again}FAILED  Checksum"),
+                ("a FAILED behind other words", f"{cut}\nrunning 1 test\nok\n", f"{cut}\nrunning 1 test\nwordsFAILED\n"),
+                # Another program's "ok" takes its place: the numbers and the list of failures say it.
+                ("a FAILED that another ok hides", f"{failed} ... FAILED\n", f"{failed} ... words\nwordsFAILED\nok\n"),
+                ("an ignored test", ended, ended.replace("ok", "ignored", 1)),
+                ("an ok behind other words", ended, f"\nwords{ended[1:]}"), ("an ok before other words", ended, ended.replace("ok", "ok words", 1)),
+                ("an ok in the line of the name", f"{again}  Checksum", f"{again}ok  Checksum"),
+                ("a name too many", plain, f"{plain}{cut}\nok\n"), ("a name of the program twice", cut, plain[:-3]),
+                ("a documentation test", cut, "test src/lib.rs - first (line 3) ... "),
+                ("words before the name", f"\n{cut}", f"\nwords {cut}"),
+                ("another number of tests", "running 51 tests", "running 50 tests"), ("another sum", "50 passed", "49 passed"),
+                ("another number of failures", "1 failed", "2 failed"), ("another name in the list", f"    {failed}", f"    {cut[5:-5]}")):
+            with self.subTest(name=name):
+                self.assertIn(old, whole)
+                with self.assertRaises(script.KeepResult):
+                    script.failures(whole.replace(old, new, 1), 101, cargo)
+
+    def test_a_split_result_beside_a_failure(self):
+        self.program("one", {})
+        early = "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out\n"
+        for text, why in (("  words\n", None), ("\n", None), ("\nrunning 1 test\n", None), ("words", "is missing"), (early, "is missing"),
+                          ("FAILED\n", "does not agree"), ("\nFAILED\n", "is not understood"), ("test b ... words\n", "is not understood")):
+            with self.subTest(text=text):
+                self.forget()
+                for left in (self.summary, self.temp / "repeated-tests/repeated-tests.json"):
+                    left.unlink(missing_ok=True)
+                (self.root / "programs/one/tests.json").write_text(json.dumps({"a": ["fail", "ok"], "c": [f"split:{text}"]}))
+                done = self.run_script(*ALL)
+                if why:
+                    self.assert_kept(done, why)
+                else:
+                    self.assertEqual(done.returncode, 0, done.stdout)
+                    self.assertEqual([start["ran"] for start in self.starts("one")], [["a", "c"], ["a"]])
 
     def test_the_repeat_ran_this_one_test_and_it_passed(self):
         script = load()

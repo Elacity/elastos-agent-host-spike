@@ -77,6 +77,8 @@ DOCTESTS = re.compile(r"^ +Doc-tests \S+$")
 DOCTESTS_TIME = re.compile(r"^all doctests ran in \S+; merged doctests compilation took \S+$")
 STARTED = re.compile(r"^running (\d+) tests?$")
 STATUS = re.compile(r"^test (\S.*?)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
+# The name of a test that is not a documentation test, and after it something that is not its result.
+BEGUN = re.compile(r"^test ([\w:]+)(?: - should panic)? \.\.\. (?!ok|FAILED|ignored)(.*)$")
 TITLE = re.compile(r"^---- (\S.*) stdout ----$")
 RESULT = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; \d+ filtered out\b")
 ONE_PASSED = ("ok", "1", "0", "0", "0")
@@ -148,7 +150,11 @@ def read_run(lines):
 
     A test may start its own program again for one test, and those lines come between ours. They are
     understood when such an inner run passed, or was stopped before it gave a result. The program's
-    own summary comes last, and its numbers must agree with every other result."""
+    own summary comes last, and its numbers must agree with every other result.
+
+    libtest writes "test NAME ... " and "ok" in two steps. What another program writes between them
+    ends that line, and "ok" is then a later line of its own. Only this is understood: one such
+    name at a time, "ok" and no other result, and no summary before it."""
     lines = collections.deque(lines)
 
     def following():
@@ -165,10 +171,20 @@ def read_run(lines):
         raise not_understood(line)
     started, results, shown, names = int(STARTED.match(line)[1]), [], {}, []
     inner = inner_ended = 0
+    begun = None  # the test whose "ok" is still to come
     while True:
         line = following()
+        if begun is None and BEGUN.match(line):
+            begun, line = BEGUN.match(line).groups()  # the rest is another program's line
         test, summary = STATUS.match(line), RESULT.match(line)
-        if line == "running 1 test":
+        if begun and line == "ok":
+            results.append((begun, line))
+            begun = None
+        elif begun and (summary or line == "failures:"):
+            raise KeepResult(f"the result of {begun} is missing")
+        elif (begun and re.match("FAILED|ignored", line)) or (test and " ... " in test[1]):
+            raise not_understood(line)
+        elif line == "running 1 test":
             inner += 1
         elif summary and inner_ended < inner and summary.groups() == ONE_PASSED:
             inner_ended += 1
