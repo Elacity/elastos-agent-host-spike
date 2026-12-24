@@ -416,7 +416,7 @@ function observeDisk() {
 async function app(target) {
   return openInstalledApp(page, target);
 }
-async function checkHomeLock(owner) {
+async function checkHomeLock(owner, desktop) {
   const read = path => JSON.parse(readFileSync(join(data, path)));
   assert(owner);
   const call = async (path, body, token = owner, expected = 200) => {
@@ -438,7 +438,15 @@ async function checkHomeLock(owner) {
   const managed = status => call("apps/wallet/wallet/managed", { chain_namespace: "eip155:1" }, token, status);
   const account = (await managed(200)).accounts[0].address;
   assert(account);
-  await call("apps/home/state", { layout: { desktopIconsVisible: false } });
+  // The owner's own switch: the page keeps saving its layout, so a layout
+  // written behind it would lose the dock and could be saved over.
+  const hidden = page.waitForResponse(response => response.url() === `${base}/api/apps/home/state` &&
+    response.request().method() === "POST" && response.request().postDataJSON()?.layout?.desktopIconsVisible === false, { timeout: 30000 });
+  hidden.catch(() => {});
+  await desktop.locator("#toolbar-control-centre").click({ timeout: 30000 });
+  await desktop.locator("#control-centre-desktop-icons").click({ timeout: 30000 });
+  assert.equal((await hidden).status(), 200, "Home saves the hidden desktop icons");
+  await desktop.locator("#toolbar-control-centre").click({ timeout: 30000 });
   const layout = async () => (await call("apps/home/summary")).browser_state.layout;
   assert.equal((await layout()).desktopIconsVisible, false);
   // Documents opens a file, so this Home gets one in its Library first.
@@ -524,7 +532,7 @@ try {
   results.home_screenshots = "passed";
   await resizeInstalledHome(page, { width: 1440, height: 900 });
   stage = "home_lock";
-  await checkHomeLock(owner);
+  await checkHomeLock(owner, shell);
   results.home_lock = "passed";
   stage = "model_package_admission";
   subcheck = "open_marketplace";

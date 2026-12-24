@@ -362,17 +362,48 @@ function syncHomeBrowserState(summary) {
   };
 }
 
+// Home keeps the last save that reaches it, and two saves on their way can
+// arrive in either order. So one save travels at a time. What changes meanwhile
+// waits, the newest of each part, and follows in one save.
+const HOME_STATE_SAVE_LIMIT_MS = 30_000;
+let homeStateSaves = 0;
+let homeStateWaiting = null;
+
 function saveHomeBrowserState(patch) {
-  if (!shellState.homeBrowserState.principalId) {
+  const { principalId } = shellState.homeBrowserState;
+  if (!principalId) {
     return;
   }
-  const body = JSON.stringify(patch || {});
+  const parts = homeStateWaiting?.principalId === principalId ? homeStateWaiting.parts : {};
+  // The layout changes in place, so each part waits as it is now.
+  homeStateWaiting = { principalId, parts: { ...parts, ...JSON.parse(JSON.stringify(patch || {})) } };
+  if (homeStateSaves === 0) {
+    sendWaitingHomeState();
+  }
+}
+
+// A page that closes calls this itself: nothing is left to send the rest later.
+export function sendWaitingHomeState() {
+  const waiting = homeStateWaiting;
+  homeStateWaiting = null;
+  // Another person signed in: this change is not theirs to save.
+  if (!waiting || waiting.principalId !== shellState.homeBrowserState.principalId) {
+    return;
+  }
+  const body = JSON.stringify(waiting.parts);
+  homeStateSaves += 1;
   fetchJson("/api/apps/home/state", {
     method: "POST",
     keepalive: body.length < 60_000,
     body,
+    signal: AbortSignal.timeout(HOME_STATE_SAVE_LIMIT_MS),
   }).catch((error) => {
     console.warn("home state save failed", error);
+  }).finally(() => {
+    homeStateSaves -= 1;
+    if (homeStateSaves === 0) {
+      sendWaitingHomeState();
+    }
   });
 }
 

@@ -178,6 +178,7 @@ verify:
     node scripts/run-node-tests.mjs scripts/home-keyboard-inset.test.mjs
     node scripts/run-node-tests.mjs scripts/home-capsule-layout.test.mjs
     node scripts/run-node-tests.mjs scripts/home-phone-dock.test.mjs
+    node scripts/run-node-tests.mjs scripts/home-state-save-order.test.mjs
     node scripts/run-node-tests.mjs scripts/home-phone-stage.test.mjs
     node scripts/run-node-tests.mjs scripts/home-sheet-handle.test.mjs
     node scripts/run-node-tests.mjs scripts/home-link-status.test.mjs
