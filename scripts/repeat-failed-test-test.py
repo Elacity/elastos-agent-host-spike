@@ -51,7 +51,7 @@ for name in chosen:
     before = sum(name in start["ran"] for start in earlier)
     does = plan[name][min(before, len(plan[name]) - 1)]
     if does == "crash":
-        os.kill(os.getpid(), signal.SIGABRT)
+        os.kill(os.getpid(), signal.SIGKILL)
     if does == "hang":
         time.sleep(60)
     if does == "leave":
@@ -112,7 +112,7 @@ for name in sorted(os.listdir(here + "/programs")):
         failed.append(name)
         note("\x1b[1m\x1b[91merror\x1b[0m\x1b[1m:\x1b[0m test failed, to rerun pass `-p %s --lib`" % name)
         if code != 101:
-            note("\nCaused by:\n  process didn't exit successfully: `%s` (signal: 6, SIGABRT: process abort signal)" % program)
+            note("\nCaused by:\n  process didn't exit successfully: `%s` (signal: 9, SIGKILL: kill)" % program)
         if "--no-fail-fast" not in args:
             sys.exit(101 if code == 101 else 1)
 if os.environ.get("DOCTEST_FAILS"):
