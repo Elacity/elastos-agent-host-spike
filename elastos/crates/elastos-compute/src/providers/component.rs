@@ -16969,32 +16969,91 @@ mod tests {
         assert!(overlap, "events read missing during invokes, {progress}");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// The limit counts the ticks in which the guest ran. So each yield of this
+    /// guest is one tick, and a spin has a length in fuel. By a clock, a spin
+    /// also ends while its thread waits for a processor or the ticker is late.
+    #[tokio::test(flavor = "current_thread")]
     async fn a_guest_that_spins_between_invokes_is_cut() {
-        let provider = ComponentProvider::new();
-        let source = include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat")
+        const LIMIT: u64 = 20;
+        const SLICE: u64 = 1_000;
+        let clock = "call $now local.set $start
+      (loop $again
+        call $now
+        local.get $start i64.sub
+        global.get $spin-ms i64.lt_s
+        br_if $again))";
+        // Seven units of fuel for each pass, so a spin is five ticks and a half.
+        let count = "(loop $again
+        local.get $start i64.const 1 i64.add local.tee $start
+        global.get $spin-ms i64.lt_s
+        br_if $again))";
+        let source = INVOKE_LOOP
             .replace("(i32.const 2000)", "(i32.const 6)")
-            .replace("(i64.const 0)", "(i64.const 50)");
-        let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
-        {
-            let mut entries = provider.instances.write().await;
-            let guest = entries.get_mut(&handle.id).unwrap();
-            guest.test_max_ticks = 20;
-            guest.test_wall_clock = true;
-        }
-        provider.start(&handle).await.expect("the spinner starts");
-        let started = Instant::now();
-        let ending = tokio::time::timeout(Duration::from_secs(3), v2_ending(&provider, &handle))
-            .await
-            .expect("the spin between invokes did not end");
-        let elapsed = started.elapsed();
+            .replace("(i64.const 0)", "(i64.const 786)")
+            .replace(clock, count);
+        assert!(source.contains(count), "the spin was not patched");
+        let engine = quiet_v2_engine();
+        let component = Component::new(&engine, wat::parse_str(source).unwrap()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut state = ComponentState::new(None, "spinner".into(), None);
+        state.async_hostcall = Some(Arc::new(move |_, _, _| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            // Ticks that pass in Home are not the guest's.
+            Box::pin(async {
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+                Ok("{}".into())
+            })
+        }));
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold("g", "localhost://Local/note.txt", "read");
+        let control = V2RunControl {
+            exit_order: None,
+            runtime_limit: Arc::new(AtomicBool::new(false)),
+            stop_requested: state.stop_requested.clone(),
+            cancel_requested: state.cancel_requested.clone(),
+            stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
+            max_ticks: LIMIT,
+            fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
+            fuel_slice: SLICE,
+            pending_read: Arc::new(AtomicBool::new(false)),
+            wall_clock: false,
+            delivered_ticks: None,
+            #[cfg(feature = "test-fixtures")]
+            observed_inputs: None,
+        };
+        let (_events, receiver) = mpsc::unbounded_channel();
+        let (ready, _started) = tokio::sync::oneshot::channel();
+        let run =
+            ComponentProvider::run_v2(engine.clone(), component, state, receiver, control, ready);
+        let mut run = std::pin::pin!(run);
+        let mut ticks = 0;
+        let ending = loop {
+            let poll =
+                std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(run.as_mut(), cx)));
+            if let Poll::Ready(ending) = poll.await {
+                break ending;
+            }
+            engine.increment_epoch();
+            ticks += 1;
+            assert!(ticks < 10 * LIMIT, "the spin between invokes did not end");
+            tokio::task::yield_now().await;
+        };
+        let ending = ending.map_or_else(|err| err.to_string(), str::to_owned);
+        let calls = calls.load(Ordering::Relaxed);
         assert!(
             ending.contains(ENDING_EPOCH_DEADLINE),
-            "spin between invokes ended {ending} after {elapsed:?}"
+            "spin between invokes ended {ending} after {ticks} ticks and {calls} calls"
         );
         assert!(
-            elapsed < Duration::from_millis(800),
-            "one 50 ms spin must not be enough; elapsed {elapsed:?}"
+            ticks < 4 * LIMIT && calls == 3,
+            "the fourth spin of five ticks must be cut, and no earlier one; \
+             {calls} calls after {ticks} ticks"
         );
     }
 

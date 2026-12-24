@@ -288,12 +288,12 @@ fn run_v2(
     let (prove_stop_grace, fuel_slice, pause_ms) = {
         let marked = |tag: &[u8]| code.bytes().windows(tag.len()).any(|window| window == tag);
         // Pace only the two spins. At 250 ms per yield the 30 ticks outlast
-        // both Home observation windows. At 5 ms the guest keeps spinning
-        // through the 200 ms grace. Both retain the test fuel and tick caps.
+        // both Home observation windows. At 40 ms the guest keeps spinning
+        // well past the 200 ms grace. Both retain the test fuel and tick caps.
         let (slice, pause) = if marked(b"worker-spin-home_start") {
             (10_000, 250)
         } else if marked(b"worker-spin-ignore") {
-            (10_000, 5)
+            (10_000, 40)
         } else {
             (V2_FUEL_SLICE, 0)
         };

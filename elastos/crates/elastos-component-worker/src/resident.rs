@@ -1,4 +1,4 @@
-use super::{wire_error, Custody, PipeReader, FRAME_TIME};
+use super::{input_waits, wire_error, Custody, PipeReader, FRAME_TIME};
 use elastos_common::worker_load::{
     app::{is_app_frame, next_frame, Assembly},
     read_frame, Event, Loaded, MadeFor,
@@ -7,7 +7,11 @@ use elastos_compute::providers::{
     run_v1_app, run_v2_app, run_v2_guest, AppCode, AppPort, WorkerStop,
 };
 use std::io::{self, BufRead, Read, Write};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 // The watcher must answer before GuestReady. A blocked read never does, and
@@ -20,6 +24,8 @@ struct Control {
     stop: Arc<WorkerStop>,
     /// Set when Home answers this app's calls.
     port: Option<Arc<AppPort>>,
+    /// Everything read from Home is decided, and this side waits for more.
+    idle: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -42,6 +48,7 @@ impl Control {
             }
             let mut first = [0];
             pipe.deadline = None;
+            self.await_home(&mut pipe)?;
             pipe.read_exact(&mut first)?;
             if first[0] != 0 {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -58,6 +65,7 @@ impl Control {
                 self.stop.request_stop()?;
                 let _ = start.try_send(Ok(()));
                 pipe.deadline = None;
+                self.await_home(&mut pipe)?;
                 pipe.read_exact(&mut first)?;
                 return Err(io::ErrorKind::InvalidData.into());
             };
@@ -67,6 +75,30 @@ impl Control {
             held = false;
         }
     }
+
+    /// Returns when Home has sent something or the pipe has ended.
+    fn await_home(&self, pipe: &mut PipeReader) -> io::Result<()> {
+        while await_idle(&mut pipe.input).is_ok() {
+            self.idle.store(true, Ordering::SeqCst);
+            let waited = pipe.wait_readable();
+            self.idle.store(false, Ordering::SeqCst);
+            waited?;
+        }
+        Ok(())
+    }
+}
+
+/// The app's end does not pass what Home sent before it. The control reader may
+/// not have come to that yet, and it may be what ends this process. The pipe is
+/// looked at first: what has left it is undecided until the reader is idle.
+fn decide_input_first(idle: &AtomicBool, reader: &JoinHandle<()>) -> io::Result<()> {
+    while input_waits(0)? || !idle.load(Ordering::SeqCst) {
+        if reader.is_finished() {
+            return Err(io::ErrorKind::BrokenPipe.into()); // It panicked.
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
 }
 
 /// Lifecycle records and app messages share stdout, one whole frame at a time.
@@ -107,14 +139,16 @@ pub(super) fn run(
         })
         .transpose()?;
     let port = app.as_ref().map(|(_, port)| port.clone());
+    let idle = Arc::new(AtomicBool::new(false));
     let control = Control {
         loaded: loaded.clone(),
         chunks: custody.next_index,
         stop: stop.clone(),
         port: port.clone(),
+        idle: idle.clone(),
     };
     let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::Builder::new().spawn(move || {
+    let reader = std::thread::Builder::new().spawn(move || {
         // EOF, a trailing byte or a bad control is fatal even during shutdown.
         // A start that already ended has dropped the receiver. Never block on
         // the pipe after that, or this thread keeps the process up.
@@ -166,6 +200,7 @@ pub(super) fn run(
         (2, Some((app, port))) => run_v2_app(AppCode::Compiled(bytes, app), &stop, &port, ready)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
+    decide_input_first(&idle, &reader)?;
     send(end_seq, Event::Ended(outcome))
 }
 
