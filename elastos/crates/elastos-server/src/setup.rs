@@ -4369,6 +4369,66 @@ pub(crate) async fn retry_model_catalog(data_dir: &Path) -> anyhow::Result<()> {
         .map_err(|error| error.context(MODEL_CATALOG_UNAVAILABLE_FOR_LOCAL_AI))
 }
 
+/// The installed release's own rows, checked against its own records. A repair
+/// restores them.
+fn installed_support_rows(
+    data_dir: &Path,
+    binary: &Path,
+    source: &crate::sources::TrustedSource,
+    repair_version: bool,
+) -> anyhow::Result<(ComponentsManifest, crate::capsule_record::UpdateRecords)> {
+    let (release, components) = crate::installed_release::read_signed_release(
+        data_dir,
+        binary,
+        source,
+        repair_version,
+        false,
+    )?;
+    let (manifest, admission) = crate::capsule_record::admit_release(
+        &release,
+        &source.publisher_dids,
+        &components,
+        crate::update::detect_release_platform(),
+    )?;
+    let records = crate::capsule_record::UpdateRecords {
+        installed: None,
+        next: admission,
+    };
+    Ok((manifest, records))
+}
+
+/// True when [`repair_installed_support`] would change nothing. This makes the
+/// same checks of every installed component and leaves each of them as it is.
+#[cfg(unix)]
+pub(crate) async fn installed_support_is_whole(
+    data_dir: &Path,
+    binary: &Path,
+    source: &crate::sources::TrustedSource,
+) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    run_during(&DURING_INSTALLED_SUPPORT_CHECK, data_dir);
+    let (manifest, records) = installed_support_rows(data_dir, binary, source, false)?;
+    let platform = detect_platform();
+    let catalogue = data_dir.join(MODEL_CATALOG_FILE);
+    if !replacement_leftovers(data_dir, &manifest, &platform)?.is_empty()
+        || (manifest.model_catalog.as_ref())
+            .is_some_and(|trust| !installed_model_catalog_matches(&catalogue, trust))
+    {
+        return Ok(false);
+    }
+    let home = crate::api::browser_capsules::installed_home_document(data_dir).is_some();
+    let plan = plan_update_support(data_dir, &manifest, &manifest, &platform, home, &records)?;
+    if !plan.is_empty() {
+        return Ok(false);
+    }
+    let context = FirstPartyCarrierContext::Runtime;
+    verify_kept_closures_before_refresh(
+        data_dir, &manifest, &platform, &plan, &records, home, context,
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Completes the installed release's own support before admission: an older updater
 /// left out its pinned catalogue or kept the previous one, or an interrupted Undo or
 /// replacement left another release's component, or none. Only the signed components
@@ -4383,24 +4443,7 @@ pub(crate) async fn repair_installed_support(
     catalogue: CatalogueRepair<'_>,
     carrier_context: FirstPartyCarrierContext,
 ) -> anyhow::Result<bool> {
-    let (release, components) = crate::installed_release::read_signed_release(
-        data_dir,
-        binary,
-        source,
-        repair_version,
-        false,
-    )?;
-    // Repair restores rows of the installed release, checked against its own records.
-    let (manifest, admission) = crate::capsule_record::admit_release(
-        &release,
-        &source.publisher_dids,
-        &components,
-        crate::update::detect_release_platform(),
-    )?;
-    let records = crate::capsule_record::UpdateRecords {
-        installed: None,
-        next: admission,
-    };
+    let (manifest, records) = installed_support_rows(data_dir, binary, source, repair_version)?;
     remove_replacement_leftovers(data_dir, &manifest, &detect_platform())?;
     if let Some(trust) = &manifest.model_catalog {
         let dest = data_dir.join(MODEL_CATALOG_FILE);
@@ -7261,7 +7304,12 @@ fn note_browser_closure_judgment(path: &Path) {
     if let Ok(mut reads) = BROWSER_CLOSURE_JUDGMENTS.lock() {
         reads.push(path.to_path_buf());
     }
-    let action = DURING_BROWSER_CHECK.lock().unwrap().remove(path);
+    run_during(&DURING_BROWSER_CHECK, path);
+}
+
+#[cfg(all(unix, test))]
+fn run_during(actions: &DuringChecks, path: &Path) {
+    let action = actions.lock().unwrap().remove(path);
     if let Some(action) = action {
         action();
     }
@@ -7271,8 +7319,13 @@ fn note_browser_closure_judgment(path: &Path) {
 type DuringCheck = Box<dyn FnOnce() + Send>;
 
 #[cfg(all(unix, test))]
-static DURING_BROWSER_CHECK: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, DuringCheck>>> =
-    std::sync::LazyLock::new(Default::default);
+type DuringChecks = std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, DuringCheck>>>;
+
+#[cfg(all(unix, test))]
+static DURING_BROWSER_CHECK: DuringChecks = std::sync::LazyLock::new(Default::default);
+
+#[cfg(all(unix, test))]
+static DURING_INSTALLED_SUPPORT_CHECK: DuringChecks = std::sync::LazyLock::new(Default::default);
 
 /// Run `action` once inside the next full check of an app in this Home, after
 /// the check recorded its inputs and before it compares them.
@@ -7280,6 +7333,17 @@ static DURING_BROWSER_CHECK: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBu
 pub(crate) fn during_next_browser_check(data: &Path, action: impl FnOnce() + Send + 'static) {
     let data = fs::canonicalize(data).unwrap();
     let mut actions = DURING_BROWSER_CHECK.lock().unwrap();
+    actions.insert(data, Box::new(action));
+}
+
+/// Run `action` once inside the next look at every component of this Home.
+#[cfg(all(unix, test))]
+pub(crate) fn during_next_installed_support_check(
+    data: &Path,
+    action: impl FnOnce() + Send + 'static,
+) {
+    let data = fs::canonicalize(data).unwrap();
+    let mut actions = DURING_INSTALLED_SUPPORT_CHECK.lock().unwrap();
     actions.insert(data, Box::new(action));
 }
 
@@ -7665,7 +7729,9 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
 }
 
 /// Admit the folder shared by the page, scripts and declared asset routes.
-/// With no private archives after journal clearance, wait for repair first.
+/// With no private archives after journal clearance, repair looks at every
+/// component of the release. An app whose own files pass opens meanwhile, and
+/// one that is refused waits for repair and is then checked again.
 /// During readiness, Home can serve the private copies. Keep the same read
 /// lock through the asset read even if publication finishes during admission.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
@@ -7681,8 +7747,19 @@ pub(crate) async fn admit_browser_capsule_folder(
 ) -> anyhow::Result<BrowserCapsuleAdmission> {
     #[cfg(unix)]
     if crate::update_controller::signed_archive_repair_blocks_browser_admission(data_dir) {
+        if let Ok(admission) = admit_present_browser_capsule_folder(data_dir, app).await {
+            return Ok(admission);
+        }
         crate::update_controller::wait_until_signed_archive_repair_settles(data_dir).await;
     }
+    admit_present_browser_capsule_folder(data_dir, app).await
+}
+
+/// One whole check of the app's files as they are now.
+async fn admit_present_browser_capsule_folder(
+    data_dir: &Path,
+    app: &str,
+) -> anyhow::Result<BrowserCapsuleAdmission> {
     #[cfg(unix)]
     {
         use std::sync::Arc;
@@ -8502,7 +8579,22 @@ fn remove_replacement_leftovers(
     manifest: &ComponentsManifest,
     platform: &str,
 ) -> anyhow::Result<()> {
+    let owner = unsafe { libc::geteuid() };
+    for leftover in replacement_leftovers(data_dir, manifest, platform)? {
+        remove_replacement_leftover(&leftover, owner)?;
+    }
+    Ok(())
+}
+
+/// What an interrupted replacement left beside the release's install targets.
+#[cfg(unix)]
+fn replacement_leftovers(
+    data_dir: &Path,
+    manifest: &ComponentsManifest,
+    platform: &str,
+) -> anyhow::Result<Vec<PathBuf>> {
     refuse_reserved_install_targets(manifest, platform)?;
+    let mut leftovers = Vec::new();
     let targets = manifest_install_targets(manifest, platform);
     let named: std::collections::BTreeSet<_> =
         targets.iter().map(|target| data_dir.join(target)).collect();
@@ -8530,11 +8622,16 @@ fn remove_replacement_leftovers(
             }
         }
         let leftover = replacement_scratch(&directory, name);
-        if real && !named.iter().any(|target| target.starts_with(&leftover)) {
-            remove_replacement_leftover(&leftover, owner)?;
+        if !real || named.iter().any(|target| target.starts_with(&leftover)) {
+            continue;
+        }
+        match fs::symlink_metadata(&leftover) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => leftovers.push(leftover),
         }
     }
-    Ok(())
+    Ok(leftovers)
 }
 
 #[cfg(windows)]
