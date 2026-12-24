@@ -815,8 +815,9 @@ mod trusted_gateway_tests {
     #[tokio::test]
     async fn a_stopped_home_frees_its_port_while_another_program_holds_a_copy() {
         use std::os::fd::AsFd as _;
+        let own = crate::supervisor::claim_lifecycle_tests::OwnGateway::new().await;
         let root = tempfile::tempdir().unwrap();
-        let bound = bind_gateway("127.0.0.1:0").await.unwrap();
+        let bound = bind_gateway(&own.addr).await.unwrap();
         let address = bound.listeners[0].local_addr().unwrap();
         let copy = bound.listeners[0].as_fd().try_clone_to_owned().unwrap();
         serve_gateway(

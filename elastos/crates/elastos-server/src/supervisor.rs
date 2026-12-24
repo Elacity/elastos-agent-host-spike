@@ -3930,7 +3930,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod claim_lifecycle_tests {
+pub(crate) mod claim_lifecycle_tests {
     use super::*;
     use crate::setup::release_closure_tests::{
         install_supervisor_capsules, supervisor_carrier_manifest,
@@ -3989,8 +3989,8 @@ mod claim_lifecycle_tests {
     }
 
     /// What a test needs to start gateways and to take their port again.
-    struct OwnGateway {
-        addr: String,
+    pub(crate) struct OwnGateway {
+        pub(crate) addr: String,
         _claim: std::net::TcpListener,
         _turn: tokio::sync::MutexGuard<'static, ()>,
     }
@@ -4003,7 +4003,7 @@ mod claim_lifecycle_tests {
         /// Nobody else takes `addr` while the test gives it up and takes it
         /// again. The system hands out no port this low by itself, and the
         /// listener on the port below keeps other test programs off.
-        async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let _turn = TURN.lock().await;
             let (addr, _claim) = (20_000..28_000u16)
