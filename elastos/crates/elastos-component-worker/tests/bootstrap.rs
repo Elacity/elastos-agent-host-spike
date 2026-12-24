@@ -89,6 +89,28 @@ fn spawn_fixture(command: &mut tokio::process::Command) -> tokio::process::Child
     command.kill_on_drop(true).spawn().unwrap()
 }
 
+/// The worker stands still while `send` runs. It finds all of that at once.
+async fn at_once<T>(
+    worker: &tokio::process::Child,
+    send: impl std::future::Future<Output = T>,
+) -> T {
+    let pid = worker.id().unwrap() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    loop {
+        let mut child: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let stopped = libc::WSTOPPED | libc::WNOHANG;
+        let found = unsafe { libc::waitid(libc::P_PID, pid as _, &mut child, stopped) };
+        assert_eq!(found, 0, "{}", std::io::Error::last_os_error());
+        if unsafe { child.si_pid() } == pid {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let sent = send.await;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    sent
+}
+
 async fn ready_worker() -> (
     tokio::process::Child,
     tokio::process::ChildStdin,
@@ -382,15 +404,26 @@ fn v1_bytes(case: &str) -> Vec<u8> {
         )
         .to_vec();
     }
+    // A plain loop has spent its fuel after some 30 ms and ends by itself. The
+    // guests that a test ends grow by nothing instead: that costs little fuel
+    // and takes the engine far longer, so they last for more than a second.
     let (init, run) = match case {
         "static_data" => (
             r#"(data (i32.const 64) "x")"#,
             "(if (i32.ne (i32.load8_u (i32.const 64)) (i32.const 120)) (then unreachable))",
         ),
         "run_trap" => ("", "unreachable"),
-        "start_stop" => ("(func $hold (loop br 0)) (start $hold)", "unreachable"),
+        "start_stop" => (
+            "(func $hold (loop $again (drop (memory.grow (i32.const 0))) (br $again)))
+             (start $hold)",
+            "unreachable",
+        ),
         "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
-        "replay" | "stop" | "limited" | "epoch" => ("", "(loop $again (br $again))"),
+        "replay" | "stop" => (
+            "",
+            "(loop $again (drop (memory.grow (i32.const 0))) (br $again))",
+        ),
+        "limited" | "epoch" => ("", "(loop $again (br $again))"),
         _ => ("", ""),
     };
     wat::parse_str(format!(
@@ -493,13 +526,18 @@ fn v2_bytes(case: &str) -> Vec<u8> {
     };
     assert_ne!(source, guest);
     // Let the spinning guests yield before they spend the test fuel budget.
-    let guest = match case {
-        "home_start" | "ignore" => guest.replacen(
+    let pace = match case {
+        "home_start" | "start_stop" => "home_start",
+        "ignore" => "ignore",
+        _ => "",
+    };
+    let guest = match pace {
+        "" => guest,
+        _ => guest.replacen(
             "(component",
-            &format!(r#"(component (@custom "worker-spin-{case}" "")"#),
+            &format!(r#"(component (@custom "worker-spin-{pace}" "")"#),
             1,
         ),
-        _ => guest,
     };
     wat::parse_str(guest).unwrap()
 }
@@ -616,11 +654,7 @@ async fn exchange(
     match case {
         "grace" | "digest" | "v2" | "cross" => (),
         "replay" => write_load(&mut input, run).await,
-        "home_start" | "home_park" | "eof" => return,
-        "stop_eof" => {
-            write_load(&mut input, stop).await;
-            return;
-        }
+        "home_start" | "home_park" | "eof" | "stop_eof" => return,
         "partial" => {
             let first = Instant::now();
             input.write_u8(0).await.unwrap();
@@ -632,8 +666,11 @@ async fn exchange(
         }
         "wrong" => write_load(&mut input, record("stop", 4)).await,
         "double" => {
-            write_load(&mut input, stop.clone()).await;
-            write_load(&mut input, stop).await;
+            // In one write, since this guest ends soon after the first.
+            let mut both = Vec::new();
+            write_load(&mut both, stop.clone()).await;
+            write_load(&mut both, stop).await;
+            input.write_all(&both).await.unwrap();
         }
         "parked" | "stop" | "start_stop" | "ignore" | "wait" => {
             let before = Instant::now();
@@ -1104,9 +1141,21 @@ async fn worker_v2_lifecycle() {
 #[tokio::test]
 async fn worker_loses_pipe_while_home_lives() {
     use tokio::io::AsyncReadExt;
-    for case in ["eof", "stop_eof"] {
-        let (mut child, input, mut output) = ready_worker().await;
-        exchange(input, &mut output, 2, case).await;
+    for (case, stops) in [("eof", false), ("stop_eof", true)] {
+        let (mut child, mut input, mut output) = ready_worker().await;
+        exchange(&mut input, &mut output, 2, case).await;
+        let guest = v2_bytes(case);
+        let stop = serde_json::json!({
+            "v": 1, "op": "stop", "activation": "bootstrap", "generation": 1, "seq": 3,
+            "total": guest.len(), "digest": hex::encode(Sha256::digest(&guest)),
+        });
+        at_once(&child, async {
+            if stops {
+                write_load(&mut input, stop).await;
+            }
+            drop(input);
+        })
+        .await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             assert!(!child.wait().await.unwrap().success());
             assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
