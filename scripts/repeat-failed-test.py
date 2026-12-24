@@ -16,6 +16,10 @@ In the behaviour suite the test file is what runs once more, and only a page tes
 repeated: one that started a browser itself. All other tests there, among them every rule
 about the repository's own text, give one answer.
 
+Some tests put a fault in on purpose and demand that it is seen. Their names do not always say
+so, so the source is read too: a page test's file with its helper files, and a Rust test's own
+text. A sign of such a fault, or a source that cannot be read or found, keeps the first result.
+
 A repeat always leaves three traces, the first of them before it starts: a warning with
 the test's name, a table in the job summary, and repeated-tests/repeated-tests.json in
 RUNNER_TEMP, which the job uploads.
@@ -61,6 +65,19 @@ NOT_PLANTED = "lab/agent-conformance"
 # Page tests also break a page on purpose and expect that to be seen.
 NEVER_PAGE = (("red team and planted faults", "it expects a fault that was put in on purpose",
                r"mutat|sabotag|broken|(?<![a-z])breaks?(?![a-z])|oracle|launch-recovery"),)
+# The same in the source. PLANTED counts for a Rust test and for a page test. The rest only counts for a page
+# test: another version of the product, or a check that has to fail. An ordinary word can match too; that is the strict side.
+PLANTED = (r"mutat(?:e[sd]?|ed|ion|ing|or)|mutant|sabotag|(?<![a-z])plant(?:s|ed|ing)?(?![a-z])|oracle|falsif|red[-_ ]?team"
+           r"|on purpose|deliberate|tamper|(?<![a-z])(?:catches|caught)(?![a-z])")
+PLANTED_PAGE = (PLANTED + r"|mutat|plant|variant|broken|(?<![a-z])breaks(?![a-z])|unfixed|before the fix|historical"
+                r"|(?:must|should|expected to) (?:be )?(?:fail|caught|catch|reject|refuse)|(?<![a-z])(?:rejects|throws)(?![a-z])"
+                r"|_BEFORE(?![a-z])|_COMPARE_|git\W{1,12}show(?![a-z])|data:text/javascript|\bfulfill\(\{\s*response\b|[\"'`]control:")
+COMPUTED_IMPORT = r"\bimport\((?!\s*[\"'])"  # a module that is made or chosen while the test runs
+LOADS_PLAYWRIGHT = "scripts/product-smoke-browser.mjs"  # its only such import is Playwright, from where it is installed
+SCRIPT_FILE = re.compile(r"[\"'`]([^\"'`\s?]+\.[cm]?js)(?:\?[^\"'`\s]*)?[\"'`]")
+IMPORTED_FILE = re.compile(r"(?:\bfrom|^\s*import)\s*[\"'](\.[^\"'?]*)", re.M)
+READS_SOURCE = re.compile(r'include_str!\([^)]*\.(?:rs|lock)"')
+RUST_TEST = re.compile(r"^\s*#\[(?:\w+::)*test\b")
 PAGE_COMMAND = ["./scripts/test-behaviour.sh"]
 PAGE_REPORT = "NODE_TEST_GUARD_REPORT"  # where scripts/run-node-tests.mjs writes its list
 
@@ -279,10 +296,87 @@ def never(name, rules=NEVER):
     return next((f"{group}: {reason}" for group, reason, pattern in rules if re.search(pattern, name, re.I)), None)
 
 
+def sign(pattern, text):
+    """The first sign of a planted fault in this text, as a reason, or None."""
+    found = re.search(pattern, text, re.I)
+    return found and f"red team and planted faults: its source says {found[0]!r}"
+
+
+def page_sources(file, root):
+    """The text of a page test's file and of every file in scripts/ that it names, and that those name:
+    {path: text}. OSError or ValueError when one cannot be read."""
+    root = Path(os.path.realpath(root))
+    texts, left = {}, [Path(os.path.realpath(root / file))]
+    while left:
+        path = left.pop()
+        if path in texts:
+            continue
+        texts[path] = text = path.read_text(encoding="utf-8")
+        for name in IMPORTED_FILE.findall(text):
+            if not (path.parent / name).is_file():
+                raise FileNotFoundError(f"{path.name} imports {name}, which is not there")
+        # Any file name counts, not only an import: a test may also start a script or build an address.
+        # The product's own files are not read: their words say nothing about the test.
+        for name in SCRIPT_FILE.findall(text):
+            for folder in (path.parent, root):
+                found = Path(os.path.realpath(folder / name))
+                if root / "scripts" in found.parents and found.is_file():
+                    left.append(found)
+    return texts
+
+
+def planted_page(file, root="."):
+    """Why this page test's file may not run again, or None when it and its helper files are free of planted faults."""
+    try:
+        texts = page_sources(file, root)
+    except (OSError, ValueError) as error:
+        return f"its source cannot be read: {error}"
+    for path, text in texts.items():
+        name = os.path.relpath(path, os.path.realpath(root))
+        reason = sign(PLANTED_PAGE, text) or (name != LOADS_PLAYWRIGHT and sign(COMPUTED_IMPORT, text))
+        if reason:
+            return f"{reason} in {name}"
+    return None
+
+
+def planted_rust(name, folder):
+    """Why this Rust test may not run again, or None. Looks at every function of this name below the folder: its
+    comment, and its text up to the next test, so that a helper beside it counts too."""
+    name, seen = name.rpartition("::")[2], False
+    function = re.compile(rf"\bfn {re.escape(name)}\b")
+
+    def unreadable(error):
+        raise error
+    try:
+        for here, folders, files in os.walk(folder, onerror=unreadable):
+            folders[:] = [one for one in folders if one not in ("target", "node_modules", ".git")]
+            for path in (Path(here) / file for file in files if file.endswith(".rs")):
+                text = path.read_text(encoding="utf-8")
+                if f"fn {name}" not in text:
+                    continue
+                lines = text.split("\n")
+                for at in (at for at, line in enumerate(lines) if function.search(line)):
+                    seen, start, end = True, at, at + 1
+                    while start and lines[start - 1].strip() not in ("", "}"):
+                        start -= 1
+                    while end < len(lines) and not RUST_TEST.match(lines[end]):
+                        end += 1
+                    whole = "\n".join(lines[start:end])
+                    reason = sign(PLANTED, whole) or (READS_SOURCE.search(whole) and "a rule about the source: it reads a source file")
+                    if reason:
+                        return f"{reason} in {os.path.relpath(path, folder)}"
+    except (OSError, ValueError) as error:
+        return f"its source cannot be read: {error}"
+    return None if seen else "its source was not found"
+
+
+def manifest_of(cargo):
+    return Path(next((option[1] for option in cargo if option[0] == "--manifest-path"), "./Cargo.toml")).resolve()
+
+
 def never_here(cargo):
     folder, group, reason = NEVER_FOLDER
-    manifest = next((option[1] for option in cargo if option[0] == "--manifest-path"), ".")
-    here = (Path(manifest).resolve(), *Path(manifest).resolve().parents)
+    here = manifest_of(cargo).parents
     if REPO / folder in here and REPO / NOT_PLANTED not in here:
         raise KeepResult(f"never repeated ({group}: {reason})")
 
@@ -455,7 +549,7 @@ class CargoTests:
     """`cargo test ...`: libtest names the failed tests in the output, and each runs alone."""
 
     def __init__(self, child, command):
-        self.child, self.command = child, command
+        self.child, self.command, self.cargo = child, command, []
 
     def first(self):
         return self.child.run(self.command)
@@ -471,7 +565,8 @@ class CargoTests:
         program = Path(failure.program).name
         if program.rpartition("-")[0] in NEVER_PROGRAMS or Path(failure.files[0]).stem in NEVER_PROGRAMS:
             return f"{program}: every test of this program gives one answer"
-        return next(filter(None, map(never, (failure.name, program, *failure.files))), None)
+        return (next(filter(None, map(never, (failure.name, program, *failure.files))), None)
+                or planted_rust(failure.name, manifest_of(self.cargo).parent))
 
     def repeats(self, found):
         """For each repeat: the failed tests it settles, and whether they passed."""
@@ -535,7 +630,7 @@ class PageTests:
         reason = never(failure.name, NEVER + NEVER_PAGE)
         if reason is None and self.tests[failure.name]["browser"] is not True:
             reason = "not a page test: it started no browser itself, as a rule about the repository's text"
-        return reason
+        return reason or planted_page(failure.program)
 
     def repeats(self, found):
         for file in dict.fromkeys(failure.program for failure in found):

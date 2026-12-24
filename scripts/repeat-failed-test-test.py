@@ -17,6 +17,24 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts/repeat-failed-test.py"
+# Every page test file that may run once more in the merge queue. Before a file is added, read it and its
+# helper files: no test in it may put a fault in and demand that it is seen, or compare with an earlier version.
+# walletconnect-relay-fixture only imports the browser helper; it starts none, so its test is not repeated either.
+PAGES_THAT_MAY_REPEAT = [
+    "scripts/assistant-edit-resubmit.test.mjs",
+    "scripts/browser-startup-status-chromium.test.mjs",
+    "scripts/home-keys.test.mjs",
+    "scripts/home-request-toast-theme.test.mjs",
+    "scripts/inbox-refusal-text.test.mjs",
+    "scripts/public-metadata-inbox.test.mjs",
+    "scripts/system-channel-choice.test.mjs",
+    "scripts/system-wallet-approval.test.mjs",
+    "scripts/wallet-runtime-lane.test.mjs",
+    "scripts/wallet-signin-chooser.test.mjs",
+    "scripts/wallet-signin-lifetime.test.mjs",
+    "scripts/wallet-signin-round2.test.mjs",
+    "scripts/walletconnect-relay-fixture.test.mjs",
+]
 JOBS = ("test-behaviour", "lab-standin", "lab-operator-effects-macos", "test-elastos", "test-elastos-agents", "test-capsules")
 
 
@@ -204,7 +222,13 @@ class RepeatFailedTestTest(unittest.TestCase):
         log = self.root / "programs" / name / "starts.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def sources(self):
+        """The Rust source of every stand-in test, which the script looks for."""
+        names = {name.rpartition("::")[2] for plan in self.root.glob("programs/*/tests.json") for name in json.loads(plan.read_text())}
+        (self.root / "tests.rs").write_text("".join(f"#[test]\nfn {name}() {{}}\n\n" for name in sorted(names)))
+
     def command(self, args):
+        self.sources()
         return [sys.executable, "-I", str(SCRIPT), "cargo", *args]
 
     def run_script(self, *args, cwd=None, **env):
@@ -417,6 +441,7 @@ class RepeatFailedTestTest(unittest.TestCase):
 
     def limited(self, limit, args, cwd=None, env=None):
         """The script with another limit for the output it keeps."""
+        self.sources()
         start = ("import importlib.util, sys\nspec = importlib.util.spec_from_file_location('script', sys.argv[1])\n"
                  "script = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(script)\n"
                  "script.MOST_KEPT = int(sys.argv[2])\nsys.exit(script.main(sys.argv[3:]))")
@@ -485,7 +510,49 @@ class RepeatFailedTestTest(unittest.TestCase):
         found = script.Failure("a", "deps/pictures-0a1b", [], ("src/lib.rs",)), script.Failure("a", "deps/one-0a1b", [], ("tests/pictures.rs",))
         for failure in found:
             self.assertIn("one answer", script.CargoTests(None, []).never(failure))
-        self.assertIsNone(script.CargoTests(None, []).never(script.Failure("a", "deps/one-0a1b", [], ("tests/update_rollback.rs",))))
+        tests = script.CargoTests(None, [])
+        tests.cargo = [("--manifest-path", str(REPO / "elastos/Cargo.toml"))]
+        self.assertIsNone(tests.never(script.Failure("the_built_program_rolls_back_a_release_that_dies_or_never_becomes_healthy",
+                                                     "deps/one-0a1b", [], ("tests/update_rollback.rs",))))
+
+    def test_a_rust_test_that_plants_a_fault_under_a_plain_name(self):
+        self.program("one", {"tests::the_guard_works": ["fail", "ok"]})
+        source = self.root / "src/deep/guard.rs"
+        source.parent.mkdir(parents=True)
+        command = self.command(ALL)
+        (self.root / "tests.rs").unlink()
+
+        def run(text):
+            self.forget()
+            for left in (self.summary, self.temp / "repeated-tests/repeated-tests.json"):
+                left.unlink(missing_ok=True)
+            source.write_bytes(text if isinstance(text, bytes) else text.encode())
+            return subprocess.run(command, cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50)
+        plain = "/// A sentence.\n#[test]\nfn the_guard_works() {\n    assert!(guard());\n}\n"
+        other = "\n#[tokio::test]\nasync fn another() {\n    let mutant = 1;\n}\n"
+        # Another test's fault, before or after it, is not this test's.
+        self.assertEqual(run(other + "\n" + plain + other).returncode, 0)
+        for name, text in (
+                ("in its text", plain.replace("guard()", "refuses(planted_key())")), ("in its comment", plain.replace("A sentence", "Falsifier: x")),
+                ("a note about it", plain.replace("A sentence", "Catches: x")), ("in a helper beside it", plain + "\nfn sabotage() {}\n"), ("another word", plain.replace("guard()", "guard(MUTATED)")),
+                ("a second test of this name", plain + "\nmod more {\n    #[test]\n    fn the_guard_works() { oracle() }\n}\n")):
+            with self.subTest(name=name):
+                self.assert_kept(run(text), "tests::the_guard_works is never repeated (red team and planted faults: its source says ")
+        self.assert_kept(run(plain.replace("guard()", 'include_str!("lib.rs").is_empty()')), "a rule about the source")
+        self.assert_kept(run(other), "its source was not found")
+        self.assert_kept(run(plain.encode() + b"\xff"), "its source cannot be read")
+        # Build output and other people's packages are not the source.
+        source.unlink()
+        (self.root / "target").mkdir()
+        source = self.root / "target/guard.rs"
+        self.assert_kept(run(plain), "its source was not found")
+
+    def test_rust_tests_that_plant_a_fault(self):
+        script = load()
+        for name in ("operations_table_row_check_refuses_each_bad_table", "a_short_marker_fingerprint_is_forged"):
+            folder = REPO / ("capsules/wallet-provider" if "table" in name else "elastos")
+            self.assertIsNone(script.never(name))
+            self.assertIn("planted faults: its source says", script.planted_rust(name, folder))
 
     def test_a_pattern_can_name_more_than_one_program(self):
         self.program("one", {"a": ["fail", "ok"]})
@@ -748,6 +815,9 @@ class PageTestsTest(unittest.TestCase):
         for left in ("starts.jsonl", "temp/repeated-tests/state.json"):
             (self.root / left).unlink(missing_ok=True)
         (self.root / "files.json").write_text(json.dumps(plan))
+        for file in plan:
+            if not (self.root / file).exists():
+                (self.root / file).write_text("test('a page', async () => {});\n")
         return subprocess.run(self.command, cwd=self.root, env={**self.env, **env},
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50)
 
@@ -817,6 +887,62 @@ class PageTestsTest(unittest.TestCase):
         for file in ("bus-closed-list.test.mjs", "v3-census.test.mjs", "tcp-tripwire.test.mjs", "home-source-gate.test.mjs"):
             with self.subTest(file=file):
                 self.assert_kept(self.run_suite({file: {"a": ["fail", "ok"]}}), f"{file}: a is never repeated (")
+
+    def test_a_page_test_that_plants_a_fault_under_a_plain_name(self):
+        file, helper = self.root / "scripts/one.test.mjs", self.root / "scripts/lib/helper.mjs"
+        helper.parent.mkdir()
+        plain = "import { open } from './lib/helper.mjs';\nawait import('./lib/helper.mjs?v=1');\ntest('3px site', async () => { await open(); });\n"
+        clean = "export const open = () => {};\n"
+
+        def run():
+            for left in (self.summary, self.root / "temp/repeated-tests/repeated-tests.json"):
+                left.unlink(missing_ok=True)
+            return self.run_suite({"scripts/one.test.mjs": {"3px site": ["fail", "ok"]}})
+        file.write_text(plain)
+        helper.write_text(clean)
+        self.assertEqual(run().returncode, 0)
+        signs = ("await assert.rejects(check(page));", "assert.throws(() => check(seen));", "const { rejects } = assert;", "const mutate = text => text;",
+                 "new Mutant()", "sabotage(page)", "// a planted 3px label", "label = 'Site in Browser:'; // the variant", "// the approval oracle",
+                 "const brokenView = 1;", "// six layout breaks", "'must fail the independent check'", "// this should be caught", "// falsifier", "// it is caught",
+                 "historicalTestSource('a:b')", "process.env.VIEW_BEFORE", "execFileSync('git', ['show', ref])", "import('data:text/javascript,1')",
+                 "await import(changed)", "await import(`${made}`)", "route.fulfill({ response, body })", "test('control: x', run)", "// on purpose")
+        for text in signs:
+            for path, others in ((file, plain), (helper, clean)):
+                with self.subTest(text=text, file=path.name):
+                    path.write_text(others + text + "\n")
+                    done = run()
+                    self.assert_kept(done, "scripts/one.test.mjs: 3px site is never repeated (")
+                    self.assertIn("planted faults: its source says ", done.stdout)
+                    path.write_text(others)
+        for name, change in (("not text", lambda: helper.write_bytes(b"\xff")), ("not there", helper.unlink)):
+            with self.subTest(name=name):
+                change()
+                self.assert_kept(run(), "its source cannot be read")
+        self.assertIn("its source cannot be read", load().planted_page("scripts/none.test.mjs", self.root))
+
+    def test_every_present_page_test(self):
+        """Prints for each file of the suite that can start a browser, or cannot be read, whether it may run once more."""
+        script = load()
+        command, = re.findall(r"(?m)^exec node scripts/run-node-tests\.mjs (elastos/.*)$", (REPO / "scripts/test-behaviour.sh").read_text())
+        files = []
+        for pattern in command.split():
+            found = sorted(str(path.relative_to(REPO)) for path in REPO.glob(pattern))
+            self.assertTrue(found, pattern)
+            files += found
+        may, may_not = [], []
+        for file in files:
+            try:
+                sources = script.page_sources(file, REPO)
+                starts = REPO / "scripts/lib/browser-launch-recovery.mjs" in sources  # Only this module notes that a test started one.
+            except (OSError, ValueError):
+                starts = True
+            if starts and "node:test" in (REPO / file).read_text():
+                reason = script.planted_page(file, REPO)
+                (may_not if reason else may).append(file)
+                print(f"{'may not be repeated' if reason else 'may be repeated'}: {file}{f' ({reason})' if reason else ''}")
+        self.assertEqual(sorted(may), PAGES_THAT_MAY_REPEAT, "read a new file as the comment above the list says, then add it there")
+        for name in ("view-origin", "view-round3", "view-round4", "view-round5", "view-live-needs", "view-layout"):
+            self.assertIn(f"scripts/wallet-connection-{name}.test.mjs", may_not)
 
     def test_a_parent_whose_failed_subtest_is_missing(self):
         self.assert_kept(self.run_suite({"one": {"a": ["fail", "ok"], "p": ["parent", "ok"]}}), "p has a failed subtest that is not in the list")
