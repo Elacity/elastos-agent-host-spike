@@ -3908,6 +3908,15 @@ class ReleasePolicyTests(unittest.TestCase):
         ]
         for name, context, results, upstream, expected in cases:
             self.assertEqual(self.run_required(context, results, upstream), expected, name)
+        # The other jobs finish beside a red one, so one red job alone must be a red run: each of
+        # them, on a pull request and in the merge queue.
+        queue = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
+        for name, context, skips in (("pull request", pr, {**mac, **assets}),
+                                     ("merge queue", queue, {**mac, **assets, "pr-substance": "skipped",
+                                                             "engine-box-static": "skipped"})):
+            self.assertEqual(self.run_required(context, skips), 0, name)
+            for job in REQUIRED_NEEDS:
+                self.assertEqual(self.run_required(context, {**skips, job: "failure"}), 1, f"{job} red, {name}")
         # The installed-app jobs may be skipped only when installed-app-paths said so on a pull request.
         base = {**mac, **assets}
         installed = {job: "skipped" for job in INSTALLED_APP_JOBS}
@@ -4230,7 +4239,7 @@ class ReleasePolicyTests(unittest.TestCase):
             _, built = seen(texts={"scripts/setup-source-home.sh": (REPO / "scripts/setup-source-home.sh").read_text() + planted + "\n"})
             self.assertEqual(built - test_targets, {("scripts/setup-source-home.sh", line or planted)})
 
-    def test_pull_request_runs_cancel_at_the_first_failed_job(self):
+    def test_pull_request_runs_cancel_only_when_the_source_gate_fails(self):
         watcher = JOBS["cancel-on-failure"]
         self.assertNotIn("actions/checkout@", watcher)
         self.assertEqual(watcher.split("    permissions:\n", 1)[1].split("    steps:\n", 1)[0], "      actions: write\n")
@@ -4242,49 +4251,71 @@ class ReleasePolicyTests(unittest.TestCase):
                        "github.event.pull_request.head.repo.full_name": head})
                 self.assertEqual(job_runs("cancel-on-failure", context),
                                  event == "pull_request" and head == "elastos/elastos-runtime", (event, head))
+        cancelled = ["repos/elastos/elastos-runtime/actions/runs/7/cancel"]
         watch = ("cancel-on-failure", "in_progress", None)
-        gate = ("source-gate", "completed", "success")
-        macos = ("source-home-macos", "in_progress", None)
-        for conclusion in ("failure", "timed_out"):
-            status, cancels, used = self.run_cancel_watcher(
-                [[watch, gate, macos], [watch, gate, ("lint", "completed", conclusion), macos]])
-            self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 2))
-        # A failed source-gate cancels the compile jobs that start beside it; a watcher that
-        # ignored it would see them finish and exit after two quiet polls, cancelling nothing.
-        for name, conclusion in ((name, conclusion) for name in GATES
-                                 for conclusion in ("failure", "timed_out")):
-            gate_failed = (name, "completed", conclusion)
-            finished = [watch, gate_failed, ("lint", "completed", "success")]
-            status, cancels, used = self.run_cancel_watcher(
-                [[watch, gate_failed, ("lint", "in_progress", None),
-                  ("source-home-linux (ubuntu-24.04)", "in_progress", None)], finished, finished])
-            self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1),
-                             f"a {name} {conclusion} must cancel the pull request run")
-        # A completed gate before dependent jobs appear is not the end of the run.
-        done = [watch, gate, ("source-home-macos", "completed", "success"), ("lint", "completed", "cancelled")]
-        status, cancels, used = self.run_cancel_watcher([[watch, gate], [watch, gate, macos], done, done])
-        self.assertEqual((status, cancels, used), (0, [], 4))
-        # cargo-audit, and core-size's budget verdict alone, report in their own red job without cancelling.
+        lint = ("lint", "in_progress", None)
+        journey = ("source-home-linux (ubuntu-24.04)", "in_progress", None)
+
+        def gates(state, one=None, its=None):
+            """The three gate jobs in one state, but for the job named one."""
+            return [(name, *(its if name == one else state)) for name in GATES]
+
+        running, passed = ("in_progress", None), ("completed", "success")
+        # A red source-gate, or a red part of it, cancels at the poll that shows it, whatever the
+        # two others do. A watcher that ignored it would read on and cancel nothing.
+        for name in GATES:
+            for conclusion in ("failure", "timed_out"):
+                for rest in (running, passed):
+                    red = gates(rest, name, ("completed", conclusion))
+                    settled = [watch, *gates(passed, name, ("completed", conclusion)), ("lint", *passed)]
+                    self.assertEqual(
+                        self.run_cancel_watcher([[watch, *gates(running), lint, journey],
+                                                 [watch, *red, lint, journey], settled, settled]),
+                        (0, cancelled, 2), f"a {name} {conclusion} must cancel the pull request run")
+        # Every other job may be red while the gate still runs and after it has passed: nothing is
+        # cancelled, and the watch ends with the gate while the other jobs run on.
+        later = sorted(set(JOBS) - {*GATES, "cancel-on-failure"})
+        self.assertEqual(len(later), len(REQUIRED_NEEDS) - len(GATES) + 1)  # and required itself
         verdict = "core size against elastos/CORE-BUDGET"
-        tests = [("core-size tests", "success"), ("measure the core", "success"), (verdict, "failure")]
-        for job in (("cargo-audit", "completed", "failure"), ("core-size", "completed", "failure", tests),
-                    ("required", "completed", "failure")):
-            red = [watch, gate, job, ("source-home-macos", "completed", "success")]
-            self.assertEqual(self.run_cancel_watcher([red, red]), (0, [], 2), job)
-        # Any other core-size failure cancels: its counter tests, a refusal while measuring, a timeout.
-        for job in (("core-size", "completed", "failure", [("core-size tests", "failure")]),
-                    ("core-size", "completed", "failure", [("measure the core", "failure"), (verdict, "skipped")]),
-                    ("core-size", "completed", "timed_out", [(verdict, "cancelled")])):
-            settled = [watch, gate, job, ("source-home-macos", "completed", "success")]
-            status, cancels, used = self.run_cancel_watcher([[watch, gate, job, macos], settled, settled])
-            self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1))
-        # The budget mode is the job's: enforce, so a failed verdict is the verdict-only failure above.
+        for conclusion in ("failure", "timed_out"):
+            reds = [(name, "completed", conclusion) for name in later]
+            reds += [("core-size", "completed", conclusion, [(step, "failure")])
+                     for step in ("core-size tests", "measure the core", verdict)]
+            self.assertEqual(
+                self.run_cancel_watcher([[watch, *gates(running), *reds, journey],
+                                         [watch, *gates(passed), *reds, journey],
+                                         [watch, *gates(passed), *reds]]),
+                (0, [], 2), f"a later {conclusion} must let the other jobs finish")
+            # A red job before it does not hide a red gate.
+            for name in GATES:
+                red = gates(running, name, ("completed", conclusion))
+                self.assertEqual(self.run_cancel_watcher([[watch, *gates(running), *reds, journey],
+                                                          [watch, *red, *reds, journey]]),
+                                 (0, cancelled, 2), name)
+        # Two ended gate jobs are not the whole gate: the watch goes on until the third has ended.
+        for name in GATES:
+            waiting = [watch, *gates(passed, name, running), lint]
+            red = [watch, *gates(passed, name, ("completed", "failure")), lint]
+            self.assertEqual(self.run_cancel_watcher([waiting, waiting, red]), (0, cancelled, 3), name)
+            self.assertEqual(self.run_cancel_watcher([waiting, waiting, [watch, *gates(passed), lint]]),
+                             (0, [], 3), name)
+        # A listing without the whole gate ends after two polls in a row with no unfinished job; a
+        # completed job before dependent jobs appear is not the end of the run.
+        part = ("source-gate", *passed)
+        done = [watch, part, ("source-home-macos", *passed), ("lint", "completed", "cancelled")]
+        self.assertEqual(self.run_cancel_watcher([[watch, part], [watch, part, lint], done, done]), (0, [], 4))
+        # No matrix stops its other rows at the first red one, and no job but the watcher can cancel the run.
+        self.assertEqual({job: field(block, "fail-fast") for job, block in JOBS.items() if "\n    strategy:\n" in block},
+                         dict.fromkeys(("release-upstream-assets", "source-home-linux", "source-home-linux-arm64",
+                                        "engine-box-static"), "false"))
+        self.assertEqual([job for job, block in JOBS.items() if "actions: write" in block], ["cancel-on-failure"])
+        # The budget mode is the job's: enforce, so a failed verdict is a red job.
         # Refusals and an unknown mode fail the measure step in both modes.
         self.assertIn("    env:\n      # enforced since 25 Nov 2026 (Sash); it was advisory before\n"
                       "      CORE_BUDGET_MODE: enforce\n", JOBS["core-size"])
         self.assertNotRegex(JOBS["core-size"], r"(?m)^\s+(?:if|continue-on-error):")
         self.assertNotRegex("".join(steps("core-size")), r"CORE_BUDGET_MODE\s*[:=]")  # no step overrides it
-        # The filter names the verdict step. On a pull request that step passes --base into --check.
+        # The verdict is the last step. On a pull request that step passes --base into --check.
         names = [step.splitlines()[0] for step in steps("core-size")]
         self.assertEqual(names[-2:], ["name: measure the core", f"name: {verdict}"])
         verdict_run = (
@@ -4294,7 +4325,6 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(steps("core-size")[-1], "run"), verdict_run)
         planted = SOURCE.replace(verdict_run, verdict_run + " || true")
         self.assertNotEqual(field(steps("core-size", jobs(planted))[-1], "run"), verdict_run)
-        self.assertIn(f'.name] != ["{verdict}"]', steps("cancel-on-failure")[0])
 
     def test_upg1_requires_all_three_native_update_results(self):
         arm = "update-hop-linux-arm64"
