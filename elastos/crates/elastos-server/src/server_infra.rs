@@ -11604,16 +11604,16 @@ fn main() {
         .await
     }
 
-    /// Waits until the running check has ended, and says whether it waited for
-    /// an update on the way: it told so, or a tick of the paused clock passed.
-    /// The file work before that takes as long as the disk needs.
-    async fn localhost_check_ends(started: tokio::time::Instant) -> bool {
+    /// Waits until the running check has ended, while the paused clock stands
+    /// still. Its file work takes as long as the disk needs, but a check that
+    /// waits for a tick never ends, and this fails after ten seconds.
+    async fn localhost_check_ends_before_a_tick() {
         let LocalhostCheckTask { mut waiting, task } =
             LOCALHOST_CHECK_TASK.with(|slot| slot.borrow_mut().take().unwrap());
         localhost_check_signal(Duration::from_secs(10), SignalWait::Spin, task)
             .await
             .unwrap();
-        waiting.recv().await.is_some() || started.elapsed() >= LOCALHOST_UPDATE_TICK
+        assert!(waiting.recv().await.is_none(), "the check met an update");
     }
 
     #[tokio::test(start_paused = true)]
@@ -13489,7 +13489,11 @@ fn main() {
             let registry = Arc::new(provider::ProviderRegistry::new());
             let started = tokio::time::Instant::now();
             lc_check(&registry, data, &device_key, None).await;
-            assert!(!localhost_check_ends(started).await, "{kind} waited");
+            localhost_check_ends_before_a_tick().await;
+            assert!(
+                started.elapsed() < LOCALHOST_UPDATE_TICK,
+                "{kind} waited for a tick"
+            );
             let refusal = elastos_server::local_apps::local_apps_refusal(data);
             assert_ne!(
                 refusal.as_deref(),
@@ -13590,8 +13594,9 @@ fn main() {
         let registry = Arc::new(provider::ProviderRegistry::new());
         let started = tokio::time::Instant::now();
         lc_check(&registry, root.path(), &device_key, None).await;
+        localhost_check_ends_before_a_tick().await;
         assert!(
-            !localhost_check_ends(started).await,
+            started.elapsed() < LOCALHOST_UPDATE_TICK,
             "the first tick waited"
         );
         assert_eq!(
