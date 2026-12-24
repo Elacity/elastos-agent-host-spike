@@ -926,6 +926,18 @@ mod trusted_gateway_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_home_without_room_for_a_second_handle_keeps_its_port_open() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(line);
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
         const CHILD: &str = "ELASTOS_TEST_PORT_WITHOUT_A_SECOND_HANDLE";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -949,6 +961,11 @@ mod trusted_gateway_tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
+        let log = Log::default();
+        let writer = log.clone();
+        let logged = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
         // SAFETY: these calls only read and write the structs we own.
         let refused = unsafe {
             assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
@@ -957,11 +974,17 @@ mod trusted_gateway_tests {
                 ..limit
             };
             assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &full), 0);
-            let refused = OpenPorts::of(&bound.listeners);
+            let refused =
+                tracing::subscriber::with_default(logged, || OpenPorts::of(&bound.listeners));
             assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
             refused
         };
         assert!(refused.0.is_empty(), "there was room for a second handle");
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("WARN") && log.contains("Home's port may stay in use for a moment"),
+            "{log}"
+        );
         drop(refused);
         std::net::TcpStream::connect(address).unwrap();
         // The handle that Home could keep does close the port.
