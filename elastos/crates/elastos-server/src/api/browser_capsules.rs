@@ -108,7 +108,7 @@ pub async fn serve_home_asset(
     AxumPath(path): AxumPath<String>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    serve_browser_capsule_asset(
+    serve_checked_capsule_asset(
         &state.data_dir,
         &headers,
         HOME_CAPSULE_ID,
@@ -154,7 +154,7 @@ pub async fn serve_browser_app_asset(
             StatusCode::NOT_FOUND.into_response()
         };
     }
-    serve_browser_capsule_asset(
+    serve_checked_capsule_asset(
         &state.data_dir,
         &headers,
         &app,
@@ -224,7 +224,22 @@ async fn serve_browser_capsule_path(
     app: &str,
     requested_path: Option<&str>,
 ) -> Response {
-    serve_browser_capsule_asset(data_dir, request_headers, app, requested_path, None).await
+    serve_checked_capsule_asset(data_dir, request_headers, app, requested_path, None).await
+}
+
+/// A file whose check failed is an empty 404, with no bytes of the app.
+async fn serve_checked_capsule_asset(
+    data_dir: &Path,
+    request_headers: &axum::http::HeaderMap,
+    app: &str,
+    requested_path: Option<&str>,
+    raw_query: Option<&str>,
+) -> Response {
+    crate::setup::check_page_until_update_ends(data_dir, || {
+        serve_browser_capsule_asset(data_dir, request_headers, app, requested_path, raw_query)
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
 }
 
 async fn serve_browser_capsule_asset(
@@ -233,51 +248,49 @@ async fn serve_browser_capsule_asset(
     app: &str,
     requested_path: Option<&str>,
     raw_query: Option<&str>,
-) -> Response {
+) -> anyhow::Result<Response> {
     if app == "documents"
         && requested_path
             .is_none_or(|path| resolve_declared_asset_capsule(data_dir, app, path).is_err())
     {
-        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+        return Ok((StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response());
     }
     if !super::gateway::capsule_is_offered_async(data_dir, app).await {
-        return (StatusCode::NOT_FOUND, "Browser capsule not found").into_response();
+        return Ok((StatusCode::NOT_FOUND, "Browser capsule not found").into_response());
     }
 
-    let Ok(admission) = crate::setup::admit_browser_capsule_folder(data_dir, app).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let admission = crate::setup::admit_browser_capsule_folder(data_dir, app).await?;
     let data_dir = admission.data_dir();
     let capsule = match resolve_browser_capsule(data_dir, app) {
         Ok(capsule) => capsule,
         Err(_) if requested_path.is_some() => {
             match resolve_declared_asset_capsule(data_dir, app, requested_path.unwrap()) {
                 Ok(capsule) => capsule,
-                Err(status) => return (status, "Browser capsule not found").into_response(),
+                Err(status) => return Ok((status, "Browser capsule not found").into_response()),
             }
         }
-        Err(status) => return (status, "Browser capsule not found").into_response(),
+        Err(status) => return Ok((status, "Browser capsule not found").into_response()),
     };
 
     let relative_path = requested_path.unwrap_or(&capsule.entrypoint);
     if validate_file_path(relative_path).is_err() {
-        return (StatusCode::BAD_REQUEST, "Invalid file path").into_response();
+        return Ok((StatusCode::BAD_REQUEST, "Invalid file path").into_response());
     }
 
     let installed_root = match tokio::fs::canonicalize(installed_capsules_root(data_dir)).await {
         Ok(path) => path,
-        Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+        Err(_) => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
     };
     let capsule_root = match tokio::fs::canonicalize(&capsule.root).await {
         Ok(path) if path.starts_with(&installed_root) => path,
-        _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+        _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
     };
     if is_declared_content_icon_path(&capsule, app, relative_path)
         && strict_declared_content_icon_path(&capsule_root, relative_path)
             .await
             .is_err()
     {
-        return (StatusCode::NOT_FOUND, "File not found").into_response();
+        return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
     }
 
     // The connector's locked SDK is a sibling of browser/. This one asset has
@@ -287,17 +300,17 @@ async fn serve_browser_capsule_asset(
         && capsule.root.ends_with("browser")
     {
         let Some(root) = capsule.root.parent() else {
-            return (StatusCode::NOT_FOUND, "File not found").into_response();
+            return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
         };
         let root = match tokio::fs::canonicalize(root).await {
             Ok(path) if path.starts_with(&installed_root) => path,
-            _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+            _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
         };
         if strict_declared_content_icon_path(&root, relative_path)
             .await
             .is_err()
         {
-            return (StatusCode::NOT_FOUND, "File not found").into_response();
+            return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
         }
         root
     } else {
@@ -305,11 +318,9 @@ async fn serve_browser_capsule_asset(
     };
     let asset_path = match tokio::fs::canonicalize(asset_root.join(relative_path)).await {
         Ok(path) if path.starts_with(&asset_root) => path,
-        _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+        _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
     };
-    let Ok(bytes) = admission.read_asset(asset_path).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let bytes = admission.read_asset(asset_path).await?;
     let resource_policy =
         if relative_path == capsule.entrypoint && app != super::gateway::HOME_CAPSULE_ID {
             BROWSER_CAPSULE_DOCUMENT_CORP
@@ -363,7 +374,7 @@ async fn serve_browser_capsule_asset(
                     headers.insert("content-security-policy", policy.parse().unwrap());
                 }
             }
-            return response;
+            return Ok(response);
         }
     }
     let mut response = (
@@ -398,7 +409,7 @@ async fn serve_browser_capsule_asset(
             headers.insert("content-security-policy", policy.parse().unwrap());
         }
     }
-    response
+    Ok(response)
 }
 
 /// `GET /launch/:id/page/*path`: a file of the page a kept launch was opened
@@ -1185,7 +1196,7 @@ mod tests {
             "export const version = 1;\n",
         )
         .unwrap();
-        let first = serve_browser_capsule_asset(
+        let first = serve_checked_capsule_asset(
             data_dir.path(),
             &test_request_headers(),
             "test-browser",
@@ -1209,7 +1220,7 @@ mod tests {
             .to_string();
         let mut headers = test_request_headers();
         headers.insert(axum::http::header::IF_NONE_MATCH, etag.parse().unwrap());
-        let again = serve_browser_capsule_asset(
+        let again = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1223,7 +1234,7 @@ mod tests {
             "export const version = 2;\n",
         )
         .unwrap();
-        let changed = serve_browser_capsule_asset(
+        let changed = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1289,7 +1300,7 @@ mod tests {
         )
         .unwrap();
         let mut headers = test_request_headers();
-        let first = serve_browser_capsule_asset(
+        let first = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1311,7 +1322,7 @@ mod tests {
             .starts_with("sandbox allow-scripts allow-forms allow-downloads; "));
         assert!(!policy.to_str().unwrap().contains("allow-popups"));
         headers.insert("if-none-match", first.headers()["etag"].clone());
-        let cached = serve_browser_capsule_asset(
+        let cached = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1534,7 +1545,7 @@ mod tests {
         assert!(refused.is_err());
 
         fs::write(path, b"changed").unwrap();
-        let response = serve_browser_capsule_asset(
+        let response = serve_checked_capsule_asset(
             data,
             &headers,
             "home-gui",

@@ -7108,12 +7108,57 @@ impl std::fmt::Display for InputsChanged {
 #[cfg(unix)]
 impl std::error::Error for InputsChanged {}
 
-/// The person sees an app page fail, so say why. The line names only the app.
+/// A page can wait for the next check, so say why. The line names only the app.
 #[cfg(unix)]
 fn report_inputs_changed(error: &anyhow::Error) {
     if let Some(changed) = error.downcast_ref::<InputsChanged>() {
-        tracing::warn!("Home did not serve an app page: {changed}. Reload the page.");
+        tracing::warn!("Home did not serve an app page yet: {changed}.");
     }
+}
+
+/// Home answers before the update that started it has ended. The updater still
+/// writes its last records and then clears its journal and backups. Until then a
+/// page's check can find changed inputs, or a record that admits no start. The
+/// page that asked is gone by then and cannot ask again, so Home does: each pass
+/// is a whole check of what is there now, and any other refusal ends it.
+#[cfg(unix)]
+pub(crate) async fn check_page_until_update_ends<T, F>(
+    data_dir: &Path,
+    mut check: impl FnMut() -> F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    use crate::install_transaction::UpdateEnding;
+    use crate::update_controller::{page_wait_deadline, wait_until_update_ends};
+
+    let mut deadline = None;
+    loop {
+        let error = match check().await {
+            Err(error) if error.is::<InputsChanged>() || error.is::<UpdateEnding>() => error,
+            result => return result,
+        };
+        let deadline = *deadline.get_or_insert_with(page_wait_deadline);
+        if error.is::<UpdateEnding>() {
+            wait_until_update_ends(data_dir, deadline).await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("Home did not serve an app page: {error}. Reload the page.");
+            return Err(error);
+        }
+    }
+}
+
+/// No page is served from a signed release on this platform.
+#[cfg(not(unix))]
+pub(crate) async fn check_page_until_update_ends<T, F>(
+    _data_dir: &Path,
+    mut check: impl FnMut() -> F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    check().await
 }
 
 /// A successful admission binds the response to the same installed file state

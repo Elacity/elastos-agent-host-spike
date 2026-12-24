@@ -313,6 +313,19 @@ pub(crate) struct RestartRecord {
     pub process_start: Option<String>,
 }
 
+/// The updater found this running Home ready and is ending the update. Nothing
+/// starts from that record. The journal goes when the updater is done.
+#[derive(Debug)]
+pub(crate) struct UpdateEnding;
+
+impl std::fmt::Display for UpdateEnding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("installation is not ready for a claimed Home start")
+    }
+}
+
+impl std::error::Error for UpdateEnding {}
+
 /// Conditions that can clear as the previous controller finishes a restart.
 #[derive(Debug)]
 pub(crate) enum WriterUnavailable {
@@ -2282,6 +2295,9 @@ fn claim_host_start_journal(
     let previous = match restart.phase {
         RestartPhase::CandidateStartClaimed | RestartPhase::CandidateRunning => false,
         RestartPhase::PreviousStartClaimed | RestartPhase::PreviousRunning => true,
+        RestartPhase::CandidateUndecided
+        | RestartPhase::CandidateReady
+        | RestartPhase::PreviousReady => return Err(UpdateEnding.into()),
         _ => bail!("installation is not ready for a claimed Home start"),
     };
     let entry = journal

@@ -12324,6 +12324,157 @@ async fn published_archives_keep_the_browser_gate_until_repair_finishes() {
     );
 }
 
+/// A Home that an update started and that already answers, with the updater that
+/// has yet to end the update, and the generation it recorded.
+fn home_whose_update_has_not_ended() -> (
+    crate::installed_release::tests::Fixture,
+    InstallTransaction,
+    String,
+) {
+    use crate::install_transaction::ReleaseFile;
+
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let binary = PathBuf::from(&installed_source(&home.data).unwrap().install_path);
+    let files = [
+        (ReleaseFile::RuntimeBinary, binary.clone()),
+        (ReleaseFile::Components, home.data.join("components.json")),
+        (ReleaseFile::Sources, home.data.join("sources.json")),
+        (
+            ReleaseFile::ReleaseHead,
+            installation_release_head_path(&home.data),
+        ),
+        (
+            ReleaseFile::ReleaseManifest,
+            installation_release_manifest_path(&home.data),
+        ),
+    ]
+    .map(|(id, path)| (id, fs::read(path).unwrap()));
+    let expected = digest(&files[0].1);
+    let writer = InstallTransaction::acquire(&home.data, &binary).unwrap();
+    writer
+        .prepare(&files.each_ref().map(|(id, bytes)| (*id, bytes.as_slice())))
+        .unwrap();
+    writer
+        .prepare_restart(RestartPlan {
+            request_id: "c".repeat(32),
+            controller_sha256: expected.clone(),
+            launch_plan_sha256: digest(b"fixture launch"),
+            support_sha256: digest(b"fixture support"),
+            support_paths: Default::default(),
+            previous_version: "3.0.0".into(),
+            candidate_version: "3.0.1".into(),
+            previous_binary_sha256: expected,
+        })
+        .unwrap();
+    writer.commit_checked(|| Ok(())).unwrap();
+    let generation = writer.claim_start(false).unwrap().generation;
+    let pid = std::process::id();
+    writer
+        .record_started(&generation, pid, "fixture start".into())
+        .unwrap();
+    // Only an isolated child calls this, so no parallel test reads the variable.
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
+    (home, writer, generation)
+}
+
+async fn page_of(data: &Path, route: &str) -> (axum::http::StatusCode, Vec<u8>) {
+    use tower::ServiceExt;
+
+    let router = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: data.join("cache"),
+        data_dir: data.to_path_buf(),
+    });
+    let request = axum::http::Request::get(route)
+        .header("host", "localhost")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let page = router.oneshot(request).await.unwrap();
+    let status = page.status();
+    let body = axum::body::to_bytes(page.into_body(), 4096).await.unwrap();
+    (status, body.to_vec())
+}
+
+/// Home answers before the updater has cleared its journal and backups. A page
+/// that loads in that moment opens, and so does each file it asks for.
+#[tokio::test]
+async fn the_home_page_opens_while_the_update_that_started_home_ends() {
+    const CHILD: &str = "ELASTOS_TEST_HOME_PAGE_AT_UPDATE_END";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let pid = std::process::id();
+    let opened = (
+        axum::http::StatusCode::OK,
+        b"<!doctype html><p>Home</p>".to_vec(),
+    );
+    for route in ["/home/", "/home/index.html"] {
+        // The whole end of the update falls into the check.
+        let (home, writer, generation) = home_whose_update_has_not_ended();
+        let (ended, was_ended) = std::sync::mpsc::channel();
+        crate::setup::during_next_browser_check(&home.data, move || {
+            writer.record_undecided(&generation, pid).unwrap();
+            writer.record_ready(&generation, pid).unwrap();
+            writer.finish_restart().unwrap();
+            ended.send(()).unwrap();
+        });
+        assert_eq!(page_of(&home.data, route).await, opened, "{route}");
+        was_ended
+            .try_recv()
+            .expect("the update did not end inside the check");
+
+        // The page asks between two of the updater's last steps.
+        for ready in [false, true] {
+            let (home, writer, generation) = home_whose_update_has_not_ended();
+            writer.record_undecided(&generation, pid).unwrap();
+            if ready {
+                writer.record_ready(&generation, pid).unwrap();
+            }
+            let page = page_of(&home.data, route);
+            tokio::pin!(page);
+            let early = tokio::time::timeout(Duration::from_millis(300), &mut page).await;
+            assert!(early.is_err(), "{route}, ready={ready}: {early:?}");
+            if !ready {
+                writer.record_ready(&generation, pid).unwrap();
+            }
+            writer.finish_restart().unwrap();
+            let page = tokio::time::timeout(Duration::from_secs(30), page).await;
+            assert_eq!(page.unwrap(), opened, "{route}, ready={ready}");
+        }
+    }
+
+    // A record of another start is no update of this Home: refused, not awaited.
+    let (home, writer, generation) = home_whose_update_has_not_ended();
+    writer.record_undecided(&generation, pid).unwrap();
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", "d".repeat(32));
+    let refused = tokio::time::timeout(Duration::from_secs(30), page_of(&home.data, "/home/"));
+    let refused = refused
+        .await
+        .expect("Home waited for another Home's update");
+    assert_eq!(refused, (axum::http::StatusCode::NOT_FOUND, Vec::new()));
+}
+
 /// Repair writes `capsules/` while RestartArchives still owns the cutover gate.
 /// A reader on that gate must stall the rewrite, or admission can observe a
 /// half-written folder and return 404.

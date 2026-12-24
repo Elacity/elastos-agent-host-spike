@@ -1461,6 +1461,30 @@ pub(crate) async fn wait_until_signed_archive_repair_settles(data: &Path) {
     }
 }
 
+/// An app page waits for the end of the update that started this Home as long as
+/// it waits for archive repair.
+#[cfg(unix)]
+pub(crate) fn page_wait_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + BROWSER_ARCHIVE_REPAIR_WAIT
+}
+
+/// Block until the updater has cleared its journal, its last step, or `deadline`.
+#[cfg(unix)]
+pub(crate) async fn wait_until_update_ends(data: &Path, deadline: tokio::time::Instant) {
+    let binary = crate::install_transaction::installed_binary(data, None);
+    let binary = binary.ok().flatten();
+    loop {
+        tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+        if tokio::time::Instant::now() >= deadline
+            || !binary
+                .as_deref()
+                .is_some_and(InstallTransaction::has_pending_recovery)
+        {
+            return;
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
     let data = fs::canonicalize(data).expect("test home");
