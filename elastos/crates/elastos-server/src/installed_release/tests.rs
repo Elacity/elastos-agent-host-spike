@@ -1,11 +1,16 @@
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 thread_local! {
     static AFTER_VERIFIED_READ: RefCell<Option<Box<dyn Fn()>>> = RefCell::new(None);
     static SYNC_PATHS: RefCell<Option<Vec<std::path::PathBuf>>> = const { RefCell::new(None) };
+    static PROGRAM_DIGESTS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn note_program_digest() {
+    PROGRAM_DIGESTS.set(PROGRAM_DIGESTS.get() + 1);
 }
 
 pub(crate) fn after_verified_release_read() {
@@ -2637,12 +2642,17 @@ fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
     assert!(error.to_string().contains("signed digest"), "{error:#}");
 }
 
-/// The faster digest is the same one, for every length around its buffer.
+/// Home reads its installed programs through `file_digest`. That uses the faster
+/// library, whose digest is the same one, for every length around its buffer.
 #[test]
 fn a_program_has_the_same_sha256_from_the_faster_library() {
     let bytes: Vec<u8> = (0..3 * 64 * 1024 + 1)
         .map(|index: u32| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
         .collect();
+    let folder = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(folder.path()).unwrap().join("program");
+    fs::write(&path, b"").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     let buffer = 64 * 1024;
     for length in [
         0,
@@ -2656,10 +2666,23 @@ fn a_program_has_the_same_sha256_from_the_faster_library() {
         bytes.len(),
     ] {
         let program = &bytes[..length];
+        let expected = hex::encode(Sha256::digest(program));
         assert_eq!(
             program_sha256(&mut &program[..]).unwrap(),
-            hex::encode(Sha256::digest(program)),
+            expected,
             "{length} bytes"
+        );
+        fs::write(&path, program).unwrap();
+        let faster = PROGRAM_DIGESTS.get();
+        assert_eq!(
+            file_digest(&path).unwrap(),
+            (expected, length as u64),
+            "a file of {length} bytes"
+        );
+        assert_eq!(
+            PROGRAM_DIGESTS.get(),
+            faster + 1,
+            "a file of {length} bytes was not read by the faster library"
         );
     }
 }

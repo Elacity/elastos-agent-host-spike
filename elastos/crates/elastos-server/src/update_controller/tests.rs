@@ -12319,13 +12319,25 @@ async fn published_archives_keep_the_browser_gate_until_repair_finishes() {
     let repair =
         repair_signed_archives_after_cutover(&data, Path::new(&source.install_path), &source);
     tokio::pin!(repair);
+    // It looks at the apps first, and pages still open meanwhile. The step that
+    // ends the look also asks for the gate, so look at the gate after each step.
+    let queued = std::future::poll_fn(|step| {
+        assert!(
+            std::future::Future::poll(repair.as_mut(), step).is_pending(),
+            "repair bypassed the browser reader after publication"
+        );
+        if gate.try_read().is_err() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), queued)
+        .await
+        .expect("repair did not queue on the original gate");
     assert!(
         futures_lite::future::poll_once(&mut repair).await.is_none(),
-        "repair bypassed the browser reader after publication"
-    );
-    assert!(
-        gate.try_read().is_err(),
-        "repair did not queue on the original gate"
+        "repair went on while the browser reader held the gate"
     );
     // It found nothing to repair, and no other writer may change that before
     // it has the gate.

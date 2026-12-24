@@ -3020,7 +3020,9 @@ class CliFixtureTests(unittest.TestCase):
                 observer.cli_home_response("http://127.0.0.1:8090/home/", 2)
             reply.read.assert_called_once_with(3)
             # The failure names the request that Home left without an answer.
-            for late in (TimeoutError("timed out"), observer.urllib.error.URLError(TimeoutError("timed out"))):
+            # Python before 3.10 ends such a request with its socket's own error.
+            timed_out = [TimeoutError("timed out"), observer.socket.timeout("timed out")]
+            for late in timed_out + [observer.urllib.error.URLError(error) for error in timed_out]:
                 opener.return_value.open.side_effect = late
                 with self.assertRaisesRegex(ValueError, "^Home did not answer /home/ within 2 s$"):
                     observer.cli_home_response("http://127.0.0.1:8090/home/", 2)

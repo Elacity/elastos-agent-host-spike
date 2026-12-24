@@ -3788,8 +3788,9 @@ def cli_home_response(url, limit, payload=None, token=None):
             need(response.status == 200, "Home readiness response refused")
             raw = response.read(limit + 1)
     except OSError as error:
-        # Python's own words are "timed out", without a name for who or what.
-        if isinstance(getattr(error, "reason", error), TimeoutError):
+        # Python's own words are "timed out", without a name for who or what. Its
+        # socket has an error of its own for this before 3.10, also on a Mac.
+        if isinstance(getattr(error, "reason", error), (TimeoutError, socket.timeout)):
             raise ValueError("Home did not answer " + urllib.parse.urlsplit(url).path + " within 2 s") from error
         raise
     need(len(raw) <= limit, "Home readiness response exceeds its bound")
