@@ -2984,8 +2984,15 @@ async fn kept_overlay_refuses_a_revoked_release_member() {
     };
     let stage = tempfile::tempdir_in(&home.data).unwrap();
     let artifacts = std::collections::BTreeSet::new();
-    let check =
-        || verify_kept_release_closures(&home.data, stage.path(), &manifest, &artifacts, &records);
+    let check = || {
+        verify_kept_release_closures(
+            &home.data,
+            Some(stage.path()),
+            &manifest,
+            &artifacts,
+            &records,
+        )
+    };
     check().await.unwrap();
     let cid = revoke_release_member(&home.data, &records.next, "root");
     let error = check().await.unwrap_err().to_string();
