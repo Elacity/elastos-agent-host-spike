@@ -189,9 +189,7 @@ const {
   showStatus,
 });
 const {
-  loadAccountQr,
   openReceiveFlow,
-  qrForAccount,
   renderReceiveAddress,
 } = createWalletReceiveFlow({
   buildViewAccounts,
@@ -200,7 +198,6 @@ const {
   fetchJson,
   flowRow,
   modalButton,
-  onQrReady: () => {},
   openFlowModal,
   openInfoModal,
   selectedOrDefaultAccount,
