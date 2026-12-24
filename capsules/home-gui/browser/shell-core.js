@@ -365,9 +365,9 @@ function syncHomeBrowserState(summary) {
 
 // One save travels at a time. What changes meanwhile waits, the newest of each
 // part, and follows in one save. A page that closes, or that got no answer in
-// time, sends the next save while the last may still arrive. So the layout and
-// the session say which browser changed them and when, and Home does not put an
-// earlier change of a browser over a later one.
+// time, sends the next save while the last may still arrive. So each part says
+// which browser changed it and when, and Home does not put an earlier change of
+// a browser over a later one.
 const HOME_STATE_SAVE_LIMIT_MS = 30_000;
 let homeStateSaves = 0;
 let homeStateWaiting = null;
@@ -377,7 +377,9 @@ let homeStateChangedAt = 0;
 // A computer's clock can be set back. A new change still counts as later than
 // what Home keeps.
 function followHomeState(state) {
-  homeStateChangedAt = Math.max(homeStateChangedAt, state?.layout?.saved?.at || 0, state?.session?.saved?.at || 0);
+  for (const part of [state?.layout, state?.session, state?.recent_change]) {
+    homeStateChangedAt = Math.max(homeStateChangedAt, part?.saved?.at || 0);
+  }
 }
 
 function saveHomeBrowserState(patch) {
@@ -390,9 +392,12 @@ function saveHomeBrowserState(patch) {
   const change = JSON.parse(JSON.stringify(patch || {}));
   homeStateBrowser ||= shellState.browserContextId || `page:${Math.random()}`;
   homeStateChangedAt = Math.max(Date.now(), homeStateChangedAt + 1);
+  const saved = { by: homeStateBrowser, at: homeStateChangedAt };
   for (const part of [change.layout, change.session]) {
-    if (part) part.saved = { by: homeStateBrowser, at: homeStateChangedAt };
+    if (part) part.saved = saved;
   }
+  // A list of names holds it as one more text, which an earlier Home leaves out.
+  change.recent_targets?.push(JSON.stringify({ saved }));
   homeStateWaiting = { principalId, parts: { ...parts, ...change } };
   if (homeStateSaves === 0) {
     sendWaitingHomeState();

@@ -14650,12 +14650,40 @@ async fn test_home_browser_state_keeps_the_later_change_of_a_browser() {
     let app = gateway_router(test_state(dir.path()));
     let part = |name: &str, saved: serde_json::Value| json!({ "name": name, "windows": [{ "target": "system" }], "saved": saved });
     let of = |by: &str, at: u64| json!({ "by": by, "at": at });
-    for (name, saved, kept) in [
-        ("later", of("browser:a", 2), "later"),
-        ("earlier, arrived last", of("browser:a", 1), "later"),
-        ("another browser", of("browser:b", 1), "another browser"),
-        ("its next", of("browser:b", 2), "its next"),
-        ("without a time", json!(null), "without a time"),
+    // An earlier Home takes only text in this list.
+    let marked = |target: &str, saved: &serde_json::Value| {
+        json!([target, json!({ "saved": saved }).to_string()])
+    };
+    for (name, saved, kept, recent, kept_recent) in [
+        ("later", of("browser:a", 2), "later", "library", "library"),
+        (
+            "earlier, arrived last",
+            of("browser:a", 1),
+            "later",
+            "system",
+            "library",
+        ),
+        (
+            "another browser",
+            of("browser:b", 1),
+            "another browser",
+            "system",
+            "system",
+        ),
+        (
+            "its next",
+            of("browser:b", 2),
+            "its next",
+            "library",
+            "library",
+        ),
+        (
+            "without a time",
+            json!(null),
+            "without a time",
+            "system",
+            "system",
+        ),
     ] {
         let (status, answer) = home_test_post_json(
             &app,
@@ -14664,7 +14692,8 @@ async fn test_home_browser_state_keeps_the_later_change_of_a_browser() {
             "http://localhost:61180",
             json!({
                 "layout": part(name, saved.clone()),
-                "session": part(name, saved),
+                "session": part(name, saved.clone()),
+                "recent_targets": marked(recent, &saved),
             }),
         )
         .await;
@@ -14679,6 +14708,7 @@ async fn test_home_browser_state_keeps_the_later_change_of_a_browser() {
         for state in [&answer, &stored] {
             assert_eq!(state["layout"]["name"], kept, "{name}");
             assert_eq!(state["session"]["name"], kept, "{name}");
+            assert_eq!(state["recent_targets"], json!([kept_recent]), "{name}");
         }
     }
     // The later change closed the last window; the earlier one arrives after it.

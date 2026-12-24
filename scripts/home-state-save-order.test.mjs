@@ -19,12 +19,16 @@ shellState.browserContextId = `browser:${"a".repeat(32)}`;
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
 // Home as the page meets it: each save is kept when the test lets it arrive, a
-// layout or session not over a later one of the same browser. That Home itself
-// does so: test_home_browser_state_keeps_the_later_change_of_a_browser.
+// part not over a later one of the same browser. That Home itself does so:
+// test_home_browser_state_keeps_the_later_change_of_a_browser.
 function keep(kept, body) {
   for (const [part, value] of Object.entries(body)) {
-    const [sent, last] = [value?.saved, kept[part]?.saved];
-    if (!(sent && last && sent.by === last.by && sent.at < last.at)) kept[part] = value;
+    const recent = part === "recent_targets";
+    const change = recent ? value.filter(entry => entry.startsWith("{")).map(entry => JSON.parse(entry))[0] : value;
+    const [sent, last] = [change?.saved, (recent ? kept.recent_change : kept[part])?.saved];
+    if (sent && last && sent.by === last.by && sent.at < last.at) continue;
+    kept[part] = recent ? value.filter(entry => !entry.startsWith("{")) : value;
+    if (recent) kept.recent_change = change;
   }
 }
 
@@ -110,6 +114,23 @@ test("a waiting change leaves with a page that closes, and an earlier save that 
   }
 });
 
+test("the last used apps stay as the later save has them when the earlier one arrives after it", async t => {
+  const { kept, underway } = home(t);
+  rememberRecentTarget("library");
+  rememberRecentTarget("wallet");
+  cleanupBeforeUnload();
+  assert.equal(underway.length, 2);
+  await settle(underway, list => list.pop());
+  assert.deepEqual(kept.recent_targets, ["wallet", "library"]);
+  // The next page continues after them, also when the clock was set back.
+  kept.recent_change.saved.at += 3_600_000;
+  initializeRecentTargets({ ...shellState.currentSummary, browser_state: { principal_id: "person:one", ...kept } });
+  assert.deepEqual(shellState.recentTargetIds, ["wallet", "library"]);
+  rememberRecentTarget("documents");
+  await settle(underway, list => list.shift());
+  assert.deepEqual(kept.recent_targets, ["documents", "wallet", "library"]);
+});
+
 test("a save that got no answer in time does not replace the next one when it still arrives", async t => {
   const { kept, underway } = home(t);
   const limits = [];
@@ -158,6 +179,8 @@ test("a waiting change is never saved for another person", async t => {
   assert.equal(kept.layout.desktopIconsVisible, true);
   // The other person's own change goes out as usual.
   rememberRecentTarget("wallet");
-  assert.deepEqual(underway[0].body, { recent_targets: ["wallet"] });
+  const { saved } = JSON.parse(underway[0].body.recent_targets.at(-1));
+  assert.equal(saved.by, shellState.browserContextId);
+  assert.deepEqual(underway[0].body, { recent_targets: ["wallet", JSON.stringify({ saved })] });
   await settle(underway, list => list.shift());
 });
