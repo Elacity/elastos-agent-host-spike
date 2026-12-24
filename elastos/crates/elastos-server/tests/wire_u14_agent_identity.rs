@@ -542,11 +542,29 @@ async fn step_up(
     completed["step_up_token"].as_str().unwrap().to_owned()
 }
 
-const START_PROBES: usize = 150;
-const PLAN_PROBES: usize = 200;
+/// Home prints this line once its socket is bound, just before it serves.
+const READY_LINE: &str = "  Cache is unbounded (Tier 1)";
 
-fn next_probe(probes: &mut std::ops::Range<usize>) -> Result<(), &'static str> {
-    probes.next().map(|_| ()).ok_or("probe limit reached")
+/// Resolves to true at Home's ready line, false when its output ends first.
+/// The thread keeps reading afterwards, so Home never blocks on a full pipe.
+fn home_ready_line(stdout: std::process::ChildStdout) -> tokio::sync::oneshot::Receiver<bool> {
+    use std::io::BufRead;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut tx = Some(tx);
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.starts_with(READY_LINE) {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        if let Some(tx) = tx {
+            let _ = tx.send(false);
+        }
+    });
+    rx
 }
 
 async fn check_live_plan(
@@ -573,10 +591,9 @@ async fn check_live_plan(
     assert_eq!(launched["agent_id"], agent);
     assert_eq!(launched["capsule_id"], session);
     // One request at a time. Each HTTP call has 10 s, the two poll phases
-    // together have 25 s (inside the bridge's 30 s approval window).
-    let mut asks = 0..PLAN_PROBES;
+    // together have 25 s (inside the bridge's 30 s approval window). That
+    // deadline is the caller's, so a slow machine does not use up a count.
     let request_id = loop {
-        next_probe(&mut asks).expect("Agent Host did not ask for plan access");
         let pending = checked(
             client
                 .get(format!("{url}/api/capability/pending"))
@@ -615,9 +632,7 @@ async fn check_live_plan(
     assert!(CapabilityToken::from_base64(granted["token"].as_str().unwrap()).is_err());
 
     let store = data_dir.join("inspect-actions");
-    let mut submissions = 0..PLAN_PROBES;
     loop {
-        next_probe(&mut submissions).expect("Agent Host did not store a signed plan");
         if store.is_dir() {
             if let Some(path) = std::fs::read_dir(&store)
                 .unwrap()
@@ -743,11 +758,12 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         .env("HOME", &home_root)
         .env("XDG_DATA_HOME", home_root.join(".local/share"))
         .env("ELASTOS_QUIET_RUNTIME_NOTICES", "1")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let mut child = GatewayChild {
         child: cmd.spawn().expect("spawn default elastos gateway"),
     };
+    let ready = home_ready_line(child.child.stdout.take().expect("gateway stdout"));
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -756,28 +772,23 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         .build()
         .unwrap();
 
-    // One loopback probe at a time, at most 10 s per request and 30 s
-    // overall. Dropping GatewayChild stops the whole group on every exit.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let mut startup = 0..START_PROBES;
-        loop {
-            next_probe(&mut startup).expect("gateway did not become ready");
-            if let Some(status) = child.child.try_wait().unwrap() {
-                panic!("live elastos gateway exited early ({status})");
-            }
-            if client
-                .get(format!("{origin}/"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("gateway startup exceeded 30 seconds");
+    // Wait for Home's own ready line or the end of its output, at most 30 s.
+    // Dropping GatewayChild stops the whole group on every exit.
+    let started = tokio::time::timeout(Duration::from_secs(30), ready)
+        .await
+        .expect("gateway startup exceeded 30 seconds")
+        .expect("gateway output reader stopped");
+    if !started {
+        let status = child.child.wait().unwrap();
+        panic!("live elastos gateway exited early ({status})");
+    }
+    // Home serves from the moment it prints the line, so one request is enough.
+    let root = client.get(format!("{origin}/")).send().await.unwrap();
+    assert!(
+        root.status().is_success(),
+        "gateway root: {}",
+        root.status()
+    );
 
     let authed_post = |path: &str, body: serde_json::Value| {
         client
@@ -918,7 +929,7 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         ),
     )
     .await
-    .expect("Agent Host grant and signed submission exceeded 25 seconds");
+    .expect("Agent Host did not ask for plan access and store a signed plan within 25 seconds");
     assert_eq!(std::fs::read(&records_path).unwrap(), seq3_snapshot);
 
     // 4. Rolling back agent-records.json to seq 2 must cause Home to refuse closed.
