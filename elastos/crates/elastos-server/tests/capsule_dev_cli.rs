@@ -178,8 +178,10 @@ fn preview_runs_without_the_private_key_and_removes_its_store() {
     // The private key is gone while the preview runs: it cannot be in memory.
     let publisher = developer.publisher_folder();
     fs::remove_file(publisher.join("signing.key")).unwrap();
+    // Cargo's own folder has a second name for each program it built.
+    let elastos = developer.program_copy();
     let mut child = developer
-        .command(&["dev", "--no-open", "--json"])
+        .preview_command(&elastos)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
