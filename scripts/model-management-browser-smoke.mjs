@@ -425,10 +425,13 @@ try {
       await refreshModels();
       await frame.getByRole("button", { name: stop, exact: true }).waitFor();
       const usesBeforeRetentionRace = calls.filter(c => c.method === "content.use").length;
-      const statusesBeforeRetentionRace = calls.filter(c => c.method === "content.status").length;
-      let releaseRetention;
+      let releaseRetention, statusesBeforeRetentionRace;
       const retentionReceived = new Promise(resolveRetention => {
-        delayRetention = (reply, output) => { releaseRetention = reply; resolveRetention(output); };
+        delayRetention = (reply, output) => {
+          // The poll of a running preparation may still come before the click.
+          statusesBeforeRetentionRace = calls.filter(c => c.method === "content.status").length;
+          releaseRetention = reply; resolveRetention(output);
+        };
       });
       // Click does not wait for the checked state while the test holds the ack.
       await frame.getByRole("checkbox", { name: "Keep on this device" }).click();
