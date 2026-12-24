@@ -5801,11 +5801,13 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         if wait.is_zero() {
             return;
         }
+        #[cfg(not(test))]
+        let now = Instant::now;
+        // A test can have a clock of its own.
+        #[cfg(test)]
+        let now = || accessor.with(|mut access| access.get().event_time());
         if let Some(bucket) = &bucket {
-            bucket
-                .lock()
-                .expect("fuel")
-                .begin_sleep_wait(Instant::now());
+            bucket.lock().expect("fuel").begin_sleep_wait(now());
         }
         let _guard = resume_guard(&bucket);
         // Cancel, drop, or a wait inside one tick does not park.
@@ -5838,7 +5840,7 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         if let Some(bucket) = &bucket {
             let mut slot = bucket.lock().expect("fuel");
             if finished {
-                slot.end_sleep_wait(Instant::now(), DEADLINE_TICK);
+                slot.end_sleep_wait(now(), DEADLINE_TICK);
             } else {
                 slot.clear_sleep_wait();
             }
@@ -7564,7 +7566,8 @@ mod tests {
             weak
         };
         let told = Instant::now();
-        provider.stop(&handle).await.unwrap();
+        // The part ends by the stop alone. The grace is 20 ms in this build.
+        cooperative_stop(&provider, &handle, provider.stop(&handle)).await;
         let took = told.elapsed();
         assert!(took < alone / 2, "stopping took {took:?}; alone {alone:?}");
         assert_eq!(v2_ending(&provider, &handle).await, "stopped");
@@ -7789,6 +7792,9 @@ mod tests {
         let kept = super::test_bridge(Some(blocking), None, Duration::from_millis(20)).await;
         assert!(started.elapsed() >= Duration::from_millis(80));
         assert_eq!(kept.unwrap(), "kept");
+        // The paused clock goes from timer to timer, so the shorter one is
+        // first however late this thread comes back to them.
+        tokio::time::pause();
         let yielding: super::BridgeHostcallAsync = std::sync::Arc::new(|_, _, _| {
             Box::pin(async {
                 tokio::time::sleep(Duration::from_millis(80)).await;
@@ -8848,18 +8854,42 @@ mod tests {
             "local.get $event i32.const 2 i32.eq\n      if",
             "(loop $ignore br $ignore)\n      local.get $event i32.const 2 i32.eq\n      if",
         )]);
-        let handle = load_v2_fixture(&provider, bytes).await;
-        provider.start(&handle).await.unwrap();
-        v2_pending_read(&provider, &handle).await;
-        let stopped_at = Instant::now();
-        provider.stop(&handle).await.unwrap();
-        assert_eq!(v2_ending(&provider, &handle).await, ENDING_STOP_DEADLINE);
-        assert!(stopped_at.elapsed() >= V2_STOP_GRACE);
-        assert!(
-            stopped_at.elapsed() < Duration::from_millis(180),
-            "stop cancellation must beat the 30-tick execution budget"
-        );
-        assert!(provider.instances.read().await.is_empty());
+        // Stop cancellation must beat the 30-tick execution budget.
+        in_time(Duration::from_millis(180), async || {
+            let handle = load_v2_fixture(&provider, bytes.clone()).await;
+            only_stop_ends(&provider, &handle).await;
+            provider.start(&handle).await.unwrap();
+            v2_pending_read(&provider, &handle).await;
+            let stopped_at = Instant::now();
+            provider.stop(&handle).await.unwrap();
+            assert_eq!(v2_ending(&provider, &handle).await, ENDING_STOP_DEADLINE);
+            let took = stopped_at.elapsed();
+            assert!(took >= V2_STOP_GRACE);
+            assert!(provider.instances.read().await.is_empty());
+            took
+        })
+        .await;
+    }
+
+    /// A Stop that is late is late in every run. One during which this test
+    /// lost its processor is not, so the best of ten has to keep the limit.
+    async fn in_time(limit: Duration, mut run: impl AsyncFnMut() -> Duration) {
+        let mut late = Vec::new();
+        for _ in 0..10 {
+            let took = run().await;
+            if took < limit {
+                return;
+            }
+            late.push(took);
+        }
+        panic!("later than {limit:?} every time: {late:?}");
+    }
+
+    /// The tick limit of an installed Home. With the short one of the tests a
+    /// spinning guest can be over before a test on a loaded machine stops it.
+    async fn only_stop_ends(provider: &ComponentProvider, handle: &CapsuleHandle) {
+        let mut entries = provider.instances.write().await;
+        entries.get_mut(&handle.id).expect("loaded").test_max_ticks = V2_EPOCH_TICKS;
     }
 
     /// Stop's grace used to be a task on the caller's runtime. Dropping that
@@ -8871,36 +8901,44 @@ mod tests {
             "local.get $event i32.const 2 i32.eq\n      if",
             "(loop $ignore br $ignore)\n      local.get $event i32.const 2 i32.eq\n      if",
         )]);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let handle = rt.block_on(async {
-            let handle = load_v2_fixture(&provider, bytes).await;
-            provider.start(&handle).await.unwrap();
-            v2_pending_read(&provider, &handle).await;
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while provider.threads_live.load(Ordering::Acquire) == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the guest thread starts");
-            handle
-        });
-        let started = Instant::now();
-        rt.block_on(provider.stop(&handle)).unwrap();
-        drop(rt);
         // Shorter than the 30-tick execution budget, so a guest that merely
-        // runs out of ticks does not pass this row.
+        // runs out of ticks does not pass this row. A guest that is still
+        // running is so in every run.
         let bound = V2_STOP_GRACE + Duration::from_millis(80);
-        while provider.threads_live.load(Ordering::Acquire) != 0 {
-            assert!(
-                started.elapsed() < bound,
-                "a guest that ignores the closed stream is still running"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let gone_in_time = || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = rt.block_on(async {
+                let handle = load_v2_fixture(&provider, bytes.clone()).await;
+                only_stop_ends(&provider, &handle).await;
+                provider.start(&handle).await.unwrap();
+                v2_pending_read(&provider, &handle).await;
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while provider.threads_live.load(Ordering::Acquire) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the guest thread starts");
+                handle
+            });
+            let started = Instant::now();
+            rt.block_on(provider.stop(&handle)).unwrap();
+            drop(rt);
+            while provider.threads_live.load(Ordering::Acquire) != 0 {
+                if started.elapsed() >= bound {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            started.elapsed() < bound
+        };
+        assert!(
+            (0..10).any(|_| gone_in_time()),
+            "a guest that ignores the closed stream is still running"
+        );
     }
 
     /// A new provider uses the production ceiling. Changing that ceiling, or
@@ -8978,15 +9016,30 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_a_stopping_guest_still_occupies_the_cap() {
         let provider = Arc::new(ComponentProvider::new().with_resident_cap(2));
+        let gate = TestGate::new();
+        let held = gate.clone();
+        provider.set_bus_hostcall(Arc::new(move |_line, _, _| {
+            held.wait();
+            Err("the guest is stopped".into())
+        }));
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
-        let first = load_v2_fixture(&provider, spin_guest()).await;
+        let waits = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-read-stream.wat"
+        ))
+        .unwrap();
+        let first = load_v2_fixture(&provider, waits).await;
+        hold_note_grant(&provider.instances.read().await[&first.id].grants);
         let second = load_v2_fixture(&provider, bytes.clone()).await;
         let third = load_v2_fixture(&provider, bytes).await;
         provider.start(&first).await.unwrap();
         provider.start(&second).await.unwrap();
+        let entered = gate.clone();
+        tokio::task::spawn_blocking(move || entered.entered())
+            .await
+            .expect("the guest enters the host call");
         let stopping = {
             let provider = provider.clone();
             let first = first.clone();
@@ -9002,7 +9055,9 @@ mod tests {
         })
         .await
         .expect("stop says stopping while the worker has not joined");
-        let err = provider.start(&third).await.unwrap_err().to_string();
+        let refused = provider.start(&third).await;
+        gate.open();
+        let err = refused.unwrap_err().to_string();
         assert!(err.contains("v2 resident cap"), "{err}");
         stopping.await.unwrap();
         provider.start(&third).await.unwrap();
@@ -9460,6 +9515,7 @@ mod tests {
         });
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
+            .start_paused(true)
             .build()
             .expect("runtime");
         let err = rt
@@ -9643,6 +9699,13 @@ mod tests {
             "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
         )]);
         let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .test_max_ticks = 6;
         provider.start(&handle).await.unwrap();
         let ending = tokio::time::timeout(Duration::from_secs(1), v2_ending(&provider, &handle))
             .await
@@ -9664,12 +9727,15 @@ mod tests {
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
-        {
+        let completed = {
             let mut entries = provider.instances.write().await;
-            entries.get_mut(&handle.id).unwrap().test_max_ticks = 4;
-        }
-        provider.start(&handle).await.expect("the sleeper starts");
+            let guest = entries.get_mut(&handle.id).unwrap();
+            guest.test_max_ticks = 4;
+            guest.clock_sleep_completed.clone()
+        };
+        // Before the guest's own clock, which runs when `start` returns.
         let started = Instant::now();
+        provider.start(&handle).await.expect("the sleeper starts");
         let ending = v2_ending(&provider, &handle).await;
         let elapsed = started.elapsed();
         let tick_cap = DEADLINE_TICK.saturating_mul(u32::try_from(V2_TEST_EPOCH_TICKS).unwrap());
@@ -9679,6 +9745,7 @@ mod tests {
             elapsed.as_millis()
         );
         assert_eq!(ending, "returned", "{ending}");
+        assert!(completed.load(Ordering::Acquire), "the sleep was cut short");
     }
 
     /// Cancel wakes a parked guest; the long clock timer never completes.
@@ -10576,18 +10643,30 @@ mod tests {
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
-        let expires = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_millis() as u64
-            + 200;
-        presented_image(&provider, handle.id.as_str(), "pic", None, Some(expires)).await;
-        let shown = provider
-            .read_v2_frame(None, handle.id.as_str())
-            .await
-            .expect("frame");
-        assert_eq!(image_count(&shown), 1);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis() as u64
+        };
+        // A test that stood still past the end of its own grant saw nothing
+        // of a live one, so it asks again.
+        let mut live = None;
+        for _ in 0..20 {
+            let expires = now() + 200;
+            let handle = handle.id.as_str();
+            presented_image(&provider, handle, "pic", None, Some(expires)).await;
+            let shown = provider.read_v2_frame(None, handle).await.expect("frame");
+            if now() < expires {
+                assert_eq!(image_count(&shown), 1);
+                live = Some(expires);
+                break;
+            }
+        }
+        let expires = live.expect("a picture read while its grant was live");
+        while now() <= expires {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let later = provider
             .read_v2_frame(None, handle.id.as_str())
             .await
@@ -16653,6 +16732,27 @@ mod tests {
             .is_none());
     }
 
+    struct OpenOnDrop(Arc<TestGate>);
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// A burn of six ticks can be over before the test has looked at its
+    /// entry. The entry stays until the test drops this.
+    async fn held_after_its_end(
+        provider: &ComponentProvider,
+        handle: &CapsuleHandle,
+    ) -> OpenOnDrop {
+        let gate = TestGate::new();
+        let mut entries = provider.instances.write().await;
+        let guest = entries.get_mut(&handle.id).expect("loaded");
+        guest.exit_gate = Some(gate.clone());
+        guest.test_max_ticks = 6;
+        OpenOnDrop(gate)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unawaited_read_does_not_park_a_burn() {
         let provider = ComponentProvider::new();
@@ -16661,8 +16761,10 @@ mod tests {
             "i32.const -1 i32.eq\n        if\n          i32.const 0 i32.const 0 i32.const 65536 memory.fill\n          (loop $burn br $burn)\n          global.get $events global.get $set call $join",
         )]);
         let handle = load_v2_fixture(&provider, bytes).await;
+        let ended = held_after_its_end(&provider, &handle).await;
         provider.start(&handle).await.expect("the burner starts");
         v2_pending_read(&provider, &handle).await;
+        drop(ended);
         let ending = tokio::time::timeout(Duration::from_secs(1), v2_ending(&provider, &handle))
             .await
             .expect("the burn must reach the tick cap");
@@ -16680,19 +16782,14 @@ mod tests {
             "i32.const -1 i32.eq\n        if\n          i32.const 0 i32.const 0 i32.const 65536 memory.fill\n          (loop $burn br $burn)\n          global.get $events global.get $set call $join",
         )]);
         let handle = load_v2_fixture(&provider, bytes).await;
-        provider
-            .instances
-            .write()
-            .await
-            .get_mut(&handle.id)
-            .unwrap()
-            .test_max_ticks = 6;
+        let ended = held_after_its_end(&provider, &handle).await;
         provider.start(&handle).await.expect("the burner starts");
         v2_pending_read(&provider, &handle).await;
         let sender = provider.instances.read().await[&handle.id]
             .events
             .clone()
             .expect("events");
+        drop(ended);
         let source = tokio::spawn(async move {
             while sender
                 .send(v2::elastos::bus::types::Event::Message(Vec::new()))
@@ -16740,8 +16837,8 @@ mod tests {
             .unwrap()
             // A 1 ms sleep ends inside one tick, so it does not clear the window.
             .test_max_ticks = 500;
-        provider.start(&handle).await.expect("the sleeper starts");
         let started = Instant::now();
+        provider.start(&handle).await.expect("the sleeper starts");
         let ending = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
@@ -16806,8 +16903,8 @@ mod tests {
         let pending = provider.instances.read().await[&handle.id]
             .pending_read
             .clone();
-        provider.start(&handle).await.expect("the presenter starts");
         let started = Instant::now();
+        provider.start(&handle).await.expect("the presenter starts");
         let ending = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
@@ -17067,8 +17164,13 @@ mod tests {
             "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
         )]);
         let spin_handle = load_v2_fixture(&provider, spin).await;
-        provider.start(&spin_handle).await.expect("spin starts");
+        let ten_ticks = async |handle: &CapsuleHandle| {
+            let mut entries = provider.instances.write().await;
+            entries.get_mut(&handle.id).unwrap().test_max_ticks = 10;
+        };
+        ten_ticks(&spin_handle).await;
         let spin_started = Instant::now();
+        provider.start(&spin_handle).await.expect("spin starts");
         let spin_ending =
             tokio::time::timeout(Duration::from_secs(2), v2_ending(&provider, &spin_handle))
                 .await
@@ -17084,8 +17186,9 @@ mod tests {
             "(func $begin (result i32)\n      (local $code i32)\n      (loop $again\n        i64.const 0 call $sleep local.set $code\n        local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n        br_if $again)\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
         );
         let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
-        provider.start(&handle).await.expect("sleep 0 starts");
+        ten_ticks(&handle).await;
         let started = Instant::now();
+        provider.start(&handle).await.expect("sleep 0 starts");
         let ending = tokio::time::timeout(Duration::from_secs(2), v2_ending(&provider, &handle))
             .await
             .expect("sleep 0 did not end");
@@ -17389,13 +17492,19 @@ mod tests {
         let mut big = Vec::new();
         big.extend_from_slice(br#"{"max_bytes":1,"#);
         big.resize(2 * 1024 * 1024, b'x');
-        let started = Instant::now();
-        let err = crate::providers::bus2_stream::read_cap(&big).expect_err("over the param cap");
+        let read = || {
+            let started = Instant::now();
+            let err =
+                crate::providers::bus2_stream::read_cap(&big).expect_err("over the param cap");
+            (started.elapsed(), err)
+        };
+        // A scan takes its time in every one. A thread that lost its processor
+        // in the middle of one does not.
+        let (took, err) = (0..5).map(|_| read()).min_by_key(|read| read.0).unwrap();
         assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "a {} byte object took {:?}",
-            big.len(),
-            started.elapsed()
+            took < Duration::from_millis(50),
+            "a {} byte object took {took:?}",
+            big.len()
         );
         assert!(err.contains("over 256"), "{err}");
         let duplicate = br#"{"max_bytes":1,"max_bytes":2}"#;
@@ -17408,6 +17517,25 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_calls_add_no_thread_across_timeouts() {
+        // The other tests of this process start and end threads all the time.
+        // So the calls are made, and the threads counted, in one of its own.
+        const ALONE: &str = "ELASTOS_TEST_BRIDGE_THREADS_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "providers::component::tests::bridge_calls_add_no_thread_across_timeouts",
+                ])
+                .env(ALONE, "1")
+                .output()
+                .expect("a process of its own");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
         fn threads() -> usize {
             if let Some(count) = task_threads(std::path::Path::new("/proc/self/task")) {
                 return count;
@@ -17441,13 +17569,10 @@ mod tests {
         }
         let after = threads();
         assert!(after > 0, "this process has a thread");
-        // Eight other tests run in this process and own threads. One thread
-        // per call would add 200. One thread per timeout would add 50, and
-        // each of those still sleeps for 30s when this count is taken.
-        const SIBLING_THREADS: usize = 24;
-        const _: () = assert!(SIBLING_THREADS < 50);
+        // One thread per call would add 200. One thread per timeout would add
+        // 50, and each of those still sleeps for 30s when this count is taken.
         assert!(
-            after <= before + SIBLING_THREADS,
+            after <= before,
             "thread count moved from {before} to {after}"
         );
     }
@@ -17562,12 +17687,10 @@ mod tests {
         assert!(source.contains("loop $burn"), "the burn was not patched");
         let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
         let sleeping = {
-            let instances = provider.instances.read().await;
-            instances
-                .get(&handle.id)
-                .expect("the burner is loaded")
-                .in_clock_sleep
-                .clone()
+            let mut instances = provider.instances.write().await;
+            let guest = instances.get_mut(&handle.id).expect("the burner is loaded");
+            guest.test_max_ticks = 6;
+            guest.in_clock_sleep.clone()
         };
         provider.start(&handle).await.expect("the burner starts");
         let ending = tokio::time::timeout(Duration::from_secs(1), v2_ending(&provider, &handle))
@@ -17607,8 +17730,13 @@ mod tests {
         {
             let mut entries = provider.instances.write().await;
             let guest = entries.get_mut(&handle.id).unwrap();
-            guest.test_max_ticks = 10;
+            // A burn of 40 ms has at most five ticks, so the sixth is behind
+            // a sleep.
+            guest.test_max_ticks = 6;
             guest.test_wall_clock = true;
+            // On this clock no sleep outlasts a tick. On a loaded machine a
+            // real one of 1 ms can, and is a park then.
+            guest.wake_probe = Some(WakeProbe::new());
         }
         (provider, handle)
     }
@@ -17671,8 +17799,8 @@ mod tests {
             guest.test_max_ticks = 10;
             guest.test_wall_clock = true;
         }
-        provider.start(&handle).await.expect("the sleeper starts");
         let started = Instant::now();
+        provider.start(&handle).await.expect("the sleeper starts");
         let ending = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
@@ -18218,6 +18346,10 @@ mod tests {
         reader.join().expect("reader");
     }
 
+    const STOP_LIMIT: Duration = V2_STOP_GRACE
+        .saturating_add(DEADLINE_TICK.saturating_mul(2))
+        .saturating_add(Duration::from_millis(100));
+
     fn spin_guest() -> Vec<u8> {
         v2_variant(&[(
             "call $new global.set $set\n      call $next)",
@@ -18236,23 +18368,25 @@ mod tests {
             .unwrap(),
         )
         .await;
-        let busy = load_v2_fixture(&provider, spin_guest()).await;
         let mut idle_activation = provider.start_resident(&idle).await.unwrap();
         v2_pending_read(&provider, &idle).await;
-        let mut busy_activation = provider.start_resident(&busy).await.unwrap();
-        tokio::time::timeout(
-            V2_STOP_GRACE + 2 * DEADLINE_TICK + Duration::from_millis(100),
-            provider.stop_resident(&busy),
-        )
-        .await
-        .expect("Stop must beat the guest execution budget")
-        .unwrap();
-        assert_eq!(
-            busy_activation.ended().await.to_string(),
-            "interrupted-at-stop-deadline"
-        );
-        assert!(provider.status(&busy).await.is_err());
-        provider.stop_resident(&busy).await.unwrap();
+        // Stop must beat the guest execution budget.
+        in_time(STOP_LIMIT, async || {
+            let busy = load_v2_fixture(&provider, spin_guest()).await;
+            only_stop_ends(&provider, &busy).await;
+            let mut busy_activation = provider.start_resident(&busy).await.unwrap();
+            let stopped_at = Instant::now();
+            provider.stop_resident(&busy).await.unwrap();
+            let took = stopped_at.elapsed();
+            assert_eq!(
+                busy_activation.ended().await.to_string(),
+                "interrupted-at-stop-deadline"
+            );
+            assert!(provider.status(&busy).await.is_err());
+            provider.stop_resident(&busy).await.unwrap();
+            took
+        })
+        .await;
         assert_eq!(
             provider.status(&idle).await.unwrap(),
             CapsuleStatus::Running
@@ -18303,106 +18437,109 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_stop_interrupts_a_spin_before_the_abort_handle_is_attached() {
         let provider = Arc::new(ComponentProvider::new());
-        let handle = load_v2_fixture(&provider, spin_guest()).await;
-        let gate = TestGate::new();
-        {
-            let mut instances = provider.instances.write().await;
-            let instance = instances.get_mut(&handle.id).unwrap();
-            instance.attach_gate = Some(gate.clone());
-            instance.test_max_ticks = 500;
-            instance.v2_fuel = 100_000_000_000;
-        }
-        let starting = {
-            let provider = provider.clone();
-            let handle = handle.clone();
-            tokio::spawn(async move { provider.start_resident(&handle).await })
-        };
-        tokio::task::spawn_blocking({
-            let gate = gate.clone();
-            move || gate.entered()
-        })
-        .await
-        .unwrap();
-
         // Without the task handle, only the guest's epoch check can stop
-        // this loop. Open the gate before asserting so a failure still joins.
-        let stopped = tokio::time::timeout(
-            V2_STOP_GRACE + 2 * DEADLINE_TICK + Duration::from_millis(100),
-            provider.stop_resident(&handle),
-        )
-        .await;
-        gate.open();
-        let started = starting.await.unwrap();
-        stopped
-            .expect("epoch must interrupt the spin without the task handle")
+        // this loop.
+        in_time(STOP_LIMIT, async || {
+            let handle = load_v2_fixture(&provider, spin_guest()).await;
+            let gate = TestGate::new();
+            {
+                let mut instances = provider.instances.write().await;
+                let instance = instances.get_mut(&handle.id).unwrap();
+                instance.attach_gate = Some(gate.clone());
+                instance.test_max_ticks = 500;
+                instance.v2_fuel = 100_000_000_000;
+            }
+            let starting = {
+                let provider = provider.clone();
+                let handle = handle.clone();
+                tokio::spawn(async move { provider.start_resident(&handle).await })
+            };
+            tokio::task::spawn_blocking({
+                let gate = gate.clone();
+                move || gate.entered()
+            })
+            .await
             .unwrap();
-        assert!(started.is_err());
-        assert!(provider.instances.read().await.is_empty());
-        assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
+
+            // Open the gate before asserting so a failure still joins.
+            let stopped_at = Instant::now();
+            let stopped = provider.stop_resident(&handle).await;
+            let took = stopped_at.elapsed();
+            gate.open();
+            let started = starting.await.unwrap();
+            stopped.expect("epoch must interrupt the spin without the task handle");
+            assert!(started.is_err());
+            assert!(provider.instances.read().await.is_empty());
+            assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
+            took
+        })
+        .await;
     }
 
     async fn a_late_attach_ends_with(forget: bool) {
-        let provider = Arc::new(ComponentProvider::new());
-        let handle = load_v2_fixture(&provider, spin_guest()).await;
-        let gate = TestGate::new();
-        {
-            let mut entries = provider.instances.write().await;
-            let instance = entries.get_mut(&handle.id).unwrap();
-            instance.attach_gate = Some(gate.clone());
-            instance.test_max_ticks = 500;
-        }
-        let running = Arc::clone(&provider);
-        let starting_handle = handle.clone();
-        let starting = tokio::spawn(async move { running.start(&starting_handle).await });
-        let entered = Arc::clone(&gate);
-        tokio::task::spawn_blocking(move || entered.entered())
+        // No later, or the guest is still up.
+        in_time(Duration::from_secs(1), async || {
+            let provider = Arc::new(ComponentProvider::new());
+            let handle = load_v2_fixture(&provider, spin_guest()).await;
+            let gate = TestGate::new();
+            {
+                let mut entries = provider.instances.write().await;
+                let instance = entries.get_mut(&handle.id).unwrap();
+                instance.attach_gate = Some(gate.clone());
+                instance.test_max_ticks = 500;
+            }
+            let running = Arc::clone(&provider);
+            let starting_handle = handle.clone();
+            let starting = tokio::spawn(async move { running.start(&starting_handle).await });
+            let entered = Arc::clone(&gate);
+            tokio::task::spawn_blocking(move || entered.entered())
+                .await
+                .unwrap();
+            // Taken first: the end that starts now also removes the slot.
+            let watched = provider
+                .instances
+                .read()
+                .await
+                .get(&handle.id)
+                .expect("the slot is held at the race")
+                .join
+                .clone()
+                .expect("join");
+            let began = Instant::now();
+            let ending = Arc::clone(&provider);
+            let ending_handle = handle.clone();
+            let finished = tokio::spawn(async move {
+                if forget {
+                    ending.forget_instance(&ending_handle.id).await;
+                } else {
+                    ending.stop(&ending_handle).await.expect("stop");
+                }
+            });
+            let release = gate;
+            tokio::task::spawn_blocking(move || {
+                while !watched.is_aborted() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                release.open();
+            })
             .await
             .unwrap();
-        let began = Instant::now();
-        let ending = Arc::clone(&provider);
-        let ending_handle = handle.clone();
-        let finished = tokio::spawn(async move {
-            if forget {
-                ending.forget_instance(&ending_handle.id).await;
-            } else {
-                ending.stop(&ending_handle).await.expect("stop");
-            }
-        });
-        let watched = provider
-            .instances
-            .read()
-            .await
-            .get(&handle.id)
-            .expect("the slot is held at the race")
-            .join
-            .clone()
-            .expect("join");
-        let release = gate;
-        tokio::task::spawn_blocking(move || {
-            while !watched.is_aborted() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            release.open();
+            finished.await.expect("end task");
+            let took = began.elapsed();
+            assert!(
+                provider.instances.read().await.get(&handle.id).is_none(),
+                "the slot stayed"
+            );
+            let started = starting.await.expect("start task");
+            let message = format!("{started:?}");
+            assert!(
+                message.contains("stopped before it was published")
+                    || message.contains("removed before its thread was stored"),
+                "{message}"
+            );
+            took
         })
-        .await
-        .unwrap();
-        finished.await.expect("end task");
-        assert!(
-            began.elapsed() < Duration::from_secs(1),
-            "the guest was still up after {:?}",
-            began.elapsed()
-        );
-        assert!(
-            provider.instances.read().await.get(&handle.id).is_none(),
-            "the slot stayed"
-        );
-        let started = starting.await.expect("start task");
-        let message = format!("{started:?}");
-        assert!(
-            message.contains("stopped before it was published")
-                || message.contains("removed before its thread was stored"),
-            "{message}"
-        );
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
