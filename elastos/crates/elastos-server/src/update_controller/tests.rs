@@ -11673,7 +11673,10 @@ async fn check_cutover_restart(case: Cutover) {
         .unwrap()
         .join(".elastos.update-journal.json");
     fs::write(&journal, b"{}").unwrap();
-    let repair = || repair_signed_archives_when_journal_clears(&data, binary, source);
+    let repair = || {
+        let deadline = tokio::time::Instant::now() + signed_archive_repair_budget();
+        repair_signed_archives_until(&data, binary, source, deadline)
+    };
     let shutdown = crate::api::gateway::shutdown_signal().unwrap();
     tokio::pin!(shutdown);
     let first = FILES.scope(files, repair());
@@ -12616,6 +12619,75 @@ async fn a_look_finds_what_a_repair_would_change() {
     // The updater of an earlier release keeps no archive of the app.
     take_home_archive(&data);
     assert!(!whole().await.unwrap());
+}
+
+/// Home stops at once while the repair after an update waits. Here a page that
+/// is still open keeps it waiting for good.
+#[test]
+fn home_stops_while_the_repair_after_an_update_waits() {
+    const CHILD: &str = "ELASTOS_TEST_HOME_STOPS_DURING_REPAIR";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let data = fs::canonicalize(&home.data).unwrap();
+    take_home_archive(&data);
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let journal = InstallTransaction::pending_recovery_path(&binary).unwrap();
+    fs::write(&journal, b"{}").unwrap();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let page = runtime.block_on(async {
+        schedule_signed_archive_repair_after_cutover(data.clone(), binary, source);
+        let gate = signed_archive_cutover_gate(&data).unwrap();
+        let page = Arc::clone(&gate).read_owned().await;
+        fs::remove_file(journal).unwrap();
+        wait_for_fixture("repair did not reach the gate", || gate.try_read().is_err()).await;
+        page
+    });
+    let (stops, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(runtime);
+        stops.send(()).unwrap();
+    });
+    stopped
+        .recv_timeout(Duration::from_secs(30))
+        .expect("Home waited for the repair before it stopped");
+    drop(page);
+}
+
+/// The wait for the end of the update and the wait for the installation lock
+/// share one limit, the one that System's window is told.
+#[tokio::test]
+async fn a_repair_beside_home_ends_at_its_one_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let _writer = crate::install_transaction::InstallationGuard::acquire(&root).unwrap();
+    let limit = tokio::time::Instant::now() + SIGNED_ARCHIVE_REPAIR_POLL * 4;
+    let binary = root.join("elastos");
+    let error = repair_signed_archives_beside_home(root, binary, repair_source(), limit)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), SIGNED_ARCHIVE_REPAIR_STOPPED);
 }
 
 /// Every name in a Home, with all that a page's check compares about it.
