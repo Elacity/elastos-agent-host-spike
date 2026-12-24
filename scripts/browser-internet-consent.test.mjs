@@ -349,8 +349,10 @@ test("Browser asks once, polls every two seconds and opens the requested page wi
       await frame.getByText("Internet access is off for Browser.",{exact:true}).waitFor();
       await screen(page,"browser-off");
       await frame.getByRole("button",{name:"Open Inbox",exact:true}).click();await inboxMessage(page);
-      const reads=f.state.reads;await page.goto("about:blank");await page.waitForTimeout(2200);
-      assert.equal(f.state.reads,reads,"permission polling stops on leave");await page.close();
+      // The page can still ask while it is being left: count its requests from the moment it is gone.
+      let asked=0;page.on("request",r=>{if(r.url().endsWith("/api/apps/browser/internet"))asked++;});
+      await page.goto("about:blank");const left=asked;await page.waitForTimeout(2200);
+      assert.equal(asked,left,"permission polling stops on leave");await page.close();
     }
   } finally {await browser.close();await f.close();}
 });
@@ -657,10 +659,12 @@ test("566b a failed permission read recovers Allow and still observes Turn Off",
         await page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/internet") && r.status()===503,{timeout:5000});
       }
       const before=f.state.opens.length;
+      const continued=when==="watching" ? null : page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
+      continued?.catch(()=>{});
       f.state.consent="granted";
       await frame.locator("#browser-internet-request").waitFor({state:"hidden",timeout:5000});
       if(when!=="watching") {
-        await page.waitForTimeout(300);
+        await continued;await page.waitForTimeout(300);
         assert.equal(f.state.opens.length,before+1);assert.equal(f.state.opens.at(-1).url,"https://example.com/requested");
       }
       f.state.consent="revoked";
@@ -763,8 +767,11 @@ test("566e renewing authority preserves the current page and does not repeat the
         await page.waitForTimeout(2200);
         assert.equal(f.state.opens.filter(n=>n.url==="https://example.com/pending").length,1,"Allow opens the pre-renewal pending address once with a fresh internet connection");
       }
+      const explicit=page.waitForResponse(r=>consent==="off"
+        ? r.url().endsWith("/api/apps/browser/internet") && r.request().method()==="POST"
+        : r.url().endsWith("/pages/retained/input") && r.request().postDataJSON().event.url==="https://example.com/explicit");
       await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{query:{url:"https://example.com/explicit"}}));
-      await page.waitForTimeout(500);
+      await explicit;await page.waitForTimeout(500);
       if(consent==="off")assert.equal(f.state.requests,requests+1);
       else assert.equal(f.state.navigations.at(-1)?.url,"https://example.com/explicit");
       await page.close();
@@ -894,9 +901,10 @@ test("566r2 Allow returns to the requesting Browser among several windows", asyn
     await gui.locator('iframe[title="browser"]').nth(1).waitFor();
     await first.locator("#browser-url").fill("https://example.com/owner");await first.locator("#browser-url").press("Enter");
     const inbox=gui.frameLocator('iframe[title="inbox"]');await inbox.getByRole("button",{name:"Allow",exact:true}).waitFor();
+    const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));opened.catch(()=>{});
     await inbox.getByRole("button",{name:"Allow",exact:true}).click();
     await gui.waitForFunction(id=>fixtureShell.core.shellState.activeWindowId===id,owner,{timeout:5000});
-    await page.waitForTimeout(2300);assert.deepEqual(f.state.opens.map(open=>open.url),["https://example.com/owner"]);
+    await opened;await page.waitForTimeout(2300);assert.deepEqual(f.state.opens.map(open=>open.url),["https://example.com/owner"]);
     assert.equal(await gui.evaluate(()=>fixtureShell.windows.focusOpenBrowserWindow('browser:closed')),false,"a closed requester does not focus an unrelated Browser");
     await page.close();
   } finally {await browser.close();await f.close();}
