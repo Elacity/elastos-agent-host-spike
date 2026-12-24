@@ -4349,8 +4349,8 @@ async fn a_page_checked_again_is_refused_when_its_app_was_revoked_meanwhile() {
     );
 }
 
-/// Home checks a page again only for changed inputs or an ending update, and
-/// not for ever.
+/// Home checks a page again only for changed inputs or an ending update, with a
+/// pause before each new check, and not for ever.
 #[tokio::test(start_paused = true)]
 async fn home_checks_a_page_again_only_while_an_update_ends() {
     use std::cell::Cell;
@@ -4358,6 +4358,8 @@ async fn home_checks_a_page_again_only_while_an_update_ends() {
 
     let checks = Cell::new(0);
     let changed = || anyhow::Error::from(InputsChanged("browser".into()));
+    let pause = crate::update_controller::SIGNED_ARCHIVE_REPAIR_POLL;
+    let start = Instant::now();
     let result = check_page_until_update_ends(Path::new("unused"), || async {
         checks.set(checks.get() + 1);
         if checks.get() < 4 {
@@ -4367,6 +4369,11 @@ async fn home_checks_a_page_again_only_while_an_update_ends() {
     })
     .await;
     assert_eq!(result.unwrap(), 4);
+    assert_eq!(
+        start.elapsed(),
+        pause * 3,
+        "a new check came without a pause"
+    );
 
     checks.set(0);
     let result: anyhow::Result<()> = check_page_until_update_ends(Path::new("unused"), || async {

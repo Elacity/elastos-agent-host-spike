@@ -4856,12 +4856,13 @@ const currentPasskey = () => {
   if (opens && corrupt === "after_open") return {...passkey, proof_binding_id: "other"};
   return reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
 };
+const endedByLoad = () =>
+  new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation");
 const refreshCurrentHomeToken = () => {
   if (cutOff) {
-    // The page loads itself again under the look.
-    [cutOff, loading] = [false, true];
-    navigated(page);
-    throw new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation");
+    // The page loads itself again under the look. This load is not counted yet.
+    [cutOff, loading, uncounted] = [false, true, 2];
+    throw endedByLoad();
   }
   check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
   return { ok: !(missing() && corrupt === "refresh_failed"), homeToken: "home" };
@@ -4899,7 +4900,12 @@ const page = { url: () => moved() ? otherUrl : homeUrl,
     throw new Error("page.reload: net::ERR_ABORTED; maybe frame was detached?");
   },
   on: (event, listener) => { check.equal(event, "framenavigated"); navigated = listener; },
-  mainFrame: () => page, evaluate: async () => homeUrl,
+  mainFrame: () => page, evaluate: async () => {
+    // The same load ends the first question about it too. The new page answers the next one.
+    if (uncounted && --uncounted) throw endedByLoad();
+    if (loading) navigated(page);
+    return homeUrl;
+  },
   waitForLoadState: async state => { check.equal(state, "domcontentloaded"); loading = false; },
   locator(selector) {
     if (selector === "#home-keys") return {count: async () => newPage && !loading ? 1 : 0};
@@ -4934,7 +4940,7 @@ function journeyStates() {
 }
 // Home keeps the update from the published updater once it has a passphrase.
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
-let navigated, loading = false, cutOff = false, aborted = false;
+let navigated, loading = false, cutOff = false, uncounted = 0, aborted = false;
 let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
 const readSystemUpdateState = () => {
@@ -5085,7 +5091,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     // The passphrase, the fresh start, the next update, Undo and the crash each leave Home locked. It gives nothing first.
     check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
     check.equal(wallets, retry ? 12 : 8);
-    check.deepEqual([loading, cutOff, aborted], [false, false, false]);
+    check.deepEqual([loading, cutOff, uncounted, aborted], [false, false, 0, false]);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     check.deepEqual(trusted, retry ? ["asked", "closed"] : []);
     if (retry) console.log(JSON.stringify(rows));

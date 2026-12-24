@@ -135,3 +135,20 @@ advertisement that the relay no longer holds, for example after the bootstrap
 Runtime restarted. The outbox keeps retrying on later passes and stops
 resending a request once its advertisement expires. It does not make Discovery
 unavailable.
+
+## Starting Home
+
+### `Port 8090 is in use, perhaps by another Home on this computer`
+
+Another program listens at the address that this Home asks for. Most often it is
+a Home that still runs. Stop that one, or start this one at another address with
+`elastos gateway --addr localhost:8091`.
+
+A Home that has stopped does not keep its port:
+
+- **Linux, and a Mac from macOS 27 on:** the port is free as soon as Home has
+  stopped, also when a program that Home started is still at its very start.
+- **A Mac before macOS 27:** a program that is at its very start when Home stops
+  keeps the port in use until it runs its own code, normally some milliseconds.
+  A new Home asks for its port six times before it shows this message. If you
+  see it although no other Home runs, start Home again.
