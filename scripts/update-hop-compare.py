@@ -3676,6 +3676,13 @@ def cli_executable_matches(pid, installed, binding):
         return False
 
 
+def cli_names_file(path, info):
+    try:
+        return os.path.samestat(os.lstat(path), info)
+    except FileNotFoundError:
+        return False
+
+
 def cli_private_json(path, limit=256 * 1024, private=True):
     """A Home record the observer reads. Private records are exactly 0600; the host lock
     (private=False) follows the person's umask and must only be closed to others' writes."""
@@ -3688,6 +3695,11 @@ def cli_private_json(path, limit=256 * 1024, private=True):
             if attempt < 2 and info.st_nlink == 0 and (
                     Path(path).parts[-2:] == ("update-controller", "status.json")
                     or Path(path).name == ".elastos.update-journal.json"):
+                # For a moment after the rename, Linux still opens the retired file by this
+                # name. Three opens can fall into that moment, so wait for its end first.
+                deadline = time.monotonic() + 1
+                while cli_names_file(path, info) and time.monotonic() < deadline:
+                    time.sleep(.001)
                 continue
             mode = stat.S_IMODE(info.st_mode)
             need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
