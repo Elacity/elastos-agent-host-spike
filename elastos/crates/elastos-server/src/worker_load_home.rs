@@ -508,6 +508,8 @@ async fn exchange<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             Work::Compile(manifest, answer, end) => {
                 let receipt = send_app(&mut channel, bytes, None, end).await?;
+                #[cfg(test)]
+                hold::watch_exit(&exit);
                 let program = compiled(&mut channel, &receipt, &manifest, end).await?;
                 close_worker(&mut channel, &mut exit, end).await?;
                 let Some(program) = program else {
@@ -564,6 +566,8 @@ async fn compiled(
         Ok(channel.flush().await?)
     })
     .await?;
+    #[cfg(test)]
+    hold::compiler().await;
     let mut program = Assembly::default();
     loop {
         // Compiling may take until the end. What follows its first byte may not.
@@ -663,6 +667,44 @@ mod tests;
 static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 static SIGKILLS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// Lets a test hold a compiler at its work. For a test in a process of its own.
+#[cfg(test)]
+pub mod hold {
+    use super::{oneshot, watch, Mutex};
+
+    /// A compiler that Home has ordered to compile. Home reads nothing from it
+    /// until this is dropped, so it cannot end if the pipe cannot take its
+    /// whole program.
+    pub struct Held {
+        pub exit: watch::Receiver<Option<i32>>,
+        _go_on: oneshot::Sender<()>,
+    }
+
+    type Asked = (oneshot::Sender<Held>, Option<super::Exit>);
+    static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+    pub fn next_compiler() -> oneshot::Receiver<Held> {
+        let (sender, held) = oneshot::channel();
+        *ASKED.lock().unwrap() = Some((sender, None));
+        held
+    }
+
+    pub(super) fn watch_exit(exit: &super::Exit) {
+        if let Some((_, watch)) = ASKED.lock().unwrap().as_mut() {
+            *watch = Some(exit.clone());
+        }
+    }
+
+    pub(super) async fn compiler() {
+        let asked = ASKED.lock().unwrap().take();
+        if let Some((sender, Some(exit))) = asked {
+            let (_go_on, dropped) = oneshot::channel();
+            let _ = sender.send(Held { exit, _go_on });
+            let _ = dropped.await;
+        }
+    }
+}
 
 #[cfg(all(
     test,

@@ -935,29 +935,37 @@ async fn an_app_whose_compiler_died_opens_at_the_next_press() {
     if !crate::binaries::run_isolated(name) {
         return;
     }
-    let (_home, _workers, provider) = workers().await;
+    use elastos_runtime::provider::bridge::take_worker_transfers;
+    let (_home, workers, provider) = workers().await;
     let provider = Arc::new(provider);
     let before = children();
+    assert!(take_worker_transfers().is_empty());
+    let held = worker_load_home::hold::next_compiler();
     let opening = tokio::spawn({
         let provider = provider.clone();
-        async move { open(&provider, parked_guest()).await }
+        async move { open(&provider, wide_guest(1)).await }
     });
-    let compiler = async {
-        loop {
-            if let Some(compiler) = children().difference(&before).next() {
-                break *compiler;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
     let within = std::time::Duration::from_secs(20);
-    let compiler = tokio::time::timeout(within, compiler).await.unwrap();
-    assert_eq!(unsafe { libc::kill(compiler as i32, libc::SIGKILL) }, 0);
+    let mut held = tokio::time::timeout(within, held).await.unwrap().unwrap();
+    // It has its order. It cannot end before Home reads the program, which is
+    // larger than any pipe (checked below).
+    let compiler = new_children(&before, 1);
+    assert_eq!(take_worker_transfers(), compiler);
+    assert_eq!(*held.exit.borrow(), None);
+    assert_eq!(unsafe { libc::kill(compiler[0] as i32, libc::SIGKILL) }, 0);
+    // Home still does nothing, so it was this signal that ended the compiler.
+    let ended = held.exit.wait_for(Option::is_some);
+    let ended = *tokio::time::timeout(within, ended).await.unwrap().unwrap();
+    assert_eq!(ended, Some(libc::SIGKILL));
+    drop(held);
     let error = opening.await.unwrap().unwrap_err().to_string();
     // The refusal says that the compiler died, so it was the first process.
     assert!(error.contains("app_not_prepared"), "{error}");
     assert!(error.contains("compiles this app stopped"), "{error}");
-    open(&provider, parked_guest()).await.unwrap();
+    assert!(workers.kept.lock().unwrap().is_empty());
+    open(&provider, wide_guest(1)).await.unwrap();
+    let size = workers.kept.lock().unwrap()[0].1.program.len();
+    assert!(size > 4 * 1024 * 1024, "{size}");
     assert_eq!(children(), before);
 }
 
