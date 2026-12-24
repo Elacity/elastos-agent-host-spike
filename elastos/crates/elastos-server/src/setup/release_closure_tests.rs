@@ -4290,6 +4290,105 @@ async fn browser_admission_names_the_app_whose_inputs_changed_during_the_check()
     assert_eq!(forged.lines().count(), 1, "{forged}");
 }
 
+/// The second check is a whole one: an app revoked by then gets the same empty
+/// refusal as before.
+#[tokio::test]
+async fn a_page_checked_again_is_refused_when_its_app_was_revoked_meanwhile() {
+    use tower::ServiceExt;
+
+    let root = pack_manifest(
+        &serde_json::json!({
+            "schema": "elastos.capsule/v1", "name": "browser-fixture", "version": "0.1.0",
+            "description": "Page fixture", "author": "elastos", "role": "app",
+            "type": "data", "entrypoint": "index.html",
+        }),
+        &[("index.html", b"<!doctype html>")],
+    );
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser-fixture".into(), root.clone())], &[], &[]);
+    place_signed_route_fixture(&home.data, &admission, "browser-fixture", &root);
+    fs::create_dir_all(home.data.join("ElastOS/System/Auth")).unwrap();
+    let router = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: home.data.join("cache"),
+        data_dir: home.data.clone(),
+    });
+    let page = || async {
+        let request = axum::http::Request::get("/apps/browser-fixture/")
+            .header("host", "localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let page = router.clone().oneshot(request).await.unwrap();
+        let status = page.status();
+        let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
+        (status, body.unwrap().len())
+    };
+    assert_eq!(page().await.0, axum::http::StatusCode::OK);
+    // The first check sees another input change. The app is revoked in the second.
+    let data = home.data.clone();
+    let config = data.join("config.toml");
+    fs::write(&config, b"# before\n").unwrap();
+    crate::setup::during_next_browser_check(&home.data, move || {
+        fs::write(config, b"# changed\n").unwrap();
+        let home = data.clone();
+        crate::setup::during_next_browser_check(&data, move || {
+            revoke_release_member(&home, &admission, "browser-fixture");
+        });
+    });
+    assert_eq!(page().await, (axum::http::StatusCode::NOT_FOUND, 0));
+    assert!(
+        home.data.join(crate::bundle_revocation::FILE).exists(),
+        "the page was not checked again"
+    );
+}
+
+/// Home checks a page again only for changed inputs or an ending update, and
+/// not for ever.
+#[tokio::test(start_paused = true)]
+async fn home_checks_a_page_again_only_while_an_update_ends() {
+    use std::cell::Cell;
+    use tokio::time::Instant;
+
+    let checks = Cell::new(0);
+    let changed = || anyhow::Error::from(InputsChanged("browser".into()));
+    let result = check_page_until_update_ends(Path::new("unused"), || async {
+        checks.set(checks.get() + 1);
+        if checks.get() < 4 {
+            return Err(changed());
+        }
+        Ok(checks.get())
+    })
+    .await;
+    assert_eq!(result.unwrap(), 4);
+
+    checks.set(0);
+    let result: anyhow::Result<()> = check_page_until_update_ends(Path::new("unused"), || async {
+        checks.set(checks.get() + 1);
+        Err(anyhow::anyhow!("bundle_revoked"))
+    })
+    .await;
+    assert_eq!(checks.get(), 1, "another refusal was checked again");
+    assert_eq!(result.unwrap_err().to_string(), "bundle_revoked");
+
+    let start = Instant::now();
+    let result: anyhow::Result<()> = check_page_until_update_ends(Path::new("unused"), || async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        Err(changed())
+    })
+    .await;
+    assert!(result.unwrap_err().is::<InputsChanged>());
+    // The limit runs from the first change, and a check that has begun ends.
+    let limit = crate::update_controller::page_wait_deadline() - Instant::now();
+    assert_eq!(start.elapsed().as_secs(), 3 + limit.as_secs());
+}
+
 /// Replacing one of those folders, or opening it to others, still counts.
 #[tokio::test]
 async fn browser_admission_rechecks_a_replaced_or_opened_state_folder() {

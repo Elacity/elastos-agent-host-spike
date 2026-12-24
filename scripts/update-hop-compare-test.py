@@ -4806,6 +4806,12 @@ const currentPasskey = () => {
   return reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
 };
 const refreshCurrentHomeToken = () => {
+  if (cutOff) {
+    // The page loads itself again under the look.
+    [cutOff, loading] = [false, true];
+    navigated(page);
+    throw new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation");
+  }
   check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
   return { ok: !(missing() && corrupt === "refresh_failed"), homeToken: "home" };
 };
@@ -4816,6 +4822,8 @@ const existsSync = name => {
   if (!name.startsWith("controller-")) return Boolean(markers.push(name));
   if (name === "controller-next-updated.json" && approvals >= nextFrom && phrase && !nextLocked) {
     [nextLocked, locked, reloaded] = [true, true, false];
+    // The page finds Home locked and loads itself again, at any moment.
+    [loading, cutOff, aborted] = [true, true, true];
   }
   return name === (approvals >= nextFrom ? "controller-next-updated.json" : "controller-updated.json")
     && (approvals !== dropAt || now >= readyAt);
@@ -4833,9 +4841,17 @@ const moved = () => (missing() && corrupt === "moved") || (opens && corrupt === 
 const homeUrl = "http://localhost:8090/home/#home_token=fixture";
 const otherUrl = "http://localhost:8090/home/#home_token=changed";
 const page = { url: () => moved() ? otherUrl : homeUrl,
-  screenshot: async () => {}, reload: async () => { reloaded = true; newPage ||= "updated.json" in files; },
+  screenshot: async () => {}, reload: async () => {
+    reloaded = true; newPage ||= "updated.json" in files;
+    if (!aborted) return;
+    aborted = false;
+    throw new Error("page.reload: net::ERR_ABORTED; maybe frame was detached?");
+  },
+  on: (event, listener) => { check.equal(event, "framenavigated"); navigated = listener; },
+  mainFrame: () => page, evaluate: async () => homeUrl,
+  waitForLoadState: async state => { check.equal(state, "domcontentloaded"); loading = false; },
   locator(selector) {
-    if (selector === "#home-keys") return {count: async () => newPage ? 1 : 0};
+    if (selector === "#home-keys") return {count: async () => newPage && !loading ? 1 : 0};
     if (selector === "#home-publisher-trust-dismiss") return {click: async () => { trusted.push("closed"); }};
     if (selector === "#home-publisher-trust-prompt") return {
       getByText: text => ({waitFor: async () => {
@@ -4867,6 +4883,7 @@ function journeyStates() {
 }
 // Home keeps the update from the published updater once it has a passphrase.
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
+let navigated, loading = false, cutOff = false, aborted = false;
 let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
 const readSystemUpdateState = () => {
@@ -5017,6 +5034,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     // The passphrase, the fresh start, the next update, Undo and the crash each leave Home locked. It gives nothing first.
     check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
     check.equal(wallets, retry ? 12 : 8);
+    check.deepEqual([loading, cutOff, aborted], [false, false, false]);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     check.deepEqual(trusted, retry ? ["asked", "closed"] : []);
     if (retry) console.log(JSON.stringify(rows));

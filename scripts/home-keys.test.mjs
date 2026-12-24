@@ -98,6 +98,28 @@ test("Home keys: setup, unlock and who is asked", { timeout: 60_000 }, async t =
       assert.deepEqual(view.errors, []);
     });
 
+    await t.test("an open page asks for the passphrase after Home starts again, also when Home has no page at first", async () => {
+      const home = { ...fresh, kek_backend: "passphrase-argon2id" }, view = await openPage(browser, home);
+      const { page } = view;
+      await page.waitForFunction(() => document.body.dataset.homeStatus === "ready");
+      await page.waitForLoadState("networkidle");
+      // Home starts again and is locked. It refuses its page once and then stops for
+      // a moment, as when an update goes back to the version before.
+      const answers = ["refused", "stopped"], given = [];
+      await page.route("**/apps/home/index.html", async route => {
+        const answer = answers.shift() || "page";
+        given.push(answer);
+        if (answer === "refused") return route.fulfill({ status: 404, body: "" });
+        if (answer === "stopped") return route.abort("connectionrefused");
+        return route.fallback();
+      });
+      home.locked = true;
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await view.button("Unlock Home").waitFor();
+      assert.deepEqual(given.slice(0, 3), ["refused", "stopped", "page"]);
+      assert.deepEqual(view.errors, []);
+    });
+
     const updated = { ...fresh, kek_backend: "legacy-plaintext" };
     const typeTwice = async view => { for (const index of [0, 1]) await view.dialog.locator("input").nth(index).fill(PHRASE); };
 

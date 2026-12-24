@@ -1573,6 +1573,15 @@ function reloadHomeShellHost() {
   window.location.href = "/home/";
 }
 
+// Home may have just started again. If it has no page yet, or stops once more, a
+// reload ends on the browser's own error page, where nothing asks Home again. So
+// this page stays until Home has the new one, and asks Home again after a moment.
+async function reloadOnceHomeHasItsPage() {
+  const page = await fetch(window.location.pathname, { cache: "no-store", signal: AbortSignal.timeout(30_000) }).catch(() => null);
+  if (page?.ok) return reloadHomeShellHost();
+  requestShellSummaryRefresh({ reason: "locked", delay: SUMMARY_REFRESH_RETRY_MS });
+}
+
 // The Runtime version that served this page's code. After an update the page,
 // the shell and every open window keep running the code they loaded until the
 // page reloads (Home's files are never cached, so one reload loads it all).
@@ -3009,7 +3018,7 @@ function requestShellSummaryRefresh({ reason = "request", delay = SUMMARY_REFRES
       homeLink.reportSuccess();
     }).catch((error) => {
       // Home locked behind this page. A reload shows only the unlock prompt.
-      if (isHomeLockedError(error)) return reloadHomeShellHost();
+      if (isHomeLockedError(error)) return reloadOnceHomeHasItsPage();
       if (isHomeAuthError(error)) {
         showHostAuthGate().catch((unlockError) => {
           console.error("home unlock failed", unlockError);
