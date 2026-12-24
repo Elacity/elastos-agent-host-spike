@@ -4561,16 +4561,36 @@ async function checkSystemUpdate(page, passkey) {
   };
   // After each restart a Home with a passphrase gives nothing until its owner
   // loads the page and types the passphrase. Returns whether that was needed.
-  let unlocks = 0, passphraseSet = false;
-  const unlockAfterRestart = async () => {
+  let unlocks = 0, passphraseSet = false, pageLoads = 0;
+  page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) pageLoads += 1; });
+  // What a locked Home answers when asked for its apps. Null: it is not locked.
+  const lockedHomeAnswer = async () => {
+    await page.waitForLoadState("domcontentloaded");
     // A page from before the update has no such question.
-    if (!passphrase || !await page.locator("#home-keys").count()) return false;
+    if (!await page.locator("#home-keys").count()) return null;
     const { ok, homeToken } = await refreshCurrentHomeToken(page);
-    if (!ok || !homeToken) return false;
+    if (!ok || !homeToken) return null;
     const status = await browserApi(page, homeToken, "/api/auth/home/lock-status");
-    if (!status.ok || status.body?.locked !== true) return false;
-    const refused = await browserApi(page, homeToken, "/api/apps/home/summary");
-    await page.reload({ waitUntil: "domcontentloaded" });
+    if (!status.ok || status.body?.locked !== true) return null;
+    return browserApi(page, homeToken, "/api/apps/home/summary");
+  };
+  const unlockAfterRestart = async () => {
+    if (!passphrase) return false;
+    // The page of a locked Home loads itself again, also while this looks at it, and
+    // shows no question while it loads. Only a look at one page from end to end counts.
+    let refused, loads;
+    do {
+      loads = pageLoads;
+      refused = await lockedHomeAnswer().catch(async (error) => {
+        await page.evaluate(() => document.URL); // The new page answers, so its load is counted.
+        if (loads === pageLoads) throw error;
+      });
+    } while (loads !== pageLoads);
+    if (!refused) return false;
+    await page.reload({ waitUntil: "domcontentloaded" }).catch((error) => {
+      // The page's own load can end this one. The question must appear either way.
+      if (!/ERR_ABORTED|interrupted by another navigation/.test(error.message)) throw error;
+    });
     await openInstalledHomeKeys(page, "Unlock Home", 60_000, passphrase);
     if (refused.status === 423 && refused.body?.code === "home_locked") unlocks += 1;
     return true;
