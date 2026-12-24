@@ -113,6 +113,8 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
     await wallet.locator('[data-focus=outcome]').filter({hasText:permissionText}).waitFor();
     assert.equal(await initialWalletFrame.evaluate(()=>window.fixtureIntervals.at(-1)),1000,'pending permission polls each second');
     assert.equal(await wallet.locator('[data-focus=outcome]').getAttribute('aria-live'),'polite');
+    // theme() writes into every window, so Inbox has to be there.
+    await inbox.locator('#entry-detail').getByRole('button',{name:"Don't allow",exact:true}).waitFor();
     await theme('dark');await shot('r4-r5-permission-dark');
     await page.evaluate(()=>inbox.style.display='none');await shot('r4-waiting-dark');await page.evaluate(()=>inbox.style.display='block');
     await theme('light');await shot('r4-r5-permission-light');
