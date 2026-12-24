@@ -14383,6 +14383,10 @@ pub(crate) mod tests {
             }))
             .unwrap(),
         );
+        // Home asks for the taken port again and again for some of the five
+        // seconds. The clock moves only while nobody works, so a slow machine
+        // does not use up the rest.
+        tokio::time::pause();
         let refused = tokio::time::timeout(
             Duration::from_secs(5),
             crate::setup::fetch_first_party_component_via_carrier(
@@ -14394,6 +14398,7 @@ pub(crate) mod tests {
         .await
         .unwrap()
         .unwrap_err();
+        tokio::time::resume();
         assert!(format!("{refused:#}").contains(&bind_addr.to_string()));
         assert_eq!(occupied.local_addr().unwrap(), bind_addr);
         drop(occupied);
