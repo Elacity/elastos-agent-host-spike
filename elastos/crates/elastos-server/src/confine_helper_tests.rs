@@ -2541,10 +2541,14 @@ async fn object_helper_reads_beside_runtime_saves_are_not_refused() {
     .await;
     let bridge = object.bridge();
     let saves = 150u64;
+    // Whichever side is the slower one here, the saves go on until enough reads
+    // have run beside them. The cap only ends a test that has failed.
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let saver = std::thread::spawn({
-        let data = data.clone();
+        let (data, reads) = (data.clone(), reads.clone());
         move || {
-            for index in 0..saves {
+            let enough = || reads.load(std::sync::atomic::Ordering::SeqCst) >= 20;
+            for index in (0..20 * saves).take_while(|index| *index < saves || !enough()) {
                 crate::auth::append_audit_event(
                     &data,
                     elastos_runtime::auth::RuntimeAuditEventV1 {
@@ -2567,17 +2571,17 @@ async fn object_helper_reads_beside_runtime_saves_are_not_refused() {
             }
         }
     });
-    let mut reads = 0u32;
     while !saver.is_finished() {
         let answer = exchange_ok(
             bridge,
             serde_json::json!({"op": "list", "principal_id": ada}),
         )
         .await;
-        assert_eq!(answer["status"], "ok", "read {reads}: {answer}");
-        reads += 1;
+        assert_eq!(answer["status"], "ok", "read {reads:?}: {answer}");
+        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     saver.join().unwrap();
+    let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
     assert!(reads >= 20, "only {reads} reads ran beside {saves} saves");
     let lock = data.join("ElastOS/System/Auth/audit-chain-required.json.lock");
     std::fs::remove_file(&lock).unwrap();
