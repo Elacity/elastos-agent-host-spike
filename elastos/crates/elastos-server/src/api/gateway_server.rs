@@ -125,18 +125,19 @@ pub(crate) struct GatewayListeners {
 /// Home's open ports. A program that starts at this moment holds a copy of each
 /// open socket until it runs its own code, and Linux keeps a port in use while
 /// any copy listens. So Home stops the listening itself, in every copy: its
-/// next start gets the port at once. Dropped after Home's own copy.
+/// next start gets the port at once. Dropped after Home's own copy. A socket that
+/// cannot be duplicated here goes without this aid.
 #[cfg(unix)]
 struct OpenPorts(Vec<std::os::fd::OwnedFd>);
 
 #[cfg(unix)]
 impl OpenPorts {
-    fn of(listeners: &[TcpListener]) -> io::Result<Self> {
+    fn of(listeners: &[TcpListener]) -> Self {
         use std::os::fd::AsFd as _;
         let copies = listeners
             .iter()
-            .map(|open| open.as_fd().try_clone_to_owned());
-        copies.collect::<io::Result<_>>().map(Self)
+            .filter_map(|open| open.as_fd().try_clone_to_owned().ok());
+        Self(copies.collect())
     }
 }
 
@@ -262,7 +263,7 @@ pub(crate) async fn serve_gateway(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
-    let open_ports = OpenPorts::of(&listeners)?;
+    let open_ports = OpenPorts::of(&listeners);
     crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
     crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
     let local_control_registry = provider_registry.clone();
