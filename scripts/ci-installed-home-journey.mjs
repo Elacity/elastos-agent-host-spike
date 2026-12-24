@@ -428,17 +428,25 @@ async function checkHomeLock(owner) {
     return expected === 200 ? response.json() : response.text();
   };
   const key = { passphrase: installedHomePassphrase };
-  const launch = target => call("apps/home/launch", { target });
-  const wallet = new URL((await launch("wallet")).route, base);
-  const token = new URLSearchParams(wallet.hash.slice(1)).get("home_token");
-  assert(token);
+  const launch = (target, query = {}) => call("apps/home/launch", { target, query });
+  const appToken = async target => {
+    const token = new URLSearchParams(new URL((await launch(target)).route, base).hash.slice(1)).get("home_token");
+    assert(token);
+    return token;
+  };
+  const token = await appToken("wallet");
   const managed = status => call("apps/wallet/wallet/managed", { chain_namespace: "eip155:1" }, token, status);
   const account = (await managed(200)).accounts[0].address;
   assert(account);
   await call("apps/home/state", { layout: { desktopIconsVisible: false } });
   const layout = async () => (await call("apps/home/summary")).browser_state.layout;
   assert.equal((await layout()).desktopIconsVisible, false);
-  assert((await launch("documents")).capsule_id, "Documents launch accepted");
+  // Documents opens a file, so this Home gets one in its Library first.
+  const { localhost_root } = (await call("apps/home/summary")).browser_state;
+  const uri = `${localhost_root}/Documents/home-lock.md`;
+  const written = await call("provider/object/write", { uri, data: Buffer.from("# Home lock\n").toString("base64") }, await appToken("library"));
+  assert.equal(written.status, "ok");
+  assert((await launch("documents", { uri })).capsule_id, "Documents launch accepted");
   const { api_url, attach_secret } = read("home-runtime-coords.json");
   const runtime = new URL(api_url);
   assert(runtime.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(runtime.hostname));
@@ -468,7 +476,7 @@ async function checkHomeLock(owner) {
   await openInstalledHomeKeys(page, "Unlock Home");
   assert.equal((await managed(200)).accounts[0].address, account);
   assert.equal((await layout()).desktopIconsVisible, false);
-  assert((await launch("documents")).capsule_id, "Documents launch accepted");
+  assert((await launch("documents", { uri })).capsule_id, "Documents launch accepted");
   assert((await rows()).some(r => r.name === "documents" && r.id !== resident.id && ["running", "starting"].includes(r.status)));
   console.log("Home lock stopped Documents and withheld Wallet and layout. Unlock restored access.");
 }

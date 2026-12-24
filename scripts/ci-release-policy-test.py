@@ -5179,7 +5179,7 @@ class InstalledJourneyTests(unittest.TestCase):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temp:
                 home, data, evidence, _ = self.fixture(Path(temp), platform)
                 child = self.execute(home, data, evidence)
-                self.sign.assert_called_once_with(home, data)
+                self.sign.assert_called_once_with(home, data, package_documents=True)
                 self.assertEqual(self.gateway.call_args.args[0][:2],
                                  [str(data / "bin/elastos"), "gateway"])
                 self.assertEqual(self.node.call_args.args[0][:2],
