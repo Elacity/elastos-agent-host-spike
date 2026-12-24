@@ -1826,6 +1826,11 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
   padding: 16px;
 }
 
+.wallet-qr > .wallet-state {
+  margin: 0;
+  color: #5c5c61;
+}
+
 .wallet-qr svg {
   width: 100%;
   height: auto;

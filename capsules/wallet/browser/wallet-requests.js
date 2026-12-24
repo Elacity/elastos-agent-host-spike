@@ -10,7 +10,7 @@ import {
   chainLabel,
   requestingAppName,
 } from "./wallet-format.js?v=wallet-20260523a";
-import { actionButton, setBusy, textNode } from "./wallet-render.js?v=wallet-20260523a";
+import { actionButton, setBusy, showChildren, textNode } from "./wallet-render.js?v=wallet-20261224a";
 
 export function createWalletRequests({
   fetchJson,
@@ -44,12 +44,14 @@ export function createWalletRequests({
   globalThis.document?.addEventListener?.("focusin", clearAcknowledgementOutside);
   const decisions = new Map();
   let visibleRequests = [];
+  // The cards on the page, by request. A refresh keeps the card of a request
+  // that did not change; a changed request always gets a new card and buttons.
+  let shownCards = new Map();
 
   function renderRequests(requests, focusRequestId = "") {
     if (!requestsNode) {
       return false;
     }
-    requestsNode.replaceChildren();
     visibleRequests = requests;
     const displayed = acknowledgement
       ? [...requests.filter(r => readText(r.request_id) !== acknowledgement.request_id), acknowledgement]
@@ -59,13 +61,28 @@ export function createWalletRequests({
     }
     requestsNode.hidden = displayed.length === 0;
     let focused = null;
+    const cards = new Map();
+    const next = [];
+    const homeToken = shellHeaders?.()?.["x-elastos-home-token"];
     for (const request of displayed) {
-      const card = requestCard(request, readText(request.request_id) === focusRequestId);
-      if (readText(request.request_id) === focusRequestId) {
-        focused = card;
+      const requestId = readText(request.request_id);
+      const isFocused = requestId === focusRequestId;
+      const content = JSON.stringify([request, isFocused, homeToken]);
+      let entry = shownCards.get(requestId);
+      if (entry?.content === content && !entry.stale && !cards.has(requestId) && entry.card.parentNode === requestsNode) {
+        if (entry.time) entry.time.textContent = requestTiming(request);
+      } else {
+        entry = { content, stale: false, time: null, card: null };
+        entry.card = requestCard(request, isFocused, entry);
       }
-      requestsNode.append(card);
+      if (isFocused) {
+        focused = entry.card;
+      }
+      cards.set(requestId, entry);
+      next.push(entry.card);
     }
+    shownCards = cards;
+    showChildren(requestsNode, next);
     if (acknowledgement && focusAcknowledgement) {
       focusAcknowledgement = false;
       const result = requestsNode.querySelector?.('[role="status"]');
@@ -79,7 +96,7 @@ export function createWalletRequests({
     return Boolean(focused);
   }
 
-  function requestCard(request, focused = false) {
+  function requestCard(request, focused, entry) {
     const requestId = readText(request.request_id);
     const approvedTransaction = request.status === "approved" && request.intent === "transaction_intent";
     const accountAccess = readText(request.intent) === "browser_account_access";
@@ -101,7 +118,10 @@ export function createWalletRequests({
     );
     if (detail !== purpose && !accountAccessReview) main.append(textNode("small", detail));
     if (site) main.append(site);
-    if (!answered) main.append(textNode("small", requestTiming(request), "wallet-request-time"));
+    if (!answered) {
+      entry.time = textNode("small", requestTiming(request), "wallet-request-time");
+      main.append(entry.time);
+    }
     if (accountAccessReview) {
       main.append(accountAccessReview);
     }
@@ -144,7 +164,7 @@ export function createWalletRequests({
           main.append(textNode("div", `App ${requesting_app} · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payloadHash}`, "wallet-transaction"));
           button.disabled = false;
           button.onclick = () => current() && window.top.postMessage({type:"home:review-transaction",homeToken,requestId,payloadHash},readHomeOrigin());
-        }).catch(() => { if (current()) main.append(textNode("small", "Review unavailable. Refresh Wallet or reject this request.")); });
+        }).catch(() => { entry.stale = true; if (current()) main.append(textNode("small", "Review unavailable. Refresh Wallet or reject this request.")); });
     } else if (connectorId === "wallet-metamask") {
       actions.append(actionButton("Open MetaMask", "walletOpenMethod", connectorId));
     }

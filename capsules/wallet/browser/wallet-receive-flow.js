@@ -67,27 +67,27 @@ export function createWalletReceiveFlow({
   }
 
   async function renderReceiveAddress(account) {
-    openFlowModal("Receive", account.name, [
-      textNode("p", "Preparing QR.", "wallet-state"),
+    // The sheet is complete from the start and only the code is filled in, so
+    // Done stays where it is and a sheet that was closed stays closed.
+    const qrBox = document.createElement("div");
+    qrBox.className = "wallet-qr";
+    qrBox.append(textNode("p", "Preparing QR.", "wallet-state"));
+    const address = textNode("div", account.address, "wallet-qr-address");
+    const warningText = account.chain_namespace?.startsWith("eip155:")
+      ? "This EVM address can receive assets on supported EVM networks. Always choose the correct chain in the sending wallet."
+      : `Send only ${account.network} assets to this address. Other assets may be lost.`;
+    const warning = textNode(
+      "p",
+      warningText,
+      "wallet-flow-hint",
+    );
+    const copy = copyButton(account.address);
+    openFlowModal("Receive", account.name, [qrBox, address, copy, warning], [
+      modalButton("Done", closeModal),
     ]);
     try {
       await loadAccountQr(account);
-      const qrBox = document.createElement("div");
-      qrBox.className = "wallet-qr";
       qrBox.innerHTML = qrForAccount(account);
-      const address = textNode("div", account.address, "wallet-qr-address");
-      const warningText = account.chain_namespace?.startsWith("eip155:")
-        ? "This EVM address can receive assets on supported EVM networks. Always choose the correct chain in the sending wallet."
-        : `Send only ${account.network} assets to this address. Other assets may be lost.`;
-      const warning = textNode(
-        "p",
-        warningText,
-        "wallet-flow-hint",
-      );
-      const copy = copyButton(account.address);
-      openFlowModal("Receive", account.name, [qrBox, address, copy, warning], [
-        modalButton("Done", closeModal),
-      ]);
     } catch (error) {
       openInfoModal("Receive", String(error.message || error));
     }

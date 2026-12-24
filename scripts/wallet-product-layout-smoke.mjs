@@ -78,7 +78,9 @@ function defaultState() {
     summaryCalls: 0,
     priceCalls: 0,
     balanceCalls: [],
+    escUnits: 12,
     qrCalls: [],
+    qrGate: null,
     sendBodies: [],
     rejectBodies: [],
     defaultBodies: [],
@@ -383,7 +385,7 @@ async function startServer() {
         const body = await readBody(request);
         state.balanceCalls.push(body);
         if (body.network === "esc-mainnet" && body.address === groupAddress) {
-          json(response, 200, { status: "ok", data: { balance_hex: hexUnits(12, 18) } });
+          json(response, 200, { status: "ok", data: { balance_hex: hexUnits(state.escUnits, 18) } });
           return;
         }
         if (body.network === "base-mainnet" && body.address === groupAddress) {
@@ -396,6 +398,7 @@ async function startServer() {
       if (url.pathname === "/api/wallet/qr" && request.method === "POST") {
         const body = await readBody(request);
         state.qrCalls.push(body);
+        await state.qrGate;
         json(response, 200, {
           svg: '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><rect width="64" height="64" fill="white"/><rect x="8" y="8" width="16" height="16" fill="black"/><rect x="40" y="8" width="16" height="16" fill="black"/><rect x="24" y="24" width="16" height="16" fill="black"/><rect x="8" y="40" width="16" height="16" fill="black"/><rect x="40" y="40" width="16" height="16" fill="black"/></svg>',
         });
@@ -589,6 +592,81 @@ async function openAccountMenu(frame) {
     .waitFor({ state: "visible", timeout: 5000 });
 }
 
+// Wallet redraws whenever Home reports a change and 2.5, 7 and 15 s after a
+// send. Those redraws can land between the press and the release of a button.
+// Hold one real press across a redraw that is known to have finished: a click
+// that locator.click() loses only sometimes is then lost every time.
+async function redrawWithNewBalance(page, server, frame) {
+  server.state.escUnits += 1;
+  await page.evaluate(() => document.querySelector("#wallet-frame").contentWindow
+    .postMessage({ type: "home:wallet-signin-changed" }, "*"));
+  await frame.locator(".wallet-account .wallet-chip").filter({ hasText: `${server.state.escUnits} ELA` })
+    .waitFor({ state: "attached", timeout: 5000 });
+}
+
+async function pressAcross(page, button, redraw) {
+  await button.hover();
+  await page.mouse.down();
+  try {
+    await redraw();
+  } finally {
+    await page.mouse.up();
+  }
+}
+
+async function assertPressesSurviveRedraws(page, server, frame) {
+  const more = frame.locator(".wallet-account .wallet-more-button");
+  const menuRow = frame.locator(".wallet-flow-row").filter({ hasText: "Use by default" });
+  const closeMenu = async () => {
+    await frame.getByRole("button", { name: "Cancel", exact: true }).click();
+    await menuRow.waitFor({ state: "detached", timeout: 5000 });
+  };
+  await pressAcross(page, more, () => redrawWithNewBalance(page, server, frame));
+  await menuRow.waitFor({ state: "visible", timeout: 5000 });
+  await closeMenu();
+
+  await more.focus();
+  await page.keyboard.down("Space");
+  try {
+    await redrawWithNewBalance(page, server, frame);
+  } finally {
+    await page.keyboard.up("Space");
+  }
+  await menuRow.waitFor({ state: "visible", timeout: 5000 });
+  await closeMenu();
+
+  // Another network of this address joins the same list while Remove is pressed.
+  const accounts = server.state.accounts;
+  const rows = frame.locator('[data-wallet-method-id="passkey"] .wallet-method-account');
+  const before = await rows.count();
+  await pressAcross(page, rows.first().getByRole("button", { name: "Remove", exact: true }), async () => {
+    server.state.accounts = [...accounts, { ...accounts[0], account_id: "acc-second", chain_namespace: "eip155:1" }];
+    await redrawWithNewBalance(page, server, frame);
+    await waitForCondition(async () => await rows.count() === before + 1, 5000, "the added network in the list");
+  });
+  await frame.getByText("Passkey confirmation is required.", { exact: false }).waitFor({ state: "visible", timeout: 5000 });
+  await frame.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert(server.state.deleteBodies.every((row) => row.accountId !== "acc-second"), "Cancel removes no address");
+  server.state.accounts = accounts;
+
+  // The QR code arrives while the sheet's own button is pressed.
+  let release;
+  server.state.qrGate = new Promise((resolvePromise) => { release = resolvePromise; });
+  try {
+    await frame.locator("#wallet-receive").click();
+    const sheet = frame.getByRole("dialog", { name: "Receive", exact: true });
+    await sheet.getByText("Preparing QR.", { exact: true }).waitFor();
+    await pressAcross(page, sheet.locator(".wallet-modal-actions .wallet-button"), async () => {
+      release();
+      await sheet.locator(".wallet-qr svg").waitFor({ timeout: 5000 });
+    });
+    await frame.locator(".wallet-qr").waitFor({ state: "detached", timeout: 5000 });
+  } finally {
+    release();
+    server.state.qrGate = null;
+  }
+}
+
 async function run(engine) {
   const server=await startServer(),tempDir=await mkdtemp(join(tmpdir(),'wallet-uiux-'));
   const browser=await ({chromium,webkit}[engine]).launch({...engine==='chromium'?productSmokeLaunchOptions():{},headless:true});
@@ -606,7 +684,7 @@ async function run(engine) {
     await frame.locator('.wallet-flow-row').filter({hasText:'1.5 ETH'}).filter({hasText:'Base'}).click();
     await frame.locator('input[name="amount"]').fill('0.25');await frame.locator('input[name="to"]').fill(sendAddress);await frame.getByRole('button',{name:'Review',exact:true}).click();await frame.getByRole('button',{name:'Sign',exact:true}).click();
     await waitForCondition(()=>server.state.sendBodies.length===1,5000,'exact Base send');assert(server.state.sendBodies[0].account_id==='acc-base'&&server.state.sendBodies[0].chain_namespace==='eip155:8453','Send binds the selected Base record');
-    await frame.locator('#wallet-receive').click();await frame.locator('.wallet-qr').waitFor();assert(server.state.qrCalls[0].address===groupAddress,'Receive binds the shared address');
+    await frame.locator('#wallet-receive').click();await frame.locator('.wallet-qr svg').waitFor();assert(server.state.qrCalls[0].address===groupAddress,'Receive binds the shared address');
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
     await frame.locator('.wallet-account').first().click();await frame.getByRole('button',{name:'Open settings',exact:true}).click();await frame.locator('#wallet-settings-drawer').waitFor();
     await frame.locator('#wallet-currency-settings [data-wallet-currency="usd"]').click();assert(await frame.evaluate(()=>localStorage.getItem('wallet.displayCurrency'))==='usd','currency remains a display preference');await frame.getByRole('button',{name:'Close settings',exact:true}).click();
@@ -645,8 +723,11 @@ async function run(engine) {
     assert(await frame.getByText('Requires fresh passkey verification.',{exact:true}).isVisible(),'Import explains its passkey approval');
     await frame.getByRole('button',{name:'Cancel',exact:true}).click();
     await page.__waitForWalletIdle();await assertNoErrors(page,server,'dashboard journeys');await page.close();
-    server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
-    const rail=await pageWithErrors({width:390,height:844});await rail.goto(server.baseUrl+'/fixture-host.html?mode=rail',{waitUntil:'networkidle'});let railFrame=await walletFrame(rail);await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor();assert(await railFrame.locator('#wallet-approvals-badge').textContent()==='1','WalletConnect unfinished send counts in Activity');const railState=await railFrame.evaluate(()=>({presentation:document.documentElement.dataset.walletPresentation,heroNavHidden:document.querySelector('.wallet-hero-nav')?.hasAttribute('hidden')===true}));assert(railState.presentation==='rail'&&railState.heroNavHidden,'Rail keeps its reviewed presentation');await assertNoHorizontalOverflow(railFrame,'late phone result');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).click();await waitForCondition(()=>server.state.rejectBodies.length===1,5000,'dismissal');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor({state:'hidden'});
+    server.state.accounts=structuredClone(defaultState().accounts);
+    const pressed=await pageWithErrors({width:1280,height:900});await pressed.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});const pressedFrame=await walletFrame(pressed);await pressedFrame.locator('.wallet-account').waitFor();
+    await assertPressesSurviveRedraws(pressed,server,pressedFrame);await pressed.__waitForWalletIdle();await assertNoErrors(pressed,server,'presses across redraws');await pressed.close();
+    server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
+    const rail=await pageWithErrors({width:390,height:844});await rail.goto(server.baseUrl+'/fixture-host.html?mode=rail',{waitUntil:'networkidle'});let railFrame=await walletFrame(rail);await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor();assert(await railFrame.locator('#wallet-approvals-badge').textContent()==='1','WalletConnect unfinished send counts in Activity');const railState=await railFrame.evaluate(()=>({presentation:document.documentElement.dataset.walletPresentation,heroNavHidden:document.querySelector('.wallet-hero-nav')?.hasAttribute('hidden')===true}));assert(railState.presentation==='rail'&&railState.heroNavHidden,'Rail keeps its reviewed presentation');await assertNoHorizontalOverflow(railFrame,'late phone result');await pressAcross(rail,railFrame.getByRole('button',{name:'Dismiss',exact:true}),()=>redrawWithNewBalance(rail,server,railFrame));await waitForCondition(()=>server.state.rejectBodies.length===1,5000,'dismissal');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor({state:'hidden'});
     server.state.approvals[0].completed_at=Math.floor(Date.now()/1000);
     // The restored rail delegates Activity/Settings to Home chrome. Exercise their visible app controls in a phone-width window.
     await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});railFrame=await walletFrame(rail);
