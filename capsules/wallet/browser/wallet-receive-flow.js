@@ -5,40 +5,24 @@ export function createWalletReceiveFlow({
   fetchJson,
   flowRow,
   modalButton,
-  onQrReady = () => {},
   openFlowModal,
   openInfoModal,
   selectedOrDefaultAccount,
   shellHeaders,
   textNode,
 }) {
-  const accountQrCache = new Map();
-  const accountQrPending = new Set();
+  // One request per address: every sheet waits for the same answer.
+  const accountQrs = new Map();
 
   function qrForAccount(account) {
-    return accountQrCache.get(account.address) || "";
-  }
-
-  async function loadAccountQr(account) {
-    if (accountQrCache.has(account.address) || accountQrPending.has(account.address)) {
-      return;
-    }
-    accountQrPending.add(account.address);
-    try {
-      const qr = await fetchJson("/api/wallet/qr", {
+    if (!accountQrs.has(account.address)) {
+      accountQrs.set(account.address, fetchJson("/api/wallet/qr", {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ address: account.address }),
-      });
-      const svg = qr.svg || "";
-      accountQrCache.set(account.address, svg);
-      onQrReady(account, svg);
-    } catch (_) {
-      accountQrCache.set(account.address, "");
-      onQrReady(account, "");
-    } finally {
-      accountQrPending.delete(account.address);
+      }).then((qr) => qr.svg || "", () => ""));
     }
+    return accountQrs.get(account.address);
   }
 
   function selectedOrAllAccounts() {
@@ -86,17 +70,14 @@ export function createWalletReceiveFlow({
       modalButton("Done", closeModal),
     ]);
     try {
-      await loadAccountQr(account);
-      qrBox.innerHTML = qrForAccount(account);
+      qrBox.innerHTML = await qrForAccount(account);
     } catch (error) {
       openInfoModal("Receive", String(error.message || error));
     }
   }
 
   return {
-    loadAccountQr,
     openReceiveFlow,
-    qrForAccount,
     renderReceiveAddress,
   };
 }

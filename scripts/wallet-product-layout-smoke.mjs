@@ -649,13 +649,18 @@ async function assertPressesSurviveRedraws(page, server, frame) {
   assert(server.state.deleteBodies.every((row) => row.accountId !== "acc-second"), "Cancel removes no address");
   server.state.accounts = accounts;
 
-  // The QR code arrives while the sheet's own button is pressed.
+  // The QR code arrives in a sheet that was closed and opened again meanwhile,
+  // while the sheet's own button is pressed.
   let release;
   server.state.qrGate = new Promise((resolvePromise) => { release = resolvePromise; });
   try {
     await frame.locator("#wallet-receive").click();
     const sheet = frame.getByRole("dialog", { name: "Receive", exact: true });
     await sheet.getByText("Preparing QR.", { exact: true }).waitFor();
+    await sheet.getByRole("button", { name: "Done", exact: true }).click();
+    await sheet.waitFor({ state: "detached", timeout: 5000 });
+    await frame.locator("#wallet-receive").click();
+    await sheet.waitFor({ timeout: 5000 });
     await pressAcross(page, sheet.locator(".wallet-modal-actions .wallet-button"), async () => {
       release();
       await sheet.locator(".wallet-qr svg").waitFor({ timeout: 5000 });
