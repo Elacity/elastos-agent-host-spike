@@ -776,13 +776,19 @@ async fn open(provider: &ComponentProvider, app: Vec<u8>) -> elastos_common::Res
     provider.stop(&app).await
 }
 
-/// A guest whose code makes a program many times its own size: each of its
-/// functions calls through a table, which needs several checks per call.
-fn wide_guest(functions: usize) -> Vec<u8> {
-    let calls = "i32.const 0 call_indirect (param i32) (result i32) ".repeat(400);
-    let one = format!("(func (param i32) (result i32) local.get 0 {calls})");
-    let wide = one.repeat(functions);
-    let wide = format!("(component (core module (table 1 funcref) {wide})");
+/// A guest with a program many times its own size: the program lists every
+/// place of a function table, 5 bytes each, and only the last one is used. That
+/// takes no compiling, so a slow computer makes it within the time of a start.
+fn wide_guest(tables: usize) -> Vec<u8> {
+    let places = 1024 * 1024;
+    let table = |n| {
+        format!(
+            "(table {places} funcref) (elem (table {n}) (i32.const {}) func 0)",
+            places - 1
+        )
+    };
+    let wide: String = (0..tables).map(table).collect();
+    let wide = format!("(component (core module (func) {wide})");
     let text = include_str!("../../../tests/fixtures/components/v2-resident.wat");
     wat::parse_str(text.replacen("(component", &wide, 1)).unwrap()
 }
@@ -794,13 +800,13 @@ fn wide_guest(functions: usize) -> Vec<u8> {
 async fn an_app_too_large_to_open_says_so() {
     let (_home, workers, provider) = workers().await;
     let limit = elastos_common::worker_load::MAX_LOAD_BYTES as usize;
-    open(&provider, wide_guest(300)).await.unwrap();
+    open(&provider, wide_guest(2)).await.unwrap();
     let fits = workers.kept.lock().unwrap()[0].1.program.len();
     assert!(limit / 3 < fits && fits < limit, "{fits}");
 
-    // Over three times as many functions as in the one that takes over a third
+    // Over three times as many tables as in the one that takes over a third
     // of the limit. If it were not over the limit, it would open and fail this.
-    let large = wide_guest(1000);
+    let large = wide_guest(7);
     let file = large.len();
     assert!(file < elastos_compute::providers::COMPONENT_MAX_BYTES);
     let refused = |error: elastos_common::ElastosError| {
