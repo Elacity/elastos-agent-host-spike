@@ -612,7 +612,9 @@ async fn exchange(
     }
     if case == "broken_pipe" {
         // The unmodified guest would park forever if run followed a failed Ready write.
+        let no_start = STARTS.write().await;
         drop(output);
+        drop(no_start);
         write_load(&mut input, run).await;
         return;
     }
@@ -1191,7 +1193,7 @@ async fn worker_v2_lifecycle() {
             );
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{case} timed out"));
     }
 }
 
