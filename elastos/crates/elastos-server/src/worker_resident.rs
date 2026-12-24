@@ -312,6 +312,15 @@ async fn step<T: AsyncRead + AsyncWrite + Unpin>(
     .await
 }
 
+/// The time of a stop that waits already. A caller that is gone stops too.
+fn asked_to_stop(stop: &mut oneshot::Receiver<Instant>) -> Option<Instant> {
+    match stop.try_recv() {
+        Ok(at) => Some(at),
+        Err(oneshot::error::TryRecvError::Closed) => Some(Instant::now()),
+        Err(oneshot::error::TryRecvError::Empty) => None,
+    }
+}
+
 pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     io: &mut T,
     signal_kill: impl Fn(&mut T),
@@ -381,11 +390,7 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
         let live = !terminal && !controlled && !lost_input;
         if live && stop_at.is_none() && reads >= 64 {
             reads = 0;
-            stop_at = match request.stop.try_recv() {
-                Ok(at) => Some(at),
-                Err(oneshot::error::TryRecvError::Closed) => Some(Instant::now()),
-                Err(oneshot::error::TryRecvError::Empty) => None,
-            };
+            stop_at = asked_to_stop(&mut request.stop);
         }
         let mut calls = pump.as_mut().filter(|_| live);
         let bound = deadline.into_iter().chain(partial).min();
@@ -422,8 +427,10 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
             Some(pump) => (std::mem::take(&mut pump.frame), pump.written),
             None => (Vec::new(), 0),
         };
-        let into = (!eof && stop_at.is_none()).then(|| &mut buf[pos..]);
-        let from = (!out.is_empty()).then(|| &out[written..]);
+        // A stop that waits goes next. A worker that ended is still read.
+        let held = live && stop_at.is_some();
+        let into = (!eof && !held).then(|| &mut buf[pos..]);
+        let from = (!out.is_empty() && !held).then(|| &out[written..]);
         let next = tokio::select! {
             biased;
             _ = sleep_until(wake.unwrap_or(start)), if wake.is_some() => Next::Wake,
@@ -446,7 +453,12 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
         }
         match next {
             Next::Wake => continue,
-            Next::Queued(queued) => queued?,
+            Next::Queued(queued) => {
+                queued?;
+                // Home refuses an open call once a stop is asked for. That
+                // answer must not reach the app ahead of the stop.
+                stop_at = stop_at.or_else(|| asked_to_stop(&mut request.stop));
+            }
             Next::Exit(word) => {
                 status = word;
                 request.order.observe_process_exit();

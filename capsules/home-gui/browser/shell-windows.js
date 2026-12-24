@@ -15,6 +15,7 @@ import {
   rememberRecentTarget,
   clampDesktopLayoutToViewport,
   saveShellLayoutState,
+  sendWaitingHomeState,
   loadShellSessionState,
   saveShellSessionState,
   ignoreRepeatedAction,
@@ -2535,6 +2536,7 @@ bindStageWindowHooks({
 
 export function cleanupBeforeUnload() {
   persistBrowserSession();
+  sendWaitingHomeState();
   if (shellState.clockTimer !== null) {
     window.clearInterval(shellState.clockTimer);
   }

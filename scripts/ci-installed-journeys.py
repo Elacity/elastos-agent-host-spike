@@ -1949,7 +1949,8 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                 config.write(f'carrier_bind_addr = "127.0.0.1:{free_port(socket.SOCK_DGRAM)}"\n')
     subprocess.run(["node", "scripts/ci-model-package.mjs", str(package_data), str(data), str(inputs), str(evidence), *(["--model-repair"] if repair else [])],
                    env=environment, check=True)
-    sign_fixture_install(home, data)
+    # The lock step opens a file in Documents, and Home starts only an installed one.
+    sign_fixture_install(home, data, package_documents=True)
     record["fixture_package_receipt_sha256"] = digest(evidence / "package.json")
     record["fixture_components_sha256"] = digest(data / "components.json")
     cid = json.loads((evidence / "package.json").read_text())["cid"]

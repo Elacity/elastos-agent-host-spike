@@ -4485,12 +4485,14 @@ impl ComputeProvider for ComponentProvider {
         };
         let id = handle.id.clone();
         if let Execution::Worker(worker) = &instance.execution {
-            raise_flag(&instance.stop_requested, &instance.wake);
             // The worker itself tells the guest the surface closed.
             if let Some(sender) = instance.events.take() {
                 self.revoke_shown(&id, &sender);
             }
+            // Ask first, then refuse the open calls: the worker must know of
+            // the stop before the app can end on a refusal of it.
             worker.stop.request();
+            raise_flag(&instance.stop_requested, &instance.wake);
             if !instance.starting {
                 instances.remove(&id);
                 return Ok(());

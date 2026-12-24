@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { appendFileSync, existsSync, readdirSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
 import { basename, join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
-import { assertJourneyEqual, engineControlFailureLine, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
+import { assertJourneyEqual, engineControlFailureLine, journeyFailurePlace, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
 import { promptUntilBoxObserved, stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
 import { installedHomePassphrase, openAssistantFromMarketplace, openInstalledApp, openInstalledAssistant, openInstalledHomeKeys, readyInstalledDesktop, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome } from "./ci-installed-home-navigation.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
@@ -416,7 +416,7 @@ function observeDisk() {
 async function app(target) {
   return openInstalledApp(page, target);
 }
-async function checkHomeLock(owner) {
+async function checkHomeLock(owner, desktop) {
   const read = path => JSON.parse(readFileSync(join(data, path)));
   assert(owner);
   const call = async (path, body, token = owner, expected = 200) => {
@@ -428,17 +428,33 @@ async function checkHomeLock(owner) {
     return expected === 200 ? response.json() : response.text();
   };
   const key = { passphrase: installedHomePassphrase };
-  const launch = target => call("apps/home/launch", { target });
-  const wallet = new URL((await launch("wallet")).route, base);
-  const token = new URLSearchParams(wallet.hash.slice(1)).get("home_token");
-  assert(token);
+  const launch = (target, query = {}) => call("apps/home/launch", { target, query });
+  const appToken = async target => {
+    const token = new URLSearchParams(new URL((await launch(target)).route, base).hash.slice(1)).get("home_token");
+    assert(token);
+    return token;
+  };
+  const token = await appToken("wallet");
   const managed = status => call("apps/wallet/wallet/managed", { chain_namespace: "eip155:1" }, token, status);
   const account = (await managed(200)).accounts[0].address;
   assert(account);
-  await call("apps/home/state", { layout: { desktopIconsVisible: false } });
+  // The owner's own switch: the page keeps saving its layout, so a layout
+  // written behind it would lose the dock and could be saved over.
+  const hidden = page.waitForResponse(response => response.url() === `${base}/api/apps/home/state` &&
+    response.request().method() === "POST" && response.request().postDataJSON()?.layout?.desktopIconsVisible === false, { timeout: 30000 });
+  hidden.catch(() => {});
+  await desktop.locator("#toolbar-control-centre").click({ timeout: 30000 });
+  await desktop.locator("#control-centre-desktop-icons").click({ timeout: 30000 });
+  assert.equal((await hidden).status(), 200, "Home saves the hidden desktop icons");
+  await desktop.locator("#toolbar-control-centre").click({ timeout: 30000 });
   const layout = async () => (await call("apps/home/summary")).browser_state.layout;
   assert.equal((await layout()).desktopIconsVisible, false);
-  assert((await launch("documents")).capsule_id, "Documents launch accepted");
+  // Documents opens a file, so this Home gets one in its Library first.
+  const { localhost_root } = (await call("apps/home/summary")).browser_state;
+  const uri = `${localhost_root}/Documents/home-lock.md`;
+  const written = await call("provider/object/write", { uri, data: Buffer.from("# Home lock\n").toString("base64") }, await appToken("library"));
+  assert.equal(written.status, "ok");
+  assert((await launch("documents", { uri })).capsule_id, "Documents launch accepted");
   const { api_url, attach_secret } = read("home-runtime-coords.json");
   const runtime = new URL(api_url);
   assert(runtime.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(runtime.hostname));
@@ -468,7 +484,7 @@ async function checkHomeLock(owner) {
   await openInstalledHomeKeys(page, "Unlock Home");
   assert.equal((await managed(200)).accounts[0].address, account);
   assert.equal((await layout()).desktopIconsVisible, false);
-  assert((await launch("documents")).capsule_id, "Documents launch accepted");
+  assert((await launch("documents", { uri })).capsule_id, "Documents launch accepted");
   assert((await rows()).some(r => r.name === "documents" && r.id !== resident.id && ["running", "starting"].includes(r.status)));
   console.log("Home lock stopped Documents and withheld Wallet and layout. Unlock restored access.");
 }
@@ -516,7 +532,7 @@ try {
   results.home_screenshots = "passed";
   await resizeInstalledHome(page, { width: 1440, height: 900 });
   stage = "home_lock";
-  await checkHomeLock(owner);
+  await checkHomeLock(owner, shell);
   results.home_lock = "passed";
   stage = "model_package_admission";
   subcheck = "open_marketplace";
@@ -743,11 +759,11 @@ try {
   journeyFailed = true;
   results[stage] = "failed";
   disk.at_failure = observeDisk();
-  const failure = publicJourneyFailure(error, stage, subcheck);
+  const failure = { ...publicJourneyFailure(error, stage, subcheck), ...journeyFailurePlace(error) };
   recordJourneyFailure(process.env.HOME, join(data, "journey-browser.private.log"), error);
   writeFileSync(join(evidence, "home-journey.json"), JSON.stringify({ results, disk, resource_turns: resourceTurns, ...(mode === "--model-repair" ? { model_repair: modelRepair } : {}), ...failure }, null, 2));
   await page?.screenshot({ path: join(evidence, "home-failure.png"), fullPage: true }).catch(() => {});
-  throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}${failure.engine_control_reason ? ` reason=${failure.engine_control_reason}` : ""}`);
+  throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}${failure.engine_control_reason ? ` reason=${failure.engine_control_reason}` : ""}${failure.failure_at ? ` at=${failure.failure_at.join("<")}` : ""}`);
 } finally {
   stopModelTimings?.();
   try { await closeBrowser(); }
@@ -763,7 +779,7 @@ try {
       const path = join(evidence, "home-journey.json");
       const receipt = JSON.parse(readFileSync(path, "utf8"));
       receipt.results.process_cleanup = "failed";
-      if (!journeyFailed) Object.assign(receipt, publicJourneyFailure(error, stage, subcheck));
+      if (!journeyFailed) Object.assign(receipt, publicJourneyFailure(error, stage, subcheck), journeyFailurePlace(error));
       writeFileSync(path, JSON.stringify(receipt, null, 2));
     } catch { /* A missing receipt cannot satisfy the installed proof. */ }
     if (!journeyFailed) throw new Error("Installed Home journey failed: stage=journey code=journey_failed");

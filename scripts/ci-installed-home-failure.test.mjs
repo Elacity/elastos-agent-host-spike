@@ -3,7 +3,7 @@ import test from "node:test";
 import { EventEmitter } from "node:events";
 import * as journey from "./ci-installed-home-failure.mjs";
 
-const { assertJourneyEqual, checkModelAvailability, observeModelRequests, publicJourneyFailure, showModelDetail } = journey;
+const { assertJourneyEqual, checkModelAvailability, journeyFailurePlace, observeModelRequests, publicJourneyFailure, showModelDetail } = journey;
 
 test("model row, detail and Get waits identify the exact step and stop on unavailable models", async () => {
   const stage = "model_package_admission";
@@ -167,6 +167,46 @@ test("public browser failure keeps launch authority and operator paths private",
   assert(!JSON.stringify(failure).includes("/private/operator"));
   assert.deepEqual(publicJourneyFailure({ name: "Error", message: message + " net::ERR_BLOCKED_BY_RESPONSE" }, "model_package_admission"),
     { failure_stage: "model_package_admission", failure: "frame_blocked" });
+});
+
+test("a failure names the journey lines it arose at and keeps the rest of the stack private", async () => {
+  const { runInThisContext } = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const secret = "home_token=fixture-secret";
+  // The shape of the lock step: a helper checks each answer, the step awaits the helper.
+  const step = runInThisContext(`(assert => {
+    const call = async () => {
+      await null;
+      assert.equal(423, 200, "${secret} /private/operator/home/file.json:77:1");
+    };
+    return async () => {
+      await null;
+      await call();
+    };
+  })`, { filename: "file:///private/operator/home/scripts/ci-installed-home-journey.mjs" })(assert);
+  await assert.rejects(step(), error => {
+    assert.deepEqual(publicJourneyFailure(error, "home_lock"), { failure_stage: "home_lock", failure: "assertion_failed" });
+    assert.deepEqual(journeyFailurePlace(error),
+      { failure_at: ["ci-installed-home-journey.mjs:4", "ci-installed-home-journey.mjs:8"] });
+    return true;
+  });
+  const frame = file => `Error: x\n    at check (file:///private/operator/home/${file})`;
+  for (const [file, places] of [
+    ["ci-installed-home-navigation.mjs:12:5", ["ci-installed-home-navigation.mjs:12"]],
+    ["ci-installed-home-model-stop.mjs:12:5", ["ci-installed-home-model-stop.mjs:12"]],
+    [`${secret}.mjs:12:5`, undefined], ["ci-installed-home-journey.mjs.private:12:5", undefined],
+    [`ci-installed-home-journey.mjs:${secret}`, undefined], ["ci-installed-home-journey.mjs:123456:5", undefined],
+  ]) {
+    assert.deepEqual(journeyFailurePlace({ stack: frame(file) }), places ? { failure_at: places } : {}, file);
+  }
+  const deep = `${frame("ci-installed-home-journey.mjs:9:1")}\n`.repeat(8);
+  assert.equal(journeyFailurePlace({ stack: deep }).failure_at.length, 3);
+  for (const error of [null, undefined, {}, { stack: secret }]) assert.deepEqual(journeyFailurePlace(error), {});
+  // The journey adds the lines to its record and to the one line it prints.
+  const journeySource = readFileSync(new URL("./ci-installed-home-journey.mjs", import.meta.url), "utf8");
+  assert(journeySource.includes("const failure = { ...publicJourneyFailure(error, stage, subcheck), ...journeyFailurePlace(error) };"));
+  assert.match(journeySource,
+    /throw new Error\(`Installed Home journey failed: stage=.*\$\{failure\.failure_at \? ` at=\$\{failure\.failure_at\.join\("<"\)\}` : ""\}`\)/);
 });
 
 test("public failures accept only owned stages and fixed failure codes", () => {
